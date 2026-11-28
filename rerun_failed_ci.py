@@ -1333,13 +1333,14 @@ class Rerunner:
             started_after = False
             # A job that ran longer than its time limit is examined like a failed one,
             # because the hang is usually a problem with the code.
-            timed_out = job["conclusion"] == GITHUB_CANCELLED and JOB_TIMEOUT_RE.search(log.text)
-            if (
-                reason is None
-                and job["conclusion"] == GITHUB_CANCELLED
-                and job_annotations(job["id"]) is None
-            ):
-                # Its annotations would show whether it ran longer than its time limit.
+            # GitHub reports such a job as timed out, or as cancelled with an annotation
+            # that says that it reached its time limit.
+            timed_out = job["conclusion"] == "timed_out" or (
+                job["conclusion"] == GITHUB_CANCELLED and bool(JOB_TIMEOUT_RE.search(log.text))
+            )
+            if job["conclusion"] == GITHUB_CANCELLED and job_annotations(job["id"]) is None:
+                # Its annotations would show whether it ran longer than its time limit, even
+                # if its log shows a transient failure.
                 self.warn(
                     f"cannot read the annotations of cancelled GitHub Actions job"
                     f" {job['name']} ({job['id']})"
@@ -1404,6 +1405,19 @@ class Rerunner:
             print(
                 "  Not rerunning any job:  a newer run replaces the run, or the newer runs"
                 " cannot be read."
+            )
+            return
+        if (
+            only_job is not None
+            and rerun_ids
+            and run_json["conclusion"] == GITHUB_CANCELLED
+            and cancellation() is None
+        ):
+            # The loop examined only the selected job, not the cancelled jobs that would
+            # show whether a newer run replaces the run.
+            print(
+                f"  Not rerunning job {only_job}:  a newer run replaces the run, or the newer"
+                " runs cannot be read."
             )
             return
         if real_failure is not None and cancelled_ids & set(rerun_ids):
