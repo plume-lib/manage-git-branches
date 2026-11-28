@@ -378,18 +378,28 @@ class Repo:
         text = f"#{n}" if short else self.ref(n)
         return highlight(self.gh, n, f"[{text}]({self.url(n)})")
 
+    def failed_link(self, n: int) -> str:
+        """Return the mark that shows that PR n's CI failed.
+
+        Returns:
+            A Markdown link whose text is FAILED_MARK and whose target is the PR's Checks
+            tab on GitHub, such as https://github.com/ORG/REPO/pull/95/checks, which lists
+            the PR's failed jobs and lets a reader rerun them.
+        """
+        return f"[{FAILED_MARK}]({self.url(n)}/checks)"
+
     def failed_mark(self, n: int) -> str:
         """Return the mark that a link to PR n carries if the PR's CI failed.
 
         Returns:
-            A space followed by FAILED_MARK if the PR's CI failed; a space followed by "?"
-            if the PR is open and GitHub could not say whether its CI failed; or ""
+            A space followed by the PR's failed_link if the PR's CI failed; a space followed
+            by "?" if the PR is open and GitHub could not say whether its CI failed; or ""
             otherwise.
         """
         ci = self.reviews_and_ci.ci_state(n)
         if ci == "unknown":
             return " ?" if n in self.prs else ""
-        return " " + FAILED_MARK if ci == "failed" else ""
+        return " " + self.failed_link(n) if ci == "failed" else ""
 
     def refs(self, ns: Iterable[int]) -> str:
         """Return how documents refer to the PRs ns.
@@ -1606,11 +1616,12 @@ class Model:
         Returns:
             The parts that apply, separated by single spaces:  the number of the PR's
             unresolved review threads and how many of them are outdated, if the PR has any;
-            a red X if the PR's CI failed, or else a green checkmark if its CI completed and
-            passed; and shuffle arrows (🔀) if merging the default branch, or a branch that
-            the PR's branch is updated from, into the PR would conflict, in any file.  If
-            GitHub could not say what the review threads and the CI results are, a "?"
-            replaces the first two parts.  The result is "" if no part applies.
+            a red X that links to the PR's failed jobs (see Repo.failed_link) if the PR's CI
+            failed, or else a green checkmark if its CI completed and passed; and shuffle
+            arrows (🔀) if merging the default branch, or a branch that the PR's branch is
+            updated from, into the PR would conflict, in any file.  If GitHub could not say
+            what the review threads and the CI results are, a "?" replaces the first two
+            parts.  The result is "" if no part applies.
         """
         reviews_and_ci = self.repo.reviews_and_ci
         threads = reviews_and_ci.review_threads.get(n, [])
@@ -1620,7 +1631,7 @@ class Model:
             outdated = sum(threads)
             cell.append(str(len(threads)) + (f" ({outdated} outdated)" if outdated else ""))
         if ci == "failed":
-            cell.append(FAILED_MARK)
+            cell.append(self.repo.failed_link(n))
         elif ci == "passed":
             cell.append("✅")
         if n in self.repo.master_conflicts or self.conflicting_prerequisites(n):
@@ -2022,9 +2033,10 @@ def external_failed_mark(model: Model, ref: str) -> str:
 def depends_on(model: Model, n: int, mark_failed: bool = False, short: bool = False) -> str:
     """Return the "Depends on" cell of PR n.
 
-    If mark_failed is true, each prerequisite whose CI failed is followed by a red X, and
-    each open prerequisite whose CI results GitHub could not say is followed by a "?".  If
-    short is true, the cell names each PR of model's repository as "#N" rather than with the
+    If mark_failed is true, each prerequisite whose CI failed is followed by a red X that
+    links to the prerequisite's failed jobs (see Repo.failed_link), and each open
+    prerequisite whose CI results GitHub could not say is followed by a "?".  If short is
+    true, the cell names each PR of model's repository as "#N" rather than with the
     repository's prefix, as for Repo.link.
 
     Returns:
@@ -2882,7 +2894,8 @@ def dependency_cells(model: Model, n: int, mark_failed: bool = False) -> list[st
     """Return the dependency cells of PR n, which has a prerequisite.
 
     If mark_failed is true, each prerequisite in the "Depends on" cell whose CI failed is
-    followed by a red X.  The cells name each PR of model's repository as "#N".
+    followed by a red X that links to the prerequisite's failed jobs (see Repo.failed_link).
+    The cells name each PR of model's repository as "#N".
 
     Returns:
         The "Depends on", "Stated in description", and

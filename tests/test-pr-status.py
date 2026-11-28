@@ -714,6 +714,7 @@ class ModelTest(unittest.TestCase):
         repo.pair_conflicts = {(1, 2): ["b.txt"], (1, 3): ["c.txt"], (2, 3): ["a.txt"]}
         repo.link = lambda n, **_: f"#{n}"
         repo.links = lambda ns, **_: pr_status.and_list(f"#{n}" for n in sorted(ns))
+        repo.failed_link = lambda n: f"[❌](checks/{n})"
         return model
 
     def test_unresolved_threads_shows_conflict_with_direct_prerequisite(self):
@@ -738,7 +739,7 @@ class ModelTest(unittest.TestCase):
         )
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
-            ["2 (1 outdated) ❌ 🔀", "❌ 🔀", "🔀", "1 ✅"],
+            ["2 (1 outdated) [❌](checks/1) 🔀", "[❌](checks/2) 🔀", "🔀", "1 ✅"],
         )
 
     def test_unresolved_threads_shows_unknown_reviews_and_ci(self):
@@ -1015,16 +1016,25 @@ class DependsOnTest(unittest.TestCase):
         return f"[{'#' if gh == 'owner/repo' else gh + '#'}{n}](https://github.com/{gh}/pull/{n})"
 
     def test_marks_failed_prerequisites(self):
-        """A direct, transitive, or external prerequisite whose CI failed has a red X."""
+        """A direct, transitive, or external prerequisite whose CI failed has a red X.
+
+        The red X links to the prerequisite's Checks tab.
+        """
         model = self.prerequisites_model()
         link = self.link
+
+        def failed(gh, n):
+            return f"[❌](https://github.com/{gh}/pull/{n}/checks)"
+
         self.assertEqual(
             pr_status.depends_on(model, 2, mark_failed=True),
-            f"{link('owner/repo', 3)} ❌ and {link('other/repo', 5)} ❌",
+            f"{link('owner/repo', 3)} {failed('owner/repo', 3)} and"
+            f" {link('other/repo', 5)} {failed('other/repo', 5)}",
         )
         self.assertEqual(
             pr_status.depends_on(model, 1, mark_failed=True),
-            f"{link('owner/repo', 2)} (and transitively {link('owner/repo', 3)} ❌)",
+            f"{link('owner/repo', 2)} (and transitively {link('owner/repo', 3)}"
+            f" {failed('owner/repo', 3)})",
         )
         self.assertEqual(
             pr_status.depends_on(model, 2),
