@@ -1,0 +1,207 @@
+#!/bin/sh
+
+# Runs `rerun-failed-ci` once for each open pull request that is checked out
+# in a working copy directory of the directory that holds the working copy
+# directories.  `rerun-failed-ci`, which is in this package, reruns each
+# failed CI job of a pull request whose failure appears to be transient.
+#
+# Usage:
+#   rerun-failed-ci-all [--dry-run] [--max-attempts N] [-C DIR]
+#
+# The directory that holds the working copy directories is DIR, or the
+# current directory.  A working copy directory is an entry of it that is the
+# top level of a git working tree whose HEAD is a branch.  This command
+# ignores entries whose names start with ".", symbolic links, which could
+# name a working tree twice, and directories that are not the top level of a
+# working tree, such as an ordinary directory inside a clone.  It examines
+# the working copy directories in the order of the C locale, in which, for
+# example, "Z" precedes "a", so that the order does not depend on the user's
+# locale.
+#
+# A working copy directory holds a pull request if the pull request's head is
+# the branch that `git push` in the directory pushes the directory's branch
+# to, as `open_pull_request` in clone-functions.sh determines it.  A branch of
+# the same name in another repository, even the upstream repository of a
+# fork, does not count.  A directory is skipped if it holds no open pull
+# request, for example because its clone has no GitHub remote or because its
+# branch is the default branch.  A pull request that someone else opened is
+# not skipped:  rerunning its CI changes no code.
+#
+# If several directories hold the same pull request, `rerun-failed-ci` runs
+# only in the first of them, so that it examines the pull request's CI only
+# once.  Each run is given the pull request's URL, so that it examines that
+# pull request even where `gh` would choose another one for the directory's
+# branch, as in a clone of the upstream repository with a branch of the same
+# name.  The output of each run is preceded by a line that names its
+# directory and pull request.  This command continues after a run fails, and
+# at the end it lists the directories where `rerun-failed-ci` failed.
+#
+#   --dry-run          passed to `rerun-failed-ci`, which reports what it would
+#                      rerun but reruns nothing
+#   --max-attempts N   passed to `rerun-failed-ci`:  the most runs of a job
+#   -C DIR             the directory that holds the working copy directories
+#
+# The exit status is 0 if every run of `rerun-failed-ci` succeeded and the
+# pull request of every working copy directory could be determined, and 1
+# otherwise.  It is 2 for a usage error.
+
+SCRIPT_NAME="$(basename -- "$0")"
+
+# Resolve $0 through any symbolic links, so that ${SCRIPT_DIR} is the
+# directory that contains this package's other files even when this script is
+# invoked through a symbolic link from elsewhere, such as ~/bin.
+script_path="$0"
+case "${script_path}" in
+  */*) ;;
+  *)
+    # The shell found this script on the PATH, so "${script_path}" is a bare
+    # command name.  Interpreting it as a file name would resolve it relative
+    # to the current directory and make ${SCRIPT_DIR} the current directory.
+    script_path="$(command -v -- "${script_path}")"
+    case "${script_path}" in
+      */*) ;;
+      *)
+        echo "$(basename -- "$0"): cannot find this script on the PATH: $0" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+script_links=0
+while [ -L "${script_path}" ]; do
+  script_links=$((script_links + 1))
+  if [ "${script_links}" -gt 40 ]; then
+    echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+    exit 1
+  fi
+  if ! script_link="$(readlink -- "${script_path}")"; then
+    echo "$(basename -- "$0"): cannot read symbolic link: ${script_path}" >&2
+    exit 1
+  fi
+  case "${script_link}" in
+    /*) script_path="${script_link}" ;;
+    *) script_path="$(dirname -- "${script_path}")/${script_link}" ;;
+  esac
+done
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${script_path}")" && pwd -P)"
+
+if [ ! -r "${SCRIPT_DIR}/common-functions.sh" ]; then
+  echo "${SCRIPT_NAME}: cannot read ${SCRIPT_DIR}/common-functions.sh" >&2
+  exit 1
+fi
+# shellcheck source=common-functions.sh
+. "${SCRIPT_DIR}/common-functions.sh"
+
+usage() {
+  echo "Usage: ${SCRIPT_NAME} [--dry-run] [--max-attempts N] [-C DIR]"
+}
+
+dry_run=false
+max_attempts=""
+max_attempts_given=false
+base_arg="."
+while [ "$#" -ne 0 ]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --dry-run)
+      dry_run=true
+      shift
+      ;;
+    --max-attempts)
+      if [ "$#" -lt 2 ]; then
+        usage >&2
+        exit 2
+      fi
+      max_attempts="$2"
+      max_attempts_given=true
+      shift 2
+      ;;
+    --max-attempts=*)
+      max_attempts="${1#--max-attempts=}"
+      max_attempts_given=true
+      shift
+      ;;
+    -C)
+      if [ "$#" -lt 2 ]; then
+        usage >&2
+        exit 2
+      fi
+      base_arg="$2"
+      shift 2
+      ;;
+    *)
+      echo "${SCRIPT_NAME}: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+if [ "${max_attempts_given}" = true ]; then
+  case "${max_attempts}" in
+    '' | *[!0-9]* | 0*)
+      echo "${SCRIPT_NAME}: N must be a positive integer, not \"${max_attempts}\"" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+fi
+if ! base="$(physical_path "${base_arg}")"; then
+  echo "${SCRIPT_NAME}: cannot change to directory ${base_arg}" >&2
+  exit 2
+fi
+# The options that are passed to `rerun-failed-ci`.
+set --
+if [ "${dry_run}" = true ]; then
+  set -- "$@" --dry-run
+fi
+if [ "${max_attempts_given}" = true ]; then
+  set -- "$@" --max-attempts "${max_attempts}"
+fi
+
+make_temp_dir
+work="${temp_dir}"
+
+status=0
+
+working_copy_directories "${base}" > "${work}/entries"
+
+# A line for each pull request that has been examined:  its URL and the
+# directory where it was examined, separated by a tab.
+: > "${work}/examined"
+# The directories where `rerun-failed-ci` failed, one per line.
+failed=""
+# The loop reads the entries from file descriptor 3, so that its commands can
+# use the standard input.
+while IFS= read -r dir <&3; do
+  open_pull_request "${base}/${dir}" "${dir}"
+  case "$?" in
+    0) ;;
+    1) continue ;;
+    *)
+      status=1
+      continue
+      ;;
+  esac
+  url="${open_pull_request_url}"
+  first="$(awk -F '\t' -v url="${url}" '$1 == url { print $2; exit }' "${work}/examined")"
+  if [ -n "${first}" ]; then
+    echo "${SCRIPT_NAME}: skipping ${dir}, whose pull request ${url} is also in ${first}"
+    continue
+  fi
+  printf '%s\t%s\n' "${url}" "${dir}" >> "${work}/examined"
+  echo "===== ${dir}: ${url}"
+  if ! (cd -- "${base}/${dir}" && "${SCRIPT_DIR}/rerun-failed-ci" "$@" "${url}"); then
+    failed="${failed}${dir}
+"
+    status=1
+  fi
+done 3< "${work}/entries"
+
+if [ -n "${failed}" ]; then
+  echo "${SCRIPT_NAME}: rerun-failed-ci failed in:" >&2
+  printf '%s' "${failed}" >&2
+fi
+exit "${status}"

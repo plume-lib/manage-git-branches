@@ -1089,3 +1089,44 @@ pr_repositories() {
   # shellcheck disable=SC2034 # set for the caller
   pr_head_branch="${push_destination_branch}"
 }
+
+## Usage: open_pull_request DIRECTORY NAME
+## Sets ${open_pull_request_url} to the URL of the open pull request that the
+## working copy directory DIRECTORY holds, such as
+## "https://github.com/ORG/REPO/pull/123", ${open_pull_request_author} to the
+## GitHub login of the user who opened it, such as "octocat", and
+## ${open_pull_request_head} to the hash of its head commit.  NAME is how a
+## diagnostic refers to DIRECTORY, such as "proj-branch-feature"; used for
+## diagnostics.
+##
+## A working copy directory holds a pull request if the pull request's head is
+## the branch that `git push` in the directory pushes the directory's branch
+## to, as `pr_repositories` determines it.  A branch of the same name in
+## another repository, even the upstream repository of a fork, does not count.
+##
+## Returns 1, setting nothing, if DIRECTORY holds no open pull request, as
+## when its HEAD is not a branch, its clone has no GitHub remote, or its
+## branch is the default branch.  Returns 2, setting nothing, after printing a
+## diagnostic, if GitHub cannot be asked, as `gh_query` does.
+open_pull_request() {
+  open_pull_request_branch="$(current_branch "$1")" || return 1
+  pr_repositories "$1" "${open_pull_request_branch}" || return 1
+  # `gh pr list --head` matches a branch of that name in any repository, so
+  # select the pull request whose head repository is ${pr_head_repo}.  The
+  # repository is named with its host, which overrides ${GH_REPO}.
+  open_pull_request_all="$(gh_query "cannot find the pull request of $2" \
+    gh pr list -R "github.com/${pr_base_repo}" \
+    --head "${pr_head_branch}" --state open --json headRepositoryOwner,author,headRefOid,url \
+    --jq '.[] | "\(.headRepositoryOwner.login) \(.author.login) \(.headRefOid) \(.url)"')" \
+    || return 2
+  open_pull_request_line="$(printf '%s\n' "${open_pull_request_all}" \
+    | awk -v owner="${pr_head_repo%%/*}" 'tolower($1) == tolower(owner) { print $2, $3, $4; exit }')"
+  [ -n "${open_pull_request_line}" ] || return 1
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_author="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_head="${open_pull_request_line%% *}"
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_url="${open_pull_request_line#* }"
+}
