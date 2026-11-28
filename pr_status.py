@@ -381,12 +381,19 @@ class Repo:
     def failed_link(self, n: int) -> str:
         """Return the mark that shows that PR n's CI failed.
 
+        Args:
+            n: the number of a PR whose CI failed, such as 95.
+
         Returns:
-            A Markdown link whose text is FAILED_MARK and whose target is the PR's Checks
+            A Markdown link whose text is FAILED_MARK.  If exactly one of the PR's checks
+            failed, and its CI service gives a page for it, the link's target is that page,
+            where a reader can rerun the check.  Otherwise, the target is the PR's Checks
             tab on GitHub, such as https://github.com/ORG/REPO/pull/95/checks, which lists
-            the PR's failed jobs and lets a reader rerun them.
+            the PR's checks.
         """
-        return f"[{FAILED_MARK}]({self.url(n)}/checks)"
+        urls = self.reviews_and_ci.ci_failed.get(n, [])
+        url = urls[0] if len(urls) == 1 and urls[0] else f"{self.url(n)}/checks"
+        return f"[{FAILED_MARK}]({url})"
 
     def failed_mark(self, n: int) -> str:
         """Return the mark that a link to PR n carries if the PR's CI failed.
@@ -570,8 +577,8 @@ query($owner: String!, $name: String!, $endCursor: String) {
                 state
                 contexts(first: 100) {
                   nodes {
-                    ... on CheckRun { status conclusion }
-                    ... on StatusContext { state }
+                    ... on CheckRun { status conclusion detailsUrl }
+                    ... on StatusContext { state targetUrl }
                   }
                 }
               }
@@ -631,15 +638,25 @@ CHECK_FAILURES = {"ACTION_REQUIRED", "FAILURE", "STARTUP_FAILURE", "TIMED_OUT"}
 STATUS_FAILURES = {"ERROR", "FAILURE"}
 
 
-def ci_failed(checks: Iterable[dict[str, Any]]) -> bool:
-    """Return whether CI failed, given the checks of a commit.
+def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
+    """Return the URLs of the failed checks of a commit.
+
+    Args:
+        checks: a commit's checks, each a dict parsed from the GitHub GraphQL API's JSON:  a
+            check run, with keys "status", "conclusion", and "detailsUrl", or a commit
+            status, with keys "state" and "targetUrl".
 
     Returns:
-        True if some check failed, even if other checks are still running.
+        The URL of each check that failed, even if other checks are still running, in the
+        order of checks.  The URL is the page that the CI service gives for the check, such
+        as https://github.com/ORG/REPO/actions/runs/123/job/456 for a GitHub Actions job,
+        or None if the CI service does not give one.
     """
-    return any(
-        c.get("conclusion") in CHECK_FAILURES or c.get("state") in STATUS_FAILURES for c in checks
-    )
+    return [
+        c.get("detailsUrl") or c.get("targetUrl")
+        for c in checks
+        if c.get("conclusion") in CHECK_FAILURES or c.get("state") in STATUS_FAILURES
+    ]
 
 
 class ReviewsAndCi(NamedTuple):
@@ -649,7 +666,8 @@ class ReviewsAndCi(NamedTuple):
         review_threads: a map from the number of each open PR, such as 123, to a list with
             an element for each of the PR's unresolved review threads:  True if the thread
             is outdated.
-        ci_failed: the numbers of the PRs whose CI failed.
+        ci_failed: a map from the number of each PR whose CI failed, such as 123, to the URLs
+            of the PR's failed checks, as failed_check_urls returns them.
         ci_passed: the numbers of the PRs whose CI completed and passed.
         ci_absent: the numbers of the PRs whose head commit has no CI checks, as when the
             repository has no CI, or when CI has not yet started on a newly pushed commit.
@@ -658,7 +676,7 @@ class ReviewsAndCi(NamedTuple):
     """
 
     review_threads: dict[int, list[bool]]
-    ci_failed: set[int]
+    ci_failed: dict[int, list[str | None]]
     ci_passed: set[int]
     ci_absent: set[int]
     known: bool = True
@@ -704,7 +722,7 @@ def load_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
             f" documents show them as unknown (?): {' '.join(error.stderr.split())}",
             file=sys.stderr,
         )
-        return ReviewsAndCi({}, set(), set(), set(), known=False)
+        return ReviewsAndCi({}, {}, set(), set(), known=False)
 
 
 def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
@@ -717,7 +735,7 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         The unresolved review threads and the CI results, read from GitHub.  If GitHub
         cannot be asked, raises a subprocess.CalledProcessError.
     """
-    result = ReviewsAndCi({}, set(), set(), set())
+    result = ReviewsAndCi({}, {}, set(), set())
     for pr in review_thread_query(
         repo, REVIEW_THREADS_QUERY, ".data.repository.pullRequests.nodes[]"
     ):
@@ -737,8 +755,8 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
         if not rollup:
             result.ci_absent.add(pr["number"])
-        elif ci_failed(rollup["contexts"]["nodes"]):
-            result.ci_failed.add(pr["number"])
+        elif failed := failed_check_urls(rollup["contexts"]["nodes"]):
+            result.ci_failed[pr["number"]] = failed
         # The rollup's state is SUCCESS only if every check has completed and passed.
         elif rollup["state"] == "SUCCESS":
             result.ci_passed.add(pr["number"])
