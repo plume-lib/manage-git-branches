@@ -3804,6 +3804,8 @@ def unblocked_prs(models: list[Model], base: str) -> list[dict[str, Any]]:
           "number":  the PR's number, an integer such as 6008;
           "url":  the PR's URL, such as "https://github.com/typetools/checker-framework/pull/6008";
           "author":  the GitHub login of the PR's author, such as "octocat";
+          "assignees":  the sorted GitHub logins of the PR's assignees, such as ["octocat"],
+            or [] if no one is assigned to it;
           "head":  the PR's head commit, a 40-hexadecimal-digit SHA-1 hash;
           "directories":  the PR's working copy directories, which are entries of base, such
             as ["checker-framework-fork-me-branch-foo"], or [] if it has none;
@@ -3817,6 +3819,7 @@ def unblocked_prs(models: list[Model], base: str) -> list[dict[str, Any]]:
             "number": n,
             "url": m.repo.url(n),
             "author": m.repo.prs[n]["author"]["login"],
+            "assignees": sorted(m.assignees(n)),
             "head": m.repo.prs[n]["headRefOid"],
             "directories": pr_directories(m.repo, m.repo.prs[n], base),
             "ci": m.repo.reviews_and_ci.ci_state(n),
@@ -4673,7 +4676,7 @@ def main() -> None:
         help=(
             "print the PRs that depend on no other open PR, as the snapshot records them, as a"
             ' JSON array of objects with the keys "repo", "gh", "number", "url", "author",'
-            ' "head", "directories", and "ci", and do nothing else'
+            ' "assignees", "head", "directories", and "ci", and do nothing else'
         ),
     )
     parser.add_argument(
