@@ -53,9 +53,19 @@ such as `#Retry on Connection reset` is examined, as are the commands that a she
 echoes under `set -o verbose`.  Two kinds of tool output also start with `#` and are
 examined:  the diagnostics that follow a failed test (`not ok`) in TAP output, as from
 Bats or Perl's `prove`, and the first lines of a Java virtual machine's fatal error
-report, which name the signal that crashed the JVM.  An Azure Pipelines job that was
-abandoned, such as one whose agent stopped responding, is examined like a failed one.  A
-CircleCI job whose status is `infrastructure_fail` is transient.
+report, which name the signal that crashed the JVM.  A GitHub API response that a script
+of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a warning that
+the response yields no answer is ignored.  So are the line before the warning that names
+the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the lines that the
+script prints after that line, such as advice to authenticate and the messages of
+`wget`; those lines are ignored even if no warning about the response follows them.
+After such a warning, the script usually finds the answer elsewhere and continues, so a
+message in the response, such as "API rate limit exceeded", did not cause a failure.
+The ignored lines are examined if the script then reports that it cannot determine the
+branch or that it uses the organization of the clone's origin instead, because then the
+response can have caused the failure.  An Azure Pipelines job that was abandoned, such
+as one whose agent stopped responding, is examined like a failed one.  A CircleCI job
+whose status is `infrastructure_fail` is transient.
 
 A cancelled job is rerun like a job that failed transiently, whoever cancelled it:  a
 user, the CI service (as when a GitHub Actions runner shuts down), or the failure of
@@ -202,6 +212,13 @@ TRANSIENT_PATTERNS = [
     # cause is a `runs-on` label that matches no runner or a self-hosted runner that is
     # offline.
     r"job was not acquired by Runner of type hosted",
+    # The line in which `set-ci-org-and-branch` of plume-lib/plume-scripts reports that a
+    # GitHub API request that it needed failed transiently, as in "set-ci-org-and-branch:
+    # the request may succeed if it is made again later."  It follows the line in which
+    # the script reports that it cannot determine the branch.  The pattern is anchored,
+    # so that it does not match the script's own text, which a shell echoes under `set -o
+    # verbose`, as in `echo "${SCRIPT_NAME}: the request may succeed ..." >&2`.
+    r"^\s*[\w.-]+: the request may succeed if it is made again later\.$",
 ]
 # Matches a line of a log that shows a transient failure.
 TRANSIENT_RE = re.compile("|".join(f"(?:{p})" for p in TRANSIENT_PATTERNS), re.IGNORECASE)
@@ -456,6 +473,72 @@ ECHOED_SCRIPTS = [
     (re.compile(r"##\[group\]Run "), re.compile(r"##\[endgroup\]")),
 ]
 
+# The scripts of plume-lib/plume-scripts, such as `set-ci-org-and-branch` and `ci-info`,
+# print a GitHub API response that yields no answer, as in:
+#   set-ci-org-and-branch warning: bad output for https://api.github.com/repos/ORG/REPO/pulls/5
+#   ---- start of curl output ----
+#   {"message":"API rate limit exceeded for 203.0.113.7. ..."}
+#   ---- end of curl output ----
+# A line "auth_token is set." can come between the first two lines.  The response is one
+# line, because the scripts delete its control characters.  When a request fails,
+# `set-ci-org-and-branch` prints a line that names the HTTP status, such as
+# "set-ci-org-and-branch warning: HTTP 429 (throttled or forbidden) for URL", which a
+# line of advice or the messages of BusyBox `wget` can follow.  A warning about the
+# response usually follows those lines, but not when the script needs no answer from the
+# response, as for the branch of a CircleCI job, which falls back to $CIRCLE_BRANCH.
+# Under `set -x`, the shell also traces each command that prints one of those lines.
+# Under `set -o verbose`, a client that runs `eval` on the output of `ci-info` also
+# echoes each command that `ci-info` writes, as in "echo 'auth_token is set.';".
+# (`set-ci-org-and-branch` is sourced, so under `set -o verbose` the shell echoes its
+# text once, when the shell reads it.)  After a warning, the script usually finds the
+# answer elsewhere and continues, so the response did not cause a failure.  If the
+# script finds no branch elsewhere, it prints a line such as "set-ci-org-and-branch:
+# cannot determine the branch of URL" and fails, so the response can show a transient
+# failure.  If it finds no organization elsewhere, it prints a line such as
+# "set-ci-org-and-branch: using the organization of this clone's origin instead," and
+# continues, but that organization can be wrong, so the response can show a transient
+# failure too.  So does a response after an error, as in "ci-info error: bad output for
+# URL", after which the script exits.  These expressions match the messages of those
+# scripts, so a change to their wording requires a change here.
+#
+# Matches the line in which `set-ci-org-and-branch` reports the HTTP status of a failed
+# request, such as "set-ci-org-and-branch warning: HTTP 429 (throttled or forbidden) for
+# https://api.github.com/repos/ORG/REPO/pulls/5" or "set-ci-org-and-branch warning: no
+# response for https://api.github.com/repos/ORG/REPO/pulls/5".  Group 1 is the script's
+# name, and group 2 is the URL.
+HTTP_STATUS_WARNING_RE = re.compile(r"\s*(\S+) warning: (?:HTTP \d+.*|no response) for (\S+)$")
+# Matches the line of advice that `set-ci-org-and-branch` can print after a line that
+# HTTP_STATUS_WARNING_RE matches, such as "  The request was unauthenticated; setting
+# GITHUB_PAT or GH_TOKEN raises the rate limit."
+STATUS_ADVICE_RE = re.compile(r"\s+The request was unauthenticated;")
+# Matches a message of BusyBox `wget`, which `set-ci-org-and-branch` can print after a
+# line that HTTP_STATUS_WARNING_RE matches, such as "wget: can't connect to remote host
+# (140.82.112.6): Connection refused".  (GNU `wget -q` prints no such message.)
+WGET_MESSAGE_RE = re.compile(r"wget: ")
+# Matches the line in which such a script warns that a response yields no answer, such
+# as "set-ci-org-and-branch warning: bad output for https://api.github.com/repos/ORG/REPO".
+# Group 1 is the script's name, and group 2 is the URL.
+BAD_OUTPUT_WARNING_RE = re.compile(r"\s*(\S+) warning: bad output for (\S+)$")
+# Matches the line that such a script can print between that warning and the response.
+AUTH_TOKEN_SET_RE = re.compile(r"\s*auth_token is set\.$")
+# Matches the line that starts the response, such as "---- start of curl output ----".
+RESPONSE_START_RE = re.compile(r"\s*---- start of \S+ output ----$")
+# Matches the line that ends the response, such as "---- end of curl output ----".
+RESPONSE_END_RE = re.compile(r"\s*---- end of \S+ output ----$")
+# Matches a command that `ci-info` writes for its client to `eval`, as a shell echoes it
+# under `set -o verbose` before running it, such as "echo 'auth_token is set.';".
+EMITTED_ECHO_RE = re.compile(r"\s*echo '.*';$")
+# The line in which such a script reports that, after such a warning, it failed because
+# it found no branch elsewhere, such as "set-ci-org-and-branch: cannot determine the
+# branch of https://api.github.com/repos/ORG/REPO/pulls/5".  The fields are the script's
+# name and the URL.
+BAD_OUTPUT_FAILURE = "{}: cannot determine the branch of {}"
+# The line in which such a script reports that, after such a warning, it found no
+# organization elsewhere and uses one that can be wrong, such as "set-ci-org-and-branch:
+# using the organization of this clone's origin instead,".  The field is the script's
+# name.
+BAD_OUTPUT_FALLBACK = "{}: using the organization of this clone's origin instead,"
+
 # The results of a failed Azure Pipelines job or task.  Azure Pipelines abandons a job
 # whose agent stops responding.
 AZURE_FAILED = ("failed", "abandoned")
@@ -536,6 +619,160 @@ def normalize_log(log: str) -> str:
         sys.exit(f"{PROGRAM}: cannot run {NORMALIZE_LOG}: {request_util.failure(e)}")
 
 
+def is_shell_echo(line: str) -> bool:
+    """Return True if the given line is a command that a shell printed before running it.
+
+    Args:
+        line: a line of a log.
+
+    Returns:
+        True if the line is a shell trace line, as `set -x` prints it, or a command that
+        `ci-info` writes for its client to `eval`, as `set -o verbose` echoes it.
+    """
+    return bool(TRACE_LINE_RE.match(line) or EMITTED_ECHO_RE.match(line))
+
+
+class WarnedResponse(NamedTuple):
+    """A GitHub API response that a script of plume-lib/plume-scripts warned about.
+
+    Attributes:
+        end: the index of the line that follows the response, in a list of the lines of
+            a log.
+        failures: the lines that report that the response can have caused a failure,
+            that is, the line that BAD_OUTPUT_FAILURE gives for the response, such as
+            "set-ci-org-and-branch: cannot determine the branch of URL", and the line that
+            BAD_OUTPUT_FALLBACK gives for the script.
+        lines: the lines that the script printed about the response, from the line that
+            HTTP_STATUS_WARNING_RE or BAD_OUTPUT_WARNING_RE matches through the line before
+            end, without the commands that a shell echoes among them.
+    """
+
+    end: int
+    failures: tuple[str, str]
+    lines: list[str]
+
+
+def response_end(lines: list[str], start: int) -> int | None:
+    """Return the index of the line that follows the response that starts at the given line.
+
+    The response follows a line that BAD_OUTPUT_WARNING_RE matches.  It consists of an
+    optional line that AUTH_TOKEN_SET_RE matches, a line that RESPONSE_START_RE matches,
+    the response itself, which is one line, and a line that RESPONSE_END_RE matches.
+    Commands that a shell echoes, as `is_shell_echo` determines, can come among those
+    lines.  If the line that follows the response itself does not match RESPONSE_END_RE,
+    then the response ends with the response itself.
+
+    Args:
+        lines: the lines of a log.
+        start: the index of a line in lines.
+
+    Returns:
+        The index of the line that follows the response, or None if the lines from the
+        given one on are not a response of that form.
+    """
+    i = start
+    while i < len(lines) and (is_shell_echo(lines[i]) or AUTH_TOKEN_SET_RE.match(lines[i])):
+        i += 1
+    if i == len(lines) or not RESPONSE_START_RE.match(lines[i]):
+        return None
+    i += 1
+    while i < len(lines) and is_shell_echo(lines[i]):
+        i += 1
+    end = min(i + 1, len(lines))
+    i = end
+    while i < len(lines) and is_shell_echo(lines[i]):
+        i += 1
+    if i < len(lines) and RESPONSE_END_RE.match(lines[i]):
+        end = i + 1
+    return end
+
+
+def warned_response(lines: list[str], start: int) -> WarnedResponse | None:
+    """Return the warned GitHub API response that starts at the given line.
+
+    A warned response starts with a line that HTTP_STATUS_WARNING_RE or
+    BAD_OUTPUT_WARNING_RE matches.  After a line that HTTP_STATUS_WARNING_RE matches come
+    the lines that STATUS_ADVICE_RE or WGET_MESSAGE_RE matches, and then, if the next line
+    is a warning that BAD_OUTPUT_WARNING_RE matches about the same URL, that warning.
+    After a line that BAD_OUTPUT_WARNING_RE matches comes the response, as `response_end`
+    describes.  Commands that a shell echoes, as `is_shell_echo` determines, can come
+    among those lines.  If no such warning and response follow a line that
+    HTTP_STATUS_WARNING_RE matches, the warned response ends before the first line after
+    it that is none of those.
+
+    Args:
+        lines: the lines of a log.
+        start: the index of a line in lines.
+
+    Returns:
+        The warned response, or None if no warned response starts at the line.
+    """
+    status = HTTP_STATUS_WARNING_RE.match(lines[start])
+    i = start
+    if status:
+        i += 1
+        while i < len(lines) and (
+            is_shell_echo(lines[i])
+            or STATUS_ADVICE_RE.match(lines[i])
+            or WGET_MESSAGE_RE.match(lines[i])
+        ):
+            i += 1
+    warning = BAD_OUTPUT_WARNING_RE.match(lines[i]) if i < len(lines) else None
+    end = None
+    if warning and not (status and status.groups() != warning.groups()):
+        end = response_end(lines, i + 1)
+    if end is None:
+        warning = None
+        end = i
+    match = status or warning
+    if not match:
+        return None
+    script, url = match.groups()
+    return WarnedResponse(
+        end,
+        (BAD_OUTPUT_FAILURE.format(script, url), BAD_OUTPUT_FALLBACK.format(script)),
+        [line for line in lines[start:end] if not is_shell_echo(line)],
+    )
+
+
+def omit_warned_responses(lines: list[str]) -> list[str]:
+    """Return the given lines without the GitHub API responses that scripts warned about.
+
+    A warned response, as `warned_response` determines it, is omitted, because after
+    such a warning, a script of plume-lib/plume-scripts usually finds the answer
+    elsewhere and continues, so the response did not cause a failure.  If the script
+    later reports that the response can have caused a failure, in one of the lines that
+    BAD_OUTPUT_FAILURE and BAD_OUTPUT_FALLBACK give, then the lines of the warned response
+    appear just before that line.
+
+    Args:
+        lines: the lines of a log.
+
+    Returns:
+        The lines, without the warned responses that did not cause a failure.
+    """
+    result = []
+    # Maps each line that reports that a warned response can have caused a failure to the
+    # latest warned response that the line would report.
+    reported: dict[str, WarnedResponse] = {}
+    i = 0
+    while i < len(lines):
+        response = warned_response(lines, i)
+        if response:
+            reported.update(dict.fromkeys(response.failures, response))
+            i = response.end
+            continue
+        cause = reported.get(lines[i].strip())
+        if cause:
+            result.extend(cause.lines)
+            for failure in cause.failures:
+                if reported.get(failure) is cause:
+                    del reported[failure]
+        result.append(lines[i])
+        i += 1
+    return result
+
+
 def examined_lines(log: str) -> list[str]:
     """Return the lines of the given log that are examined for a transient failure.
 
@@ -548,6 +785,8 @@ def examined_lines(log: str) -> list[str]:
     a Java virtual machine's fatal error report up to the line that gives the JVM's
     version, which follows the line that names the signal that crashed the JVM.  Other
     lines, such as another process's output, can come between the lines of the report.
+    The GitHub API responses that scripts of plume-lib/plume-scripts warn about are
+    omitted, as `omit_warned_responses` describes.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -563,7 +802,7 @@ def examined_lines(log: str) -> list[str]:
     # True if the line follows the start of a Java virtual machine's fatal error report
     # but does not follow the line that gives the JVM's version.
     in_jvm_report = False
-    for line in normalize_log(log).splitlines():
+    for line in omit_warned_responses(normalize_log(log).splitlines()):
         if end_of_echo:
             if end_of_echo.match(line):
                 end_of_echo = None
