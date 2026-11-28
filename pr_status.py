@@ -117,6 +117,10 @@ CONFLICTING_PUSH_CHAINS = "conflicting_push_chains"
 MISSING_BRANCHES = "missing_branches"
 # The key of the snapshot's list of the PRs that depend on no other open PR.
 UNBLOCKED_PRS = "unblocked_prs"
+# The keys of each element of the snapshot's list of the unblocked PRs.
+UNBLOCKED_PR_KEYS = frozenset(
+    ("repo", "gh", "number", "url", "author", "assignees", "head", "directories", "ci")
+)
 # The key of the snapshot's list of the arguments of --highlight.
 HIGHLIGHT = "highlight"
 # The key of the snapshot's time of the facts that the next report of changes compares with.
@@ -3907,12 +3911,20 @@ def format_unblocked_prs(snapshot: dict[str, Any]) -> list[str]:
 
     Raises:
         ValueError: if snapshot does not record the unblocked PRs (even an empty list of
-            them).
+            them), or if it omits a key, such as "assignees", of an unblocked PR.
     """
     if UNBLOCKED_PRS not in snapshot:
         msg = (
             f"{pr_status_config.SNAPSHOT} does not record the unblocked PRs, because an older"
             " version of pr-status wrote it; run pr-status to rewrite it"
+        )
+        raise ValueError(msg)
+    missing = set().union(*(UNBLOCKED_PR_KEYS - pr.keys() for pr in snapshot[UNBLOCKED_PRS]))
+    if missing:
+        msg = (
+            f"{pr_status_config.SNAPSHOT} does not record"
+            f" {and_list(json.dumps(key) for key in sorted(missing))} for every unblocked PR,"
+            " because an older version of pr-status wrote it; run pr-status to rewrite it"
         )
         raise ValueError(msg)
     return json.dumps(snapshot[UNBLOCKED_PRS], indent=1).splitlines()

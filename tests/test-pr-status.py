@@ -1564,7 +1564,7 @@ class NewSnapshotTest(unittest.TestCase):
                 [],
             ),
         ]
-        unblocked = [{"repo": "a", "number": 1, "directories": ["a-branch-x"]}]
+        unblocked = [dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS)]
         snapshot = json.loads(
             json.dumps(
                 pr_status.new_snapshot(
@@ -1945,12 +1945,9 @@ class UnblockedPrsTest(unittest.TestCase):
                     raise AssertionError(msg)
                 return reviews_and_ci
 
-        repo = Repo()
-        return types.SimpleNamespace(
-            repo=repo,
-            unblocked=lambda: sorted(unblocked),
-            assignees=lambda n: [a["login"] for a in repo.prs[n]["assignees"]],
-        )
+        model = types.SimpleNamespace(repo=Repo(), unblocked=lambda: sorted(unblocked))
+        model.assignees = lambda n: pr_status.Model.assignees(model, n)
+        return model
 
     def test_prs(self):
         """Each unblocked PR is described, in the order of the repositories and then by number.
@@ -2047,6 +2044,12 @@ class FormatUnblockedPrsTest(unittest.TestCase):
     def test_no_prs(self):
         """A snapshot that records no unblocked PR yields an empty JSON array."""
         self.assertEqual(pr_status.format_unblocked_prs({"unblocked_prs": []}), ["[]"])
+
+    def test_missing_pr_key(self):
+        """A snapshot that omits a key of an unblocked PR is an error that names the key."""
+        pr = dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS - {"assignees"})
+        with self.assertRaisesRegex(ValueError, 'does not record "assignees" for every'):
+            pr_status.format_unblocked_prs({"unblocked_prs": [pr]})
 
 
 class PreviousHighlightTest(unittest.TestCase):
@@ -2215,6 +2218,9 @@ class PrintConflictingPushChainsTest(unittest.TestCase):
                 "gh": "o/a",
                 "number": 1,
                 "url": "https://github.com/o/a/pull/1",
+                "author": "octocat",
+                "assignees": [],
+                "head": "1" * 40,
                 "directories": ["a-branch-x"],
                 "ci": "passed",
             }

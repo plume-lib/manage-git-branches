@@ -271,8 +271,8 @@ The commands are:
   "author" (the GitHub login of the pull request's author, such as
   "octocat"), "assignees" (a sorted list of the GitHub logins of the pull
   request's assignees, which is empty if no one is assigned to it), "head"
-  (the pull request's head commit, a 40-hexadecimal-digit
-  SHA-1 hash), "directories" (a list of the pull request's working copy directories,
+  (the pull request's head commit, a 40-hexadecimal-digit SHA-1 hash),
+  "directories" (a list of the pull request's working copy directories,
   which are entries of the directory that holds the working copy
   directories, such as "checker-framework-fork-me-branch-foo"), and "ci"
   ("failed", "none" if the pull request's head commit has no CI checks,
