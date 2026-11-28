@@ -171,7 +171,7 @@ class _MethodPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
     request that is redirected would transfer the response body.
     """
 
-    def redirect_request(  # ruff: ignore[too-many-arguments]
+    def redirect_request(
         self,
         req: urllib.request.Request,
         fp: Any,
@@ -201,7 +201,7 @@ def head(url: str) -> None:
 
     Raises:
         urllib.error.HTTPError: if the server responds with an error status.
-    """
+    """  # ruff: ignore[docstring-extraneous-exception]  -- opener.open raises it
     opener = urllib.request.build_opener(_MethodPreservingRedirectHandler)
     req = urllib.request.Request(url, method="HEAD")
     with opener.open(req, timeout=HTTP_TIMEOUT):
