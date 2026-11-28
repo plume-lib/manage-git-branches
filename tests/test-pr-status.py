@@ -1638,7 +1638,7 @@ class NewSnapshotTest(unittest.TestCase):
                 [],
             ),
         ]
-        unblocked = [{"repo": "a", "number": 1, "directories": ["a-branch-x"]}]
+        unblocked = [dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS)]
         snapshot = json.loads(
             json.dumps(
                 pr_status.new_snapshot(
@@ -1975,7 +1975,7 @@ class UnblockedPrsTest(unittest.TestCase):
     """Tests for unblocked_prs."""
 
     @staticmethod
-    def model(name, unblocked, reviews_and_ci):
+    def model(name, unblocked, reviews_and_ci, assignees=None):
         """Return a model of a repository.
 
         Args:
@@ -1983,11 +1983,14 @@ class UnblockedPrsTest(unittest.TestCase):
             unblocked: the numbers of the repository's unblocked PRs, such as [1, 2]
             reviews_and_ci: the CI results of the repository's PRs, as a ReviewsAndCi, or
                 None if reading them is an error
+            assignees: a map from a PR's number to the GitHub logins of its assignees, such
+                as {1: ["bob", "alice"]}, or None if no PR has an assignee
 
         Returns:
             A model whose repository's GitHub slug is "org/NAME".
         """
         gh = f"org/{name}"
+        assignees = assignees or {}
 
         class Repo:
             """A repository whose CI results are reviews_and_ci."""
@@ -1996,7 +1999,12 @@ class UnblockedPrsTest(unittest.TestCase):
                 self.name = name
                 self.gh = gh
                 self.prs = {
-                    n: {"number": n, "author": {"login": f"user{n}"}, "headRefOid": f"{n:040x}"}
+                    n: {
+                        "number": n,
+                        "author": {"login": f"user{n}"},
+                        "assignees": [{"login": login} for login in assignees.get(n, [])],
+                        "headRefOid": f"{n:040x}",
+                    }
                     for n in unblocked
                 }
 
@@ -2011,7 +2019,9 @@ class UnblockedPrsTest(unittest.TestCase):
                     raise AssertionError(msg)
                 return reviews_and_ci
 
-        return types.SimpleNamespace(repo=Repo(), unblocked=lambda: sorted(unblocked))
+        model = types.SimpleNamespace(repo=Repo(), unblocked=lambda: sorted(unblocked))
+        model.assignees = lambda n: pr_status.Model.assignees(model, n)
+        return model
 
     def test_prs(self):
         """Each unblocked PR is described, in the order of the repositories and then by number.
@@ -2019,7 +2029,12 @@ class UnblockedPrsTest(unittest.TestCase):
         The CI results of repository c, which has no unblocked PR, are not read.
         """
         models = [
-            self.model("a", [3, 1, 2, 4], pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {4})),
+            self.model(
+                "a",
+                [3, 1, 2, 4],
+                pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {4}),
+                {1: ["bob", "alice"], 3: ["carol"]},
+            ),
             self.model("b", [5], pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)),
             self.model("c", [], None),
         ]
@@ -2039,6 +2054,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 1,
                     "url": "https://github.com/org/a/pull/1",
                     "author": "user1",
+                    "assignees": ["alice", "bob"],
                     "head": "0000000000000000000000000000000000000001",
                     "directories": ["a-branch-x", "a-branch-y"],
                     "ci": "failed",
@@ -2049,6 +2065,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 2,
                     "url": "https://github.com/org/a/pull/2",
                     "author": "user2",
+                    "assignees": [],
                     "head": "0000000000000000000000000000000000000002",
                     "directories": [],
                     "ci": "passed",
@@ -2059,6 +2076,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 3,
                     "url": "https://github.com/org/a/pull/3",
                     "author": "user3",
+                    "assignees": ["carol"],
                     "head": "0000000000000000000000000000000000000003",
                     "directories": [],
                     "ci": "pending",
@@ -2069,6 +2087,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 4,
                     "url": "https://github.com/org/a/pull/4",
                     "author": "user4",
+                    "assignees": [],
                     "head": "0000000000000000000000000000000000000004",
                     "directories": [],
                     "ci": "none",
@@ -2079,6 +2098,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 5,
                     "url": "https://github.com/org/b/pull/5",
                     "author": "user5",
+                    "assignees": [],
                     "head": "0000000000000000000000000000000000000005",
                     "directories": ["b-branch-z"],
                     "ci": "unknown",
@@ -2098,6 +2118,12 @@ class FormatUnblockedPrsTest(unittest.TestCase):
     def test_no_prs(self):
         """A snapshot that records no unblocked PR yields an empty JSON array."""
         self.assertEqual(pr_status.format_unblocked_prs({"unblocked_prs": []}), ["[]"])
+
+    def test_missing_pr_key(self):
+        """A snapshot that omits a key of an unblocked PR is an error that names the key."""
+        pr = dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS - {"assignees"})
+        with self.assertRaisesRegex(ValueError, 'does not record "assignees" for every'):
+            pr_status.format_unblocked_prs({"unblocked_prs": [pr]})
 
 
 class PreviousHighlightTest(unittest.TestCase):
@@ -2266,6 +2292,9 @@ class PrintConflictingPushChainsTest(unittest.TestCase):
                 "gh": "o/a",
                 "number": 1,
                 "url": "https://github.com/o/a/pull/1",
+                "author": "octocat",
+                "assignees": [],
+                "head": "1" * 40,
                 "directories": ["a-branch-x"],
                 "ci": "passed",
             }
