@@ -1089,3 +1089,52 @@ pr_repositories() {
   # shellcheck disable=SC2034 # set for the caller
   pr_head_branch="${push_destination_branch}"
 }
+
+## Usage: open_pull_request DIRECTORY NAME
+## Sets ${open_pull_request_url} to the URL of the open pull request that the
+## working copy directory DIRECTORY holds, such as
+## "https://github.com/ORG/REPO/pull/123", ${open_pull_request_author} to the
+## GitHub login of the user who opened it, such as "octocat", and
+## ${open_pull_request_head_oid} to the hash of its head commit.  NAME is how
+## a diagnostic refers to DIRECTORY, such as "proj-branch-feature"; used for
+## diagnostics.
+##
+## A working copy directory holds a pull request if the pull request's head is
+## the branch that `git push` in the directory pushes the directory's branch
+## to, as `pr_repositories` determines it.  A branch of the same name in
+## another repository, even the upstream repository of a fork or another
+## repository of the same owner, does not count.
+##
+## Returns 1, setting nothing, if DIRECTORY holds no open pull request, as
+## when its HEAD is not a branch, its clone has no GitHub remote, or its
+## branch is the default branch.  Returns 2, setting nothing, after printing a
+## diagnostic, if GitHub cannot be asked, as when `gh` is not installed or a
+## query fails.
+open_pull_request() {
+  open_pull_request_branch="$(current_branch "$1")" || return 1
+  push_destination "$1" "${open_pull_request_branch}" || return 1
+  # `pr_repositories` discards the diagnostic of `github_upstream` and fails
+  # in the same way whether GitHub cannot be asked or there is no pull
+  # request.  Asking first lets a failure be reported; `pr_repositories` then
+  # reuses the answer.
+  if ! github_upstream "${push_destination_repo}"; then
+    echo "${SCRIPT_NAME}: cannot find the pull request of $2" >&2
+    return 2
+  fi
+  pr_repositories "$1" "${open_pull_request_branch}" || return 1
+  if ! open_pull_request_all="$(branch_pulls "${pr_base_repo}" "${pr_head_repo}" \
+    "${pr_head_branch}" open '"\(.user.login) \(.head.sha) \(.html_url)"')"; then
+    echo "${SCRIPT_NAME}: cannot find the pull request of $2" >&2
+    return 2
+  fi
+  open_pull_request_line="$(printf '%s\n' "${open_pull_request_all}" | sed -n 1p)"
+  [ -n "${open_pull_request_line}" ] || return 1
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_author="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_head_oid="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_url="${open_pull_request_line%% *}"
+}
