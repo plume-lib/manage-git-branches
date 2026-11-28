@@ -770,7 +770,11 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     such as Maven Central sometimes fails, for a minute or more, to serve an artifact that
     it holds.  Maven records such a failure in its local repository, and until the
     record expires, a later run of Maven reports that the artifact "was not found ...
-    during a previous attempt" without requesting it again.
+    during a previous attempt" without requesting it again.  The record need not come
+    from a run of Maven that the log shows:  it can come from a container image or from
+    a restored cache of the local repository.  If the rerun of the CI job gets the same
+    record, then the rerun fails in the same way until the record expires (after a day,
+    by default); only `--max-attempts` limits the reruns of such a failure.
 
     The last run of Maven failed if a line that matches MAVEN_BUILD_FAILURE_RE is followed
     by no line that matches MAVEN_BUILD_SUCCESS_RE or MAVEN_RUN_START_RE.  Maven describes
