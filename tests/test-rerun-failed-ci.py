@@ -608,6 +608,36 @@ class ClassifyTest(unittest.TestCase):
             ),
             # A request of git that a server, such as GitHub, refused with status 429.
             ("error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429", None),
+            # GitHub refused a push for a reason that recurs, but a later failure is
+            # transient.
+            (
+                (
+                    "remote: Permission to a/b.git denied to x.\n"
+                    "fatal: unable to access 'https://github.com/a/b/': The requested URL"
+                    " returned error: 403\n"
+                    "curl: (7) Failed to connect to example.com port 443: Connection refused"
+                ),
+                None,
+            ),
+            # Likewise, for a failure that slow_typechecking_reason recognizes.
+            (
+                (
+                    "remote: Permission to a/b.git denied to x.\n"
+                    "fatal: unable to access 'https://github.com/a/b/': The requested URL"
+                    " returned error: 403\n"
+                    f"{SLOW_TYPECHECKING}\nerror: warnings found and -Werror specified"
+                ),
+                SLOW_TYPECHECKING,
+            ),
+            # The connection of git ended, but not right after a server refused a request.
+            (
+                (
+                    "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n"
+                    "Everything up-to-date\n"
+                    "fatal: the remote end hung up unexpectedly"
+                ),
+                None,
+            ),
             (
                 (
                     "##[error]The job was abandoned because agent did not renew the lock."
@@ -739,8 +769,31 @@ class ClassifyTest(unittest.TestCase):
                 "fatal: unable to access 'https://github.com/a/b.git/': The requested URL"
                 " returned error: 403"
             ),
+            (
+                "remote: This repository was archived so it is read-only.\n"
+                "fatal: unable to access 'https://github.com/a/b/': The requested URL returned"
+                " error: 403"
+            ),
+            # A server other than GitHub refused a request, although a URL of GitHub is on
+            # the line.
+            (
+                "fatal: unable to access 'https://git.example.com/?u=https://github.com':"
+                " The requested URL returned error: 403"
+            ),
             # A server that git does not name refused a request.
             "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+            # Likewise, with the lines that follow it when git pushes or fetches.
+            (
+                "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n"
+                "send-pack: unexpected disconnect while reading sideband packet\n"
+                "fatal: the remote end hung up unexpectedly\n"
+                "Everything up-to-date"
+            ),
+            (
+                "error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401\n"
+                "fatal: early EOF\n"
+                "fatal: fetch-pack: invalid index-pack output"
+            ),
             # A status that is not an HTTP status.
             (
                 "fatal: unable to access 'https://git.example.com/a/b.git/': The requested"

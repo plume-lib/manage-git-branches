@@ -175,17 +175,24 @@ TRANSIENT_PATTERNS = [
 # Matches a line of a log that shows a transient failure.
 TRANSIENT_RE = re.compile("|".join(f"(?:{p})" for p in TRANSIENT_PATTERNS), re.IGNORECASE)
 
-# Matches a line in which GitHub explains, through git, that it refused a request for a
-# reason that recurs on every run, such as "remote: Permission to ORG/REPO.git denied to
+# Matches a line in which git shows a message from the server, such as the server's
+# explanation of why it refused a request:  "remote: Permission to ORG/REPO.git denied to
 # github-actions[bot].", "remote: Write access to repository not granted.", or "remote:
-# The 'ORG' organization has enabled or enforced SAML SSO.".  Git reports such a refusal
-# as status 403, which TRANSIENT_RE matches, because GitHub also responds with status 403
-# to a client that exceeds its rate limit.
-GITHUB_PERMANENT_REFUSAL_RE = re.compile(
-    r"remote: (Permission to \S+ denied|Write access to repository not granted"
-    r"|.*\bSAML SSO\b|Repository access blocked|Access to this repository has been disabled)",
-    re.IGNORECASE,
-)
+# This repository was archived so it is read-only.".  GitHub explains a refusal that
+# recurs on every run, but GitHub also responds with status 403 to a client that exceeds
+# its rate limit, and git reports both in the same way.  An explanation of a rate limit,
+# such as "remote: API rate limit exceeded", matches TRANSIENT_RE itself.
+GIT_REMOTE_MESSAGE_RE = re.compile(r"\bremote: ")
+# Matches git's report that a server refused its request with a 4xx status other than 408
+# (Request Timeout) or 429 (Too Many Requests), as in "error: RPC failed; HTTP 403 curl 22
+# The requested URL returned error: 403".
+GIT_CLIENT_ERROR_RE = re.compile(r"RPC failed; HTTP 4(?!08|29)[0-9][0-9]\b")
+# Matches git's report that its connection to the server ended, as in "fatal: the remote
+# end hung up unexpectedly" or "fatal: early EOF".
+GIT_DISCONNECT_RE = re.compile(r"remote end hung up unexpectedly|early EOF", re.IGNORECASE)
+# Matches one of git's error messages, as in "fatal: early EOF" or "send-pack: unexpected
+# disconnect while reading sideband packet".
+GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -649,18 +656,50 @@ def slow_typechecking_reason(lines: list[str]) -> str | None:
     return result if found_werror else None
 
 
+def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
+    """Return True if the given line reports a refusal of git's request that recurs.
+
+    That is the case for a line in which git reports that GitHub refused its request with
+    status 403, if it immediately follows a line that GIT_REMOTE_MESSAGE_RE matches, in
+    which GitHub explains the refusal.  It is also the case for a line that
+    GIT_DISCONNECT_RE matches, if it follows a line that GIT_CLIENT_ERROR_RE matches and
+    every line between them is one of git's error messages.  Git prints such lines after
+    a server refused its request:
+
+        error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403
+        send-pack: unexpected disconnect while reading sideband packet
+        fatal: the remote end hung up unexpectedly
+
+    Args:
+        lines: a list of lines of a log, as examined_lines returns them.
+        i: the index of a line in lines.
+
+    Returns:
+        True if the line reports a refusal of git's request that recurs on every run.
+    """
+    line = lines[i]
+    if re.search(request_util.GIT_GITHUB_403_RE, line, re.IGNORECASE):
+        return i > 0 and bool(GIT_REMOTE_MESSAGE_RE.search(lines[i - 1]))
+    if GIT_DISCONNECT_RE.search(line):
+        for previous in reversed(lines[:i]):
+            if GIT_CLIENT_ERROR_RE.search(previous):
+                return True
+            if not GIT_ERROR_MESSAGE_RE.match(previous):
+                break
+    return False
+
+
 def transient_reason(log: str) -> str | None:
     """Return the line that shows that the failure in the given log is transient.
 
     Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
-    If one of those lines matches GITHUB_PERMANENT_REFUSAL_RE, then no line shows a
-    transient failure, because the refusal recurs on every run.  Otherwise, of those
-    lines, one shows a transient failure if it matches TRANSIENT_RE, or if it names an
-    artifact that Gradle did not find, the Gradle Plugin Portal is the only location that
-    Gradle searched for it, and only_missing_artifacts returns True.  Otherwise, the
-    result is as for slow_typechecking_reason or, if that is None, as for
+    Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
+    is_recurring_git_refusal returns False for it, or if it names an artifact that Gradle
+    did not find, the Gradle Plugin Portal is the only location that Gradle searched for
+    it, and only_missing_artifacts returns True.  If no line shows a transient failure,
+    the result is as for slow_typechecking_reason or, if that is None, as for
     missing_artifacts_reason.  The lines that `examined_lines` omits are ignored.
 
     Args:
@@ -676,10 +715,8 @@ def transient_reason(log: str) -> str | None:
         (i for i, line in enumerate(lines) if GRADLEW_RETRY_RETRYING_RE.search(line)), default=-1
     )
     last_run = lines[last_retry + 1 :]
-    if any(GITHUB_PERMANENT_REFUSAL_RE.search(line) for line in last_run):
-        return None
     for i, line in enumerate(last_run):
-        if TRANSIENT_RE.search(line):
+        if TRANSIENT_RE.search(line) and not is_recurring_git_refusal(last_run, i):
             return line.lstrip()[:200]
         if i > 0 and SEARCHED_LOCATIONS_RE.match(line):
             locations = searched_locations(last_run[i + 1 :])

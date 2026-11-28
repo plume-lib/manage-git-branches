@@ -45,6 +45,13 @@ REQUEST_ERRORS = (
 # Packages, such as "https://maven.pkg.github.com/ORG/REPO".
 GITHUB_URL_RE = r"https?://([^/@\s]+@)?([a-z]+\.)?github(usercontent)?\.com\b"
 
+# Matches git's report that GitHub refused a request with status 403, as in "fatal: unable
+# to access 'https://github.com/ORG/REPO.git/': The requested URL returned error: 403".
+# The URL of GitHub is the one that git could not access, not another URL on the line.
+GIT_GITHUB_403_RE = (
+    rf"unable to access '{GITHUB_URL_RE}[^']*': The requested URL returned error: 403([^0-9]|$)"
+)
+
 # Regular expressions, each of which matches a message that shows that a network request
 # failed for a reason that might go away by itself, such as "HTTP 502: Bad Gateway",
 # "Connection refused", or "Could not resolve host: github.com".  They are meant to be
@@ -63,7 +70,7 @@ GITHUB_URL_RE = r"https?://([^/@\s]+@)?([a-z]+\.)?github(usercontent)?\.com\b"
 TRANSIENT_NETWORK_PATTERNS = [
     rf"{GITHUB_URL_RE}.*(status|response) code:? 403([^0-9]|$)",
     rf"(status|response) code:? 403([^0-9].*)?{GITHUB_URL_RE}",
-    rf"{GITHUB_URL_RE}.*The requested URL returned error: 403([^0-9]|$)",
+    GIT_GITHUB_403_RE,
     rf"git-upload-pack not permitted on '?{GITHUB_URL_RE}",
     r"(status|response) code:? (408|429|5[0-9][0-9])([^0-9]|$)",
     r"HTTP[/0-9.]*( error| status)?:? (408|429|500|502|503|504)([^0-9]|$)",
