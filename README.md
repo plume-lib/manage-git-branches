@@ -459,7 +459,7 @@ The commands are:
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`.
 * [`rerun-failed-ci-all`](rerun-failed-ci-all)
-  `[--dry-run] [--max-attempts N] [-C DIR]`:
+  `[-n | --dry-run] [--max-attempts N] [-C DIR]`:
   Runs `rerun-failed-ci` for each open pull request that a working copy
   directory holds:  one whose head is the branch that `git push` in the
   directory pushes to.  It runs once per pull request, even if several

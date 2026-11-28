@@ -6,7 +6,7 @@
 # failed CI job of a pull request whose failure appears to be transient.
 #
 # Usage:
-#   rerun-failed-ci-all [--dry-run] [--max-attempts N] [-C DIR]
+#   rerun-failed-ci-all [-n | --dry-run] [--max-attempts N] [-C DIR]
 #
 # The directory that holds the working copy directories is DIR, or the
 # current directory.  A working copy directory is an entry of it that is the
@@ -36,7 +36,7 @@
 # directory and pull request.  This command continues after a run fails, and
 # at the end it lists the directories where `rerun-failed-ci` failed.
 #
-#   --dry-run          passed to `rerun-failed-ci`, which reports what it would
+#   -n, --dry-run      passed to `rerun-failed-ci`, which reports what it would
 #                      rerun but reruns nothing
 #   --max-attempts N   passed to `rerun-failed-ci`:  the most runs of a job
 #   -C DIR             the directory that holds the working copy directories
@@ -93,7 +93,7 @@ fi
 . "${SCRIPT_DIR}/common-functions.sh"
 
 usage() {
-  echo "Usage: ${SCRIPT_NAME} [--dry-run] [--max-attempts N] [-C DIR]"
+  echo "Usage: ${SCRIPT_NAME} [-n | --dry-run] [--max-attempts N] [-C DIR]"
 }
 
 dry_run=false
@@ -106,7 +106,7 @@ while [ "$#" -ne 0 ]; do
       usage
       exit 0
       ;;
-    --dry-run)
+    -n | --dry-run)
       dry_run=true
       shift
       ;;
@@ -140,13 +140,17 @@ while [ "$#" -ne 0 ]; do
   esac
 done
 if [ "${max_attempts_given}" = true ]; then
+  # A positive integer is digits, not all of them zero, such as "5" or "05".
   case "${max_attempts}" in
-    '' | *[!0-9]* | 0*)
-      echo "${SCRIPT_NAME}: N must be a positive integer, not \"${max_attempts}\"" >&2
-      usage >&2
-      exit 2
-      ;;
+    *[!0-9]* | '') max_attempts_ok=false ;;
+    *[1-9]*) max_attempts_ok=true ;;
+    *) max_attempts_ok=false ;;
   esac
+  if [ "${max_attempts_ok}" = false ]; then
+    echo "${SCRIPT_NAME}: N must be a positive integer, not \"${max_attempts}\"" >&2
+    usage >&2
+    exit 2
+  fi
 fi
 if ! base="$(physical_path "${base_arg}")"; then
   echo "${SCRIPT_NAME}: cannot change to directory ${base_arg}" >&2
@@ -159,6 +163,11 @@ if [ "${dry_run}" = true ]; then
 fi
 if [ "${max_attempts_given}" = true ]; then
   set -- "$@" --max-attempts "${max_attempts}"
+fi
+
+if ! command -v gh > /dev/null 2>&1; then
+  echo "${SCRIPT_NAME}: cannot find gh, which is needed to ask GitHub about pull requests" >&2
+  exit 1
 fi
 
 make_temp_dir

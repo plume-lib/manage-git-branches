@@ -37,14 +37,18 @@ work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 sanitize_git_env "${work}"
 
 # The fake `gh repo view` reports that someone/outer is a repository and that
-# someone/proj is a repository whose fork is me/proj; the default branch of
-# each is "main".  The fake `gh pr list -R github.com/BASE --head BRANCH`
-# prints, as the real one would after applying the `--jq` filter, the lines
-# of ${work}/prs/BRANCH, which describe the open pull requests whose head
-# branch, in any repository, is BRANCH.  It fails, printing the contents of
-# ${work}/prs/BRANCH.error, if that file exists, and it fails if its
-# repository is not named with its host, which would let ${GH_REPO} choose
-# the repository.  Each call's arguments are appended to ${work}/gh.log.
+# someone/proj is a repository whose forks are me/proj and someone/proj-alt;
+# the default branch of each is "main".  For any other repository, it fails.
+# The fake `gh api -X GET repos/BASE/pulls -f head=OWNER:BRANCH ...` prints,
+# as the real one would after applying the `--jq` filter of `branch_pulls`,
+# the open pull requests of ${work}/prs/BRANCH whose head repository OWNER
+# owns.  Each line of ${work}/prs/BRANCH is "HEAD AUTHOR OID URL", which
+# describes an open pull request whose head branch is BRANCH of the
+# repository HEAD, such as "someone/proj".  The fake fails, printing the
+# contents of ${work}/prs/BRANCH.error, if that file exists, and it fails
+# unless it is told the host github.com, without which ${GH_HOST} could
+# choose the host, and to return every page of the answer.  Each call's
+# arguments are appended to ${work}/gh.log.
 mkdir -p "${work}/bin" "${work}/prs"
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
@@ -53,25 +57,38 @@ case "\$1 \$2" in
   'repo view')
     case "\$3" in
       github.com/someone/outer) echo "someone/outer main" ;;
-      github.com/someone/proj | github.com/me/proj) echo "someone/proj main" ;;
-      *) exit 1 ;;
+      github.com/someone/proj | github.com/someone/proj-alt | github.com/me/proj) echo "someone/proj main" ;;
+      *)
+        echo "HTTP 502: Bad Gateway" >&2
+        exit 1
+        ;;
     esac
     ;;
-  'pr list')
-    case "\$3 \$4 \$5" in
-      '-R github.com/'*' --head') ;;
+  'api -X')
+    case " \$* " in
+      *' --hostname github.com '*'--paginate '*) ;;
       *)
         echo "unexpected arguments: \$*" >&2
         exit 1
         ;;
     esac
-    branch="\$6"
+    case "\$3 \$4 \$5 \$6" in
+      'GET repos/'*'/pulls -f head='*) ;;
+      *)
+        echo "unexpected arguments: \$*" >&2
+        exit 1
+        ;;
+    esac
+    head="\${6#head=}"
+    owner="\${head%%:*}"
+    branch="\${head#*:}"
     if [ -f "${work}/prs/\${branch}.error" ]; then
       cat "${work}/prs/\${branch}.error" >&2
       exit 1
     fi
     if [ -f "${work}/prs/\${branch}" ]; then
-      cat "${work}/prs/\${branch}"
+      awk -v owner="\${owner}" 'index(tolower(\$1), tolower(owner) "/") == 1 { print \$2, \$3, \$4, \$1 }' \
+        "${work}/prs/\${branch}"
     fi
     ;;
   *) exit 1 ;;
@@ -137,32 +154,40 @@ make_clone proj-fork-me-branch-forked forked me
 # as en_US.UTF-8.
 make_clone Zed-dup dup
 make_clone alpha-dup dup
+# A fork that has the same owner as its upstream repository, and a clone of
+# the upstream repository, on branches of the same name.  Each holds only the
+# pull request from its own repository.
+make_clone proj-alt-branch-alt alt
+git -C "${scan}/proj-alt-branch-alt" remote set-url origin https://github.com/someone/proj-alt
+make_clone proj-branch-alt alt
 git -C "${scan}/proj" worktree add -q -b wt "${scan}/proj-branch-wt"
 ln -s proj-branch-feature "${scan}/link-to-feature"
 mkdir "${scan}/plain"
 make_clone .hidden hidden
 
-# Usage: open_pr BRANCH OWNER AUTHOR NUMBER
-# Records the open pull request NUMBER, which AUTHOR opened, from OWNER's
-# branch BRANCH.
+# Usage: open_pr BRANCH HEAD AUTHOR NUMBER
+# Records the open pull request NUMBER, which AUTHOR opened, from the branch
+# BRANCH of the repository HEAD, such as "someone/proj".
 open_pr() {
   echo "$2 $3 0000000000000000000000000000000000000000 https://github.com/someone/proj/pull/$4" \
     >> "${work}/prs/$1"
 }
-open_pr feature someone me 1
-open_pr other someone me 3
-open_pr wt someone me 4
-open_pr detached someone me 5
+open_pr feature someone/proj me 1
+open_pr other someone/proj me 3
+open_pr wt someone/proj me 4
+open_pr detached someone/proj me 5
 # A detached HEAD would be mistaken for a branch named "HEAD".
-open_pr HEAD someone me 15
-open_pr hidden someone me 6
-echo "someone me 0000000000000000000000000000000000000000 https://github.com/someone/outer/pull/7" \
+open_pr HEAD someone/proj me 15
+open_pr hidden someone/proj me 6
+echo "someone/outer me 0000000000000000000000000000000000000000 https://github.com/someone/outer/pull/7" \
   > "${work}/prs/outer"
-open_pr theirs someone alice 8
-open_pr local someone me 10
-open_pr forked me me 11
-open_pr main someone me 13
-open_pr dup someone me 14
+open_pr theirs someone/proj alice 8
+open_pr local someone/proj me 10
+open_pr forked me/proj me 11
+open_pr main someone/proj me 13
+open_pr dup someone/proj me 14
+open_pr alt someone/proj me 16
+open_pr alt someone/proj-alt me 17
 echo "HTTP 502: Bad Gateway" > "${work}/prs/broken.error"
 
 # A locale whose order differs from the C locale's, if one is installed.
@@ -177,6 +202,8 @@ if output="$(CDPATH='' cd -- "${scan}" \
   fail "the exit status is 0 although a rerun-failed-ci run failed"
 fi
 expected="Zed-dup https://github.com/someone/proj/pull/14
+proj-alt-branch-alt https://github.com/someone/proj/pull/17
+proj-branch-alt https://github.com/someone/proj/pull/16
 proj-branch-feature https://github.com/someone/proj/pull/1
 proj-branch-other-fails https://github.com/someone/proj/pull/3
 proj-branch-theirs https://github.com/someone/proj/pull/8
@@ -197,8 +224,9 @@ case "${output}" in
   *) fail "the output does not report the duplicate in locale order: ${output}" ;;
 esac
 case "${output}" in
-  *"cannot find the pull request of proj-branch-broken:
-HTTP 502: Bad Gateway"*) ;;
+  *"cannot list the pull requests from someone/proj:broken:
+HTTP 502: Bad Gateway
+"*"cannot find the pull request of proj-branch-broken"*) ;;
   *) fail "the output does not report the failure of gh: ${output}" ;;
 esac
 case "${output}" in
@@ -214,7 +242,7 @@ case "${output}" in
 rerun-failed-ci: examining in proj-branch-feature"*) ;;
   *) fail "the output of a run is not preceded by its header: ${output}" ;;
 esac
-if grep -q -- '--head main' "${work}/gh.log"; then
+if grep -q -- 'head=[^ ]*:main ' "${work}/gh.log"; then
   fail "the pull requests of the default branch were queried"
 fi
 
@@ -225,6 +253,8 @@ if ! output="$("${RERUN_FAILED_CI_ALL}" --dry-run --max-attempts=5 -C "${scan}" 
   fail "the exit status is nonzero although every run succeeded: ${output}"
 fi
 expected="Zed-dup --dry-run --max-attempts 5 https://github.com/someone/proj/pull/14
+proj-alt-branch-alt --dry-run --max-attempts 5 https://github.com/someone/proj/pull/17
+proj-branch-alt --dry-run --max-attempts 5 https://github.com/someone/proj/pull/16
 proj-branch-feature --dry-run --max-attempts 5 https://github.com/someone/proj/pull/1
 proj-branch-theirs --dry-run --max-attempts 5 https://github.com/someone/proj/pull/8
 proj-branch-wt --dry-run --max-attempts 5 https://github.com/someone/proj/pull/4
@@ -236,8 +266,41 @@ not:
 ${expected}"
 fi
 
+# -n is short for --dry-run, and N can have leading zeros, as
+# `rerun-failed-ci` permits.
+: > "${work}/runs.log"
+if ! output="$("${RERUN_FAILED_CI_ALL}" -n --max-attempts 05 -C "${scan}" 2>&1)"; then
+  fail "the exit status for -n and --max-attempts 05 is nonzero: ${output}"
+fi
+if ! grep -q -x -F 'proj-branch-feature --dry-run --max-attempts 05 https://github.com/someone/proj/pull/1' \
+  "${work}/runs.log"; then
+  fail "with -n and --max-attempts 05, the runs are:
+$(cat "${work}/runs.log")"
+fi
+
+# A directory whose repository GitHub cannot be asked about is reported, and
+# the exit status is 1, although every run succeeded.
+make_clone proj-unreachable unreachable
+git -C "${scan}/proj-unreachable" remote set-url origin https://github.com/someone/unreachable
+: > "${work}/runs.log"
+output="$("${RERUN_FAILED_CI_ALL}" -C "${scan}" 2>&1)"
+if [ "$?" -ne 1 ]; then
+  fail "the exit status is not 1 although GitHub could not be asked about a directory: ${output}"
+fi
+case "${output}" in
+  *"cannot ask GitHub about someone/unreachable:
+HTTP 502: Bad Gateway
+"*"cannot find the pull request of proj-unreachable"*) ;;
+  *) fail "the output does not report that GitHub could not be asked: ${output}" ;;
+esac
+if ! grep -q -x -F 'proj-branch-feature https://github.com/someone/proj/pull/1' "${work}/runs.log"; then
+  fail "after GitHub could not be asked about a directory, the runs are:
+$(cat "${work}/runs.log")"
+fi
+rm -rf "${scan}/proj-unreachable"
+
 # Usage errors.
-for args in "--max-attempts 0" "--max-attempts x" "--max-attempts=" "--bogus" "-C"; do
+for args in "--max-attempts 0" "--max-attempts 00" "--max-attempts x" "--max-attempts=" "--bogus" "-C"; do
   # shellcheck disable=SC2086 # split the arguments
   "${RERUN_FAILED_CI_ALL}" ${args} > /dev/null 2>&1
   if [ "$?" -ne 2 ]; then

@@ -207,7 +207,7 @@ while IFS= read -r dir <&3; do
       "is by ${open_pull_request_author}"
     continue
   fi
-  printf '%s\t%s\t%s\t%s\n' "${open_pull_request_url}" "${open_pull_request_head}" \
+  printf '%s\t%s\t%s\t%s\n' "${open_pull_request_url}" "${open_pull_request_head_oid}" \
     "$(git -C "${path}" rev-parse HEAD)" "${dir}" >> "${work}/holders"
 done 3< "${work}/entries"
 
