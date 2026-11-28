@@ -419,7 +419,7 @@ case "${output}" in
 esac
 
 # The report is last, and lists each pull request in its group.
-expected="Reran transient CI failures; run fix-renovate-prs again after CI finishes:
+expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun (not made yet)
 Could not handle; a human must look:
 https://github.com/someone/proj/pull/7  ${scan}/proj-branch-renovate-diverged has diverged from the pull request's head commit ${oid_diverged}, and it has commits that the pull request's branch never had; move them onto ${oid_diverged}, or remove ${scan}/proj-branch-renovate-diverged with git-remove-branch-directory
@@ -525,7 +525,7 @@ branch_directory unreadable
   echo "]"
 } > "${work}/pr-list.json"
 output="$("${FIX_RENOVATE_PRS}" -C "${scan}" < /dev/null 2>&1)"
-expected="Reran transient CI failures; run fix-renovate-prs again after CI finishes:
+expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun
 Could not handle; a human must look:
 https://github.com/someone/proj/pull/14  cannot read its comments, so claude did not run in ${scan}/proj-branch-renovate-unreadable"
@@ -547,7 +547,7 @@ mkdir "${scan}/proj-branch-renovate-rerun"
   echo "]"
 } > "${work}/pr-list.json"
 output="$("${FIX_RENOVATE_PRS}" -C "${scan}" < /dev/null 2>&1)"
-expected="Reran transient CI failures; run fix-renovate-prs again after CI finishes:
+expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun (exists, but does not push to the pull request's branch)"
 if [ "$(printf '%s\n' "${output}" | tail -n 2)" != "${expected}" ]; then
   fail "the report is:

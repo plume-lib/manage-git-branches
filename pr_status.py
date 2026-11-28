@@ -102,6 +102,7 @@ import time
 from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import ci_build
 import pr_status_config
 import request_util
 
@@ -117,6 +118,10 @@ CONFLICTING_PUSH_CHAINS = "conflicting_push_chains"
 MISSING_BRANCHES = "missing_branches"
 # The key of the snapshot's list of the PRs that depend on no other open PR.
 UNBLOCKED_PRS = "unblocked_prs"
+# The keys of each element of the snapshot's list of the unblocked PRs.
+UNBLOCKED_PR_KEYS = frozenset(
+    ("repo", "gh", "number", "url", "author", "assignees", "head", "directories", "ci")
+)
 # The key of the snapshot's list of the arguments of --highlight.
 HIGHLIGHT = "highlight"
 # The key of the snapshot's time of the facts that the next report of changes compares with.
@@ -378,18 +383,36 @@ class Repo:
         text = f"#{n}" if short else self.ref(n)
         return highlight(self.gh, n, f"[{text}]({self.url(n)})")
 
+    def failed_link(self, n: int) -> str:
+        """Return the mark that shows that PR n's CI failed.
+
+        Args:
+            n: the number of a PR whose CI failed, such as 95.
+
+        Returns:
+            A Markdown link whose text is FAILED_MARK.  If exactly one of the PR's checks
+            failed, not counting an Azure Pipelines build whose failed job is also a check
+            (see without_builds_of_failed_jobs), and its CI service gives a page for it, the
+            link's target is that page, where a reader can rerun the check.  Otherwise, the
+            target is the PR's Checks tab on GitHub, such as
+            https://github.com/ORG/REPO/pull/95/checks, which lists the PR's checks.
+        """
+        urls = without_builds_of_failed_jobs(self.reviews_and_ci.ci_failed.get(n, []))
+        url = urls[0] if len(urls) == 1 and urls[0] else f"{self.url(n)}/checks"
+        return f"[{FAILED_MARK}]({url.translate(MARKDOWN_LINK_TARGET_ESCAPES)})"
+
     def failed_mark(self, n: int) -> str:
         """Return the mark that a link to PR n carries if the PR's CI failed.
 
         Returns:
-            A space followed by FAILED_MARK if the PR's CI failed; a space followed by "?"
-            if the PR is open and GitHub could not say whether its CI failed; or ""
+            A space followed by the PR's failed_link if the PR's CI failed; a space followed
+            by "?" if the PR is open and GitHub could not say whether its CI failed; or ""
             otherwise.
         """
         ci = self.reviews_and_ci.ci_state(n)
         if ci == "unknown":
             return " ?" if n in self.prs else ""
-        return " " + FAILED_MARK if ci == "failed" else ""
+        return " " + self.failed_link(n) if ci == "failed" else ""
 
     def refs(self, ns: Iterable[int]) -> str:
         """Return how documents refer to the PRs ns.
@@ -560,8 +583,8 @@ query($owner: String!, $name: String!, $endCursor: String) {
                 state
                 contexts(first: 100) {
                   nodes {
-                    ... on CheckRun { status conclusion }
-                    ... on StatusContext { state }
+                    ... on CheckRun { status conclusion detailsUrl }
+                    ... on StatusContext { state targetUrl }
                   }
                 }
               }
@@ -621,15 +644,57 @@ CHECK_FAILURES = {"ACTION_REQUIRED", "FAILURE", "STARTUP_FAILURE", "TIMED_OUT"}
 STATUS_FAILURES = {"ERROR", "FAILURE"}
 
 
-def ci_failed(checks: Iterable[dict[str, Any]]) -> bool:
-    """Return whether CI failed, given the checks of a commit.
+def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
+    """Return the URLs of the given checks that failed.
+
+    Args:
+        checks: a commit's checks, each a dict parsed from the GitHub GraphQL API's JSON:  a
+            check run, with keys "status", "conclusion", and "detailsUrl", or a commit
+            status, with keys "state" and "targetUrl".
 
     Returns:
-        True if some check failed, even if other checks are still running.
+        The URL of each check that failed, even if other checks are still running, in the
+        order of checks.  The URL is the page that the CI service gives for the check, such
+        as https://github.com/ORG/REPO/actions/runs/123/job/456 for a GitHub Actions job,
+        or None if the CI service does not give one.
     """
-    return any(
-        c.get("conclusion") in CHECK_FAILURES or c.get("state") in STATUS_FAILURES for c in checks
-    )
+    return [
+        c.get("detailsUrl") or c.get("targetUrl")
+        for c in checks
+        if c.get("conclusion") in CHECK_FAILURES or c.get("state") in STATUS_FAILURES
+    ]
+
+
+# Matches the parameter of the URL of an Azure Pipelines job that names the job, such as
+# "&jobId=9a7c86c9-73e3-5d16-bfb4-c8c570f01ef7".  A build's URL has no such parameter.
+AZURE_JOB_PARAM_RE = re.compile(r"[?&]jobId=")
+
+
+def without_builds_of_failed_jobs(urls: list[str | None]) -> list[str | None]:
+    """Return the given URLs of failed checks, without Azure Pipelines builds whose jobs failed.
+
+    Azure Pipelines reports a failed job as two failed checks:  one for the build, whose URL
+    is the build's, such as "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=123",
+    and one for the job, whose URL is the build's with parameters that name the job, such as
+    "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=123&view=logs&jobId=9a7c86c9-...".
+
+    Args:
+        urls: the URLs of a PR's failed checks, as ReviewsAndCi.ci_failed holds them.
+
+    Returns:
+        urls, in order, without the URL of each Azure Pipelines build that is the build of
+        the URL of an Azure Pipelines job in urls.
+    """
+
+    def build(url: str | None) -> tuple[str | None, ...] | None:
+        match = ci_build.AZURE_BUILD_RE.match(url) if url else None
+        return match.groups() if match else None
+
+    def is_job(url: str | None) -> bool:
+        return bool(url and AZURE_JOB_PARAM_RE.search(url))
+
+    failed_job_builds = {build(url) for url in urls if is_job(url)} - {None}
+    return [url for url in urls if is_job(url) or build(url) not in failed_job_builds]
 
 
 class ReviewsAndCi(NamedTuple):
@@ -639,7 +704,8 @@ class ReviewsAndCi(NamedTuple):
         review_threads: a map from the number of each open PR, such as 123, to a list with
             an element for each of the PR's unresolved review threads:  True if the thread
             is outdated.
-        ci_failed: the numbers of the PRs whose CI failed.
+        ci_failed: a map from the number of each PR whose CI failed, such as 123, to the URLs
+            of the PR's failed checks, as failed_check_urls returns them.
         ci_passed: the numbers of the PRs whose CI completed and passed.
         ci_absent: the numbers of the PRs whose head commit has no CI checks, as when the
             repository has no CI, or when CI has not yet started on a newly pushed commit.
@@ -648,7 +714,7 @@ class ReviewsAndCi(NamedTuple):
     """
 
     review_threads: dict[int, list[bool]]
-    ci_failed: set[int]
+    ci_failed: dict[int, list[str | None]]
     ci_passed: set[int]
     ci_absent: set[int]
     known: bool = True
@@ -694,7 +760,7 @@ def load_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
             f" documents show them as unknown (?): {' '.join(error.stderr.split())}",
             file=sys.stderr,
         )
-        return ReviewsAndCi({}, set(), set(), set(), known=False)
+        return ReviewsAndCi({}, {}, set(), set(), known=False)
 
 
 def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
@@ -707,7 +773,7 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         The unresolved review threads and the CI results, read from GitHub.  If GitHub
         cannot be asked, raises a subprocess.CalledProcessError.
     """
-    result = ReviewsAndCi({}, set(), set(), set())
+    result = ReviewsAndCi({}, {}, set(), set())
     for pr in review_thread_query(
         repo, REVIEW_THREADS_QUERY, ".data.repository.pullRequests.nodes[]"
     ):
@@ -727,8 +793,8 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
         if not rollup:
             result.ci_absent.add(pr["number"])
-        elif ci_failed(rollup["contexts"]["nodes"]):
-            result.ci_failed.add(pr["number"])
+        elif failed := failed_check_urls(rollup["contexts"]["nodes"]):
+            result.ci_failed[pr["number"]] = failed
         # The rollup's state is SUCCESS only if every check has completed and passed.
         elif rollup["state"] == "SUCCESS":
             result.ci_passed.add(pr["number"])
@@ -778,6 +844,10 @@ def external_link(model: Model, ref: str) -> str:
 
 # The mark that follows a PR whose CI failed.
 FAILED_MARK = "❌"
+
+# Maps each character that can end a Markdown link's target early, such as the space in
+# "https://ci.example.com/a b", to its percent-encoding.
+MARKDOWN_LINK_TARGET_ESCAPES = str.maketrans({" ": "%20", "(": "%28", ")": "%29"})
 
 
 # The PRs that the documents highlight, as pairs of a lowercase GitHub slug, such as
@@ -1606,11 +1676,12 @@ class Model:
         Returns:
             The parts that apply, separated by single spaces:  the number of the PR's
             unresolved review threads and how many of them are outdated, if the PR has any;
-            a red X if the PR's CI failed, or else a green checkmark if its CI completed and
-            passed; and shuffle arrows (🔀) if merging the default branch, or a branch that
-            the PR's branch is updated from, into the PR would conflict, in any file.  If
-            GitHub could not say what the review threads and the CI results are, a "?"
-            replaces the first two parts.  The result is "" if no part applies.
+            a red X that links to the PR's failed check or its Checks tab (see
+            Repo.failed_link) if the PR's CI failed, or else a green checkmark if its CI
+            completed and passed; and shuffle arrows (🔀) if merging the default branch, or a
+            branch that the PR's branch is updated from, into the PR would conflict, in any
+            file.  If GitHub could not say what the review threads and the CI results are, a
+            "?" replaces the first two parts.  The result is "" if no part applies.
         """
         reviews_and_ci = self.repo.reviews_and_ci
         threads = reviews_and_ci.review_threads.get(n, [])
@@ -1620,7 +1691,7 @@ class Model:
             outdated = sum(threads)
             cell.append(str(len(threads)) + (f" ({outdated} outdated)" if outdated else ""))
         if ci == "failed":
-            cell.append(FAILED_MARK)
+            cell.append(self.repo.failed_link(n))
         elif ci == "passed":
             cell.append("✅")
         if n in self.repo.master_conflicts or self.conflicting_prerequisites(n):
@@ -2022,7 +2093,8 @@ def external_failed_mark(model: Model, ref: str) -> str:
 def depends_on(model: Model, n: int, mark_failed: bool = False, short: bool = False) -> str:
     """Return the "Depends on" cell of PR n.
 
-    If mark_failed is true, each prerequisite whose CI failed is followed by a red X, and
+    If mark_failed is true, each prerequisite whose CI failed is followed by a red X that
+    links to the prerequisite's failed check or its Checks tab (see Repo.failed_link), and
     each open prerequisite whose CI results GitHub could not say is followed by a "?".  If
     short is true, the cell names each PR of model's repository as "#N" rather than with the
     repository's prefix, as for Repo.link.
@@ -2882,7 +2954,8 @@ def dependency_cells(model: Model, n: int, mark_failed: bool = False) -> list[st
     """Return the dependency cells of PR n, which has a prerequisite.
 
     If mark_failed is true, each prerequisite in the "Depends on" cell whose CI failed is
-    followed by a red X.  The cells name each PR of model's repository as "#N".
+    followed by a red X that links to the prerequisite's failed check or its Checks tab (see
+    Repo.failed_link).  The cells name each PR of model's repository as "#N".
 
     Returns:
         The "Depends on", "Stated in description", and
@@ -3804,6 +3877,8 @@ def unblocked_prs(models: list[Model], base: str) -> list[dict[str, Any]]:
           "number":  the PR's number, an integer such as 6008;
           "url":  the PR's URL, such as "https://github.com/typetools/checker-framework/pull/6008";
           "author":  the GitHub login of the PR's author, such as "octocat";
+          "assignees":  the sorted GitHub logins of the PR's assignees, such as ["octocat"],
+            or [] if no one is assigned to it;
           "head":  the PR's head commit, a 40-hexadecimal-digit SHA-1 hash;
           "directories":  the PR's working copy directories, which are entries of base, such
             as ["checker-framework-fork-me-branch-foo"], or [] if it has none;
@@ -3817,6 +3892,7 @@ def unblocked_prs(models: list[Model], base: str) -> list[dict[str, Any]]:
             "number": n,
             "url": m.repo.url(n),
             "author": m.repo.prs[n]["author"]["login"],
+            "assignees": sorted(m.assignees(n)),
             "head": m.repo.prs[n]["headRefOid"],
             "directories": pr_directories(m.repo, m.repo.prs[n], base),
             "ci": m.repo.reviews_and_ci.ci_state(n),
@@ -3904,12 +3980,20 @@ def format_unblocked_prs(snapshot: dict[str, Any]) -> list[str]:
 
     Raises:
         ValueError: if snapshot does not record the unblocked PRs (even an empty list of
-            them).
+            them), or if it omits a key, such as "assignees", of an unblocked PR.
     """
     if UNBLOCKED_PRS not in snapshot:
         msg = (
             f"{pr_status_config.SNAPSHOT} does not record the unblocked PRs, because an older"
             " version of pr-status wrote it; run pr-status to rewrite it"
+        )
+        raise ValueError(msg)
+    missing = set().union(*(UNBLOCKED_PR_KEYS - pr.keys() for pr in snapshot[UNBLOCKED_PRS]))
+    if missing:
+        msg = (
+            f"{pr_status_config.SNAPSHOT} does not record"
+            f" {and_list(json.dumps(key) for key in sorted(missing))} for every unblocked PR,"
+            " because an older version of pr-status wrote it; run pr-status to rewrite it"
         )
         raise ValueError(msg)
     return json.dumps(snapshot[UNBLOCKED_PRS], indent=1).splitlines()
@@ -4673,7 +4757,7 @@ def main() -> None:
         help=(
             "print the PRs that depend on no other open PR, as the snapshot records them, as a"
             ' JSON array of objects with the keys "repo", "gh", "number", "url", "author",'
-            ' "head", "directories", and "ci", and do nothing else'
+            ' "assignees", "head", "directories", and "ci", and do nothing else'
         ),
     )
     parser.add_argument(
