@@ -74,7 +74,7 @@ fail() {
 ##   fail:   exits with status 3, as if its service were unavailable (see
 ##           `stub_outage`)
 ##   fail-once: as "fail" the first time, and as "good" afterward
-##   fail-slow: as "fail", but after running for 3 seconds
+##   fail-slow: as "fail", but after running for 6 seconds
 ##   interrupted: exits with status 130, as when SIGINT ends it
 ##   fail-untracked: changes the untracked file notes.txt, then exits with
 ##           status 3
@@ -217,7 +217,7 @@ if [ "${STUB_MODE}" = fail ]; then stub_outage; fi
 if [ "${STUB_MODE}" = interrupted ]; then exit 130; fi
 if [ "${STUB_MODE}" = fail-once ] && [ "$(grep -c . "${STUB_LOG}")" -eq 1 ]; then stub_outage; fi
 if [ "${STUB_MODE}" = fail-slow ]; then
-  sleep 3
+  sleep 6
   stub_outage
 fi
 if [ "${STUB_MODE}" = fail-untracked ]; then

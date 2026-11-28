@@ -620,12 +620,15 @@ if [ "$(cat "${STUB_LOG}")" != claude ]; then
 fi
 
 ## MANAGE_GIT_BRANCHES_LLM_TIMEOUT limits all of an agent's attempts
-## together.  An agent that fails without changing any file after 3 of its 5
+## together.  An agent that fails without changing any file after 6 of its 10
 ## seconds is run again for the time that remains, which is too little.
-## Each attempt takes less than 5 seconds, so a limit on each attempt alone
-## would let all 3 attempts finish.
+## Each attempt takes less than 10 seconds, so a limit on each attempt alone
+## would let all 3 attempts finish.  The deadline is in whole seconds, so the
+## first attempt can use up to a second more of the limit; the 4 seconds that
+## remain leave room for that and for the delays of a loaded machine, and the
+## second attempt, which has at most 5 seconds, cannot finish.
 setup_case fail-slow
-MANAGE_GIT_BRANCHES_LLM_TIMEOUT=5
+MANAGE_GIT_BRANCHES_LLM_TIMEOUT=10
 export MANAGE_GIT_BRANCHES_LLM_TIMEOUT
 push_to fail-slow --llm
 unset MANAGE_GIT_BRANCHES_LLM_TIMEOUT
@@ -634,7 +637,7 @@ if [ "$(cat "${STUB_LOG}")" != "$(printf '%s\n' claude claude)" ]; then
   fail "agent that fails slowly: expected claude to run twice, but ran: $(cat "${STUB_LOG}")"
 fi
 case "${push_output}" in
-  *"claude did not finish within 5 seconds"*) ;;
+  *"claude did not finish within 10 seconds"*) ;;
   *) fail "agent that fails slowly: wrong diagnostic: ${push_output}" ;;
 esac
 
