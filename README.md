@@ -269,8 +269,10 @@ The commands are:
   such as "checker-framework"), "gh" (the repository's GitHub slug, such as
   "typetools/checker-framework"), "number" (an integer such as 6008), "url",
   "author" (the GitHub login of the pull request's author, such as
-  "octocat"), "head" (the pull request's head commit, a 40-hexadecimal-digit
-  SHA-1 hash), "directories" (a list of the pull request's working copy directories,
+  "octocat"), "assignees" (a sorted list of the GitHub logins of the pull
+  request's assignees, which is empty if no one is assigned to it), "head"
+  (the pull request's head commit, a 40-hexadecimal-digit SHA-1 hash),
+  "directories" (a list of the pull request's working copy directories,
   which are entries of the directory that holds the working copy
   directories, such as "checker-framework-fork-me-branch-foo"), and "ci"
   ("failed", "none" if the pull request's head commit has no CI checks,
@@ -345,7 +347,7 @@ The commands are:
 * [`fix-renovate-prs`](fix-renovate-prs) `[--dry-run] [-C DIR]`:
   For each open pull request that Renovate opened and whose CI fails, in a
   repository that a working copy directory is a clone of, runs
-  `rerun-failed-ci` and then, unless that reran a transient failure, runs
+  `rerun-failed-ci` and then, unless that reran a job, runs
   Claude Code (with every permission) in the directory of the pull
   request's branch, which it makes with `git-checkout-branch --no-pull` if no
   working copy directory has that branch.  Claude either commits a fix, which this
@@ -449,15 +451,24 @@ The commands are:
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [--max-attempts N] [--exit-3-if-reran] [PR | BRANCH | URL]...`:
-  For each transient failure of a CI job, reruns it.  Works on the given
-  GitHub pull request (by default, the one for the current branch).  In a
-  clone of a fork, the pull request for a branch can be one in the fork's
-  parent.  A URL names an Azure Pipelines, CircleCI, or GitHub Actions job or
-  workflow.
+  For each transient failure of a CI job, and each cancelled CI job, reruns
+  it.  Works on the given GitHub pull request (by default, the one for the
+  current branch).  In a clone of a fork, the pull request for a branch can
+  be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
+  GitHub Actions job or workflow.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`.
+* [`rerun-failed-ci-all`](rerun-failed-ci-all)
+  `[-n | --dry-run] [--max-attempts N] [-C DIR]`:
+  Runs `rerun-failed-ci` for each open pull request that a working copy
+  directory holds:  one whose head is the branch that `git push` in the
+  directory pushes to.  It runs once per pull request, even if several
+  directories hold it, and it includes pull requests that someone else
+  opened.  `--dry-run` and `--max-attempts` are passed to `rerun-failed-ci`.
+  Run it in a directory that holds the working copy directories, or pass
+  that directory with `-C`.
 * [`normalize-log`](normalize-log) `[FILE]...`:
   Prints the file (by default, standard input) without formatting that
   affects a terminal:  terminal escape sequences, a leading byte order
@@ -600,7 +611,9 @@ options, both of which require
 ## Testing
 
 To run the tests, run `tests/run-tests.sh`.  Each test creates its
-repositories under a temporary directory and removes them afterward.
+repositories under a temporary directory and removes them afterward.  The tests
+run in parallel, one per processor; `tests/run-tests.sh -j JOBS` runs at most
+JOBS at a time.
 
 ## One branch per directory
 

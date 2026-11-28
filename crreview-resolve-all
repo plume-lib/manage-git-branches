@@ -22,7 +22,7 @@
 #
 # A working copy directory holds a pull request if the pull request's head is
 # the branch that `git push` in the directory pushes the directory's branch
-# to, as `pr_repositories` in clone-functions.sh determines it.  A branch of
+# to, as `open_pull_request` in clone-functions.sh determines it.  A branch of
 # the same name in another repository, even the upstream repository of a
 # fork, does not count.  A directory is skipped if it holds no open pull
 # request, for example because its clone has no GitHub remote or because its
@@ -193,31 +193,22 @@ working_copy_directories "${base}" > "${work}/entries"
 : > "${work}/holders"
 while IFS= read -r dir <&3; do
   path="${base}/${dir}"
-  branch="$(current_branch "${path}")" || continue
-  pr_repositories "${path}" "${branch}" || continue
-  # `gh pr list --head` matches a branch of that name in any repository, so
-  # select the pull request whose head repository is ${pr_head_repo}.  The
-  # repository is named with its host, which overrides ${GH_REPO}.
-  if ! prs="$(gh_query "cannot find the pull request of ${dir}" \
-    gh pr list -R "github.com/${pr_base_repo}" \
-    --head "${pr_head_branch}" --state open --json headRepositoryOwner,author,headRefOid,url \
-    --jq '.[] | "\(.headRepositoryOwner.login) \(.author.login) \(.headRefOid) \(.url)"')"; then
-    status=1
+  open_pull_request "${path}" "${dir}"
+  case "$?" in
+    0) ;;
+    1) continue ;;
+    *)
+      status=1
+      continue
+      ;;
+  esac
+  if [ "${open_pull_request_author}" != "${me}" ]; then
+    echo "${SCRIPT_NAME}: skipping ${dir}, whose pull request ${open_pull_request_url}" \
+      "is by ${open_pull_request_author}"
     continue
   fi
-  pr="$(printf '%s\n' "${prs}" \
-    | awk -v owner="${pr_head_repo%%/*}" 'tolower($1) == tolower(owner) { print $2, $3, $4; exit }')"
-  if [ -z "${pr}" ]; then continue; fi
-  author="${pr%% *}"
-  pr="${pr#* }"
-  pr_oid="${pr%% *}"
-  url="${pr#* }"
-  if [ "${author}" != "${me}" ]; then
-    echo "${SCRIPT_NAME}: skipping ${dir}, whose pull request ${url} is by ${author}"
-    continue
-  fi
-  printf '%s\t%s\t%s\t%s\n' "${url}" "${pr_oid}" "$(git -C "${path}" rev-parse HEAD)" "${dir}" \
-    >> "${work}/holders"
+  printf '%s\t%s\t%s\t%s\n' "${open_pull_request_url}" "${open_pull_request_head_oid}" \
+    "$(git -C "${path}" rev-parse HEAD)" "${dir}" >> "${work}/holders"
 done 3< "${work}/entries"
 
 # Choose one directory for each pull request.  Each line of ${work}/plan is

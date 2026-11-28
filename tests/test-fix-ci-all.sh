@@ -108,8 +108,8 @@ unblocked_pr() {
   jq -n -c --argjson number "${unblocked_pr_number}" --arg author "${unblocked_pr_author}" \
     --arg head "${unblocked_pr_head}" --arg ci "${unblocked_pr_ci}" '
     {repo: "proj", gh: "someone/proj", number: $number,
-     url: "https://github.com/someone/proj/pull/\($number)", author: $author, head: $head,
-     directories: $ARGS.positional, ci: $ci}' --args "$@"
+     url: "https://github.com/someone/proj/pull/\($number)", author: $author,
+     assignees: [], head: $head, directories: $ARGS.positional, ci: $ci}' --args "$@"
 }
 
 # PR 1's head is proj-branch-a2's HEAD, so `fix-ci` runs there, not in
@@ -203,9 +203,9 @@ expect_output "Would run fix-ci in proj-branch-b for https://github.com/someone/
 
 # A snapshot written by a pr-status that did not record the authors is an
 # error.
-jq '.unblocked_prs |= map(del(.author))' "${scan}/.pr-status-snapshot.json" \
-  > "${work}/old-snapshot.json"
-cp "${work}/old-snapshot.json" "${scan}/.pr-status-snapshot.json"
+cp "${scan}/.pr-status-snapshot.json" "${work}/snapshot.json"
+jq '.unblocked_prs |= map(del(.author))' "${work}/snapshot.json" \
+  > "${scan}/.pr-status-snapshot.json"
 run_fix_ci_all --no-pr-status
 if [ "${run_status}" -ne 1 ] || [ -s "${work}/runs.log" ]; then
   fail "a snapshot without authors did not fail without running fix-ci (status ${run_status}):
@@ -213,7 +213,7 @@ ${output}"
 fi
 
 # No failing pull request:  nothing runs, and the exit status is 0.
-jq '.unblocked_prs |= map(select(.ci != "failed"))' "${work}/old-snapshot.json" \
+jq '.unblocked_prs |= map(select(.ci != "failed"))' "${work}/snapshot.json" \
   > "${scan}/.pr-status-snapshot.json"
 run_fix_ci_all --no-pr-status
 if [ "${run_status}" -ne 0 ] || [ -s "${work}/runs.log" ]; then
@@ -269,7 +269,7 @@ fi
 
 # pr-status fails after writing the snapshot:  fix-ci-all runs fix-ci for
 # the pull requests that the new snapshot records, and fails.
-cp "${work}/old-snapshot.json" "${scan}/.pr-status-snapshot.json"
+cp "${work}/snapshot.json" "${scan}/.pr-status-snapshot.json"
 run_fix_ci_all
 if [ "$(cat "${work}/pr-status-args")" != "--previous-arguments --no-change-report" ]; then
   fail "fix-ci-all ran pr-status with the arguments \"$(cat "${work}/pr-status-args")\""

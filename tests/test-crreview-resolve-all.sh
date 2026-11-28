@@ -38,14 +38,18 @@ sanitize_git_env "${work}"
 
 # The fake `gh api user` prints the user's login, "me".  The fake `gh repo
 # view` reports that someone/outer is a repository and that someone/proj is a
-# repository whose fork is me/proj; the default branch of each is "main".  The
-# fake `gh pr list -R github.com/BASE --head BRANCH` prints, as the real one
-# would after applying the `--jq` filter, the lines of ${work}/prs/BRANCH,
-# which describe the open pull requests whose head branch, in any repository,
-# is BRANCH.  For BRANCH "warns", it also prints a warning on standard error.
-# It fails, printing the contents of ${work}/prs/BRANCH.error, if that file
-# exists, and it fails if its repository is not named with its host, which
-# would let ${GH_REPO} choose the repository.  Each call's arguments are
+# repository whose forks are me/proj and someone/proj-alt; the default branch
+# of each is "main".  For any other repository, it fails.  The fake
+# `gh api -X GET repos/BASE/pulls -f head=OWNER:BRANCH ...` prints, as the
+# real one would after applying the `--jq` filter of `branch_pulls`, the open
+# pull requests of ${work}/prs/BRANCH whose head repository OWNER owns.  Each
+# line of ${work}/prs/BRANCH is "HEAD AUTHOR OID URL", which describes an
+# open pull request whose head branch is BRANCH of the repository HEAD, such
+# as "someone/proj".  For BRANCH "warns", the fake also prints a warning on
+# standard error.  It fails, printing the contents of
+# ${work}/prs/BRANCH.error, if that file exists, and it fails unless it is
+# told the host github.com, without which ${GH_HOST} could choose the host,
+# and to return every page of the answer.  Each call's arguments are
 # appended to ${work}/gh.log.
 # The fake `crreview-resolve` appends the name of its directory and its
 # arguments to ${work}/runs.log.  If the directory's name ends in "-fails", it
@@ -61,19 +65,31 @@ case "\$1 \$2" in
   'repo view')
     case "\$3" in
       github.com/someone/outer) echo "someone/outer main" ;;
-      github.com/someone/proj | github.com/me/proj) echo "someone/proj main" ;;
-      *) exit 1 ;;
+      github.com/someone/proj | github.com/someone/proj-alt | github.com/me/proj) echo "someone/proj main" ;;
+      *)
+        echo "HTTP 502: Bad Gateway" >&2
+        exit 1
+        ;;
     esac
     ;;
-  'pr list')
-    case "\$3 \$4 \$5" in
-      '-R github.com/'*' --head') ;;
+  'api -X')
+    case " \$* " in
+      *' --hostname github.com '*'--paginate '*) ;;
       *)
         echo "unexpected arguments: \$*" >&2
         exit 1
         ;;
     esac
-    branch="\$6"
+    case "\$3 \$4 \$5 \$6" in
+      'GET repos/'*'/pulls -f head='*) ;;
+      *)
+        echo "unexpected arguments: \$*" >&2
+        exit 1
+        ;;
+    esac
+    head="\${6#head=}"
+    owner="\${head%%:*}"
+    branch="\${head#*:}"
     if [ "\${branch}" = warns ]; then
       echo "A new release of gh is available" >&2
     fi
@@ -82,7 +98,8 @@ case "\$1 \$2" in
       exit 1
     fi
     if [ -f "${work}/prs/\${branch}" ]; then
-      cat "${work}/prs/\${branch}"
+      awk -v owner="\${owner}" 'index(tolower(\$1), tolower(owner) "/") == 1 { print \$2, \$3, \$4, \$1 }' \
+        "${work}/prs/\${branch}"
     fi
     ;;
   *) exit 1 ;;
@@ -153,30 +170,30 @@ ln -s proj-branch-feature "${scan}/link-to-feature"
 mkdir "${scan}/plain"
 make_clone .hidden hidden
 
-# Usage: open_pr BRANCH OWNER AUTHOR NUMBER [OID]
-# Records the open pull request NUMBER, which AUTHOR opened, from OWNER's
-# branch BRANCH, whose head commit is OID (by default, one that no directory
-# has).
+# Usage: open_pr BRANCH HEAD AUTHOR NUMBER [OID]
+# Records the open pull request NUMBER, which AUTHOR opened, from the branch
+# BRANCH of the repository HEAD, such as "someone/proj", whose head commit is
+# OID (by default, one that no directory has).
 open_pr() {
   echo "$2 $3 ${5:-0000000000000000000000000000000000000000} https://github.com/someone/proj/pull/$4" \
     >> "${work}/prs/$1"
 }
-open_pr feature someone me 1
-open_pr other someone me 3
-open_pr wt someone me 4
-open_pr detached someone me 5
+open_pr feature someone/proj me 1
+open_pr other someone/proj me 3
+open_pr wt someone/proj me 4
+open_pr detached someone/proj me 5
 # A detached HEAD would be mistaken for a branch named "HEAD".
-open_pr HEAD someone me 15
-open_pr hidden someone me 6
-echo "someone me 0000000000000000000000000000000000000000 https://github.com/someone/outer/pull/7" \
+open_pr HEAD someone/proj me 15
+open_pr hidden someone/proj me 6
+echo "someone/outer me 0000000000000000000000000000000000000000 https://github.com/someone/outer/pull/7" \
   > "${work}/prs/outer"
-open_pr theirs someone alice 8
-open_pr warns someone me 9
-open_pr local someone me 10
-open_pr forked me me 11
-open_pr current someone me 12 "$(git -C "${scan}/proj-branch-current" rev-parse HEAD)"
-open_pr main someone me 13
-open_pr dup someone me 14
+open_pr theirs someone/proj alice 8
+open_pr warns someone/proj me 9
+open_pr local someone/proj me 10
+open_pr forked me/proj me 11
+open_pr current someone/proj me 12 "$(git -C "${scan}/proj-branch-current" rev-parse HEAD)"
+open_pr main someone/proj me 13
+open_pr dup someone/proj me 14
 echo "HTTP 502: Bad Gateway" > "${work}/prs/broken.error"
 
 # A locale whose order differs from the C locale's, if one is installed.
@@ -219,8 +236,9 @@ case "${output}" in
   *) fail "the output does not report the pull request by someone else: ${output}" ;;
 esac
 case "${output}" in
-  *"cannot find the pull request of proj-branch-broken:
-HTTP 502: Bad Gateway"*) ;;
+  *"cannot list the pull requests from someone/proj:broken:
+HTTP 502: Bad Gateway
+"*"cannot find the pull request of proj-branch-broken"*) ;;
   *) fail "the output does not report the failure of gh: ${output}" ;;
 esac
 case "${output}" in
@@ -246,7 +264,7 @@ esac
 case "${output}" in
   *"===== proj-branch-wt:"*) fail "a run that printed nothing has a header: ${output}" ;;
 esac
-if grep -q -- '--head main' "${work}/gh.log"; then
+if grep -q -- 'head=[^ ]*:main ' "${work}/gh.log"; then
   fail "the pull requests of the default branch were queried"
 fi
 

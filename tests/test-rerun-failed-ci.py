@@ -51,8 +51,16 @@ MAVEN_CENTRAL_ARTIFACT_403 = (
 
 # A location in Maven Central of an artifact that Gradle did not find.
 OPTIONS_POM = "https://repo.maven.apache.org/maven2/org/plumelib/options/3.0.0/options-3.0.0.pom"
+# Gradle's report that it did not resolve the dependencies of a compilation, which
+# precedes its reports of the artifacts that it did not find.
+RESOLUTION_FAILED = (
+    "* What went wrong:\n"
+    "Execution failed for task ':compileJava'.\n"
+    "> Could not resolve all files for configuration ':compileClasspath'."
+)
 # Gradle's report that it did not find the artifact at OPTIONS_POM.
 OPTIONS_NOT_FOUND = (
+    f"{RESOLUTION_FAILED}\n"
     "   > Could not find org.plumelib:options:3.0.0.\n"
     "     Searched in the following locations:\n"
     f"       - {OPTIONS_POM}\n"
@@ -100,6 +108,12 @@ NEWER_RUNS = (
     "repos/org/repo/actions/runs?branch=feature&created=%3E%3D2026-11-24T22%3A40%3A03Z&per_page=100"
 )
 
+# The annotation of a GitHub Actions job that ran longer than its time limit.
+GHA_TIMEOUT = (
+    "The job running on runner GitHub Actions 2 has exceeded the maximum execution time of"
+    " 360 minutes."
+)
+
 CIRCLECI = "https://circleci.com/api"
 AZURE = "https://dev.azure.com/org/proj/_apis/build/builds"
 
@@ -135,6 +149,10 @@ class FakeServer:
             of `gh repo view`, with keys "owner" and "parent".
         reruns: the rerun requests, as strings.
         gh_requests: the paths of the `gh api` requests, in order.
+        azure_reruns_cancelled: True if a request to rerun an Azure Pipelines build's
+            failed jobs, or to retry one of its stages, reruns its cancelled jobs too.
+            Such a request reruns each failed job of the build, by increasing its
+            attempt number in the build's timeline.
     """
 
     def __init__(self) -> None:
@@ -148,6 +166,7 @@ class FakeServer:
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
         self.reruns: list[str] = []
         self.gh_requests: list[str] = []
+        self.azure_reruns_cancelled = True
 
     def http(
         self,
@@ -160,21 +179,31 @@ class FakeServer:
     ) -> bytes:
         """Serve the given HTTP request, as request_util.http does.
 
-        A request other than a GET, which reruns jobs, requires credentials.
+        A request other than a GET or a HEAD, which reruns jobs, requires credentials.
 
         Returns:
-            The response body.
+            The response body, which is empty for a HEAD request.
         """
-        if method != "GET":
+        if method not in ("GET", "HEAD"):
             if not headers:
                 raise urllib.error.HTTPError(url, 401, "Unauthorized", Message(), None)
             self.reruns.append(f"{method} {url} {json.dumps(body)}")
+            if url.startswith(f"{AZURE}/"):
+                build = url.removeprefix(f"{AZURE}/").partition("?")[0].partition("/")[0]
+                rerun_results = {"failed", "abandoned"}
+                if self.azure_reruns_cancelled:
+                    rerun_results.add("canceled")
+                for record in self.urls[f"{AZURE}/{build}/timeline"]["records"]:
+                    if record["type"] == "Job" and record["result"] in rerun_results:
+                        record["attempt"] += 1
             return b'{"workflow_id": "new-workflow"}' if "circleci" in url else b"{}"
         path, _, query = url.partition("?")
         if "page-token=" in query:
             path += "#" + query.split("page-token=")[1].split("&")[0]
         if path not in self.urls:
             raise urllib.error.HTTPError(url, 404, "Not Found", Message(), None)
+        if method == "HEAD":
+            return b""
         response = self.urls[path]
         return (response if isinstance(response, str) else json.dumps(response)).encode()
 
@@ -275,6 +304,7 @@ class FakeServer:
                     "id": job,
                     "parentId": f"phase-{job}",
                     "type": "Job",
+                    "identifier": f"{stage}.{job}",
                     "name": job,
                     "attempt": attempt,
                     "result": result,
@@ -417,6 +447,7 @@ class RerunTestCase(unittest.TestCase):
     def setUp(self) -> None:
         """Create the FakeServer and install it in place of the real servers."""
         self.server = FakeServer()
+        rerun_failed_ci.server_serves_file.cache_clear()
         for patcher in [
             mock.patch.object(request_util, "http", self.server.http),
             mock.patch.object(request_util, "run", self.server.run),
@@ -425,6 +456,7 @@ class RerunTestCase(unittest.TestCase):
                 ci_build, "azure_headers", return_value={"Authorization": "Basic token"}
             ),
             mock.patch.object(rerun_failed_ci.shutil, "which", return_value="/usr/bin/gh"),
+            mock.patch.object(rerun_failed_ci, "AZURE_RERUN_CHECK_INTERVAL", 0),
         ]:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -467,10 +499,18 @@ class RerunTestCase(unittest.TestCase):
 
 
 class ClassifyTest(unittest.TestCase):
-    """Tests for --classify, which run the script."""
+    """Tests for --classify.
 
-    def classify(self, log: str) -> tuple[int, str]:
+    Most of the tests call main() with a fake server; test_standard_input and test_errors
+    run the script.
+    """
+
+    def classify(self, log: str, existing: tuple[str, ...] = ()) -> tuple[int, str]:
         """Run rerun-failed-ci --classify on a log containing the given text.
+
+        Args:
+            log: the text of a log.
+            existing: the URLs that serve a file; no other URL serves one.
 
         Returns:
             The exit status, and the output after the file name.
@@ -478,10 +518,17 @@ class ClassifyTest(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
             f.write(log + "\n")
         self.addCleanup(Path(f.name).unlink)
-        result = subprocess.run(
-            [RERUN, "--classify", f.name], capture_output=True, text=True, check=False
-        )
-        return result.returncode, result.stdout.removeprefix(f"{f.name}: ").rstrip("\n")
+        server = FakeServer()
+        server.urls = dict.fromkeys(existing, "")
+        rerun_failed_ci.server_serves_file.cache_clear()
+        output = io.StringIO()
+        with (
+            mock.patch.object(request_util, "http", server.http),
+            mock.patch.object(sys, "argv", ["rerun-failed-ci", "--classify", f.name]),
+            contextlib.redirect_stdout(output),
+        ):
+            status = rerun_failed_ci.main()
+        return status, output.getvalue().removeprefix(f"{f.name}: ").rstrip("\n")
 
     def test_transient(self) -> None:
         """A log that shows a transient failure yields the line that shows it."""
@@ -569,6 +616,63 @@ class ClassifyTest(unittest.TestCase):
                 ),
                 None,
             ),
+            # GitHub refused a request of git, or of JGit (as in Gradle).
+            (
+                (
+                    "fatal: unable to access 'https://github.com/a/b.git/': The requested URL"
+                    " returned error: 403"
+                ),
+                None,
+            ),
+            (
+                (
+                    "> Error cloning repository https://github.com/a/b.git:"
+                    " https://github.com/a/b.git: git-upload-pack not permitted on"
+                    " 'https://github.com/a/b.git/'"
+                ),
+                None,
+            ),
+            # The URL has a user name.
+            (
+                (
+                    "> Error cloning repository https://x-access-token@github.com/a/b.git:"
+                    " git-upload-pack not permitted on"
+                    " 'https://x-access-token@github.com/a/b.git/'"
+                ),
+                None,
+            ),
+            # A request of git that a server, such as GitHub, refused with status 429.
+            ("error: RPC failed; HTTP 429 curl 22 The requested URL returned error: 429", None),
+            # GitHub refused a push for a reason that recurs, but a later failure is
+            # transient.
+            (
+                (
+                    "remote: Permission to a/b.git denied to x.\n"
+                    "fatal: unable to access 'https://github.com/a/b/': The requested URL"
+                    " returned error: 403\n"
+                    "curl: (7) Failed to connect to example.com port 443: Connection refused"
+                ),
+                None,
+            ),
+            # Likewise, for a failure that slow_typechecking_reason recognizes.
+            (
+                (
+                    "remote: Permission to a/b.git denied to x.\n"
+                    "fatal: unable to access 'https://github.com/a/b/': The requested URL"
+                    " returned error: 403\n"
+                    f"{SLOW_TYPECHECKING}\nerror: warnings found and -Werror specified"
+                ),
+                SLOW_TYPECHECKING,
+            ),
+            # The connection of git ended, but not right after a server refused a request.
+            (
+                (
+                    "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n"
+                    "Everything up-to-date\n"
+                    "fatal: the remote end hung up unexpectedly"
+                ),
+                None,
+            ),
             (
                 (
                     "##[error]The job was abandoned because agent did not renew the lock."
@@ -583,6 +687,7 @@ class ClassifyTest(unittest.TestCase):
             ),
             (
                 (
+                    f"{RESOLUTION_FAILED}\n"
                     "   > Could not find org.slf4j:slf4j-api:1.7.36.\n"
                     "     Searched in the following locations:\n"
                     "       - https://plugins.gradle.org/m2/org/slf4j/slf4j-api/1.7.36/"
@@ -772,9 +877,78 @@ class ClassifyTest(unittest.TestCase):
                 "   > Could not GET 'https://maven.pkg.github.com/a/b/x.pom'. Received status"
                 " code 403 from server: Forbidden"
             ),
+            # A Git server other than GitHub refused a request of git, or of JGit.
+            (
+                "fatal: unable to access 'https://git.example.com/a/b.git/': The requested"
+                " URL returned error: 403"
+            ),
+            (
+                "Error cloning repository https://git.example.com/a/b.git:"
+                " https://git.example.com/a/b.git: git-upload-pack not permitted on"
+                " 'https://git.example.com/a/b.git/'"
+            ),
+            # GitHub refused a push or a fetch of git for a reason that recurs.
+            (
+                "remote: Permission to a/b.git denied to github-actions[bot].\n"
+                "fatal: unable to access 'https://github.com/a/b/': The requested URL returned"
+                " error: 403"
+            ),
+            (
+                "remote: Write access to repository not granted.\n"
+                "fatal: unable to access 'https://github.com/a/b/': The requested URL returned"
+                " error: 403"
+            ),
+            (
+                "remote: The 'a' organization has enabled or enforced SAML SSO. To access\n"
+                "remote: this repository, you must re-authorize the OAuth Application.\n"
+                "fatal: unable to access 'https://github.com/a/b.git/': The requested URL"
+                " returned error: 403"
+            ),
+            (
+                "remote: This repository was archived so it is read-only.\n"
+                "fatal: unable to access 'https://github.com/a/b/': The requested URL returned"
+                " error: 403"
+            ),
+            # A server other than GitHub refused a request, although a URL of GitHub is on
+            # the line.
+            (
+                "fatal: unable to access 'https://git.example.com/?u=https://github.com':"
+                " The requested URL returned error: 403"
+            ),
+            # A server that git does not name refused a request.
+            "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403",
+            # Likewise, with the lines that follow it when git pushes or fetches.
+            (
+                "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\n"
+                "send-pack: unexpected disconnect while reading sideband packet\n"
+                "fatal: the remote end hung up unexpectedly\n"
+                "Everything up-to-date"
+            ),
+            (
+                "error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401\n"
+                "fatal: early EOF\n"
+                "fatal: fetch-pack: invalid index-pack output"
+            ),
+            # A status that is not an HTTP status.
+            (
+                "fatal: unable to access 'https://git.example.com/a/b.git/': The requested"
+                " URL returned error: 5000"
+            ),
             (
                 "Could not GET 'https://repo.maven.apache.org/x.pom'. Received status code 404"
                 " from server: Not Found"
+            ),
+            # Gradle searched only the Gradle Plugin Portal for an artifact, but with
+            # `--continue`, it also reported a test failure.
+            (
+                f"{RESOLUTION_FAILED}\n"
+                "   > Could not find org.slf4j:slf4j-api:1.7.36.\n"
+                "     Searched in the following locations:\n"
+                "       - https://plugins.gradle.org/m2/org/slf4j/slf4j-api/1.7.36/"
+                "slf4j-api-1.7.36.pom\n"
+                "* What went wrong:\n"
+                "Execution failed for task ':other:test'.\n"
+                "> There were failing tests. See the report at: file:///a/index.html"
             ),
             # Gradle searched a repository other than the Gradle Plugin Portal, too.
             (
@@ -944,6 +1118,239 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(log=log):
                 self.assertEqual(self.classify(log), (1, ""))
 
+    def test_missing_artifact_exists(self) -> None:
+        """A log in which Gradle did not find artifacts that exist now is transient."""
+        spotless_pom = "com/diffplug/spotless/spotless-lib/4.12.0/spotless-lib-4.12.0.pom"
+        spotless_not_found = (
+            "   > Could not find com.diffplug.spotless:spotless-lib:4.12.0.\n"
+            "     Searched in the following locations:\n"
+            f"       - https://plugins.gradle.org/m2/{spotless_pom}\n"
+            f"       - https://repo.maven.apache.org/maven2/{spotless_pom}\n"
+            "     Required by:"
+        )
+        foo_jar = "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0.jar"
+        for log, existing, expected in [
+            # Maven Central serves an artifact now that it did not serve to Gradle.
+            (
+                f"{RESOLUTION_FAILED}\n{spotless_not_found}",
+                (f"https://repo.maven.apache.org/maven2/{spotless_pom}",),
+                (0, f"https://repo.maven.apache.org/maven2/{spotless_pom} exists now."),
+            ),
+            # Likewise, for each of two artifacts.
+            (
+                f"{OPTIONS_NOT_FOUND}\n{spotless_not_found}\nBUILD FAILED in 7s",
+                (OPTIONS_POM, f"https://plugins.gradle.org/m2/{spotless_pom}"),
+                (0, f"{OPTIONS_POM} exists now."),
+            ),
+            # `gradlew-retry` reported one artifact, and Maven Central serves the other now.
+            (
+                f"{OPTIONS_NOT_FOUND}\n{spotless_not_found}\n{OPTIONS_EXISTS}",
+                (f"https://repo.maven.apache.org/maven2/{spotless_pom}",),
+                (0, OPTIONS_EXISTS),
+            ),
+            # No location serves an artifact that Gradle did not find.
+            (f"{RESOLUTION_FAILED}\n{spotless_not_found}", (), (1, "")),
+            # Gradle reported no failure, as for `./gradlew dependencies`, so some other
+            # command failed.
+            (
+                f"{spotless_not_found}\nBUILD SUCCESSFUL in 2s\nlint: 3 problems",
+                (f"https://repo.maven.apache.org/maven2/{spotless_pom}",),
+                (1, ""),
+            ),
+            # No location serves one of two artifacts that Gradle did not find, such as a
+            # misspelled one.
+            (f"{OPTIONS_NOT_FOUND}\n{GUAVA_NOT_FOUND}", (OPTIONS_POM,), (1, "")),
+            # Gradle did not find a plugin, so the log does not show where it searched.
+            (
+                (
+                    f"{OPTIONS_NOT_FOUND}\n"
+                    "   > Plugin [id: 'org.example.x', version: '1.0'] was not found in any of"
+                    " the following sources:"
+                ),
+                (OPTIONS_POM,),
+                (1, ""),
+            ),
+            # Gradle's description of the failure ends before "* Try:".
+            (
+                (
+                    f"{OPTIONS_NOT_FOUND}\n"
+                    "* Try:\n"
+                    "> Run with --stacktrace option to get the stack trace."
+                ),
+                (OPTIONS_POM,),
+                (0, f"{OPTIONS_POM} exists now."),
+            ),
+            # Gradle says that it omits a failure with an identical cause.
+            (
+                (
+                    f"{OPTIONS_NOT_FOUND}\n"
+                    "> There is 1 more failure with an identical cause.\n"
+                    "* Try:\n"
+                    "> Run with --stacktrace option to get the stack trace."
+                ),
+                (OPTIONS_POM,),
+                (0, f"{OPTIONS_POM} exists now."),
+            ),
+            # Gradle says that it omits failures with identical causes.
+            (
+                (
+                    f"{OPTIONS_NOT_FOUND}\n"
+                    "> There are 2 more failures with identical causes.\n"
+                    "* Try:\n"
+                    "> Run with --stacktrace option to get the stack trace."
+                ),
+                (OPTIONS_POM,),
+                (0, f"{OPTIONS_POM} exists now."),
+            ),
+            # Gradle lists the locations of a file of an artifact without "- ".
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find foo-1.0.jar (com.example:foo:1.0).\n"
+                    "     Searched in the following locations:\n"
+                    f"         {foo_jar}\n"
+                    "* Try:"
+                ),
+                (foo_jar,),
+                (0, f"{foo_jar} exists now."),
+            ),
+            # Likewise, but no location serves the file.
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find foo-1.0.jar (com.example:foo:1.0).\n"
+                    "     Searched in the following locations:\n"
+                    f"         {foo_jar}"
+                ),
+                (),
+                (1, ""),
+            ),
+            # Gradle did not list where it searched for one of two artifacts.
+            (
+                f"{RESOLUTION_FAILED}\n   > Could not find com.example:bar:1.0.\n"
+                + OPTIONS_NOT_FOUND.removeprefix(f"{RESOLUTION_FAILED}\n"),
+                (OPTIONS_POM,),
+                (1, ""),
+            ),
+            # Gradle reports the failure to find an artifact under another cause.
+            (
+                (
+                    "* What went wrong:\n"
+                    "Execution failed for task ':app:compileKotlin'.\n"
+                    "> Error while evaluating property 'filteredArgumentsMap' of task"
+                    " ':app:compileKotlin'.\n"
+                    "   > Could not resolve all files for configuration ':app:compileClasspath'.\n"
+                    "      > Could not find org.plumelib:options:3.0.0.\n"
+                    "        Searched in the following locations:\n"
+                    f"          - {OPTIONS_POM}"
+                ),
+                (OPTIONS_POM,),
+                (0, f"{OPTIONS_POM} exists now."),
+            ),
+            # Gradle did not find an artifact that exists now, and with `--continue`, it also
+            # reported a test failure.
+            (
+                (
+                    f"{OPTIONS_NOT_FOUND}\n"
+                    "* What went wrong:\n"
+                    "Execution failed for task ':other:test'.\n"
+                    "> There were failing tests. See the report at: file:///a/index.html"
+                ),
+                (OPTIONS_POM,),
+                (1, ""),
+            ),
+            # Gradle also reported a cause other than an artifact that it did not find.
+            (
+                (
+                    f"{OPTIONS_NOT_FOUND}\n"
+                    "   > Could not resolve com.example:private:1.0.\n"
+                    "      > Could not GET 'https://repo.example.com/com/example/private/1.0/"
+                    "private-1.0.pom'. Received status code 401 from server: Unauthorized\n"
+                    "* Try:\n"
+                    "> Run with --stacktrace option to get the stack trace."
+                ),
+                (OPTIONS_POM,),
+                (1, ""),
+            ),
+            # A location in a repository that is not public is not requested.
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find com.example:foo:1.0.\n"
+                    "     Searched in the following locations:\n"
+                    "       - http://192.168.1.1/com/example/foo/1.0/foo-1.0.pom"
+                ),
+                ("http://192.168.1.1/com/example/foo/1.0/foo-1.0.pom",),
+                (1, ""),
+            ),
+            # No version satisfies a dynamic version, although a version that a rule
+            # rejected exists.
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find any version that matches com.example:foo:2.+.\n"
+                    "     Searched in the following locations:\n"
+                    "       - https://repo.maven.apache.org/maven2/com/example/foo/"
+                    "maven-metadata.xml\n"
+                    "       - https://repo.maven.apache.org/maven2/com/example/foo/2.1/foo-2.1.pom"
+                ),
+                ("https://repo.maven.apache.org/maven2/com/example/foo/2.1/foo-2.1.pom",),
+                (1, ""),
+            ),
+            # No version satisfies a dynamic version, although the artifact's list of
+            # versions exists.
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find any version that matches com.example:foo:2.+.\n"
+                    "     Versions that do not match:\n"
+                    "       - 1.0\n"
+                    "     Searched in the following locations:\n"
+                    "       - https://repo.maven.apache.org/maven2/com/example/foo/"
+                    "maven-metadata.xml"
+                ),
+                ("https://repo.maven.apache.org/maven2/com/example/foo/maven-metadata.xml",),
+                (1, ""),
+            ),
+            # A location that is not an http or https URL is not requested.
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find com.example:foo:1.0.\n"
+                    "     Searched in the following locations:\n"
+                    "       - file:/home/runner/.m2/repository/com/example/foo/1.0/foo-1.0.pom"
+                ),
+                ("file:/home/runner/.m2/repository/com/example/foo/1.0/foo-1.0.pom",),
+                (1, ""),
+            ),
+            # An earlier run of Gradle did not find an artifact, and the last run failed for
+            # another reason.
+            (
+                f"{OPTIONS_NOT_FOUND}\n{GRADLEW_RETRYING}\nerror: cannot find symbol",
+                (OPTIONS_POM,),
+                (1, ""),
+            ),
+        ]:
+            with self.subTest(log=log, existing=existing):
+                self.assertEqual(self.classify(log, existing), expected)
+
+    def test_serves_file_unreachable(self) -> None:
+        """A server that could not be reached is asked again the next time."""
+        rerun_failed_ci.server_serves_file.cache_clear()
+        responses: list[Any] = [TimeoutError("timed out"), b""]
+
+        def http(*_args: Any, **_kwargs: Any) -> bytes:
+            response = responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with mock.patch.object(request_util, "http", http):
+            self.assertFalse(rerun_failed_ci.serves_file(OPTIONS_POM))
+            self.assertTrue(rerun_failed_ci.serves_file(OPTIONS_POM))
+            self.assertTrue(rerun_failed_ci.serves_file(OPTIONS_POM))
+        self.assertEqual(responses, [])
+
     def test_standard_input(self) -> None:
         """--classify reads standard input when no file is given."""
         result = subprocess.run(
@@ -966,6 +1373,15 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(args=args):
                 result = subprocess.run([RERUN, *args], capture_output=True, check=False)
                 self.assertNotEqual(result.returncode, 0)
+
+
+class RerunLabelTest(unittest.TestCase):
+    """Tests for rerun_label."""
+
+    def test_rerun_label(self) -> None:
+        """A transient failure whose log line is "cancelled" is not taken for a cancellation."""
+        self.assertEqual(rerun_failed_ci.rerun_label(rerun_failed_ci.CANCELLED), "cancelled")
+        self.assertEqual(rerun_failed_ci.rerun_label("cancelled"), "transient: cancelled")
 
 
 ###########################################################################
@@ -1055,6 +1471,130 @@ class AzureTest(RerunTestCase):
         )
         output = self.assert_reruns([self.RETRY], self.BUILD)
         self.assertIn("a: transient: The job was abandoned", output)
+
+    def test_cancelled(self) -> None:
+        """A cancelled build's cancelled jobs are rerun, even if their logs cannot be read."""
+        self.server.azure_build(500, "completed", "canceled")
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "succeeded", ""), ("s2", 1, "b", "canceled", None)
+        )
+        output = self.assert_reruns([self.RETRY], self.BUILD)
+        self.assertIn("b: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs.", output)
+        self.assertNotIn("has not yet rerun", output)
+        # Azure Pipelines does not document whether it reruns a cancelled job.
+        self.server.azure_reruns_cancelled = False
+        output = self.assert_reruns([self.RETRY], self.BUILD, status=1)
+        self.assertIn(
+            f"Azure Pipelines has not yet rerun the cancelled jobs of build {self.BUILD}: b;"
+            " if it does not, rerun them by hand",
+            output,
+        )
+        self.assert_reruns([], "--dry-run", self.BUILD)
+        # Only the cancelled jobs of a retried stage are checked.
+        self.server.azure_timeline(
+            500,
+            ("s1", 1, "a", "failed", None),
+            ("s2", 1, "b", "canceled", None),
+            ("s3", 1, "c", "canceled", None),
+        )
+        output = self.assert_reruns([self.stage_retry("s2")], self.BUILD, status=1)
+        self.assertIn("Reran the failed or cancelled jobs of stage s2", output)
+        self.assertIn(f"cancelled jobs of build {self.BUILD}: b;", output)
+        # A rerun job of another stage that has the same name is not the cancelled job.
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Read timed out"), ("s2", 1, "b", "canceled", None)
+        )
+        for record in self.server.urls[f"{AZURE}/500/timeline"]["records"]:
+            if record["type"] == "Job":
+                record["name"] = "Job"
+        output = self.assert_reruns([self.RETRY], self.BUILD, status=1)
+        self.assertIn(f"cancelled jobs of build {self.BUILD}: Job;", output)
+        # Nor is a rerun job of the same stage that has the same name.
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Read timed out"), ("s1", 1, "b", "canceled", None)
+        )
+        for record in self.server.urls[f"{AZURE}/500/timeline"]["records"]:
+            if record["type"] == "Job":
+                record["name"] = "Job"
+        output = self.assert_reruns([self.RETRY], self.BUILD, status=1)
+        self.assertIn(f"cancelled jobs of build {self.BUILD}: Job;", output)
+        self.server.azure_reruns_cancelled = True
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Read timed out"), ("s1", 1, "b", "canceled", None)
+        )
+        self.assert_reruns([self.RETRY], self.BUILD)
+        # A cancelled job is not rerun if some job did not fail transiently.
+        self.server.azure_build(500, "completed", "failed")
+        self.server.azure_timeline(
+            500,
+            ("s1", 1, "a", "failed", "Test failed"),
+            ("s2", 1, "b", "canceled", None),
+            ("s3", 1, "c", "failed", "Read timed out"),
+            ("s4", 1, "d", "failed", "Read timed out"),
+            ("s4", 1, "e", "canceled", None),
+        )
+        output = self.assert_reruns([self.stage_retry("s3")], self.BUILD)
+        for message in [
+            "Not rerunning the cancelled jobs:  some job did not fail transiently.",
+            "Not rerunning stage s4:  it has a cancelled job",
+        ]:
+            self.assertIn(message, output)
+        self.assertNotIn("stage s2", output)
+
+    def test_cancelled_failed_task(self) -> None:
+        """A cancelled job that has a failed task is examined like a failed job."""
+        s = self.server
+        s.azure_build(500, "completed", "canceled")
+        for log, reruns, message in [
+            ("Test failed", [], "b: not transient"),
+            ("Connection reset", [self.RETRY], "b: transient: Connection reset"),
+        ]:
+            with self.subTest(log=log):
+                s.azure_timeline(
+                    500,
+                    ("s1", 1, "a", "succeeded", ""),
+                    ("s2", 1, "b", "canceled", log),
+                    ("s3", 1, "c", "canceled", None),
+                )
+                records = s.urls[f"{AZURE}/500/timeline"]["records"]
+                next(r for r in records if r["id"] == "task-b")["result"] = "failed"
+                output = self.assert_reruns(reruns, self.BUILD)
+                self.assertIn(message, output)
+                self.assertIn("c: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs.", output)
+
+    def test_cancelled_without_jobs(self) -> None:
+        """A cancelled build that has no failed or cancelled job is reported as such."""
+        self.server.azure_build(500, "completed", "canceled")
+        self.server.azure_timeline(500, ("s1", 1, "a", "succeeded", ""))
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("It has no failed or cancelled job.", output)
+
+    def test_timed_out(self) -> None:
+        """A job that ran longer than its time limit is examined like a failed job."""
+        s = self.server
+        s.azure_timeline(
+            500,
+            ("s1", 1, "a", "succeeded", ""),
+            ("s2", 1, "b", "canceled", None),
+            ("s3", 1, "c", "canceled", None),
+        )
+        job_b = next(r for r in s.urls[f"{AZURE}/500/timeline"]["records"] if r["id"] == "b")
+        job_b["issues"] = [
+            {
+                "type": "error",
+                "message": "The job running on agent Azure Pipelines 3 ran longer than the"
+                " maximum time of 60 minutes. For more information, see"
+                " https://go.microsoft.com/fwlink/?linkid=2077134",
+            }
+        ]
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("b: not transient", output)
+        self.assertIn("c: cancelled", output)
+        self.assertIn(
+            "Not rerunning the cancelled jobs:  some job did not fail transiently.", output
+        )
 
     def test_warning_issue(self) -> None:
         """A warning that a task reports does not make a job transient."""
@@ -1152,6 +1692,32 @@ class CircleciTest(RerunTestCase):
             "https://circleci.com/gh/org/repo/21?utm_campaign=vcs-integration-link",
         )
 
+    def test_cancelled(self) -> None:
+        """A cancelled workflow's cancelled jobs are rerun."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        s.circleci_workflow(3, "canceled")
+        s.circleci_jobs(3, [(31, "success"), (32, "canceled"), (33, "not_run")])
+        output = self.assert_reruns(
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
+        )
+        self.assertIn("job32: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs", output)
+        # A cancelled job is not rerun if another job did not fail transiently.
+        s.circleci_jobs(3, [(31, "failed"), (32, "canceled"), (33, "failed")])
+        s.circleci_job(31, "Test failed")
+        s.circleci_job(33, "Connection reset")
+        output = self.assert_reruns(
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"jobs": ["id33"]}}'], url
+        )
+        self.assertIn("Not rerunning the cancelled jobs:  job31 did not fail transiently.", output)
+        s.circleci_jobs(3, [(31, "failed"), (32, "canceled")])
+        self.assert_reruns([], url)
+        # A cancelled workflow that has no failed or cancelled job is reported as such.
+        s.circleci_jobs(3, [(31, "success"), (33, "not_run")])
+        output = self.assert_reruns([], url)
+        self.assertIn("It has no failed or cancelled job.", output)
+
     def test_paginated_jobs(self) -> None:
         """The jobs on every page are examined."""
         self.server.circleci_jobs(1, [(11, "failed")], [(22, "failed")])
@@ -1202,7 +1768,8 @@ class GithubActionsTest(RerunTestCase):
 
     def test_all_transient(self) -> None:
         """If every failed job failed transiently, the failed jobs are rerun."""
-        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("Reran the failed jobs.", output)
 
     def test_some_transient(self) -> None:
         """If only some failed jobs failed transiently, one of them is rerun."""
@@ -1246,7 +1813,7 @@ class GithubActionsTest(RerunTestCase):
                 )
 
     def test_cancelled(self) -> None:
-        """A cancelled job is rerun if it failed transiently, and is ignored otherwise."""
+        """A cancelled job is rerun, whether or not it failed transiently."""
         s = self.server
         s.gha_run("completed", "cancelled", [(101, "a", "failure"), (103, "c", "cancelled")])
         s.gh_logs.pop(103)
@@ -1256,9 +1823,387 @@ class GithubActionsTest(RerunTestCase):
         # A job that a user or the failure of another job cancelled.
         s.gha_job(103, None, "The operation was canceled.")
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
-        self.assertIn("c: cancelled, not transient", output)
+        self.assertIn("c: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs.", output)
+        self.assert_reruns(["gh run rerun --repo org/repo --job 103"], f"{self.RUN}/job/103")
         s.gha_run("completed", "cancelled", [(103, "c", "cancelled")])
+        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        # A cancelled job is not rerun if another job did not fail transiently, as when
+        # the failure of that job cancelled it.
+        s.gha_job(101, "Test failed")
+        s.gha_job(104, "Read timed out")
+        s.gha_run(
+            "completed",
+            "failure",
+            [(101, "a", "failure"), (103, "c", "cancelled"), (104, "d", "failure")],
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 104"], self.RUN)
+        self.assertIn("a: not transient", output)
+        self.assertIn("Not rerunning the cancelled jobs:  a did not fail transiently.", output)
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "cancelled")])
         self.assert_reruns([], self.RUN)
+        # A URL that names the cancelled job examines only that job.
+        self.assert_reruns(["gh run rerun --repo org/repo --job 103"], f"{self.RUN}/job/103")
+
+    def test_cancelled_without_jobs(self) -> None:
+        """A cancelled run that has no failed or cancelled job is reported as such."""
+        self.server.gha_run("completed", "cancelled", [])
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("It has no failed or cancelled job.", output)
+
+    def test_fail_fast(self) -> None:
+        """A job that failed because fail-fast cancelled a job that it needs is rerun."""
+        s = self.server
+        # Job a failed transiently, and fail-fast cancelled job b.  Job all_green, which
+        # runs even if the jobs that it needs do not succeed, started after that.
+        s.gha_run("completed", "failure", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "a",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:00:00Z",
+                "completed_at": "2026-11-26T21:10:00Z",
+            },
+            {
+                "id": 102,
+                "name": "b",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:00:00Z",
+                "completed_at": "2026-11-26T21:10:01Z",
+            },
+            {
+                "id": 103,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:10:02Z",
+                "completed_at": "2026-11-26T21:10:05Z",
+            },
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gha_job(101, "Connection reset")
+        s.gha_job(102, None, "The strategy configuration was canceled because a.x failed")
+        s.gha_job(
+            103,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        for message in [
+            "a: transient: Connection reset",
+            "b: cancelled",
+            "all_green: transient: started after a job was cancelled",
+            "Reran the failed or cancelled jobs.",
+        ]:
+            self.assertIn(message, output)
+        # A URL that names job all_green reruns every failed job, which it examines.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
+        )
+        self.assertIn("a: transient: Connection reset", output)
+        # If job a did not fail transiently, no job is rerun, even for that URL.
+        s.gha_job(101, "Test failed")
+        for url in [self.RUN, f"{self.RUN}/job/103"]:
+            with self.subTest(url=url):
+                output = self.assert_reruns([], url)
+                self.assertIn(
+                    "Not rerunning the cancelled jobs:  a did not fail transiently.", output
+                )
+        # A URL that names job all_green does not rerun another job that failed
+        # transiently.
+        s.gha_job(104, "Read timed out")
+        jobs.append({**jobs[0], "id": 104, "name": "d"})
+        self.assert_reruns([], f"{self.RUN}/job/103")
+        jobs.pop()
+
+        # A job that started after the cancellation but whose log shows its own failure,
+        # as for a job that waited for a runner, did not fail because of the
+        # cancellation.
+        s.gha_job(101, "Connection reset")
+        s.gha_job(
+            103,
+            "src/Main.java:3: error: lint failure\n##[error]Process completed with exit code 1.",
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("all_green: not transient", output)
+        self.assertIn(
+            "Not rerunning the cancelled jobs:  all_green did not fail transiently.", output
+        )
+
+    def test_replaced_run(self) -> None:
+        """No job of a run that a newer run replaces is rerun, even one that failed transiently.
+
+        That is so even if no cancelled job of the run is examined, because their
+        annotations cannot be read.
+        """
+        s = self.server
+        s.gha_run("completed", "cancelled", [(101, "a", "cancelled"), (104, "d", "failure")])
+        s.gh_logs.pop(101)
+        del s.gh["repos/org/repo/check-runs/101/annotations?per_page=100"]
+        s.gha_job(104, "Connection reset")
+        s.gh[NEWER_RUNS] = [{"workflow_runs": [self.newer_run(100), self.newer_run(103)]}]
+        output = self.assert_reruns([], self.RUN, status=1)
+        self.assertIn("cannot read the annotations of cancelled GitHub Actions job a", output)
+        self.assertIn("d: transient: Connection reset", output)
+        self.assertIn("Not rerunning any job:  a newer run replaces the run", output)
+
+    def test_user_cancelled(self) -> None:
+        """A run that a user cancelled is rerun, including the jobs that started after it."""
+        s = self.server
+
+        def job(
+            job_id: int, name: str, conclusion: str, started: str, completed: str = ""
+        ) -> dict[str, Any]:
+            return {
+                "id": job_id,
+                "name": name,
+                "conclusion": conclusion,
+                "started_at": started,
+                "completed_at": completed,
+            }
+
+        # Job canary never got a runner.  Job all_green started after the cancellation,
+        # and failed because the jobs that it needs were cancelled.
+        s.gha_run("completed", "cancelled", [])
+        jobs = [
+            job(101, "canary", "cancelled", "2026-11-26T21:16:24Z", "2026-11-26T22:52:49Z"),
+            job(102, "all_green", "failure", "2026-11-26T22:52:50Z", "2026-11-26T22:52:53Z"),
+        ]
+        page = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = page
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = page
+        s.gh_logs.pop(101)
+        s.gh["repos/org/repo/check-runs/101/annotations?per_page=100"] = [
+            [{"message": "The run was canceled by @someone.", "annotation_level": "failure"}]
+        ]
+        s.gha_job(
+            102,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        s.gh_requests.clear()
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("canary: cancelled", output)
+        self.assertIn("all_green: transient: started after the run was cancelled\n", output)
+        # A run that its concurrency group did not cancel does not read the newer runs.
+        self.assertNotIn(NEWER_RUNS, s.gh_requests)
+        # The attempt limit applies to a cancelled job.
+        self.assert_reruns([], "--max-attempts", "1", self.RUN)
+
+    def user_cancelled_run(self, *extra_jobs: dict[str, Any]) -> None:
+        """Serve run 100, which a user cancelled, as in test_user_cancelled.
+
+        Job canary (101) was cancelled, and job all_green (102) started after the
+        cancellation.  The newer runs for the run's branch include only the run itself.
+
+        Args:
+            extra_jobs: other jobs of the run, each a dict with keys such as "id" and
+                "conclusion".
+        """
+        s = self.server
+        s.gha_run("completed", "cancelled", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "canary",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T22:52:49Z",
+            },
+            {
+                "id": 102,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T22:52:50Z",
+                "completed_at": "2026-11-26T22:52:53Z",
+            },
+            *extra_jobs,
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gh_logs.pop(101, None)
+        s.gha_job(101, None, "The run was canceled by @someone.")
+        s.gha_job(
+            102,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        s.gh[NEWER_RUNS] = [{"workflow_runs": [self.newer_run(100)]}]
+
+    @staticmethod
+    def newer_run(run_id: int) -> dict[str, Any]:
+        """Return the run, no older than run 100, with the given id of run 100's workflow.
+
+        Args:
+            run_id: a run's id.
+
+        Returns:
+            The run, as a dict parsed from the GitHub API's JSON, with keys such as "id",
+            "workflow_id", and "created_at".
+        """
+        return {
+            "id": run_id,
+            "workflow_id": 7,
+            "event": "pull_request",
+            "head_sha": "abc" if run_id == 100 else "def",
+            "created_at": f"2026-11-24T22:40:{run_id - 97:02}Z",
+            "head_branch": "feature",
+            "head_repository": {"full_name": "me/repo"},
+            "html_url": f"https://github.com/org/repo/actions/runs/{run_id}",
+        }
+
+    def test_user_cancelled_unreadable_annotations(self) -> None:
+        """A cancelled job whose annotations cannot be read is not rerun.
+
+        Its annotations would show whether it ran longer than its time limit, and
+        whether its run's concurrency group cancelled the run.
+        """
+        s = self.server
+        self.user_cancelled_run()
+        del s.gh["repos/org/repo/check-runs/101/annotations?per_page=100"]
+        output = self.assert_reruns([], self.RUN, status=1)
+        for message in [
+            "cannot read the annotations of cancelled GitHub Actions job canary (101)",
+            "all_green: transient: started after the run was cancelled",
+            (
+                "Not rerunning job all_green:  only rerunning every failed job would rerun the"
+                " cancelled jobs that it needs, and the annotations of canary cannot be read."
+            ),
+        ]:
+            self.assertIn(message, output)
+        # The concurrency group might have cancelled the run in favor of a newer run.
+        s.gh[NEWER_RUNS][0]["workflow_runs"].append(self.newer_run(103))
+        output = self.assert_reruns([], self.RUN, status=1)
+        self.assertIn(
+            "Its concurrency group might have cancelled it in favor of a newer run, because the"
+            " annotations of a cancelled job cannot be read:"
+            " https://github.com/org/repo/actions/runs/103",
+            output,
+        )
+        self.assertIn("all_green: started after the run was cancelled, not rerun", output)
+        del s.gh[NEWER_RUNS]
+        output = self.assert_reruns([], self.RUN, status=1)
+        self.assertIn("cannot read the newer runs", output)
+
+    def test_user_cancelled_at_limit(self) -> None:
+        """A job that started after a cancellation is not rerun if a failed job is at the limit.
+
+        Rerunning such a job reruns every failed job, including the one at the limit.
+        """
+        s = self.server
+        flaky = {
+            "id": 104,
+            "name": "flaky",
+            "conclusion": "failure",
+            "started_at": "2026-11-26T21:16:24Z",
+            "completed_at": "2026-11-26T21:20:00Z",
+        }
+        self.user_cancelled_run(flaky)
+        s.gha_job(104, "Connection reset")
+        # An earlier attempt ran job flaky too.
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"].append(
+            {"jobs": [{**flaky, "id": 4, "started_at": "2026-11-26T20:00:00Z"}]}
+        )
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --job 101"], "--max-attempts", "2", self.RUN
+        )
+        for message in [
+            "Not rerunning flaky:  it has already been run 2 times.",
+            (
+                "Not rerunning job all_green:  only rerunning every failed job would rerun the"
+                " cancelled jobs that it needs, and flaky has already been run the maximum"
+                " number of times."
+            ),
+        ]:
+            self.assertIn(message, output)
+
+    def test_user_cancelled_timed_out(self) -> None:
+        """A job that started after the cancellation and then timed out is a failed job."""
+        s = self.server
+        slow = {
+            "id": 104,
+            "name": "slow",
+            "conclusion": "cancelled",
+            "started_at": "2026-11-26T22:52:50Z",
+            "completed_at": "2026-11-27T04:52:50Z",
+        }
+        self.user_cancelled_run(slow)
+        s.gha_job(104, None, GHA_TIMEOUT)
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("slow: timed out, not transient", output)
+        self.assertIn("Not rerunning the cancelled jobs:  slow did not fail transiently.", output)
+
+    def test_user_cancelled_after_timeout(self) -> None:
+        """A job that started after a job timed out, but before the cancellation, failed."""
+        s = self.server
+        slow = {
+            "id": 104,
+            "name": "slow",
+            "conclusion": "cancelled",
+            "started_at": "2026-11-26T20:00:00Z",
+            "completed_at": "2026-11-26T21:00:00Z",
+        }
+        late = {
+            "id": 105,
+            "name": "late",
+            "conclusion": "failure",
+            "started_at": "2026-11-26T21:05:00Z",
+            "completed_at": "2026-11-26T21:15:00Z",
+        }
+        self.user_cancelled_run(slow, late)
+        s.gha_job(104, None, GHA_TIMEOUT)
+        s.gha_job(105, "Test failed")
+        output = self.assert_reruns([], f"{self.RUN}/job/105")
+        self.assertIn("late: not transient", output)
+
+    def test_user_cancelled_unexamined_at_limit(self) -> None:
+        """The attempt limit applies to a failed job that is not rerun for another reason.
+
+        Rerunning every failed job would rerun it too.
+        """
+        s = self.server
+        stuck = {
+            "id": 104,
+            "name": "stuck",
+            "conclusion": "failure",
+            "started_at": "2026-11-26T21:16:24Z",
+            "completed_at": "2026-11-26T21:20:00Z",
+        }
+        self.user_cancelled_run(stuck)
+        # Job stuck's log cannot be read, and an earlier attempt ran it too.
+        s.gha_job(104, None)
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"].append(
+            {"jobs": [{**stuck, "id": 4, "started_at": "2026-11-26T20:00:00Z"}]}
+        )
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --job 101"], "--max-attempts", "2", self.RUN, status=1
+        )
+        self.assertIn("cannot read the log of the failed steps of GitHub Actions job stuck", output)
+        self.assertIn(
+            "Not rerunning job all_green:  only rerunning every failed job would rerun the"
+            " cancelled jobs that it needs, and stuck has already been run the maximum number"
+            " of times.",
+            output,
+        )
+
+    def test_timed_out(self) -> None:
+        """A job that ran longer than its time limit is examined like a failed job."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "cancelled")])
+        s.gh_logs.pop(103)
+        s.gha_job(103, None, GHA_TIMEOUT)
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("c: timed out, not transient", output)
+        # It is not a cancellation, so it keeps another cancelled job from being rerun.
+        s.gha_run(
+            "completed",
+            "failure",
+            [(102, "b", "cancelled"), (103, "c", "cancelled")],
+        )
+        s.gha_job(102, None, "The operation was canceled.")
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("Not rerunning the cancelled jobs:  c did not fail transiently.", output)
 
     def test_concurrency_cancelled(self) -> None:
         """A run that its concurrency group cancelled is rerun, unless a newer run exists."""
@@ -1343,21 +2288,38 @@ class GithubActionsTest(RerunTestCase):
             ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
         )
         self.assertIn("would not rerun the cancelled jobs that it needs", output)
+        # A URL that names a cancelled job reads the annotations of no more cancelled
+        # jobs than it needs:  only of job a, whose annotation shows why the run was
+        # cancelled.
+        serve(
+            *cancelled, job(104, "e", "cancelled", "2026-11-24T22:40:04Z", "2026-11-24T23:39:00Z")
+        )
+        s.gha_job(104, None, CONCURRENCY_CANCEL)
+        s.gh_requests.clear()
+        self.assert_reruns(["gh run rerun --repo org/repo --job 101"], f"{self.RUN}/job/101")
+        annotation_requests = [r for r in s.gh_requests if "/annotations" in r]
+        self.assertEqual(
+            annotation_requests, ["repos/org/repo/check-runs/101/annotations?per_page=100"]
+        )
+        serve(*cancelled)
 
-        # A job that failed before the cancellation did not fail transiently.
+        # A job that failed before the cancellation did not fail transiently, so the
+        # cancelled jobs are not rerun.
         serve(*cancelled, job(104, "d", "failure", "2026-11-24T22:40:04Z"))
         s.gha_job(104, "Test failed")
-        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        output = self.assert_reruns([], self.RUN)
         self.assertIn("d: not transient", output)
+        self.assertIn("Not rerunning the cancelled jobs:  d did not fail transiently.", output)
         # A URL that names it does not read the newer runs.
         s.gh_requests.clear()
         self.assert_reruns([], f"{self.RUN}/job/104")
         self.assertNotIn(NEWER_RUNS, s.gh_requests)
 
         # Without the completion times of the cancelled jobs, no job is known to have
-        # started after the cancellation.
+        # started after the cancellation, so job all_green did not fail transiently, and
+        # the cancelled jobs are not rerun.
         serve(*[{**j, "completed_at": None} for j in cancelled])
-        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        output = self.assert_reruns([], self.RUN)
         self.assertIn("all_green: not transient", output)
 
         # A newer run for the same branch, of another workflow and for another event,
@@ -1370,20 +2332,31 @@ class GithubActionsTest(RerunTestCase):
             " https://github.com/org/repo/actions/runs/103",
             output,
         )
-        self.assertIn("a: cancelled, not transient", output)
-        self.assertIn("all_green: not transient", output)
+        self.assertIn("a: cancelled, not rerun", output)
+        self.assertIn("b: cancelled, not rerun", output)
+        self.assertIn("all_green: started after the run was cancelled, not rerun", output)
+        # No job of a run that a newer run replaces is rerun, even one that failed
+        # transiently.
+        serve(*cancelled, job(104, "d", "failure", "2026-11-24T22:40:04Z"))
+        s.gha_job(104, "Connection reset")
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("d: transient: Connection reset", output)
+        self.assertIn("Not rerunning any job:  a newer run replaces the run", output)
+        serve(*cancelled)
 
-        # The newer runs cannot be read.
+        # The newer runs cannot be read.  Job all_green did not fail because of the code.
         del s.gh[NEWER_RUNS]
         output = self.assert_reruns([], self.RUN, status=1)
         self.assertIn("cannot read the newer runs", output)
+        self.assertIn("all_green: started after the run was cancelled, not rerun", output)
 
         # A run that failed, rather than being cancelled, does not read the newer runs.
         s.gha_run("completed", "failure", [])
         serve(*cancelled)
         s.gh_requests.clear()
-        self.assert_reruns([], self.RUN)
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
         self.assertNotIn(NEWER_RUNS, s.gh_requests)
+        self.assertIn("all_green: transient: started after a job was cancelled", output)
 
     def test_normalize_log_failure(self) -> None:
         """If normalize-log cannot be run, the command reports it and exits."""

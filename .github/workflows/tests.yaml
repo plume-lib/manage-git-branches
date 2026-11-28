@@ -14,7 +14,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # The tests take about 2 minutes on Ubuntu and about 7 minutes on macOS.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
