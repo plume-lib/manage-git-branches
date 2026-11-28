@@ -290,6 +290,7 @@ class FakeServer:
                     "id": job,
                     "parentId": f"phase-{job}",
                     "type": "Job",
+                    "identifier": f"{stage}.{job}",
                     "name": job,
                     "attempt": attempt,
                     "result": result,
@@ -1221,6 +1222,15 @@ class AzureTest(RerunTestCase):
                 record["name"] = "Job"
         output = self.assert_reruns([self.RETRY], self.BUILD, status=1)
         self.assertIn(f"cancelled jobs of build {self.BUILD}: Job;", output)
+        # Nor is a rerun job of the same stage that has the same name.
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Read timed out"), ("s1", 1, "b", "canceled", None)
+        )
+        for record in self.server.urls[f"{AZURE}/500/timeline"]["records"]:
+            if record["type"] == "Job":
+                record["name"] = "Job"
+        output = self.assert_reruns([self.RETRY], self.BUILD, status=1)
+        self.assertIn(f"cancelled jobs of build {self.BUILD}: Job;", output)
         self.server.azure_reruns_cancelled = True
         self.server.azure_timeline(
             500, ("s1", 1, "a", "failed", "Read timed out"), ("s1", 1, "b", "canceled", None)
@@ -1599,10 +1609,56 @@ class GithubActionsTest(RerunTestCase):
             "Reran the failed or cancelled jobs.",
         ]:
             self.assertIn(message, output)
-        # If job a did not fail transiently, no job is rerun.
+        # A URL that names job all_green reruns every failed job, which it examines.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
+        )
+        self.assertIn("a: transient: Connection reset", output)
+        # If job a did not fail transiently, no job is rerun, even for that URL.
         s.gha_job(101, "Test failed")
-        output = self.assert_reruns([], self.RUN)
-        self.assertIn("Not rerunning the cancelled jobs:  a did not fail transiently.", output)
+        for url in [self.RUN, f"{self.RUN}/job/103"]:
+            with self.subTest(url=url):
+                output = self.assert_reruns([], url)
+                self.assertIn(
+                    "Not rerunning the cancelled jobs:  a did not fail transiently.", output
+                )
+        # A URL that names job all_green does not rerun another job that failed
+        # transiently.
+        s.gha_job(104, "Read timed out")
+        jobs.append({**jobs[0], "id": 104, "name": "d"})
+        self.assert_reruns([], f"{self.RUN}/job/103")
+        jobs.pop()
+
+        # A job that started after the cancellation but whose log shows its own failure,
+        # as for a job that waited for a runner, did not fail because of the
+        # cancellation.
+        s.gha_job(101, "Connection reset")
+        s.gha_job(
+            103,
+            "src/Main.java:3: error: lint failure\n##[error]Process completed with exit code 1.",
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("all_green: not transient", output)
+        self.assertIn(
+            "Not rerunning the cancelled jobs:  all_green did not fail transiently.", output
+        )
+
+    def test_replaced_run(self) -> None:
+        """No job of a run that a newer run replaces is rerun, even one that failed transiently.
+
+        That is so even if no cancelled job of the run is examined, because their
+        annotations cannot be read.
+        """
+        s = self.server
+        s.gha_run("completed", "cancelled", [(101, "a", "cancelled"), (104, "d", "failure")])
+        s.gh_logs.pop(101)
+        del s.gh["repos/org/repo/check-runs/101/annotations?per_page=100"]
+        s.gha_job(104, "Connection reset")
+        s.gh[NEWER_RUNS] = [{"workflow_runs": [self.newer_run(100), self.newer_run(103)]}]
+        output = self.assert_reruns([], self.RUN, status=1)
+        self.assertIn("cannot read the annotations of cancelled GitHub Actions job a", output)
+        self.assertIn("d: transient: Connection reset", output)
+        self.assertIn("Not rerunning any job:  a newer run replaces the run", output)
 
     def test_user_cancelled(self) -> None:
         """A run that a user cancelled is rerun, including the jobs that started after it."""
@@ -1695,7 +1751,8 @@ class GithubActionsTest(RerunTestCase):
             run_id: a run's id.
 
         Returns:
-            The run, as a dict as for the GitHub API's JSON.
+            The run, as a dict parsed from the GitHub API's JSON, with keys such as "id",
+            "workflow_id", and "created_at".
         """
         return {
             "id": run_id,
@@ -1943,15 +2000,19 @@ class GithubActionsTest(RerunTestCase):
             ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
         )
         self.assertIn("would not rerun the cancelled jobs that it needs", output)
-        # It reads the annotations of no more cancelled jobs than it needs:  of job b,
-        # which was cancelled first, and of job a, whose annotation shows why.
+        # A URL that names a cancelled job reads the annotations of no more cancelled
+        # jobs than it needs:  only of job a, whose annotation shows why the run was
+        # cancelled.
         serve(
             *cancelled, job(104, "e", "cancelled", "2026-11-24T22:40:04Z", "2026-11-24T23:39:00Z")
         )
         s.gha_job(104, None, CONCURRENCY_CANCEL)
         s.gh_requests.clear()
-        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103")
-        self.assertNotIn("repos/org/repo/check-runs/104/annotations?per_page=100", s.gh_requests)
+        self.assert_reruns(["gh run rerun --repo org/repo --job 101"], f"{self.RUN}/job/101")
+        annotation_requests = [r for r in s.gh_requests if "/annotations" in r]
+        self.assertEqual(
+            annotation_requests, ["repos/org/repo/check-runs/101/annotations?per_page=100"]
+        )
         serve(*cancelled)
 
         # A job that failed before the cancellation did not fail transiently, so the
