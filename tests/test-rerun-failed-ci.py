@@ -1,17 +1,21 @@
 """Tests for the rerun-failed-ci script.
 
-The tests contact no server:  a fake replaces the HTTP requests and the `gh` commands
-that the script makes, serving canned responses and recording the reruns.
+The tests contact no server other than one that a test starts on this machine:  a fake
+replaces the HTTP requests and the `gh` commands that the script makes, serving canned
+responses and recording the reruns.
 """
 
 from __future__ import annotations
 
 import contextlib
+import http.server
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from email.message import Message
@@ -76,6 +80,37 @@ GUAVA_NOT_FOUND = (
     "     Required by:\n"
     "         project :"
 )
+# The location in Maven Central of a Maven plugin that Maven did not find.
+CLEAN_PLUGIN_JAR = (
+    "https://repo.maven.apache.org/maven2/org/apache/maven/plugins/maven-clean-plugin/3.4.0/"
+    "maven-clean-plugin-3.4.0.jar"
+)
+# The lines with which Maven starts its report of a failed run.
+MAVEN_BUILD_FAILURE = (
+    "[INFO] ------------------------------------------------------------------------\n"
+    "[INFO] BUILD FAILURE\n"
+    "[INFO] ------------------------------------------------------------------------\n"
+    "[INFO] Total time:  0.170 s"
+)
+# Maven's description of its failure to find the plugin at CLEAN_PLUGIN_JAR, because an
+# earlier request for the plugin failed, as in a log of a Checker Framework CI job.
+CLEAN_PLUGIN_ERRORS = (
+    "[ERROR] Plugin org.apache.maven.plugins:maven-clean-plugin:3.4.0 or one of its"
+    " dependencies could not be resolved:\n"
+    "[ERROR] \torg.apache.maven.plugins:maven-clean-plugin:jar:3.4.0 was not found in"
+    " https://repo.maven.apache.org/maven2 during a previous attempt. This failure was cached"
+    " in the local repository and resolution is not reattempted until the update interval of"
+    " central has elapsed or updates are forced: The following artifacts could not be"
+    " resolved: org.apache.maven.plugins:maven-clean-plugin:jar:3.4.0 (absent):"
+    " org.apache.maven.plugins:maven-clean-plugin:jar:3.4.0 was not found in"
+    " https://repo.maven.apache.org/maven2 during a previous attempt.\n"
+    "[ERROR] -> [Help 1]\n"
+    "[ERROR] \n"
+    "[ERROR] To see the full stack trace of the errors, re-run Maven with the '-e' switch\n"
+    "[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/PluginResolutionException"
+)
+# Maven's report of a failed run, in which it did not find the plugin at CLEAN_PLUGIN_JAR.
+CLEAN_PLUGIN_NOT_FOUND = f"{MAVEN_BUILD_FAILURE}\n{CLEAN_PLUGIN_ERRORS}"
 # The report of `gradlew-retry` that OPTIONS_POM is on a mirror of Maven Central.
 OPTIONS_EXISTS = f"gradlew-retry: {OPTIONS_POM} exists on a mirror of Maven Central."
 # The line that `gradlew-retry` prints before it runs Gradle again.
@@ -192,6 +227,10 @@ class FakeServer:
             return b""
         response = self.urls[path]
         return (response if isinstance(response, str) else json.dumps(response)).encode()
+
+    def head(self, url: str) -> None:
+        """Serve the given HTTP HEAD request, as request_util.head does."""
+        self.http("HEAD", url)
 
     def run(self, cmd: list[str]) -> str:
         """Run the given `gh` command, as request_util.run does.
@@ -436,6 +475,7 @@ class RerunTestCase(unittest.TestCase):
         rerun_failed_ci.server_serves_file.cache_clear()
         for patcher in [
             mock.patch.object(request_util, "http", self.server.http),
+            mock.patch.object(request_util, "head", self.server.head),
             mock.patch.object(request_util, "run", self.server.run),
             mock.patch.object(ci_build, "circleci_token", return_value="token"),
             mock.patch.object(
@@ -480,6 +520,53 @@ class RerunTestCase(unittest.TestCase):
 
 
 ###########################################################################
+### request_util.head
+###
+
+
+class HeadTest(unittest.TestCase):
+    """Tests for request_util.head, against a server that the test starts on this machine."""
+
+    def test_redirect(self) -> None:
+        """A redirect of a HEAD request is followed with a HEAD request."""
+        # The requests that the server received, such as "HEAD /old".
+        requests: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            """Redirects /old to /new, serves every other path, and records each request."""
+
+            def do_HEAD(self) -> None:
+                """Respond to a HEAD request."""
+                requests.append(f"HEAD {self.path}")
+                if self.path == "/old":
+                    self.send_response(302)
+                    self.send_header("Location", "/new")
+                else:
+                    self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                """Respond to a GET request."""
+                requests.append(f"GET {self.path}")
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # ruff: ignore[builtin-argument-shadowing]
+                """Log nothing."""
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        # The cleanups run in the reverse order.
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}):
+            request_util.head(f"http://127.0.0.1:{server.server_port}/old")
+        self.assertEqual(requests, ["HEAD /old", "HEAD /new"])
+
+
+###########################################################################
 ### --classify
 ###
 
@@ -509,7 +596,7 @@ class ClassifyTest(unittest.TestCase):
         rerun_failed_ci.server_serves_file.cache_clear()
         output = io.StringIO()
         with (
-            mock.patch.object(request_util, "http", server.http),
+            mock.patch.object(request_util, "head", server.head),
             mock.patch.object(sys, "argv", ["rerun-failed-ci", "--classify", f.name]),
             contextlib.redirect_stdout(output),
         ):
@@ -836,6 +923,15 @@ class ClassifyTest(unittest.TestCase):
                 "Execution failed for task ':other:test'.\n"
                 "> There were failing tests. See the report at: file:///a/index.html"
             ),
+            # Gradle searched only the Gradle Plugin Portal for an artifact, but it also did
+            # not find a misspelled artifact in Maven Central.
+            (
+                f"{RESOLUTION_FAILED}\n"
+                "   > Could not find org.slf4j:slf4j-api:1.7.36.\n"
+                "     Searched in the following locations:\n"
+                "       - https://plugins.gradle.org/m2/org/slf4j/slf4j-api/1.7.36/"
+                f"slf4j-api-1.7.36.pom\n{GUAVA_NOT_FOUND}"
+            ),
             # Gradle searched a repository other than the Gradle Plugin Portal, too.
             (
                 "   > Could not find com.google.guava:guava:33.9-jre.\n"
@@ -973,6 +1069,19 @@ class ClassifyTest(unittest.TestCase):
                 f"{OPTIONS_NOT_FOUND}\n{spotless_not_found}\n{OPTIONS_EXISTS}",
                 (f"https://repo.maven.apache.org/maven2/{spotless_pom}",),
                 (0, OPTIONS_EXISTS),
+            ),
+            # Gradle searched only the Gradle Plugin Portal for one artifact, and Maven
+            # Central serves the other now.
+            (
+                (
+                    f"{RESOLUTION_FAILED}\n"
+                    "   > Could not find org.slf4j:slf4j-api:1.7.36.\n"
+                    "     Searched in the following locations:\n"
+                    "       - https://plugins.gradle.org/m2/org/slf4j/slf4j-api/1.7.36/"
+                    f"slf4j-api-1.7.36.pom\n{OPTIONS_NOT_FOUND}"
+                ),
+                (OPTIONS_POM,),
+                (0, "> Could not find org.slf4j:slf4j-api:1.7.36."),
             ),
             # No location serves an artifact that Gradle did not find.
             (f"{RESOLUTION_FAILED}\n{spotless_not_found}", (), (1, "")),
@@ -1160,18 +1269,234 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify(log, existing), expected)
 
+    def test_maven_missing_artifact_exists(self) -> None:
+        """A log in which Maven did not find artifacts that exist now is transient."""
+        foo_jar = "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0.jar"
+        bar_jar = "https://repo.maven.apache.org/maven2/com/example/bar/1.0/bar-1.0.jar"
+        foo_sources_jar = (
+            "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0-sources.jar"
+        )
+        foo_not_found = (
+            f"{MAVEN_BUILD_FAILURE}\n"
+            "[ERROR] Failed to execute goal on project app: Could not resolve dependencies for"
+            " project com.example:app:jar:1.0: The following artifacts could not be resolved:"
+            " com.example:foo:jar:1.0 (absent): Could not find artifact com.example:foo:jar:1.0"
+            " in central (https://repo.maven.apache.org/maven2) -> [Help 1]\n"
+            "[ERROR] \n"
+            "[ERROR] Re-run Maven using the '-X' switch to enable verbose output"
+        )
+        # Maven gives the reason for only the first artifact that it lists.
+        foo_bar_not_found = foo_not_found.replace(
+            "com.example:foo:jar:1.0 (absent):",
+            "com.example:foo:jar:1.0 (absent), com.example:bar:jar:1.0 (absent):",
+        )
+        # Maven 3.9.7 and later name each dependency that they did not resolve, and give
+        # its cause on the next line.
+        dependencies_not_found = (
+            f"{MAVEN_BUILD_FAILURE}\n"
+            "[ERROR] Failed to execute goal on project app: Could not resolve dependencies for"
+            " project com.example:app:jar:1.0\n"
+            "[ERROR] dependency: com.example:foo:jar:1.0 (compile)\n"
+            "[ERROR] \tCould not find artifact com.example:foo:jar:1.0 in central"
+            " (https://repo.maven.apache.org/maven2)\n"
+            "[ERROR] dependency: com.example:bar:jar:1.0 (test)\n"
+            "[ERROR] \tCould not find artifact com.example:bar:jar:1.0 in central"
+            " (https://repo.maven.apache.org/maven2)\n"
+            "[ERROR] -> [Help 1]\n"
+            "[ERROR] \n"
+            "[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch."
+        )
+        # The cause of the first dependency in dependencies_not_found.
+        foo_cause = (
+            "[ERROR] \tCould not find artifact com.example:foo:jar:1.0 in central"
+            " (https://repo.maven.apache.org/maven2)\n"
+        )
+        # Gradle's report of a failure of a run after the run of Maven.
+        gradle_failure = (
+            "* What went wrong:\n"
+            "Execution failed for task ':compileJava'.\n"
+            "> Compilation failed; see the compiler error output for details.\n"
+            "\n"
+            "BUILD FAILED in 3s"
+        )
+        # A failure that is not about a missing artifact.
+        compilation_failure = (
+            "[ERROR] Failed to execute goal"
+            " org.apache.maven.plugins:maven-compiler-plugin:3.13.0:compile (default-compile)"
+            " on project b: Compilation failure -> [Help 2]"
+        )
+        for log, existing, expected in [
+            # Maven Central serves a plugin now that Maven did not find.
+            (CLEAN_PLUGIN_NOT_FOUND, (CLEAN_PLUGIN_JAR,), (0, f"{CLEAN_PLUGIN_JAR} exists now.")),
+            # Maven ran again later, and it still did not find the plugin.
+            (
+                f"{CLEAN_PLUGIN_NOT_FOUND}\nTrying again:\n{CLEAN_PLUGIN_NOT_FOUND}",
+                (CLEAN_PLUGIN_JAR,),
+                (0, f"{CLEAN_PLUGIN_JAR} exists now."),
+            ),
+            # Maven Central does not serve the plugin.
+            (CLEAN_PLUGIN_NOT_FOUND, (), (1, "")),
+            # Maven Central serves a dependency now that Maven did not find.
+            (foo_not_found, (foo_jar,), (0, f"{foo_jar} exists now.")),
+            # Maven Central serves an artifact with a classifier now.
+            (
+                foo_not_found.replace("foo:jar:1.0", "foo:jar:sources:1.0"),
+                (foo_sources_jar,),
+                (0, f"{foo_sources_jar} exists now."),
+            ),
+            # Maven Central serves both artifacts that Maven did not find.
+            (foo_bar_not_found, (foo_jar, bar_jar), (0, f"{foo_jar} exists now.")),
+            # Maven Central serves only the first of two artifacts that Maven did not find.
+            (foo_bar_not_found, (foo_jar,), (1, "")),
+            # Maven Central serves only the second of two artifacts that Maven did not find.
+            (foo_bar_not_found, (bar_jar,), (1, "")),
+            # Maven listed artifacts that it did not find, without a reason that names a
+            # repository.
+            (
+                foo_not_found.replace(
+                    "Could not find artifact com.example:foo:jar:1.0 in central",
+                    "Failure to find com.example:foo:jar:1.0 in",
+                ),
+                (foo_jar,),
+                (1, ""),
+            ),
+            # A run with the "-fae" option also failed to compile another module.
+            (
+                foo_not_found.replace("[ERROR] \n", f"{compilation_failure}\n[ERROR] \n", 1),
+                (foo_jar,),
+                (1, ""),
+            ),
+            # A later run of Maven, with the "-q" option, failed tests.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[ERROR] Failed to execute goal"
+                    " org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test (default-test)"
+                    " on project app: There are test failures."
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # A later run of Maven was killed before it reported a result.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[INFO] Scanning for projects...\n"
+                    "[INFO] Building app 1.0\n"
+                    "Error: The operation was canceled."
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # A later run of Maven succeeded, so some other command failed.
+            (
+                f"{CLEAN_PLUGIN_NOT_FOUND}\n[INFO] BUILD SUCCESS\nlint: 3 problems",
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # Maven also reported a compilation error.
+            (
+                (
+                    f"{MAVEN_BUILD_FAILURE}\n"
+                    "[ERROR] COMPILATION ERROR : \n"
+                    "[ERROR] /a/App.java:[5,13] cannot find symbol\n"
+                    f"{CLEAN_PLUGIN_ERRORS}"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # Maven also failed to transfer an artifact from a private repository.
+            (
+                foo_not_found.replace(
+                    " -> [Help 1]",
+                    ", Could not transfer artifact com.example:bar:jar:1.0 from/to private"
+                    " (https://repo.example.com/maven2): status code: 401, reason phrase:"
+                    " Unauthorized (401) -> [Help 1]",
+                ),
+                (foo_jar,),
+                (1, ""),
+            ),
+            # A location in a repository that is not public is not requested.
+            (
+                foo_not_found.replace(
+                    "central (https://repo.maven.apache.org/maven2)",
+                    "private (https://repo.example.com/maven2)",
+                ),
+                ("https://repo.example.com/maven2/com/example/foo/1.0/foo-1.0.jar",),
+                (1, ""),
+            ),
+            # Maven did not find an artifact whose coordinates are not of a known form.
+            (
+                foo_not_found.replace("com.example:foo:jar:1.0", "com.example:foo:1.0"),
+                (foo_jar,),
+                (1, ""),
+            ),
+            # A later run of Maven, with the "-q" option, did not resolve a plugin, but its
+            # description ends before the cause.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[ERROR] Plugin org.example:x-plugin:1.0 or one of its dependencies could"
+                    " not be resolved:\n"
+                    "[ERROR] -> [Help 1]"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # Likewise, and the log ends there.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[ERROR] Plugin org.example:x-plugin:1.0 or one of its dependencies could"
+                    " not be resolved:"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # The lines after the help reference give general advice, not failures.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[ERROR] After correcting the problems, you can resume the build with the"
+                    " command\n"
+                    "[ERROR]   mvn <args> -rf :app"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (0, f"{CLEAN_PLUGIN_JAR} exists now."),
+            ),
+            # Maven Central serves both dependencies that Maven 3.9.7 or later did not find.
+            (dependencies_not_found, (foo_jar, bar_jar), (0, f"{foo_jar} exists now.")),
+            # Maven Central serves only the first of the two dependencies.
+            (dependencies_not_found, (foo_jar,), (1, "")),
+            # Maven Central serves only the second of the two dependencies.
+            (dependencies_not_found, (bar_jar,), (1, "")),
+            # Maven did not give the cause of a dependency.
+            (dependencies_not_found.replace(foo_cause, ""), (foo_jar, bar_jar), (1, "")),
+            # A dependency follows a description that is not about a missing artifact.
+            (
+                dependencies_not_found.replace(foo_cause, f"{compilation_failure}\n"),
+                (foo_jar, bar_jar),
+                (1, ""),
+            ),
+            # A later run of Gradle failed.
+            (f"{foo_not_found}\n{gradle_failure}", (foo_jar,), (1, "")),
+            # A later run of Gradle failed, and the log shows only the last line of its report.
+            (f"{foo_not_found}\nBUILD FAILED in 3s", (foo_jar,), (1, "")),
+        ]:
+            with self.subTest(log=log, existing=existing):
+                self.assertEqual(self.classify(log, existing), expected)
+
     def test_serves_file_unreachable(self) -> None:
         """A server that could not be reached is asked again the next time."""
         rerun_failed_ci.server_serves_file.cache_clear()
         responses: list[Any] = [TimeoutError("timed out"), b""]
 
-        def http(*_args: Any, **_kwargs: Any) -> bytes:
+        def head(*_args: Any, **_kwargs: Any) -> None:
             response = responses.pop(0)
             if isinstance(response, Exception):
                 raise response
-            return response
 
-        with mock.patch.object(request_util, "http", http):
+        with mock.patch.object(request_util, "head", head):
             self.assertFalse(rerun_failed_ci.serves_file(OPTIONS_POM))
             self.assertTrue(rerun_failed_ci.serves_file(OPTIONS_POM))
             self.assertTrue(rerun_failed_ci.serves_file(OPTIONS_POM))

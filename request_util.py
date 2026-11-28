@@ -185,6 +185,52 @@ def http(
     return content
 
 
+class _HeadPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that makes a HEAD request after a redirect of a HEAD request.
+
+    In older versions of Python, such as 3.9, urllib.request.HTTPRedirectHandler makes a
+    GET request after any redirect, so a HEAD request that is redirected would transfer
+    the response body.  A redirect of a request with another method is handled as
+    urllib.request.HTTPRedirectHandler handles it.
+    """
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        """Return the request to make after a redirect, which is HEAD if the given one is.
+
+        Returns:
+            The request, or None if the redirect should not be followed.
+        """
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and req.get_method() == "HEAD":
+            new.method = "HEAD"
+        return new
+
+
+def head(url: str) -> None:
+    """Make an HTTP HEAD request of the given URL, following redirects with HEAD requests.
+
+    Unlike http, this reads no response body, so it transfers no file.
+
+    Args:
+        url: a URL.
+
+    Raises:
+        urllib.error.HTTPError: if the server responds with an error status.
+    """  # ruff: ignore[docstring-extraneous-exception]  -- opener.open raises it
+    opener = urllib.request.build_opener(_HeadPreservingRedirectHandler)
+    req = urllib.request.Request(url, method="HEAD")
+    with opener.open(req, timeout=HTTP_TIMEOUT):
+        pass
+
+
 def request(
     method: str,
     url: str,

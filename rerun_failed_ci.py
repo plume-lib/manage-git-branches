@@ -28,18 +28,21 @@ check from any other service is reported and skipped.
 A job's failure is transient if the log of its failed steps contains a message that
 TRANSIENT_PATTERNS below lists, such as a message about a network problem, an overloaded
 or rate-limited server, or a lost CI runner.  A job's failure is also transient if
-Gradle did not find an artifact and the Gradle Plugin Portal is the only location that
-Gradle searched for it, or if Gradle failed only because it did not find some artifacts
-and, for each one, some location where Gradle searched for it serves it, or if javac
+Gradle failed only because it did not find some artifacts and, for each one, some
+location where Gradle searched for it serves it or the Gradle Plugin Portal is the only
+location that Gradle searched for it, or if javac
 failed only because of -Werror and a Checker Framework warning that type-checking was
 too slow.  A location serves an artifact if the `gradlew-retry` script of
 plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
-as Maven Central, and serves the artifact when this command requests it.  If the log
-shows that `gradlew-retry` ran Gradle again, then only the output of the last run of
-Gradle is examined, except for the reports of `gradlew-retry` about locations that
-serve artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the
-errors that the CI service reports for the job, which describe failures, such as a lost
-runner or a job that no runner picked up, that leave no log.  Shell trace lines, which start
+as Maven Central, and serves the artifact when this command requests it.  A job's
+failure is also transient if the last run of Maven failed only because it did not find
+some artifacts, and each one is in a public repository where Maven did not find it, and
+that repository serves it when this command requests it.  If the log shows that
+`gradlew-retry` ran Gradle again, then only the output of the last run of Gradle is
+examined, except for the reports of `gradlew-retry` about locations that serve
+artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
+that the CI service reports for the job, which describe failures, such as a lost runner
+or a job that no runner picked up, that leave no log.  Shell trace lines, which start
 with `+ `, and the scripts that Azure Pipelines and GitHub Actions echo before running a
 step, are ignored, because a script that itself looks for such messages, in order to
 retry a command, contains them.  Shell comment lines, which a shell echoes under `set -o
@@ -120,12 +123,12 @@ that some check of a pull request is about to run again, which GitHub might not 
 until some time after the rerun.
 
 With `--classify`, this command reruns nothing and contacts no server other than the
-public repositories, such as Maven Central, where Gradle searched for an artifact that
-it did not find.  It reads each LOG-FILE (or standard input), and for each one that
-shows a transient failure, it prints the line that shows it.  It does not recognize a
-run that its concurrency group cancelled, because that requires asking GitHub about
-newer runs.  The exit status is 0 if every LOG-FILE shows a transient failure, and 1
-otherwise.
+public repositories, such as Maven Central, where Gradle or Maven searched for an
+artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
+one that shows a transient failure, it prints the line that shows it.  It does not
+recognize a run that its concurrency group cancelled, because that requires asking
+GitHub about newer runs.  The exit status is 0 if every LOG-FILE shows a transient
+failure, and 1 otherwise.
 
 This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
@@ -315,6 +318,89 @@ IDENTICAL_FAILURES_RE = re.compile(
 # ':compileJava'." and "> Error while evaluating property 'filteredArgumentsMap' of task
 # ':compileKotlin'.".
 COULD_NOT_RESOLVE_RE = re.compile(r"Could not resolve all ")
+# Matches the line in which Gradle (or Ant) reports that a run failed, such as "BUILD
+# FAILED in 3s".
+BUILD_FAILED_RE = re.compile(r"\bBUILD FAILED\b")
+
+# Matches the line in which Maven reports that a run failed, "[INFO] BUILD FAILURE".
+MAVEN_BUILD_FAILURE_RE = re.compile(r"\s*\[INFO\] BUILD FAILURE\s*$")
+# Matches the line in which Maven reports that a run succeeded, "[INFO] BUILD SUCCESS".
+MAVEN_BUILD_SUCCESS_RE = re.compile(r"\s*\[INFO\] BUILD SUCCESS\s*$")
+# Matches the line with which Maven starts a run, "[INFO] Scanning for projects...".
+# Maven does not print it if it is run with the "-q" option.
+MAVEN_RUN_START_RE = re.compile(r"\s*\[INFO\] Scanning for projects\.\.\.\s*$")
+# Matches a line in which Maven describes a failure, such as "[ERROR] Plugin
+# org.apache.maven.plugins:maven-clean-plugin:3.4.0 or one of its dependencies could not
+# be resolved:".  Group 1 is the description, which can be empty, as in "[ERROR] ".
+MAVEN_ERROR_RE = re.compile(r"\s*\[ERROR\](.*)")
+# Matches the reference to the help that ends Maven's description of a failure, as in
+# "[ERROR] -> [Help 1]" or "[ERROR] ... in central (https://repo.maven.apache.org/maven2)
+# -> [Help 1]".  Maven describes each failure of a run, such as each failure of a run with
+# the "-fae" option, and ends each description with its own reference.
+MAVEN_HELP_RE = re.compile(r"\s*-> \[Help \d+\]")
+# Matches the general advice that Maven gives after it describes the failures of a run,
+# without the "[ERROR]" prefix and leading whitespace, such as "To see the full stack trace
+# of the errors, re-run Maven with the '-e' switch", "[Help 1]
+# http://cwiki.apache.org/confluence/display/MAVEN/PluginResolutionException", or
+# "mvn <args> -rf :app".
+MAVEN_ADVICE_RE = re.compile(
+    r"To see the full stack trace of the errors, re-run Maven with "
+    r"|Re-run Maven using the "
+    r"|For more information about the errors and possible solutions, "
+    r"|\[Help \d+\] https?://"
+    r"|After correcting the problems, you can resume the build with the command"
+    r"|mvn .* -rf :"
+)
+# Matches Maven's description of a failure to find some artifacts, such as "Plugin
+# org.apache.maven.plugins:maven-clean-plugin:3.4.0 or one of its dependencies could not
+# be resolved:" or "Failed to execute goal on project app: Could not resolve dependencies
+# for project com.example:app:jar:1.0: ...".
+MAVEN_UNRESOLVED_RE = re.compile(
+    r"Plugin \S+ or one of its dependencies could not be resolved"
+    r"|Could not resolve dependencies for project "
+)
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, in which
+# Maven 3.9.7 and later names a dependency that it could not resolve, such as
+# "dependency: com.example:foo:jar:1.0 (compile)".  It follows a description that
+# MAVEN_UNRESOLVED_RE matches, or the cause of the dependency before it, and the cause
+# of the dependency follows it, as in "\tCould not find artifact com.example:foo:jar:1.0
+# in central (https://repo.maven.apache.org/maven2)".
+MAVEN_DEPENDENCY_RE = re.compile(r"dependency: \S+ \([^)]*\)")
+# Matches Maven's list of the artifacts that one request did not resolve, such as "The
+# following artifacts could not be resolved: com.example:foo:jar:1.0 (absent),
+# com.example:bar:jar:1.0 (absent)".  Group "artifacts" is the list, such as
+# "com.example:foo:jar:1.0 (absent), com.example:bar:jar:1.0 (absent)".  Maven follows the
+# list with the reason for only the first artifact in it, such as ": Could not find
+# artifact com.example:foo:jar:1.0 in central (https://repo.maven.apache.org/maven2)".
+MAVEN_UNRESOLVED_LIST_RE = re.compile(
+    r"The following artifacts could not be resolved: "
+    r"(?P<artifacts>\S+?(?: \([^)]*\))?(?:, \S+?(?: \([^)]*\))?)*)(?=: |:?$)"
+)
+# Matches an element of a list that MAVEN_UNRESOLVED_LIST_RE matches, such as
+# "com.example:foo:jar:1.0 (absent)" or "com.example:foo:jar:1.0".  Group "artifact" is the
+# artifact's coordinates, such as "com.example:foo:jar:1.0".
+MAVEN_LISTED_ARTIFACT_RE = re.compile(r"(?P<artifact>[^\s,]+?)(?: \([^)]*\))?(?:, |$)")
+# Matches Maven's report of a request for an artifact that failed for a reason other than
+# that the repository does not hold it, such as "Could not transfer artifact
+# com.example:foo:jar:1.0 from/to private (https://repo.example.com/maven2): status code:
+# 401, reason phrase: Unauthorized (401)".  A transfer failure that is transient, such as
+# one with status 503, matches TRANSIENT_RE.
+MAVEN_TRANSFER_FAILED_RE = re.compile(r"Could not transfer artifact ")
+# Regular expressions, each of which matches Maven's report of an artifact that a
+# repository did not serve.  Group "artifact" is the artifact's coordinates, of the form
+# GROUP:ARTIFACT:EXTENSION:VERSION or GROUP:ARTIFACT:EXTENSION:CLASSIFIER:VERSION, such
+# as "com.example:foo:jar:1.0" or "com.example:foo:jar:sources:1.0".  Group "repository"
+# is the URL of the repository, such as "https://repo.maven.apache.org/maven2".
+MAVEN_NOT_FOUND_RES = [
+    # Matches a report such as "Could not find artifact com.example:foo:jar:1.0 in central
+    # (https://repo.maven.apache.org/maven2)".
+    re.compile(r"Could not find artifact (?P<artifact>\S+) in \S+ \((?P<repository>[^)\s]+)\)"),
+    # Matches a report such as "org.apache.maven.plugins:maven-clean-plugin:jar:3.4.0 was
+    # not found in https://repo.maven.apache.org/maven2 during a previous attempt.".  Maven
+    # did not request the artifact again, because its local repository records that an
+    # earlier request failed.
+    re.compile(r"(?P<artifact>\S+) was not found in (?P<repository>\S+) during a previous attempt"),
+]
 
 # The `gradlew-retry` script of plume-lib/plume-scripts runs Gradle, and if Gradle fails
 # in a way that a retry might fix, then it prints a line about the failure, prints a line
@@ -545,7 +631,8 @@ def server_serves_file(url: str) -> bool:
 
     The result for each URL is computed once per process.  If the server cannot be
     reached, as for a timeout, the exception in request_util.REQUEST_ERRORS that
-    request_util.http raises propagates, so the failure is not remembered.
+    request_util.head raises propagates, so the failure is not remembered.  The request
+    transfers no file, even after a redirect.
 
     Args:
         url: a URL, such as
@@ -556,7 +643,7 @@ def server_serves_file(url: str) -> bool:
         after following redirects; False if it responds with an error status.
     """
     try:
-        request_util.http("HEAD", url)
+        request_util.head(url)
     except urllib.error.HTTPError:
         return False
     return True
@@ -615,7 +702,8 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
 
     The result shows a transient failure only if the last run of Gradle failed only
     because it did not find artifacts, and for each such artifact, some location where
-    Gradle searched for it serves it.  A location serves an artifact if `gradlew-retry`
+    Gradle searched for it serves it, or the Gradle Plugin Portal is the only location
+    that Gradle searched for it.  A location serves an artifact if `gradlew-retry`
     reported that it does, in a line that matches GRADLEW_RETRY_EXISTS_RE, or if
     serves_file returns True for it.  A repository such as Maven Central sometimes fails,
     for a minute or more, to serve an artifact that it holds.  An artifact that no
@@ -639,7 +727,9 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
 
     Returns:
         For the first artifact that the last run did not find, the line in which
-        `gradlew-retry` reported a location that serves it or, if there is none, a line
+        `gradlew-retry` reported a location that serves it or, if there is none and
+        Gradle searched only the Gradle Plugin Portal, the line that reports the artifact,
+        such as "> Could not find org.slf4j:slf4j-api:1.7.36." or, otherwise, a line
         that names the first location that serves it now, such as
         "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom
         exists now.".  The line is without leading whitespace and truncated to 200
@@ -668,6 +758,12 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
                 return None
             locations = searched_locations(last_run[i + 2 :])
             reason = next((existing[loc] for loc in locations if loc in existing), None)
+            if (
+                reason is None
+                and locations
+                and all(loc.startswith(PLUGIN_PORTAL_URL) for loc in locations)
+            ):
+                reason = line.lstrip()[:200]
             if reason is None:
                 served = next(
                     (
@@ -715,6 +811,155 @@ def slow_typechecking_reason(lines: list[str]) -> str | None:
     return result if found_werror else None
 
 
+def maven_artifact_url(artifact: str, repository: str) -> str | None:
+    """Return the URL of the given artifact's file in the given Maven repository.
+
+    Args:
+        artifact: an artifact's coordinates, of the form GROUP:ARTIFACT:EXTENSION:VERSION
+            or GROUP:ARTIFACT:EXTENSION:CLASSIFIER:VERSION, such as
+            "org.apache.maven.plugins:maven-clean-plugin:jar:3.4.0".
+        repository: the URL of a Maven repository, such as
+            "https://repo.maven.apache.org/maven2".
+
+    Returns:
+        The URL, such as "https://repo.maven.apache.org/maven2/org/apache/maven/plugins/
+        maven-clean-plugin/3.4.0/maven-clean-plugin-3.4.0.jar", or None if the
+        coordinates are not of either form.
+    """
+    parts = artifact.split(":")
+    if len(parts) == 4:
+        group, name, extension, version = parts
+        suffix = ""
+    elif len(parts) == 5:
+        group, name, extension, classifier, version = parts
+        suffix = f"-{classifier}"
+    else:
+        return None
+    path = f"{group.replace('.', '/')}/{name}/{version}/{name}-{version}{suffix}.{extension}"
+    return f"{repository.rstrip('/')}/{path}"
+
+
+def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
+    """Return the line that shows that the artifacts that Maven did not find exist.
+
+    The result shows a transient failure only if the last run of Maven in the given lines
+    failed, and Maven described only failures to find artifacts, and for each such
+    artifact, the repository where Maven did not find it serves it now.  A repository
+    such as Maven Central sometimes fails, for a minute or more, to serve an artifact that
+    it holds.  Maven records such a failure in its local repository, and until the
+    record expires, a later run of Maven reports that the artifact "was not found ...
+    during a previous attempt" without requesting it again.  The record need not come
+    from a run of Maven that the log shows:  it can come from a container image or from
+    a restored cache of the local repository.  If the rerun of the CI job gets the same
+    record, then the rerun fails in the same way until the record expires (after a day,
+    by default); only `--max-attempts` limits the reruns of such a failure.
+
+    The last run of Maven failed if a line that matches MAVEN_BUILD_FAILURE_RE is followed
+    by no line that matches MAVEN_BUILD_SUCCESS_RE or MAVEN_RUN_START_RE.  Maven describes
+    the failures in the lines that follow it and that match MAVEN_ERROR_RE, other than
+    those that MAVEN_ADVICE_RE matches.  Each nonempty description must match
+    MAVEN_UNRESOLVED_RE or one of MAVEN_NOT_FOUND_RES, and at least one must match one of
+    MAVEN_NOT_FOUND_RES.  A description that matches MAVEN_UNRESOLVED_RE but none of
+    MAVEN_NOT_FOUND_RES, such as "Plugin ... or one of its dependencies could not be
+    resolved:", must be followed immediately by a description of its cause that matches
+    one of MAVEN_NOT_FOUND_RES, so the cause of a failure of a later run of Maven with the
+    "-q" option is not taken from an earlier run.  Between the two, Maven 3.9.7 and later
+    names the dependency that it could not resolve, in a description that matches
+    MAVEN_DEPENDENCY_RE; the cause of that dependency can be followed by another such
+    description and its cause.  A description that matches MAVEN_TRANSFER_FAILED_RE
+    prevents a transient failure, even if it also matches MAVEN_UNRESOLVED_RE.  A
+    description that lists artifacts (MAVEN_UNRESOLVED_LIST_RE) must also match one of
+    MAVEN_NOT_FOUND_RES, and each listed artifact must be served now by the repository
+    that that match names, because Maven gives the reason for only the first listed
+    artifact but searched the same repositories for each.  So another failure, such as a
+    compilation error, a 401 (Unauthorized) status from a repository, or a failure of a
+    later run of Maven with the "-q" option, prevents a transient failure.  So does a
+    failure of a later run of Gradle, which is shown by a line that matches
+    WHAT_WENT_WRONG_RE or BUILD_FAILED_RE.  Another failure that prints no line that
+    MAVEN_ERROR_RE matches, such as a failure of a later step of the CI job, is not
+    detected.  Only a file that PROBED_LOCATION_RE matches is requested, so an artifact in
+    a repository that is not public prevents a transient failure.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job.
+
+    Returns:
+        A line that names the file of the first artifact that Maven did not find, such as
+        "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0.jar exists
+        now.", truncated to 200 characters, or None if the log does not show such a
+        transient failure.
+    """
+    last_failure = max(
+        (i for i, line in enumerate(lines) if MAVEN_BUILD_FAILURE_RE.match(line)), default=None
+    )
+    if last_failure is None:
+        return None
+    after_failure = lines[last_failure + 1 :]
+    if any(
+        MAVEN_BUILD_SUCCESS_RE.match(line)
+        or MAVEN_RUN_START_RE.match(line)
+        or WHAT_WENT_WRONG_RE.search(line)
+        or BUILD_FAILED_RE.search(line)
+        for line in after_failure
+    ):
+        return None
+    urls: list[str] = []
+    # True if the last description matched MAVEN_UNRESOLVED_RE or MAVEN_DEPENDENCY_RE but
+    # named no missing artifact, so the next description must give its cause.
+    awaiting_cause = False
+    # True if the next description can match MAVEN_DEPENDENCY_RE, because the last one
+    # matched MAVEN_UNRESOLVED_RE or named a missing artifact.
+    dependency_allowed = False
+    for line in after_failure:
+        error = MAVEN_ERROR_RE.match(line)
+        if not error:
+            continue
+        description = MAVEN_HELP_RE.sub("", error[1]).strip()
+        if not description or MAVEN_ADVICE_RE.match(description):
+            if awaiting_cause:
+                return None
+            dependency_allowed = False
+            continue
+        if MAVEN_DEPENDENCY_RE.fullmatch(description):
+            if not dependency_allowed or MAVEN_HELP_RE.search(error[1]):
+                return None
+            awaiting_cause = True
+            dependency_allowed = False
+            continue
+        # Pairs of an artifact's coordinates and the URL of a repository that did not serve it.
+        missing = [
+            (match["artifact"], match["repository"])
+            for regex in MAVEN_NOT_FOUND_RES
+            for match in regex.finditer(description)
+        ]
+        listed = [
+            match["artifact"]
+            for artifacts in MAVEN_UNRESOLVED_LIST_RE.finditer(description)
+            for match in MAVEN_LISTED_ARTIFACT_RE.finditer(artifacts["artifacts"])
+        ]
+        if (
+            MAVEN_TRANSFER_FAILED_RE.search(description)
+            or (listed and not missing)
+            or (not missing and (awaiting_cause or not MAVEN_UNRESOLVED_RE.search(description)))
+        ):
+            return None
+        awaiting_cause = not missing
+        dependency_allowed = True
+        if awaiting_cause and MAVEN_HELP_RE.search(error[1]):
+            # The description ends without its cause.
+            return None
+        missing += [(artifact, missing[0][1]) for artifact in listed]
+        for artifact, repository in missing:
+            url = maven_artifact_url(artifact, repository)
+            if url is None or not PROBED_LOCATION_RE.fullmatch(url):
+                return None
+            if url not in urls:
+                urls.append(url)
+    if awaiting_cause or not urls or not all(serves_file(url) for url in urls):
+        return None
+    return f"{urls[0]} exists now."[:200]
+
+
 def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
     """Return True if the given line reports a refusal of git's request that recurs.
 
@@ -755,19 +1000,19 @@ def transient_reason(log: str) -> str | None:
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
-    is_recurring_git_refusal returns False for it, or if it names an artifact that Gradle
-    did not find, the Gradle Plugin Portal is the only location that Gradle searched for
-    it, and only_missing_artifacts returns True.  If no line shows a transient failure,
+    is_recurring_git_refusal returns False for it.  If no line shows a transient failure,
     the result is as for slow_typechecking_reason or, if that is None, as for
-    missing_artifacts_reason.  The lines that `examined_lines` omits are ignored.
+    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
+    The lines that `examined_lines` omits are ignored.
 
     Args:
         log: a log of the failed steps of a CI job.
 
     Returns:
         The first line of the log that shows a transient failure, or the line that
-        missing_artifacts_reason constructs, without leading whitespace and truncated to
-        200 characters, or None if the log shows no transient failure.
+        missing_artifacts_reason or maven_missing_artifacts_reason constructs, without
+        leading whitespace and truncated to 200 characters, or None if the log shows no
+        transient failure.
     """
     lines = examined_lines(log)
     last_retry = max(
@@ -777,15 +1022,11 @@ def transient_reason(log: str) -> str | None:
     for i, line in enumerate(last_run):
         if TRANSIENT_RE.search(line) and not is_recurring_git_refusal(last_run, i):
             return line.lstrip()[:200]
-        if i > 0 and SEARCHED_LOCATIONS_RE.match(line):
-            locations = searched_locations(last_run[i + 1 :])
-            if (
-                locations
-                and all(loc.startswith(PLUGIN_PORTAL_URL) for loc in locations)
-                and only_missing_artifacts(last_run)
-            ):
-                return last_run[i - 1].lstrip()[:200]
-    return slow_typechecking_reason(last_run) or missing_artifacts_reason(lines, last_run)
+    return (
+        slow_typechecking_reason(last_run)
+        or missing_artifacts_reason(lines, last_run)
+        or maven_missing_artifacts_reason(last_run)
+    )
 
 
 def gha_only_exit_status(log: str) -> bool:
