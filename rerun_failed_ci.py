@@ -56,23 +56,25 @@ CircleCI job whose status is `infrastructure_fail` is transient.
 
 A cancelled job is rerun like a job that failed transiently, whoever cancelled it:  a
 user, the CI service (as when a GitHub Actions runner shuts down), or the failure of
-another job.  So is a GitHub Actions job of a cancelled workflow run that started after
-the cancellation, such as a job that runs `if: always()` and fails because the jobs that
-it needs were cancelled.  There are three exceptions.  First, a job that Azure Pipelines
-or GitHub Actions cancelled because it ran longer than its time limit is examined like a
-failed job, because the hang is usually a problem with the code.  Second, the jobs
-above are not rerun if another examined job of their build, workflow, or workflow run did not fail
-transiently, because the code needs a change anyway.  (A job whose log cannot be read is
-not known to have failed transiently or not.)  Third, a GitHub Actions workflow run that
-its concurrency group cancelled in favor of a waiting request, as an annotation of a job
-such as "Canceling since a higher priority waiting request for CI-8598 exists" shows, is
-rerun only if the repository has no newer workflow run for the same branch, so that the
-waiting request never became a run and the branch was left with no CI result.  (A run of
-another workflow for the same commit is not considered newer.)  The same holds for a
-cancelled workflow run if the annotations of one of its cancelled jobs cannot be read,
-because its concurrency group might have cancelled it.  A GitHub Actions job whose
-annotations cannot be read is not rerun itself, because they would show whether it ran
-longer than its time limit.
+another job.  So is a GitHub Actions job that started after another job of its workflow
+run was cancelled for a reason other than its time limit (as when a user cancels the run
+or a matrix's fail-fast cancels the job), such as a job that runs `if: always()` and
+fails because the jobs that it needs were cancelled.  There are three exceptions.
+First, a job that Azure Pipelines or GitHub Actions cancelled because it ran longer than
+its time limit is examined like a failed job, because the hang is usually a problem with
+the code; so is a cancelled Azure Pipelines job that has a failed task.  Second, the
+jobs above are not rerun if another examined job of their build, workflow, or workflow
+run did not fail transiently, because the code needs a change anyway.  (A job whose log
+cannot be read is not known to have failed transiently or not.)  Third, a GitHub Actions
+workflow run that its concurrency group cancelled in favor of a waiting request, as an
+annotation of a job such as "Canceling since a higher priority waiting request for
+CI-8598 exists" shows, is rerun only if the repository has no newer workflow run for the
+same branch, so that the waiting request never became a run and the branch was left
+with no CI result.  (A run of another workflow for the same commit is not considered
+newer.)  The same holds for a cancelled workflow run if the annotations of one of its
+cancelled jobs cannot be read, because its concurrency group might have cancelled it.  A
+GitHub Actions job whose annotations cannot be read is not rerun itself, because they
+would show whether it ran longer than its time limit.
 
 For each build (Azure Pipelines), workflow (CircleCI), or workflow run (GitHub
 Actions) that has a job to rerun (one that failed transiently or was cancelled), this
@@ -86,7 +88,7 @@ command reruns:
    progress, so this command reruns only one of them; run this command again after
    the workflow run completes.
 Rerunning a job also reruns the jobs that depend on it.  A GitHub Actions job that
-failed transiently because it started after its run was cancelled failed because the
+failed transiently because it started after another job was cancelled failed because the
 jobs that it needs were cancelled, and rerunning a job does not rerun the jobs that it
 needs, so for such a job this command reruns every failed job of its run.  If some
 failed job of the run has already been run the maximum number of times (see
@@ -740,6 +742,18 @@ def rerun_label(reason: str | Cancelled) -> str:
     return "cancelled" if reason is CANCELLED else f"transient: {reason}"
 
 
+def failed_or_cancelled(cancelled: bool) -> str:
+    """Return the adjective that describes the jobs that a rerun reruns.
+
+    Args:
+        cancelled: True if the rerun reruns a cancelled job.
+
+    Returns:
+        "failed or cancelled" if cancelled is True, or "failed" if it is False.
+    """
+    return "failed or cancelled" if cancelled else "failed"
+
+
 def classify(files: list[str]) -> int:
     """Print the line of each log file that shows a transient failure.
 
@@ -899,17 +913,22 @@ class Rerunner:
             )
             log = azure_job_log(api, job, records)
             reason: str | Cancelled | None
-            if job["result"] == AZURE_CANCELLED and not JOB_TIMEOUT_RE.search(log.text):
+            if (
+                job["result"] == AZURE_CANCELLED
+                and not JOB_TIMEOUT_RE.search(log.text)
+                and not azure_failed_tasks(job, records)
+            ):
                 # A cancelled job's log need not be readable.
                 reason = CANCELLED
             else:
-                # A job that ran longer than its time limit is examined like a failed one,
-                # because the hang is usually a problem with the code.
+                # A job that ran longer than its time limit, or that has a failed task, is
+                # examined like a failed one, because the hang or the task's failure is
+                # usually a problem with the code.
                 reason = transient_reason(log.text)
             if reason is not None:
                 print(f"  {job['name']}: {rerun_label(reason)}")
                 result = "cancelled" if reason is CANCELLED else "transient"
-                if reason is CANCELLED:
+                if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
             elif log.read:
                 print(f"  {job['name']}: not transient")
@@ -935,8 +954,9 @@ class Rerunner:
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning:  the build has already been run {attempts} times.")
                 return
-            url, body, what = f"{api}?retry=true&api-version=7.1", {}, "the failed jobs"
+            url, body = f"{api}?retry=true&api-version=7.1", {}
             rerun_cancelled = cancelled_jobs
+            what = f"the {failed_or_cancelled(bool(rerun_cancelled))} jobs"
         else:
             stages = []
             for name, results in sorted(stage_results.items()):
@@ -970,10 +990,10 @@ class Rerunner:
                 return
             url = f"{api}/stages/{stages[0]}?api-version=7.1"
             body = {"state": "retry", "forceRetryAllJobs": False}
-            what = f"the failed jobs of stage {stages[0]}"
+            rerun_cancelled = [(name, job) for name, job in cancelled_jobs if name == stages[0]]
+            what = f"the {failed_or_cancelled(bool(rerun_cancelled))} jobs of stage {stages[0]}"
             if len(stages) > 1:
                 what += " (rerun the other stages after the build finishes)"
-            rerun_cancelled = [(name, job) for name, job in cancelled_jobs if name == stages[0]]
 
         def rerunning() -> None:
             ci_build.azure_request("PATCH", url, ci_build.azure_headers(), body)
@@ -1129,6 +1149,9 @@ class Rerunner:
             if not failed_jobs:
                 print(f"  Job {only_job} is not a failed job of the workflow.")
                 return
+        if not failed_jobs:
+            print("  It has no failed or cancelled job.")
+            return
 
         rerun_ids = []
         all_transient = True
@@ -1169,7 +1192,9 @@ class Rerunner:
         if attempts >= self.max_attempts:
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
             return
-        if all_transient and only_job is None:
+        if all_transient and only_job is None and not cancelled_ids:
+            # CircleCI does not document whether rerunning a workflow from its failed jobs
+            # reruns its cancelled jobs, so a workflow that has one names the jobs.
             body, what = {"from_failed": True}, "the failed jobs"
         else:
             body, what = {"jobs": rerun_ids}, "the transiently failed or cancelled jobs"
@@ -1274,6 +1299,9 @@ class Rerunner:
             if not failed_jobs:
                 print(f"  Job {only_job} is not a failed job of the latest attempt.")
                 return
+        if not failed_jobs:
+            print("  It has no failed or cancelled job.")
+            return
 
         # How many times each job has been run.  Rerunning one job starts a new attempt
         # of the whole run, so the run's attempt count is not the job's.  Each attempt
@@ -1284,23 +1312,48 @@ class Rerunner:
         for j in all_jobs:
             runs_of_job.setdefault(j["name"], set()).add(j.get("started_at") or str(j["id"]))
 
-        # When the run was cancelled, if it was:  the earliest time at which a cancelled
-        # job of the run completed, a timestamp such as "2026-11-24T23:36:11Z", or None if
-        # GitHub provides no such time.  A job that was running when the run was cancelled
-        # can complete much later.
-        cancel_time = min(
-            (
-                j["completed_at"]
-                for j in latest_jobs
-                if j["conclusion"] == GITHUB_CANCELLED and j.get("completed_at")
-            ),
-            default=None,
+        @functools.cache
+        def cancel_time() -> str | None:
+            """Return when the first job of the run was cancelled.
+
+            A job that ran longer than its time limit is not counted, because GitHub
+            cancels it for a reason that is unrelated to the run's other jobs.  A job
+            whose annotations cannot be read is counted.  A job that was running when it
+            was cancelled can complete much later.
+
+            Returns:
+                The earliest time at which such a job completed, a timestamp such as
+                "2026-11-24T23:36:11Z", or None if no job was cancelled or GitHub
+                provides no such time.
+            """
+            cancelled = sorted(
+                (
+                    j
+                    for j in latest_jobs
+                    if j["conclusion"] == GITHUB_CANCELLED and j.get("completed_at")
+                ),
+                key=operator.itemgetter("completed_at"),
+            )
+            return next(
+                (
+                    j["completed_at"]
+                    for j in cancelled
+                    if not any(JOB_TIMEOUT_RE.search(a) for a in job_annotations(j["id"]) or [])
+                ),
+                None,
+            )
+
+        # The text that says why a job that started after a cancellation failed.
+        started_after_text = (
+            "started after the run was cancelled"
+            if run_json["conclusion"] == GITHUB_CANCELLED
+            else "started after a job was cancelled"
         )
 
         rerun_ids = []
         all_transient = True
         # The ids of the jobs to rerun because they were cancelled, or because they
-        # started after the run was cancelled.
+        # started after a job was cancelled.
         cancelled_ids = set()
         # The name of the first job that did not fail transiently, or None if there is none.
         real_failure = None
@@ -1354,18 +1407,22 @@ class Rerunner:
             elif (
                 reason is None
                 and not timed_out
-                and run_json["conclusion"] == GITHUB_CANCELLED
-                and cancel_time is not None
-                and (job.get("started_at") or "") >= cancel_time
+                and (cancelled_at := cancel_time()) is not None
+                and (job.get("started_at") or "") >= cancelled_at
             ):
+                # It is probably a job that runs even if the jobs that it needs do not
+                # succeed, and it failed because one of them was cancelled, not because of
+                # a problem with the code.  In a run that failed rather than being
+                # cancelled, a job is cancelled because another job failed, as with a
+                # matrix's fail-fast, or because it ran longer than its time limit.
                 why = cancellation()
                 if why is None:
                     # It failed because of a cancellation that is not rerun, not because
                     # of a problem with the code.
-                    print(f"  {job['name']}: started after the run was cancelled, not rerun")
+                    print(f"  {job['name']}: {started_after_text}, not rerun")
                     superseded = True
                     continue
-                reason = "started after the run was cancelled"
+                reason = started_after_text
                 if why is not CANCELLED:
                     reason += f": {why}"
                 started_after = True
@@ -1438,13 +1495,17 @@ class Rerunner:
             needs_cancelled = None
         if not rerun_ids:
             return
+        # The jobs that `gh run rerun --failed` reruns:  every failed or cancelled job.
+        failed_jobs_text = failed_or_cancelled(
+            any(j["conclusion"] == GITHUB_CANCELLED for j in latest_jobs)
+        )
         if all_transient and only_job is None:
-            args, what = ["--failed", str(run)], "the failed jobs"
+            args, what = ["--failed", str(run)], f"the {failed_jobs_text} jobs"
         elif needs_cancelled is not None:
             args = ["--failed", str(run)]
             what = (
-                f"the failed jobs (rerunning job {needs_cancelled} alone would not rerun"
-                " the cancelled jobs that it needs)"
+                f"the {failed_jobs_text} jobs (rerunning job {needs_cancelled} alone would"
+                " not rerun the cancelled jobs that it needs)"
             )
         else:
             args, what = ["--job", str(rerun_ids[0])], f"job {rerun_ids[0]}"
@@ -1496,17 +1557,21 @@ class Rerunner:
         """
         if run_json["conclusion"] != GITHUB_CANCELLED:
             return CANCELLED
-        annotations = [annotations_of(j["id"]) for j in jobs if j["conclusion"] == GITHUB_CANCELLED]
-        reason = next(
-            (
-                a
-                for a_list in annotations
-                for a in a_list or []
-                if GHA_CONCURRENCY_CANCEL_RE.search(a)
-            ),
-            None,
-        )
-        if reason is None and None not in annotations:
+        reason: str | None = None
+        # True if the annotations of some cancelled job that was examined cannot be read.
+        unreadable = False
+        # The annotations are read lazily, because one concurrency annotation suffices.
+        for job in jobs:
+            if job["conclusion"] != GITHUB_CANCELLED:
+                continue
+            annotations = annotations_of(job["id"])
+            if annotations is None:
+                unreadable = True
+                continue
+            reason = next((a for a in annotations if GHA_CONCURRENCY_CANCEL_RE.search(a)), None)
+            if reason is not None:
+                break
+        if reason is None and not unreadable:
             return CANCELLED
         try:
             newer = gha_newer_run(repo, run_json)
@@ -1745,6 +1810,19 @@ def azure_stage(record: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> dic
     return record
 
 
+def azure_failed_tasks(job: dict[str, Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the records of the failed tasks of the given Azure Pipelines job.
+
+    Args:
+        job: a job's record in the timeline, as for azure_stage.
+        records: the timeline of the job's build, a list of records.
+
+    Returns:
+        The records of the job's tasks whose result is failed or abandoned.
+    """
+    return [r for r in records if r.get("parentId") == job["id"] and r["result"] in AZURE_FAILED]
+
+
 def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) -> JobLog:
     """Return the logs of the failed tasks of the given Azure Pipelines job, and its errors.
 
@@ -1760,9 +1838,7 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
     Returns:
         The logs and the errors.
     """
-    failed_tasks = [
-        r for r in records if r.get("parentId") == job["id"] and r["result"] in AZURE_FAILED
-    ]
+    failed_tasks = azure_failed_tasks(job, records)
     parts = []
     read = True
     for task in failed_tasks:

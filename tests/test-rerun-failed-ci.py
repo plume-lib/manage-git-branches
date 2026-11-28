@@ -1191,6 +1191,7 @@ class AzureTest(RerunTestCase):
         )
         output = self.assert_reruns([self.RETRY], self.BUILD)
         self.assertIn("b: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs.", output)
         self.assertNotIn("has not yet rerun", output)
         # Azure Pipelines does not document whether it reruns a cancelled job.
         self.server.azure_reruns_cancelled = False
@@ -1209,6 +1210,7 @@ class AzureTest(RerunTestCase):
             ("s3", 1, "c", "canceled", None),
         )
         output = self.assert_reruns([self.stage_retry("s2")], self.BUILD, status=1)
+        self.assertIn("Reran the failed or cancelled jobs of stage s2", output)
         self.assertIn(f"cancelled jobs of build {self.BUILD}: b;", output)
         # A rerun job of another stage that has the same name is not the cancelled job.
         self.server.azure_timeline(
@@ -1241,6 +1243,28 @@ class AzureTest(RerunTestCase):
         ]:
             self.assertIn(message, output)
         self.assertNotIn("stage s2", output)
+
+    def test_cancelled_failed_task(self) -> None:
+        """A cancelled job that has a failed task is examined like a failed job."""
+        s = self.server
+        s.azure_build(500, "completed", "canceled")
+        for log, reruns, message in [
+            ("Test failed", [], "b: not transient"),
+            ("Connection reset", [self.RETRY], "b: transient: Connection reset"),
+        ]:
+            with self.subTest(log=log):
+                s.azure_timeline(
+                    500,
+                    ("s1", 1, "a", "succeeded", ""),
+                    ("s2", 1, "b", "canceled", log),
+                    ("s3", 1, "c", "canceled", None),
+                )
+                records = s.urls[f"{AZURE}/500/timeline"]["records"]
+                next(r for r in records if r["id"] == "task-b")["result"] = "failed"
+                output = self.assert_reruns(reruns, self.BUILD)
+                self.assertIn(message, output)
+                self.assertIn("c: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs.", output)
 
     def test_cancelled_without_jobs(self) -> None:
         """A cancelled build that has no failed or cancelled job is reported as such."""
@@ -1371,15 +1395,18 @@ class CircleciTest(RerunTestCase):
         )
 
     def test_cancelled(self) -> None:
-        """A cancelled workflow's cancelled jobs are rerun."""
+        """A cancelled workflow's cancelled jobs are rerun, by naming them."""
         s = self.server
         url = f"https://app.circleci.com/workflow/{uuid(3)}"
         s.circleci_workflow(3, "canceled")
         s.circleci_jobs(3, [(31, "success"), (32, "canceled"), (33, "not_run")])
+        # CircleCI does not document whether rerunning a workflow from its failed jobs
+        # reruns its cancelled jobs.
         output = self.assert_reruns(
-            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"jobs": ["id32"]}}'], url
         )
         self.assertIn("job32: cancelled", output)
+        self.assertIn("Reran the transiently failed or cancelled jobs", output)
         # A cancelled job is not rerun if another job did not fail transiently.
         s.circleci_jobs(3, [(31, "failed"), (32, "canceled"), (33, "failed")])
         s.circleci_job(31, "Test failed")
@@ -1390,6 +1417,10 @@ class CircleciTest(RerunTestCase):
         self.assertIn("Not rerunning the cancelled jobs:  job31 did not fail transiently.", output)
         s.circleci_jobs(3, [(31, "failed"), (32, "canceled")])
         self.assert_reruns([], url)
+        # A cancelled workflow that has no failed or cancelled job is reported as such.
+        s.circleci_jobs(3, [(31, "success"), (33, "not_run")])
+        output = self.assert_reruns([], url)
+        self.assertIn("It has no failed or cancelled job.", output)
 
     def test_paginated_jobs(self) -> None:
         """The jobs on every page are examined."""
@@ -1441,7 +1472,8 @@ class GithubActionsTest(RerunTestCase):
 
     def test_all_transient(self) -> None:
         """If every failed job failed transiently, the failed jobs are rerun."""
-        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("Reran the failed jobs.", output)
 
     def test_some_transient(self) -> None:
         """If only some failed jobs failed transiently, one of them is rerun."""
@@ -1496,6 +1528,7 @@ class GithubActionsTest(RerunTestCase):
         s.gha_job(103, None, "The operation was canceled.")
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
         self.assertIn("c: cancelled", output)
+        self.assertIn("Reran the failed or cancelled jobs.", output)
         self.assert_reruns(["gh run rerun --repo org/repo --job 103"], f"{self.RUN}/job/103")
         s.gha_run("completed", "cancelled", [(103, "c", "cancelled")])
         self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
@@ -1515,6 +1548,63 @@ class GithubActionsTest(RerunTestCase):
         self.assert_reruns([], self.RUN)
         # A URL that names the cancelled job examines only that job.
         self.assert_reruns(["gh run rerun --repo org/repo --job 103"], f"{self.RUN}/job/103")
+
+    def test_cancelled_without_jobs(self) -> None:
+        """A cancelled run that has no failed or cancelled job is reported as such."""
+        self.server.gha_run("completed", "cancelled", [])
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("It has no failed or cancelled job.", output)
+
+    def test_fail_fast(self) -> None:
+        """A job that failed because fail-fast cancelled a job that it needs is rerun."""
+        s = self.server
+        # Job a failed transiently, and fail-fast cancelled job b.  Job all_green, which
+        # runs even if the jobs that it needs do not succeed, started after that.
+        s.gha_run("completed", "failure", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "a",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:00:00Z",
+                "completed_at": "2026-11-26T21:10:00Z",
+            },
+            {
+                "id": 102,
+                "name": "b",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:00:00Z",
+                "completed_at": "2026-11-26T21:10:01Z",
+            },
+            {
+                "id": 103,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:10:02Z",
+                "completed_at": "2026-11-26T21:10:05Z",
+            },
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gha_job(101, "Connection reset")
+        s.gha_job(102, None, "The strategy configuration was canceled because a.x failed")
+        s.gha_job(
+            103,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        for message in [
+            "a: transient: Connection reset",
+            "b: cancelled",
+            "all_green: transient: started after a job was cancelled",
+            "Reran the failed or cancelled jobs.",
+        ]:
+            self.assertIn(message, output)
+        # If job a did not fail transiently, no job is rerun.
+        s.gha_job(101, "Test failed")
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("Not rerunning the cancelled jobs:  a did not fail transiently.", output)
 
     def test_user_cancelled(self) -> None:
         """A run that a user cancelled is rerun, including the jobs that started after it."""
@@ -1701,6 +1791,29 @@ class GithubActionsTest(RerunTestCase):
         self.assertIn("slow: timed out, not transient", output)
         self.assertIn("Not rerunning the cancelled jobs:  slow did not fail transiently.", output)
 
+    def test_user_cancelled_after_timeout(self) -> None:
+        """A job that started after a job timed out, but before the cancellation, failed."""
+        s = self.server
+        slow = {
+            "id": 104,
+            "name": "slow",
+            "conclusion": "cancelled",
+            "started_at": "2026-11-26T20:00:00Z",
+            "completed_at": "2026-11-26T21:00:00Z",
+        }
+        late = {
+            "id": 105,
+            "name": "late",
+            "conclusion": "failure",
+            "started_at": "2026-11-26T21:05:00Z",
+            "completed_at": "2026-11-26T21:15:00Z",
+        }
+        self.user_cancelled_run(slow, late)
+        s.gha_job(104, None, GHA_TIMEOUT)
+        s.gha_job(105, "Test failed")
+        output = self.assert_reruns([], f"{self.RUN}/job/105")
+        self.assertIn("late: not transient", output)
+
     def test_user_cancelled_unexamined_at_limit(self) -> None:
         """The attempt limit applies to a failed job that is not rerun for another reason.
 
@@ -1832,6 +1945,16 @@ class GithubActionsTest(RerunTestCase):
             ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
         )
         self.assertIn("would not rerun the cancelled jobs that it needs", output)
+        # It reads the annotations of no more cancelled jobs than it needs:  of job b,
+        # which was cancelled first, and of job a, whose annotation shows why.
+        serve(
+            *cancelled, job(104, "e", "cancelled", "2026-11-24T22:40:04Z", "2026-11-24T23:39:00Z")
+        )
+        s.gha_job(104, None, CONCURRENCY_CANCEL)
+        s.gh_requests.clear()
+        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103")
+        self.assertNotIn("repos/org/repo/check-runs/104/annotations?per_page=100", s.gh_requests)
+        serve(*cancelled)
 
         # A job that failed before the cancellation did not fail transiently, so the
         # cancelled jobs are not rerun.
@@ -1881,13 +2004,12 @@ class GithubActionsTest(RerunTestCase):
         self.assertIn("all_green: started after the run was cancelled, not rerun", output)
 
         # A run that failed, rather than being cancelled, does not read the newer runs.
-        # Its job that started after a job was cancelled did not fail transiently.
         s.gha_run("completed", "failure", [])
         serve(*cancelled)
         s.gh_requests.clear()
-        output = self.assert_reruns([], self.RUN)
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
         self.assertNotIn(NEWER_RUNS, s.gh_requests)
-        self.assertIn("all_green: not transient", output)
+        self.assertIn("all_green: transient: started after a job was cancelled", output)
 
     def test_normalize_log_failure(self) -> None:
         """If normalize-log cannot be run, the command reports it and exits."""
