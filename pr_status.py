@@ -395,7 +395,7 @@ class Repo:
         """
         urls = without_builds_of_failed_jobs(self.reviews_and_ci.ci_failed.get(n, []))
         url = urls[0] if len(urls) == 1 and urls[0] else f"{self.url(n)}/checks"
-        return f"[{FAILED_MARK}]({url})"
+        return f"[{FAILED_MARK}]({url.translate(MARKDOWN_LINK_TARGET_ESCAPES)})"
 
     def failed_mark(self, n: int) -> str:
         """Return the mark that a link to PR n carries if the PR's CI failed.
@@ -641,7 +641,7 @@ STATUS_FAILURES = {"ERROR", "FAILURE"}
 
 
 def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
-    """Return the URLs of the failed checks of a commit.
+    """Return the URLs of the given checks that failed.
 
     Args:
         checks: a commit's checks, each a dict parsed from the GitHub GraphQL API's JSON:  a
@@ -840,6 +840,10 @@ def external_link(model: Model, ref: str) -> str:
 
 # The mark that follows a PR whose CI failed.
 FAILED_MARK = "❌"
+
+# Maps each character that can end a Markdown link's target early, such as the space in
+# "https://ci.example.com/a b", to its percent-encoding.
+MARKDOWN_LINK_TARGET_ESCAPES = str.maketrans({" ": "%20", "(": "%28", ")": "%29"})
 
 
 # The PRs that the documents highlight, as pairs of a lowercase GitHub slug, such as
@@ -1668,12 +1672,12 @@ class Model:
         Returns:
             The parts that apply, separated by single spaces:  the number of the PR's
             unresolved review threads and how many of them are outdated, if the PR has any;
-            a red X that links to the PR's failed jobs (see Repo.failed_link) if the PR's CI
-            failed, or else a green checkmark if its CI completed and passed; and shuffle
-            arrows (🔀) if merging the default branch, or a branch that the PR's branch is
-            updated from, into the PR would conflict, in any file.  If GitHub could not say
-            what the review threads and the CI results are, a "?" replaces the first two
-            parts.  The result is "" if no part applies.
+            a red X that links to the PR's failed check or its Checks tab (see
+            Repo.failed_link) if the PR's CI failed, or else a green checkmark if its CI
+            completed and passed; and shuffle arrows (🔀) if merging the default branch, or a
+            branch that the PR's branch is updated from, into the PR would conflict, in any
+            file.  If GitHub could not say what the review threads and the CI results are, a
+            "?" replaces the first two parts.  The result is "" if no part applies.
         """
         reviews_and_ci = self.repo.reviews_and_ci
         threads = reviews_and_ci.review_threads.get(n, [])
@@ -2086,9 +2090,9 @@ def depends_on(model: Model, n: int, mark_failed: bool = False, short: bool = Fa
     """Return the "Depends on" cell of PR n.
 
     If mark_failed is true, each prerequisite whose CI failed is followed by a red X that
-    links to the prerequisite's failed jobs (see Repo.failed_link), and each open
-    prerequisite whose CI results GitHub could not say is followed by a "?".  If short is
-    true, the cell names each PR of model's repository as "#N" rather than with the
+    links to the prerequisite's failed check or its Checks tab (see Repo.failed_link), and
+    each open prerequisite whose CI results GitHub could not say is followed by a "?".  If
+    short is true, the cell names each PR of model's repository as "#N" rather than with the
     repository's prefix, as for Repo.link.
 
     Returns:
@@ -2946,8 +2950,8 @@ def dependency_cells(model: Model, n: int, mark_failed: bool = False) -> list[st
     """Return the dependency cells of PR n, which has a prerequisite.
 
     If mark_failed is true, each prerequisite in the "Depends on" cell whose CI failed is
-    followed by a red X that links to the prerequisite's failed jobs (see Repo.failed_link).
-    The cells name each PR of model's repository as "#N".
+    followed by a red X that links to the prerequisite's failed check or its Checks tab (see
+    Repo.failed_link).  The cells name each PR of model's repository as "#N".
 
     Returns:
         The "Depends on", "Stated in description", and

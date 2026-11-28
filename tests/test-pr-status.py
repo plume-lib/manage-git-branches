@@ -23,6 +23,8 @@ REPO = types.SimpleNamespace(gh="owner/repo", keywords=[])
 
 # The page of a failed GitHub Actions job.
 JOB_URL = "https://github.com/owner/repo/actions/runs/7/job/8"
+# The page of a failed commit status, as CircleCI posts one.
+STATUS_URL = "https://app.circleci.com/pipelines/gh/owner/repo/7"
 
 # The pages of an Azure Pipelines build and of one of its jobs.
 AZURE_BUILD_URL = "https://dev.azure.com/org/4dcb7892/_build/results?buildId=20808"
@@ -779,6 +781,7 @@ class ModelTest(unittest.TestCase):
                     {"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": JOB_URL},
                     {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "ok"},
                     {"state": "ERROR", "targetUrl": None},
+                    {"state": "FAILURE", "targetUrl": STATUS_URL},
                 ),
             ),
             pr(2, rollup("SUCCESS", {"status": "COMPLETED", "conclusion": "SUCCESS"})),
@@ -792,7 +795,7 @@ class ModelTest(unittest.TestCase):
             [result.ci_state(n) for n in (1, 2, 3, 4, 5)],
             ["failed", "passed", "pending", "none", "none"],
         )
-        self.assertEqual(result.ci_failed, {1: [JOB_URL, None]})
+        self.assertEqual(result.ci_failed, {1: [JOB_URL, None, STATUS_URL]})
 
     def test_ci_state_is_unknown_if_github_could_not_say(self):
         """Every PR's CI state is "unknown" if GitHub could not say the CI results."""
@@ -1068,6 +1071,11 @@ class DependsOnTest(unittest.TestCase):
             [repo.failed_link(n) for n in (1, 2, 3)],
             [f"[❌]({JOB_URL})", f"[❌]({checks(2)})", f"[❌]({checks(3)})"],
         )
+
+    def test_failed_link_encodes_characters_that_end_a_link_target(self):
+        """The red X's link target percent-encodes spaces and parentheses."""
+        repo = self.repo("owner/repo", {1: ["https://ci.example.com/build (42)"]})
+        self.assertEqual(repo.failed_link(1), "[❌](https://ci.example.com/build%20%2842%29)")
 
     def test_failed_link_targets_the_failed_job_of_a_failed_azure_build(self):
         """The red X links to the failed Azure Pipelines job, whose build also failed.
