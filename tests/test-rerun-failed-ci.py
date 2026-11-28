@@ -78,6 +78,10 @@ SET_CI_STATUS = (
     "set-ci-org-and-branch warning: HTTP 429 (throttled or forbidden) for"
     " https://api.github.com/repos/a/b/pulls/5"
 )
+# The warning of `set-ci-org-and-branch` that a GitHub API request got no response.
+SET_CI_NO_RESPONSE = (
+    "set-ci-org-and-branch warning: no response for https://api.github.com/repos/a/b/pulls/5"
+)
 # The warning of `set-ci-org-and-branch` that a GitHub API response yields no answer.
 SET_CI_WARNING = (
     "set-ci-org-and-branch warning: bad output for https://api.github.com/repos/a/b/pulls/5"
@@ -672,6 +676,42 @@ class ClassifyTest(unittest.TestCase):
                 ),
                 SET_CI_STATUS,
             ),
+            # Likewise, after no response, when the script says that the request can succeed
+            # later.
+            (
+                (
+                    f"{SET_CI_NO_RESPONSE}\n{SET_CI_WARNING}\n---- start of curl output ----\n\n"
+                    "---- end of curl output ----\n"
+                    "set-ci-org-and-branch: cannot determine the branch of"
+                    " https://api.github.com/repos/a/b/pulls/5\n"
+                    "set-ci-org-and-branch: the request may succeed if it is made again later."
+                ),
+                None,
+            ),
+            # A script of plume-lib/plume-scripts warned about a GitHub API response, then
+            # used an organization that can be wrong.
+            (
+                (
+                    f"{SET_CI_WARNING}\n---- start of curl output ----\n"
+                    '{"message":"API rate limit exceeded for 203.0.113.7."}\n'
+                    "---- end of curl output ----\n"
+                    "set-ci-org-and-branch: using the organization of this clone's origin"
+                    " instead,\n"
+                    "which is the base repository if this is a pull request from a fork.\n"
+                    "fatal: Remote branch feature not found in upstream origin"
+                ),
+                '{"message":"API rate limit exceeded for 203.0.113.7."}',
+            ),
+            # A transient line follows a line that names the HTTP status, and a warning about
+            # the response follows it.
+            (
+                (
+                    f"{SET_CI_STATUS}\ncurl: (56) Recv failure: Connection reset by peer\n"
+                    f"{SET_CI_WARNING}\n---- start of curl output ----\n{{}}\n"
+                    "---- end of curl output ----\nBUILD FAILED in 7s"
+                ),
+                "curl: (56) Recv failure: Connection reset by peer",
+            ),
             # Likewise, for `ci-info` under `set -o verbose`, which echoes each command that
             # `ci-info` writes for `eval`.
             (
@@ -849,13 +889,23 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Likewise, after a line that reports no response, and the message of `wget`.
             (
-                "set-ci-org-and-branch warning: no response for"
-                " https://api.github.com/repos/a/b/pulls/5\n"
-                "Connecting to api.github.com (api.github.com)|140.82.112.6|:443... failed:"
-                " Connection refused.\n"
+                f"{SET_CI_NO_RESPONSE}\n"
+                "wget: can't connect to remote host (140.82.112.6): Connection refused\n"
                 f"{SET_CI_WARNING}\n---- start of wget output ----\n\n"
                 "---- end of wget output ----\n"
                 "> Task :buildSrc:compileJava FAILED\nBUILD FAILED in 7s"
+            ),
+            # A line that names the HTTP status, and the advice that follows it, with no
+            # warning about the response, as for the branch of a CircleCI job.
+            (
+                f"{SET_CI_STATUS}\n  The request was unauthenticated; setting GITHUB_PAT or"
+                " GH_TOKEN raises the rate limit.\n"
+                "> Task :compileJava FAILED\nBUILD FAILED in 7s"
+            ),
+            # The text of `set-ci-org-and-branch`, which a shell echoes under `set -o verbose`.
+            (
+                '            echo "${SCRIPT_NAME}: the request may succeed if it is made again'
+                ' later." >&2\n> Task :compileJava FAILED\nBUILD FAILED in 7s'
             ),
             # Likewise, under `set -x`, which traces the commands that print the response.
             (
