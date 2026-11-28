@@ -164,11 +164,13 @@ def http(
     return content
 
 
-class _MethodPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """A redirect handler that repeats the request's method, such as HEAD, after a redirect.
+class _HeadPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that makes a HEAD request after a redirect of a HEAD request.
 
-    urllib.request.HTTPRedirectHandler makes a GET request after a redirect, so a HEAD
-    request that is redirected would transfer the response body.
+    In older versions of Python, such as 3.9, urllib.request.HTTPRedirectHandler makes a
+    GET request after any redirect, so a HEAD request that is redirected would transfer
+    the response body.  A redirect of a request with another method is handled as
+    urllib.request.HTTPRedirectHandler handles it.
     """
 
     def redirect_request(
@@ -180,14 +182,14 @@ class _MethodPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
-        """Return the request to make after a redirect, with the method of the given one.
+        """Return the request to make after a redirect, which is HEAD if the given one is.
 
         Returns:
             The request, or None if the redirect should not be followed.
         """
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None:
-            new.method = req.get_method()
+        if new is not None and req.get_method() == "HEAD":
+            new.method = "HEAD"
         return new
 
 
@@ -202,7 +204,7 @@ def head(url: str) -> None:
     Raises:
         urllib.error.HTTPError: if the server responds with an error status.
     """  # ruff: ignore[docstring-extraneous-exception]  -- opener.open raises it
-    opener = urllib.request.build_opener(_MethodPreservingRedirectHandler)
+    opener = urllib.request.build_opener(_HeadPreservingRedirectHandler)
     req = urllib.request.Request(url, method="HEAD")
     with opener.open(req, timeout=HTTP_TIMEOUT):
         pass

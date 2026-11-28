@@ -271,6 +271,9 @@ IDENTICAL_FAILURES_RE = re.compile(
 # ':compileJava'." and "> Error while evaluating property 'filteredArgumentsMap' of task
 # ':compileKotlin'.".
 COULD_NOT_RESOLVE_RE = re.compile(r"Could not resolve all ")
+# Matches the line in which Gradle (or Ant) reports that a run failed, such as "BUILD
+# FAILED in 3s".
+BUILD_FAILED_RE = re.compile(r"\bBUILD FAILED\b")
 
 # Matches the line in which Maven reports that a run failed, "[INFO] BUILD FAILURE".
 MAVEN_BUILD_FAILURE_RE = re.compile(r"\s*\[INFO\] BUILD FAILURE\s*$")
@@ -309,6 +312,13 @@ MAVEN_UNRESOLVED_RE = re.compile(
     r"Plugin \S+ or one of its dependencies could not be resolved"
     r"|Could not resolve dependencies for project "
 )
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, in which
+# Maven 3.9.7 and later names a dependency that it could not resolve, such as
+# "dependency: com.example:foo:jar:1.0 (compile)".  It follows a description that
+# MAVEN_UNRESOLVED_RE matches, or the cause of the dependency before it, and the cause
+# of the dependency follows it, as in "\tCould not find artifact com.example:foo:jar:1.0
+# in central (https://repo.maven.apache.org/maven2)".
+MAVEN_DEPENDENCY_RE = re.compile(r"dependency: \S+ \([^)]*\)")
 # Matches Maven's list of the artifacts that one request did not resolve, such as "The
 # following artifacts could not be resolved: com.example:foo:jar:1.0 (absent),
 # com.example:bar:jar:1.0 (absent)".  Group "artifacts" is the list, such as
@@ -771,15 +781,19 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     MAVEN_NOT_FOUND_RES, such as "Plugin ... or one of its dependencies could not be
     resolved:", must be followed immediately by a description of its cause that matches
     one of MAVEN_NOT_FOUND_RES, so the cause of a failure of a later run of Maven with the
-    "-q" option is not taken from an earlier run.  A description that matches
-    MAVEN_TRANSFER_FAILED_RE prevents a transient failure, even if it also matches
-    MAVEN_UNRESOLVED_RE.  A description that
-    lists artifacts (MAVEN_UNRESOLVED_LIST_RE) must also match one of MAVEN_NOT_FOUND_RES,
-    and each listed artifact must be served now by the repository that that match names,
-    because Maven gives the reason for only the first listed artifact but searched the same
-    repositories for each.  So another failure, such as a compilation error, a 401
-    (Unauthorized) status from a repository, or a failure of a later run of Maven with the
-    "-q" option, prevents a transient failure.  A failure that prints no line that
+    "-q" option is not taken from an earlier run.  Between the two, Maven 3.9.7 and later
+    names the dependency that it could not resolve, in a description that matches
+    MAVEN_DEPENDENCY_RE; the cause of that dependency can be followed by another such
+    description and its cause.  A description that matches MAVEN_TRANSFER_FAILED_RE
+    prevents a transient failure, even if it also matches MAVEN_UNRESOLVED_RE.  A
+    description that lists artifacts (MAVEN_UNRESOLVED_LIST_RE) must also match one of
+    MAVEN_NOT_FOUND_RES, and each listed artifact must be served now by the repository
+    that that match names, because Maven gives the reason for only the first listed
+    artifact but searched the same repositories for each.  So another failure, such as a
+    compilation error, a 401 (Unauthorized) status from a repository, or a failure of a
+    later run of Maven with the "-q" option, prevents a transient failure.  So does a
+    failure of a later run of Gradle, which is shown by a line that matches
+    WHAT_WENT_WRONG_RE or BUILD_FAILED_RE.  Another failure that prints no line that
     MAVEN_ERROR_RE matches, such as a failure of a later step of the CI job, is not
     detected.  Only a file that PROBED_LOCATION_RE matches is requested, so an artifact in
     a repository that is not public prevents a transient failure.
@@ -800,14 +814,20 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         return None
     after_failure = lines[last_failure + 1 :]
     if any(
-        MAVEN_BUILD_SUCCESS_RE.match(line) or MAVEN_RUN_START_RE.match(line)
+        MAVEN_BUILD_SUCCESS_RE.match(line)
+        or MAVEN_RUN_START_RE.match(line)
+        or WHAT_WENT_WRONG_RE.search(line)
+        or BUILD_FAILED_RE.search(line)
         for line in after_failure
     ):
         return None
     urls: list[str] = []
-    # True if the last description matched MAVEN_UNRESOLVED_RE but named no missing
-    # artifact, so the next description must give its cause.
+    # True if the last description matched MAVEN_UNRESOLVED_RE or MAVEN_DEPENDENCY_RE but
+    # named no missing artifact, so the next description must give its cause.
     awaiting_cause = False
+    # True if the next description can match MAVEN_DEPENDENCY_RE, because the last one
+    # matched MAVEN_UNRESOLVED_RE or named a missing artifact.
+    dependency_allowed = False
     for line in after_failure:
         error = MAVEN_ERROR_RE.match(line)
         if not error:
@@ -816,6 +836,13 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         if not description or MAVEN_ADVICE_RE.match(description):
             if awaiting_cause:
                 return None
+            dependency_allowed = False
+            continue
+        if MAVEN_DEPENDENCY_RE.fullmatch(description):
+            if not dependency_allowed or MAVEN_HELP_RE.search(error[1]):
+                return None
+            awaiting_cause = True
+            dependency_allowed = False
             continue
         # Pairs of an artifact's coordinates and the URL of a repository that did not serve it.
         missing = [
@@ -835,6 +862,7 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         ):
             return None
         awaiting_cause = not missing
+        dependency_allowed = True
         if awaiting_cause and MAVEN_HELP_RE.search(error[1]):
             # The description ends without its cause.
             return None

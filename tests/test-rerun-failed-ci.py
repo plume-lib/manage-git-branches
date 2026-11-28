@@ -1,17 +1,21 @@
 """Tests for the rerun-failed-ci script.
 
-The tests contact no server:  a fake replaces the HTTP requests and the `gh` commands
-that the script makes, serving canned responses and recording the reruns.
+The tests contact no server other than one that a test starts on this machine:  a fake
+replaces the HTTP requests and the `gh` commands that the script makes, serving canned
+responses and recording the reruns.
 """
 
 from __future__ import annotations
 
 import contextlib
+import http.server
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from email.message import Message
@@ -492,6 +496,53 @@ class RerunTestCase(unittest.TestCase):
         output = self.rerun(*args, status=status)
         self.assertEqual(self.server.reruns, expected, output)
         return output
+
+
+###########################################################################
+### request_util.head
+###
+
+
+class HeadTest(unittest.TestCase):
+    """Tests for request_util.head, against a server that the test starts on this machine."""
+
+    def test_redirect(self) -> None:
+        """A redirect of a HEAD request is followed with a HEAD request."""
+        # The requests that the server received, such as "HEAD /old".
+        requests: list[str] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            """Redirects /old to /new, serves every other path, and records each request."""
+
+            def do_HEAD(self) -> None:
+                """Respond to a HEAD request."""
+                requests.append(f"HEAD {self.path}")
+                if self.path == "/old":
+                    self.send_response(302)
+                    self.send_header("Location", "/new")
+                else:
+                    self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                """Respond to a GET request."""
+                requests.append(f"GET {self.path}")
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: Any) -> None:  # ruff: ignore[builtin-argument-shadowing]
+                """Log nothing."""
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        # The cleanups run in the reverse order.
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        with mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}):
+            request_util.head(f"http://127.0.0.1:{server.server_port}/old")
+        self.assertEqual(requests, ["HEAD /old", "HEAD /new"])
 
 
 ###########################################################################
@@ -1104,6 +1155,35 @@ class ClassifyTest(unittest.TestCase):
             "com.example:foo:jar:1.0 (absent):",
             "com.example:foo:jar:1.0 (absent), com.example:bar:jar:1.0 (absent):",
         )
+        # Maven 3.9.7 and later name each dependency that they did not resolve, and give
+        # its cause on the next line.
+        dependencies_not_found = (
+            f"{MAVEN_BUILD_FAILURE}\n"
+            "[ERROR] Failed to execute goal on project app: Could not resolve dependencies for"
+            " project com.example:app:jar:1.0\n"
+            "[ERROR] dependency: com.example:foo:jar:1.0 (compile)\n"
+            "[ERROR] \tCould not find artifact com.example:foo:jar:1.0 in central"
+            " (https://repo.maven.apache.org/maven2)\n"
+            "[ERROR] dependency: com.example:bar:jar:1.0 (test)\n"
+            "[ERROR] \tCould not find artifact com.example:bar:jar:1.0 in central"
+            " (https://repo.maven.apache.org/maven2)\n"
+            "[ERROR] -> [Help 1]\n"
+            "[ERROR] \n"
+            "[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch."
+        )
+        # The cause of the first dependency in dependencies_not_found.
+        foo_cause = (
+            "[ERROR] \tCould not find artifact com.example:foo:jar:1.0 in central"
+            " (https://repo.maven.apache.org/maven2)\n"
+        )
+        # Gradle's report of a failure of a run after the run of Maven.
+        gradle_failure = (
+            "* What went wrong:\n"
+            "Execution failed for task ':compileJava'.\n"
+            "> Compilation failed; see the compiler error output for details.\n"
+            "\n"
+            "BUILD FAILED in 3s"
+        )
         # A failure that is not about a missing artifact.
         compilation_failure = (
             "[ERROR] Failed to execute goal"
@@ -1249,6 +1329,24 @@ class ClassifyTest(unittest.TestCase):
                 (CLEAN_PLUGIN_JAR,),
                 (0, f"{CLEAN_PLUGIN_JAR} exists now."),
             ),
+            # Maven Central serves both dependencies that Maven 3.9.7 or later did not find.
+            (dependencies_not_found, (foo_jar, bar_jar), (0, f"{foo_jar} exists now.")),
+            # Maven Central serves only the first of the two dependencies.
+            (dependencies_not_found, (foo_jar,), (1, "")),
+            # Maven Central serves only the second of the two dependencies.
+            (dependencies_not_found, (bar_jar,), (1, "")),
+            # Maven did not give the cause of a dependency.
+            (dependencies_not_found.replace(foo_cause, ""), (foo_jar, bar_jar), (1, "")),
+            # A dependency follows a description that is not about a missing artifact.
+            (
+                dependencies_not_found.replace(foo_cause, f"{compilation_failure}\n"),
+                (foo_jar, bar_jar),
+                (1, ""),
+            ),
+            # A later run of Gradle failed.
+            (f"{foo_not_found}\n{gradle_failure}", (foo_jar,), (1, "")),
+            # A later run of Gradle failed, and the log shows only the last line of its report.
+            (f"{foo_not_found}\nBUILD FAILED in 3s", (foo_jar,), (1, "")),
         ]:
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify(log, existing), expected)
