@@ -1192,10 +1192,12 @@ class Rerunner:
         if attempts >= self.max_attempts:
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
             return
-        if all_transient and only_job is None and not cancelled_ids:
-            # CircleCI does not document whether rerunning a workflow from its failed jobs
-            # reruns its cancelled jobs, so a workflow that has one names the jobs.
-            body, what = {"from_failed": True}, "the failed jobs"
+        if all_transient and only_job is None:
+            # Rerunning a workflow from its failed jobs also reruns its cancelled jobs and
+            # the jobs that did not run because of them, although CircleCI does not
+            # document that.
+            body = {"from_failed": True}
+            what = f"the {failed_or_cancelled(bool(cancelled_ids))} jobs"
         else:
             body, what = {"jobs": rerun_ids}, "the transiently failed or cancelled jobs"
 

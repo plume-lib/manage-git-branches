@@ -1395,18 +1395,16 @@ class CircleciTest(RerunTestCase):
         )
 
     def test_cancelled(self) -> None:
-        """A cancelled workflow's cancelled jobs are rerun, by naming them."""
+        """A cancelled workflow's cancelled jobs are rerun."""
         s = self.server
         url = f"https://app.circleci.com/workflow/{uuid(3)}"
         s.circleci_workflow(3, "canceled")
         s.circleci_jobs(3, [(31, "success"), (32, "canceled"), (33, "not_run")])
-        # CircleCI does not document whether rerunning a workflow from its failed jobs
-        # reruns its cancelled jobs.
         output = self.assert_reruns(
-            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"jobs": ["id32"]}}'], url
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
         )
         self.assertIn("job32: cancelled", output)
-        self.assertIn("Reran the transiently failed or cancelled jobs", output)
+        self.assertIn("Reran the failed or cancelled jobs", output)
         # A cancelled job is not rerun if another job did not fail transiently.
         s.circleci_jobs(3, [(31, "failed"), (32, "canceled"), (33, "failed")])
         s.circleci_job(31, "Test failed")
