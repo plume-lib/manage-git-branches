@@ -102,6 +102,7 @@ import time
 from collections import Counter, defaultdict
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import ci_build
 import pr_status_config
 import request_util
 
@@ -386,12 +387,13 @@ class Repo:
 
         Returns:
             A Markdown link whose text is FAILED_MARK.  If exactly one of the PR's checks
-            failed, and its CI service gives a page for it, the link's target is that page,
-            where a reader can rerun the check.  Otherwise, the target is the PR's Checks
-            tab on GitHub, such as https://github.com/ORG/REPO/pull/95/checks, which lists
-            the PR's checks.
+            failed, not counting an Azure Pipelines build whose failed job is also a check
+            (see without_builds_of_failed_jobs), and its CI service gives a page for it, the
+            link's target is that page, where a reader can rerun the check.  Otherwise, the
+            target is the PR's Checks tab on GitHub, such as
+            https://github.com/ORG/REPO/pull/95/checks, which lists the PR's checks.
         """
-        urls = self.reviews_and_ci.ci_failed.get(n, [])
+        urls = without_builds_of_failed_jobs(self.reviews_and_ci.ci_failed.get(n, []))
         url = urls[0] if len(urls) == 1 and urls[0] else f"{self.url(n)}/checks"
         return f"[{FAILED_MARK}]({url})"
 
@@ -657,6 +659,38 @@ def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
         for c in checks
         if c.get("conclusion") in CHECK_FAILURES or c.get("state") in STATUS_FAILURES
     ]
+
+
+# Matches the parameter of the URL of an Azure Pipelines job that names the job, such as
+# "&jobId=9a7c86c9-73e3-5d16-bfb4-c8c570f01ef7".  A build's URL has no such parameter.
+AZURE_JOB_PARAM_RE = re.compile(r"[?&]jobId=")
+
+
+def without_builds_of_failed_jobs(urls: list[str | None]) -> list[str | None]:
+    """Return the given URLs of failed checks, without Azure Pipelines builds whose jobs failed.
+
+    Azure Pipelines reports a failed job as two failed checks:  one for the build, whose URL
+    is the build's, such as "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=123",
+    and one for the job, whose URL is the build's with parameters that name the job, such as
+    "https://dev.azure.com/ORG/PROJECT/_build/results?buildId=123&view=logs&jobId=9a7c86c9-...".
+
+    Args:
+        urls: the URLs of a PR's failed checks, as ReviewsAndCi.ci_failed holds them.
+
+    Returns:
+        urls, in order, without the URL of each Azure Pipelines build that is the build of
+        the URL of an Azure Pipelines job in urls.
+    """
+
+    def build(url: str | None) -> tuple[str | None, ...] | None:
+        match = ci_build.AZURE_BUILD_RE.match(url) if url else None
+        return match.groups() if match else None
+
+    def is_job(url: str | None) -> bool:
+        return bool(url and AZURE_JOB_PARAM_RE.search(url))
+
+    failed_job_builds = {build(url) for url in urls if is_job(url)} - {None}
+    return [url for url in urls if is_job(url) or build(url) not in failed_job_builds]
 
 
 class ReviewsAndCi(NamedTuple):

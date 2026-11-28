@@ -24,6 +24,10 @@ REPO = types.SimpleNamespace(gh="owner/repo", keywords=[])
 # The page of a failed GitHub Actions job.
 JOB_URL = "https://github.com/owner/repo/actions/runs/7/job/8"
 
+# The pages of an Azure Pipelines build and of one of its jobs.
+AZURE_BUILD_URL = "https://dev.azure.com/org/4dcb7892/_build/results?buildId=20808"
+AZURE_JOB_URL = AZURE_BUILD_URL + "&view=logs&jobId=07b675cd-c556-55f2-87f8-eb4969b48193"
+
 
 class TableRowTest(unittest.TestCase):
     """Tests for table_row."""
@@ -1063,6 +1067,34 @@ class DependsOnTest(unittest.TestCase):
         self.assertEqual(
             [repo.failed_link(n) for n in (1, 2, 3)],
             [f"[❌]({JOB_URL})", f"[❌]({checks(2)})", f"[❌]({checks(3)})"],
+        )
+
+    def test_failed_link_targets_the_failed_job_of_a_failed_azure_build(self):
+        """The red X links to the failed Azure Pipelines job, whose build also failed.
+
+        The build counts as a failed check if no job of it failed, or if another check failed.
+        """
+        other_build = AZURE_BUILD_URL.replace("20808", "20809")
+        repo = self.repo(
+            "owner/repo",
+            {
+                1: [AZURE_BUILD_URL, AZURE_JOB_URL],
+                2: [AZURE_JOB_URL, AZURE_BUILD_URL],
+                3: [AZURE_BUILD_URL],
+                4: [other_build, AZURE_JOB_URL],
+                5: [AZURE_BUILD_URL, AZURE_JOB_URL, JOB_URL],
+            },
+        )
+        checks = "https://github.com/owner/repo/pull/{}/checks".format
+        self.assertEqual(
+            [repo.failed_link(n) for n in (1, 2, 3, 4, 5)],
+            [
+                f"[❌]({AZURE_JOB_URL})",
+                f"[❌]({AZURE_JOB_URL})",
+                f"[❌]({AZURE_BUILD_URL})",
+                f"[❌]({checks(4)})",
+                f"[❌]({checks(5)})",
+            ],
         )
 
     def test_table_cells_omit_prefix_of_same_repository(self):
