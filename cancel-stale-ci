@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Cancel stale CI builds.
+
+The implementation is in cancel_stale_ci.py, which other programs and the tests import.
+"""
+
+import python_version
+
+python_version.require((3, 11))
+
+import cancel_stale_ci  # ruff: ignore[module-import-not-at-top-of-file]
+
+cancel_stale_ci.main()
