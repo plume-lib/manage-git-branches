@@ -450,12 +450,19 @@ The commands are:
   directories.  Works for Azure Pipelines, CircleCI, and GitHub Actions.
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
-  `[--dry-run] [--max-attempts N] [--exit-3-if-reran] [PR | BRANCH | URL]...`:
+  `[--dry-run] [--max-attempts N] [--only-if-all-transient] [--exit-3-if-reran]
+  [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
   be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
+  With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
+  URL if some failed job of it did not fail transiently, has already been
+  run the maximum number of times, or could not be examined, or if some
+  build of it is still in progress.  A cancelled job that a newer run
+  replaces does not prevent the other reruns, nor does a check that
+  requires action, such as approval.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and

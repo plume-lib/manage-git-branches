@@ -44,11 +44,13 @@
 # Renovate updates the pull request, this command tries it again.
 #
 # For each failing pull request, this command:
-#  1. Runs `rerun-failed-ci` on it, which reruns the CI jobs whose failure
-#     appears to be transient, such as a network error, and the cancelled CI
-#     jobs (unless another job failed for some other reason).  If it reran a
-#     job, or if the CI is no longer failing afterward, the pull request is
-#     skipped; run this command again after the checks finish.
+#  1. Runs `rerun-failed-ci --only-if-all-transient` on it, which reruns the
+#     failed and cancelled CI jobs if every failure appears to be transient,
+#     such as a network error.  If some job failed for another reason, or its
+#     failure could not be classified, it reruns no job, because the push of
+#     a fix would start a new CI run.  If it reran a job, or if the CI is no
+#     longer failing afterward, the pull request is skipped; run this command
+#     again after the checks finish.
 #  2. Finds or makes the directory for the pull request's branch.  That is a
 #     working copy directory whose branch `git push` pushes to the pull
 #     request's branch, if there is one, and otherwise a new sibling
@@ -114,7 +116,8 @@
 #
 #   --dry-run  run nothing, push nothing, and post nothing; just print each
 #              failing pull request and the directory where Claude would run.
-#              `rerun-failed-ci --dry-run` reports what it would rerun.
+#              `rerun-failed-ci --only-if-all-transient --dry-run` reports
+#              what it would rerun.
 #   -C DIR     the directory that holds the working copy directories
 #
 # The exit status is 0 if every pull request that this command examined was
@@ -553,15 +556,16 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid <&3; do
       blocked) echo "Would not run claude for ${url}, because ${branch_dir} exists but does not push to the pull request's branch" ;;
       absent) echo "Would run claude in a new directory ${branch_dir}, made in ${clone}, for ${url}" ;;
     esac
-    "${SCRIPT_DIR}/rerun-failed-ci" --dry-run "${url}" < /dev/null
+    "${SCRIPT_DIR}/rerun-failed-ci" --only-if-all-transient --dry-run "${url}" < /dev/null
     continue
   fi
 
-  # Rerun the transient failures and the cancelled jobs.  GitHub might not
-  # show a rerun job as running until some time after the rerun, so skip the
-  # pull request if a job was rerun, whatever its checks say.  Then skip it
-  # if its CI is running, as it might be after a rerun by someone else.
-  "${SCRIPT_DIR}/rerun-failed-ci" --exit-3-if-reran "${url}" < /dev/null
+  # Rerun the transient failures and the cancelled jobs, unless some failure
+  # needs a fix, whose push would start a new CI run.  GitHub might not show
+  # a rerun job as running until some time after the rerun, so skip the pull
+  # request if a job was rerun, whatever its checks say.  Then skip it if its
+  # CI is running, as it might be after a rerun by someone else.
+  "${SCRIPT_DIR}/rerun-failed-ci" --only-if-all-transient --exit-3-if-reran "${url}" < /dev/null
   case "$?" in
     0) ;;
     3)
