@@ -459,9 +459,7 @@ def main() -> None:
 
     With --dry-run, report them instead.
     """
-    cancellations = cancel_stale_ci.Cancellations(
-        cancel_stale_ci.dry_run_option(__doc__.splitlines()[0])
-    )
+    cancellations = cancel_stale_ci.Cancellations(cancel_stale_ci.dry_run_option(__doc__))
     try:
         repos = blocked_prs(pr_status.load_config(PROGRAM))
     except request_util.REQUEST_ERRORS as e:

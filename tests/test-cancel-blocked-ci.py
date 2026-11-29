@@ -41,10 +41,18 @@ class CancelBlockedCiTest(unittest.TestCase):
         cancel_stale_ci.unfinished_workflows.cache_clear()
 
     def test_options(self) -> None:
-        """An unknown option is rejected before anything is examined or cancelled."""
-        for args in [["--dryrun"], ["extra"]]:
+        """An unknown option is rejected before anything is examined or cancelled.
+
+        It is rejected even if Python strips docstrings, as with `python -OO`.
+        """
+        for args, doc in [
+            (["--dryrun"], cancel_blocked_ci.__doc__),
+            (["extra"], cancel_blocked_ci.__doc__),
+            (["--dryrun"], None),
+        ]:
             with (
-                self.subTest(args=args),
+                self.subTest(args=args, doc=doc is not None),
+                mock.patch.object(cancel_blocked_ci, "__doc__", doc),
                 mock.patch.object(sys, "argv", ["cancel-blocked-ci", *args]),
                 mock.patch.object(cancel_blocked_ci, "blocked_prs", side_effect=AssertionError),
                 contextlib.redirect_stderr(io.StringIO()),

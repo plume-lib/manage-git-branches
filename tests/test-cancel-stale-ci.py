@@ -12,6 +12,7 @@ import functools
 import io
 import json
 import re
+import subprocess
 import sys
 import unittest
 import urllib.error
@@ -44,10 +45,18 @@ class CancelStaleCiTest(unittest.TestCase):
         cancel_stale_ci.unfinished_workflows.cache_clear()
 
     def test_options(self) -> None:
-        """An unknown option is rejected before anything is examined or cancelled."""
-        for args in [["--dryrun"], ["extra"]]:
+        """An unknown option is rejected before anything is examined or cancelled.
+
+        It is rejected even if Python strips docstrings, as with `python -OO`.
+        """
+        for args, doc in [
+            (["--dryrun"], cancel_stale_ci.__doc__),
+            (["extra"], cancel_stale_ci.__doc__),
+            (["--dryrun"], None),
+        ]:
             with (
-                self.subTest(args=args),
+                self.subTest(args=args, doc=doc is not None),
+                mock.patch.object(cancel_stale_ci, "__doc__", doc),
                 mock.patch.object(sys, "argv", ["cancel-stale-ci", *args]),
                 mock.patch.object(
                     cancel_stale_ci.pr_status, "load_config", side_effect=AssertionError
@@ -416,8 +425,11 @@ class CancelStaleCiTest(unittest.TestCase):
                 "number": n,
                 "state": state,
                 "headRefOid": f"sha{n}",
+                "closedAt": None if state == "OPEN" else "2026-10-31T00:00:00Z",
                 "headRepositoryOwner": {"login": owner} if owner else None,
             }
+
+        closed = dt.datetime(2026, 10, 31, tzinfo=dt.UTC)
 
         response = {
             "data": {
@@ -463,14 +475,44 @@ class CancelStaleCiTest(unittest.TestCase):
                         None,
                         [
                             cancel_stale_ci.PrFacts(2, "org", "OPEN", "sha2"),
-                            cancel_stale_ci.PrFacts(1, "", "MERGED", "sha1"),
+                            cancel_stale_ci.PrFacts(1, "", "MERGED", "sha1", closed),
                         ],
                     ),
                     "v1": cancel_stale_ci.BranchFacts(None, "tagged", []),
                 },
-                {7: cancel_stale_ci.PrFacts(7, "fork", "CLOSED", "sha7")},
+                {7: cancel_stale_ci.PrFacts(7, "fork", "CLOSED", "sha7", closed)},
             ),
         )
+
+    def test_ref_facts_missing_pr(self) -> None:
+        """A PR number that names no PR does not hide the other facts, but other errors do."""
+        missing = {
+            "type": "NOT_FOUND",
+            "path": ["repository", "n1"],
+            "message": "Could not resolve to a PullRequest with the number of 9.",
+        }
+        other = {"type": "FORBIDDEN", "path": ["repository", "n1"], "message": "no"}
+        for errors, succeeds in [([missing], True), ([missing, other], False), ([], False)]:
+            response = {
+                "data": {"repository": {"h0": None, "t0": None, "p0": {"nodes": []}, "n1": None}},
+                "errors": errors,
+            }
+
+            def run(cmd: list[str], response: dict[str, Any] = response) -> str:
+                raise subprocess.CalledProcessError(1, cmd, json.dumps(response), "gh: error")
+
+            with self.subTest(errors=errors), mock.patch.object(request_util, "run", run):
+                if succeeds:
+                    facts = cancel_stale_ci.ref_facts("org/repo", ["feature"], [9])
+                    self.assertEqual(
+                        facts,
+                        cancel_stale_ci.RefFacts(
+                            {"feature": cancel_stale_ci.BranchFacts(None, None, [])}, {}
+                        ),
+                    )
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        cancel_stale_ci.ref_facts("org/repo", ["feature"], [9])
 
     def test_ref_facts_chunks(self) -> None:
         """Many branch names take more than one request, and none takes no request."""
@@ -493,6 +535,7 @@ class CancelStaleCiTest(unittest.TestCase):
 
     def test_outdated_reason(self) -> None:
         """A build is stale if its branch or PR has moved on or is gone, and not otherwise."""
+        closed = dt.datetime(2026, 10, 31, tzinfo=dt.UTC)
         facts = cancel_stale_ci.RefFacts(
             {
                 "feature": cancel_stale_ci.BranchFacts("head", None, []),
@@ -524,8 +567,11 @@ class CancelStaleCiTest(unittest.TestCase):
                     None,
                     [
                         PrFacts(6, "fork", "OPEN", "new"),
-                        PrFacts(7, "other", "CLOSED", "old"),
+                        PrFacts(7, "other", "CLOSED", "old", closed),
                     ],
+                ),
+                "deleted": cancel_stale_ci.BranchFacts(
+                    None, None, [PrFacts(14, "org", "MERGED", "old", closed)]
                 ),
                 "cleanup": cancel_stale_ci.BranchFacts(
                     None,
@@ -542,14 +588,25 @@ class CancelStaleCiTest(unittest.TestCase):
             },
         )
 
-        def reason(branch: str | None, pr: Any, sha: str | None) -> str | None:
-            candidate = cancel_stale_ci.Candidate("repo x", branch, pr, sha, list)
-            return cancel_stale_ci.outdated_reason(candidate, facts, "org", lambda: {"main"})
+        def reason(
+            branch: str | None,
+            pr: Any,
+            sha: str | None,
+            tested: set[tuple[str | None, str]] | None = None,
+            **fields: Any,
+        ) -> str | None:
+            candidate = cancel_stale_ci.Candidate("repo x", branch, pr, sha, list, **fields)
+            return cancel_stale_ci.outdated_reason(
+                candidate, facts, "org", lambda: {"main"}, tested or set()
+            )
 
         for branch, pr, sha, expected in [
             ("feature", None, "head", None),
             ("feature", None, "old", ", whose commit is not the head of feature"),
+            # The commit of a push build is unknown.
+            ("feature", None, None, None),
             ("gone", None, "old", ", whose branch was deleted"),
+            ("gone", None, None, ", whose branch was deleted"),
             # A build of a tag.
             ("v1", None, "tagged", None),
             ("v1", None, "other", None),
@@ -574,9 +631,46 @@ class CancelStaleCiTest(unittest.TestCase):
         ]:
             with self.subTest(branch=branch, pr=pr, sha=sha):
                 self.assertEqual(reason(branch, pr, sha), expected)
+
+        # A build of an older commit is not stale if a build of the head commit is unfinished,
+        # as one that waits for an approval is.  Only redundancy makes it stale.
+        self.assertIsNone(reason("feature", None, "old", {("feature", "head")}))
+        self.assertEqual(
+            reason("feature", None, "old", {("other", "head"), (None, "head")}),
+            ", whose commit is not the head of feature",
+        )
+        self.assertIsNone(reason(None, 10, "old", {(None, "new")}))
+        self.assertIsNone(reason(None, PrHead("fork", "fix"), "old", {(None, "new")}))
+        self.assertEqual(
+            reason(None, 10, "old", {("branch", "new")}), ", whose commit is not the head of #10"
+        )
+
+        # A GitHub Actions push run might be of a tag, so a missing name does not show that a
+        # branch was deleted.
+        self.assertIsNone(reason("gone", None, "old", might_be_tag=True))
+        self.assertIsNone(reason("v1", None, "other", might_be_tag=True))
+        self.assertEqual(
+            reason("deleted", None, "old", might_be_tag=True), ", whose PR #14 was landed"
+        )
+        self.assertEqual(reason("deleted", None, "old"), ", whose branch was deleted")
+
+        # An event of the closed PR, such as its closing, started a run created after the PR
+        # closed.
+        for created, expected in [
+            (closed - dt.timedelta(hours=1), ", whose PR #7 was closed"),
+            (closed, None),
+            (closed + dt.timedelta(hours=1), None),
+        ]:
+            with self.subTest(created=created):
+                self.assertEqual(
+                    reason(None, PrHead("other", "fix"), "old", pr_run_created=created), expected
+                )
+
         # If GitHub does not report the shared branches, a push build is not for a PR.
         candidate = cancel_stale_ci.Candidate("repo x", "landed", None, "head", list)
-        self.assertIsNone(cancel_stale_ci.outdated_reason(candidate, facts, "org", lambda: None))
+        self.assertIsNone(
+            cancel_stale_ci.outdated_reason(candidate, facts, "org", lambda: None, set())
+        )
 
     def test_outdated_builds(self) -> None:
         """A build of an open PR's head commit is not looked up, and failures are reported."""
@@ -606,14 +700,22 @@ class CancelStaleCiTest(unittest.TestCase):
             "repo gone", "gone", None, "old", functools.partial(list, [build(1)])
         )
         failing = cancel_stale_ci.Candidate("repo gone2", "gone", None, "old", unreachable)
-        facts = cancel_stale_ci.RefFacts({"gone": cancel_stale_ci.BranchFacts(None, None, [])}, {})
+        # A build of an older commit of PR 5, which the unfinished build of its head commit
+        # does not make stale.
+        older = cancel_stale_ci.Candidate(
+            "repo #5", None, 5, "old", functools.partial(list, [build(2)])
+        )
+        facts = cancel_stale_ci.RefFacts(
+            {"gone": cancel_stale_ci.BranchFacts(None, None, [])},
+            {5: PrFacts(5, "org", "OPEN", "head")},
+        )
         with (
             mock.patch.object(cancel_stale_ci, "ref_facts", return_value=facts),
             mock.patch.object(cancel_stale_ci, "failed", new=False),
             contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
             result = cancel_stale_ci.outdated_builds(
-                "repo", "org/repo", prs, [*current, gone, failing]
+                "repo", "org/repo", prs, [*current, gone, failing, older]
             )
             self.assertTrue(cancel_stale_ci.failed)
         self.assertEqual(
@@ -657,12 +759,13 @@ class CancelStaleCiTest(unittest.TestCase):
             (None, "feature"): [run(5, "pull_request")],
         }
         result = cancel_stale_ci.run_candidates("repo", "Org/repo", runs)
+        created = dt.datetime(2026, 10, 31, tzinfo=dt.UTC)
         self.assertEqual(
-            [(c.subject, c.branch, c.pr, c.sha) for c in result],
+            [(c.subject, c.branch, c.pr, c.sha, c.might_be_tag, c.pr_run_created) for c in result],
             [
-                ("repo feature", "feature", None, "sha1"),
-                ("repo feature", None, ("org", "feature"), "sha2"),
-                ("repo fork:feature", None, ("fork", "feature"), "sha4"),
+                ("repo feature", "feature", None, "sha1", True, None),
+                ("repo feature", None, ("org", "feature"), "sha2", False, created),
+                ("repo fork:feature", None, ("fork", "feature"), "sha4", False, created),
             ],
         )
         self.assertEqual([b.key for b in result[2].builds()], [("github", 4)])
@@ -835,10 +938,19 @@ class CancelStaleCiTest(unittest.TestCase):
         self.assertEqual(len(queries), 2)
 
     def test_active_circleci_pipelines(self) -> None:
-        """Only the pipelines of busy commits are active, unless GitHub does not say which."""
+        """Only the pipelines of busy commits are active, unless GitHub does not say which.
+
+        A pipeline of another repository is never active.
+        """
+        other = {"revision": "busy", "target_repository_url": "https://github.com/org/other"}
         pipelines = [
             cancel_stale_ci.CircleciPipeline("gh/org/repo", "main", {"vcs": vcs})
-            for vcs in [{"revision": "busy"}, {"revision": "done"}, {}]
+            for vcs in [
+                {"revision": "busy", "target_repository_url": "https://github.com/Org/repo"},
+                {"revision": "done"},
+                {},
+                other,
+            ]
         ]
         with (
             mock.patch.object(cancel_stale_ci, "recent_pipelines", return_value=pipelines),
@@ -858,7 +970,7 @@ class CancelStaleCiTest(unittest.TestCase):
         ):
             result = cancel_stale_ci.active_circleci_pipelines("repo", "org/repo", ["gh/org/repo"])
             self.assertFalse(cancel_stale_ci.failed)
-        self.assertEqual(result, pipelines)
+        self.assertEqual(result, pipelines[:3])
         self.assertIn("repo: failed to find the states of CircleCI checks", stderr.getvalue())
 
 

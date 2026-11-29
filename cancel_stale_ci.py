@@ -9,9 +9,14 @@ these holds:
  * A more recent build makes it redundant.
  * Its PR is no longer open:  the PR was landed or closed.
  * Its branch has been deleted.
- * Its commit is no longer the head of its branch or of its PR, as when a more recent push
-   started no build (for example, because of "[skip ci]" or a path filter).
-A manual or scheduled build is never stale, nor is a build of a tag.
+ * Its commit is no longer the head of its branch or of its PR, and no unfinished build
+   tests the head commit, as when a more recent push started no build (for example,
+   because of "[skip ci]" or a path filter).
+A manual or scheduled build is never stale, nor is a build of a tag.  A GitHub Actions run
+that an event of a closed PR started, such as a run of a workflow that runs on
+`pull_request: types: [closed]`, is not stale because its PR is closed.  Because a GitHub
+Actions push run does not say whether it is of a branch or of a tag, such a run whose
+branch (or tag) is gone is stale only if its PR is no longer open.
 
 A build is redundant if a more recent build of the same workflow (for Azure Pipelines, of
 the same pipeline), for the same event, is on the same branch, tests a different commit,
@@ -53,6 +58,7 @@ import json
 import operator
 import pathlib
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -421,6 +427,12 @@ class Candidate:
         builds: a function of no arguments that returns the unfinished Builds.  If the CI
             service does not provide them, the function raises an exception in
             request_util.REQUEST_ERRORS.
+        might_be_tag: True if branch might be the name of a tag instead, as for a GitHub
+            Actions push run, whose JSON does not say whether a push of a branch or of a
+            tag started it.
+        pr_run_created: for a GitHub Actions run that a pull_request event started, when
+            the run was created; otherwise None.  An event of a closed PR, such as its
+            closing, starts such a run that is created after the PR closed.
     """
 
     subject: str
@@ -428,6 +440,8 @@ class Candidate:
     pr: PrHead | int | None
     sha: str | None
     builds: Callable[[], list[Build]]
+    might_be_tag: bool = False
+    pr_run_created: dt.datetime | None = None
 
     def facts_branch(self) -> str | None:
         """Return the branch name that ref_facts must report on to decide on this candidate.
@@ -448,12 +462,14 @@ class PrFacts(NamedTuple):
             if the repository is gone.
         state: the PR's state:  "OPEN", "CLOSED", or "MERGED".
         head_sha: the SHA of the PR's head commit.
+        closed_at: when the PR was landed or closed, or None if it is open.
     """
 
     number: int
     owner: str
     state: str
     head_sha: str
+    closed_at: dt.datetime | None = None
 
 
 class BranchFacts(NamedTuple):
@@ -1044,19 +1060,28 @@ def circleci_busy_commits(gh: str, shas: Iterable[str]) -> set[str]:
 def active_circleci_pipelines(
     label: str, gh: str, projects: Iterable[str]
 ) -> list[CircleciPipeline]:
-    """Return the recent pipelines of the given CircleCI projects that might be unfinished.
+    """Return the recent pipelines of gh in the given CircleCI projects that might be unfinished.
 
     Args:
-        label: the repository's label.
+        label: the repository's label; used for diagnostics.
         gh: a repository's GitHub slug, such as "ORG/REPO".
         projects: the CircleCI project slugs of gh, such as "gh/ORG/REPO".
 
     Returns:
         The CircleciPipeline of each pipeline that recent_pipelines returns, except those
-        whose commit circleci_busy_commits does not return.  If GitHub does not report the
-        states of the commits' checks, this warns and returns every recent pipeline.
+        of another repository and those whose commit circleci_busy_commits does not
+        return.  If GitHub does not report the states of the commits' checks, this warns
+        and returns every recent pipeline of gh.
     """
-    pipelines = [p for project in projects for p in recent_pipelines(project)]
+    repo_url = f"https://github.com/{gh}".lower()
+    pipelines = [
+        p
+        for project in projects
+        for p in recent_pipelines(project)
+        # A project that posts statuses on gh's commits can build another repository.
+        if (url := p.api_pipeline["vcs"].get("target_repository_url")) is None
+        or url.lower().removesuffix(".git") == repo_url
+    ]
     shas = {sha for p in pipelines if (sha := p.api_pipeline["vcs"].get("revision"))}
     try:
         busy = circleci_busy_commits(gh, shas)
@@ -1290,9 +1315,10 @@ def run_candidates(label: str, gh: str, runs: RunsByBranch) -> list[Candidate]:
             continue
         for r in branch_runs:
             if r["event"] == "push" and owner == repo_owner(gh):
-                branch, pr = run_branch, None
+                branch, pr, created = run_branch, None, None
             elif r["event"] == "pull_request":
                 branch, pr = None, PrHead(owner, run_branch)
+                created = dt.datetime.fromisoformat(r["created_at"])
             else:
                 continue
             result.append(
@@ -1302,13 +1328,15 @@ def run_candidates(label: str, gh: str, runs: RunsByBranch) -> list[Candidate]:
                     pr,
                     r["head_sha"],
                     functools.partial(list, [Build.from_github_actions_run(gh, r)]),
+                    might_be_tag=branch is not None,
+                    pr_run_created=created,
                 )
             )
     return result
 
 
 # A GraphQL selection, on a pull request, of the fields that pr_facts reads.
-PR_FACTS_SELECTION = "number state headRefOid headRepositoryOwner { login }"
+PR_FACTS_SELECTION = "number state headRefOid closedAt headRepositoryOwner { login }"
 # A GraphQL selection, on a git ref, of the commit that the ref names; for an annotated
 # tag, of both the tag object and the commit that the tag names.
 REF_COMMIT_SELECTION = "target { oid ... on Tag { target { oid } } }"
@@ -1328,11 +1356,13 @@ def pr_facts(node: dict[str, Any]) -> PrFacts:
     Returns:
         The PrFacts of the pull request.
     """
+    closed_at = node["closedAt"]
     return PrFacts(
         node["number"],
         ((node["headRepositoryOwner"] or {}).get("login") or "").lower(),
         node["state"],
         node["headRefOid"],
+        dt.datetime.fromisoformat(closed_at) if closed_at else None,
     )
 
 
@@ -1350,6 +1380,33 @@ def ref_commit(ref: dict[str, Any] | None) -> str | None:
         return None
     target = ref["target"]
     return (target.get("target") or target)["oid"]
+
+
+def reports_only_missing_prs(output: str | None, aliases: set[str]) -> bool:
+    """Return True if the given GitHub GraphQL response has data and reports only missing PRs.
+
+    Args:
+        output: the standard output of a `gh api graphql` command that failed, such as
+            '{"data": {"repository": {"n0": null}}, "errors": [...]}'.
+        aliases: the aliases, such as "n0", of the query's pullRequest fields, each of
+            which is a field of the query's repository field.
+
+    Returns:
+        True if output is a JSON object with data, and with errors each of which has type
+        NOT_FOUND and is about one of aliases.
+    """
+    try:
+        response = json.loads(output or "")
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(response, dict) or not response.get("data"):
+        return False
+    paths = [["repository", alias] for alias in aliases]
+    errors = response.get("errors") or []
+    return bool(errors) and all(
+        isinstance(error, dict) and error.get("type") == "NOT_FOUND" and error.get("path") in paths
+        for error in errors
+    )
 
 
 def ref_facts(gh: str, branches: Iterable[str], numbers: Iterable[int]) -> RefFacts:
@@ -1398,8 +1455,16 @@ def ref_facts(gh: str, branches: Iterable[str], numbers: Iterable[int]) -> RefFa
             f"{{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)})"
             f" {{{''.join(fields)} }} }}"
         )
-        response = json.loads(request_util.run(["gh", "api", "graphql", "-f", f"query={q}"]))
-        return request_util.json_object(response, q)["data"]["repository"]
+        try:
+            output = request_util.run(["gh", "api", "graphql", "-f", f"query={q}"])
+        except subprocess.CalledProcessError as e:
+            # A PR number that names no PR, such as one that another repository's CircleCI
+            # project reports, makes `gh` fail, though GitHub reports the other fields.
+            pr_aliases = {f"n{i}" for i, item in enumerate(chunk) if isinstance(item, int)}
+            if not reports_only_missing_prs(e.stdout, pr_aliases):
+                raise
+            output = e.stdout
+        return request_util.json_object(json.loads(output), q)["data"]["repository"]
 
     result = RefFacts({}, {})
     for chunk, repository in zip(chunks, concurrently(query, chunks), strict=True):
@@ -1420,7 +1485,8 @@ def closed_pr_reason(prs: list[PrFacts]) -> str | None:
     """Return why builds are stale because the given PRs that they test are closed.
 
     Args:
-        prs: the PRs that builds test, none of which is open, most recently created first.
+        prs: a list of the PRs that some builds test, none of which is open, most recently
+            created first.
 
     Returns:
         A reason, as a suffix for output, such as ", whose PR #555 was landed", or None if
@@ -1437,6 +1503,7 @@ def outdated_reason(
     facts: RefFacts,
     owner: str,
     shared_branches: Callable[[], set[str] | None],
+    tested: set[tuple[str | None, str]],
 ) -> str | None:
     """Return why the given candidate's builds are stale, ignoring whether they are redundant.
 
@@ -1448,6 +1515,9 @@ def outdated_reason(
         shared_branches: a function of no arguments that returns the repository's shared
             branches (its default branch, its protected branches, and the base branch of
             each of its open PRs), or None if GitHub does not report them.
+        tested: the commits that the repository's unfinished builds test, as a set that
+            holds a pair (branch, SHA) for each push build, such as ("main", "1a2b3c..."),
+            and a pair (None, SHA) for each PR build.
 
     Returns:
         A reason, as a suffix for output, such as ", whose branch was deleted", or None if
@@ -1459,9 +1529,19 @@ def outdated_reason(
         if sha is not None and sha == branch.tag:  # A build of a tag.
             return None
         if branch.head is None:
-            # A build of a tag of a commit that the tag no longer names is not stale.
-            return ", whose branch was deleted" if branch.tag is None else None
-        if sha != branch.head:
+            if branch.tag is not None:
+                # A build of a tag of a commit that the tag no longer names is not stale.
+                return None
+            if not candidate.might_be_tag:
+                return ", whose branch was deleted"
+            # The build might be of a deleted tag, so only a closed PR makes it stale.
+        elif sha is None:  # Nothing shows that the branch has moved on.
+            return None
+        elif sha != branch.head:
+            # If an unfinished build tests the head commit, only redundancy can make this
+            # build stale, and a build of the head that waits, as for an approval, does not.
+            if (candidate.branch, branch.head) in tested:
+                return None
             return f", whose commit is not the head of {candidate.branch}"
         shared = shared_branches()
         if shared is None or candidate.branch in shared:
@@ -1477,8 +1557,14 @@ def outdated_reason(
         prs = [facts.prs[candidate.pr]] if candidate.pr in facts.prs else []
     open_prs = [pr for pr in prs if pr.state == "OPEN"]
     if not open_prs:
+        created = candidate.pr_run_created
+        if created is not None:
+            # Only an event of a closed PR, such as its closing, started a run after the PR closed.
+            prs = [pr for pr in prs if pr.closed_at is None or pr.closed_at > created]
         return closed_pr_reason(prs)
     if sha is None or any(pr.head_sha == sha for pr in open_prs):
+        return None
+    if any((None, pr.head_sha) in tested for pr in open_prs):  # As for a push build.
         return None
     return f", whose commit is not the head of #{open_prs[0].number}"
 
@@ -1492,7 +1578,7 @@ def outdated_builds(
     is not asked about it.
 
     Args:
-        label: the label of the candidates' repository.
+        label: the label of the candidates' repository; used for diagnostics.
         gh: a repository's GitHub slug, such as "ORG/REPO".
         prs: gh's open PRs, as stale_builds takes them.
         candidates: the Candidates of gh's unfinished builds.
@@ -1502,6 +1588,8 @@ def outdated_builds(
         redundant.
     """
     owner = repo_owner(gh)
+    # the commits that the builds test, as outdated_reason takes them
+    tested = {(c.branch, c.sha) for c in candidates if c.sha is not None}
     # the lowercase owner, head branch, and head commit of each open PR
     open_heads = {(pr["owner"].lower(), pr["headRefName"], pr["headRefOid"]) for pr in prs.values()}
     # the number and head commit of each open PR
@@ -1564,7 +1652,7 @@ def outdated_builds(
     outdated = [
         (c, reason)
         for c in candidates
-        if (reason := outdated_reason(c, facts, owner, shared_branches)) is not None
+        if (reason := outdated_reason(c, facts, owner, shared_branches, tested)) is not None
     ]
 
     def stale(item: tuple[Candidate, str]) -> list[StaleBuild]:
@@ -1659,7 +1747,7 @@ def open_prs_or_report(label: str, gh: str) -> dict[int, dict[str, Any]] | None:
     """Return the open PRs of the GitHub repository gh, reporting any failure.
 
     Args:
-        label: the repository's label.
+        label: the repository's label; used for diagnostics.
         gh: a repository's GitHub slug, such as "ORG/REPO".
 
     Returns:
@@ -1677,7 +1765,7 @@ def unfinished_runs_or_report(label: str, gh: str) -> RunsByBranch:
     """Return the runs in the GitHub repository gh that have not completed, reporting any failure.
 
     Args:
-        label: the repository's label.
+        label: the repository's label; used for diagnostics.
         gh: a repository's GitHub slug, such as "ORG/REPO".
 
     Returns:
@@ -1736,15 +1824,19 @@ class Cancellations:
             concurrently(lambda item: item[1].cancel(item[0]), list(self.builds.values()))
 
 
-def dry_run_option(description: str | None) -> bool:
-    """Parse the command line, which can give only --dry-run.
+def dry_run_option(doc: str | None) -> bool:
+    """Return True if the command line gives --dry-run, the only option that it can give.
+
+    If the command line is not valid, this prints a usage message and exits.
 
     Args:
-        description: what the program does, for its help message.
+        doc: a program's docstring, whose first line describes the program in its help
+            message, or None if Python strips docstrings, as with `python -OO`.
 
     Returns:
         True if the command line gives --dry-run (or -n).
     """
+    description = doc.splitlines()[0] if doc else None
     parser = argparse.ArgumentParser(prog=PROGRAM, description=description)
     parser.add_argument(
         "-n", "--dry-run", action="store_true", help="report the builds but do not cancel them"
@@ -1757,7 +1849,7 @@ def main() -> None:
 
     With --dry-run, report them instead.
     """
-    cancellations = Cancellations(dry_run_option(__doc__.splitlines()[0]))
+    cancellations = Cancellations(dry_run_option(__doc__))
     try:
         cfg = pr_status.load_config(PROGRAM)
     except request_util.REQUEST_ERRORS as e:
