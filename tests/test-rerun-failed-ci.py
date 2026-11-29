@@ -1950,6 +1950,17 @@ class AzureTest(RerunTestCase):
         self.server.azure_timeline(500, ("s1", 3, "a", "failed", "Connection reset"))
         self.assert_reruns([], self.BUILD)
 
+    def test_in_progress_not_transient(self) -> None:
+        """The completed jobs of a build that is in progress are examined, but not rerun."""
+        self.server.azure_build(500, "inProgress", None)
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "c", None, None)
+        )
+        output = self.assert_reruns([], "--exit-4-if-not-transient", self.BUILD, status=4)
+        self.assertIn("Its status is inProgress.", output)
+        self.assertIn("a: not transient", output)
+        self.assertNotIn("c:", output)
+
     def test_no_credentials(self) -> None:
         """Rerunning requires credentials."""
         with mock.patch.object(ci_build, "azure_headers", dict):
@@ -2066,6 +2077,24 @@ class CircleciTest(RerunTestCase):
         self.assert_reruns(
             [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
         )
+
+    def test_in_progress_not_transient(self) -> None:
+        """The completed jobs of a workflow that is in progress are examined, but not rerun."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        s.circleci_workflow(3, "failing")
+        s.circleci_jobs(3, [(31, "failed"), (32, "failed"), (33, "running")])
+        s.circleci_job(31, "Connection reset")
+        s.circleci_job(32, "Test failed")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", url, status=4)
+        self.assertIn("Its status is failing.", output)
+        self.assertIn("job31: transient: Connection reset", output)
+        self.assertIn("job32: not transient", output)
+        # A workflow that is in progress and that has no failed job is not an error.
+        s.circleci_workflow(3, "running")
+        s.circleci_jobs(3, [(33, "running")])
+        output = self.assert_reruns([], "--exit-4-if-not-transient", url)
+        self.assertIn("It has no failed or cancelled job.", output)
 
 
 ###########################################################################
@@ -2839,6 +2868,29 @@ class GithubActionsTest(RerunTestCase):
         output = self.assert_reruns([], f"{self.RUN}/job/101")
         self.assertIn("Its status is in_progress.", output)
 
+    def test_in_progress_not_transient(self) -> None:
+        """The completed jobs of a run that is in progress are examined, but not rerun."""
+        s = self.server
+        s.gha_run(
+            "in_progress",
+            None,
+            [(101, "a", "failure"), (102, "b", None), (103, "c", "timed_out")],
+        )
+        s.gha_job(103, "Tests hung", "The job has exceeded the maximum execution time of 1m0s")
+        # A run that is in progress has a job that failed transiently.
+        output = self.assert_reruns(
+            [], "--exit-4-if-not-transient", "--exit-3-if-reran", f"{self.RUN}/job/101"
+        )
+        self.assertIn("Its status is in_progress.", output)
+        self.assertIn("a: transient", output)
+        # A job of it did not fail transiently.
+        output = self.assert_reruns([], "--exit-4-if-not-transient", self.RUN, status=4)
+        self.assertIn("a: transient", output)
+        self.assertIn("c: timed out, not transient", output)
+        self.assertNotIn("b:", output)
+        # Without the option, the exit status does not show it.
+        self.assert_reruns([], self.RUN)
+
     def test_attempts_of_each_job(self) -> None:
         """The attempt limit counts each job's runs, not the run's attempts or job ids."""
 
@@ -3020,6 +3072,26 @@ class OnlyIfAllTransientTest(RerunTestCase):
             )
             self.assertIn(f"{self.NOT_ALL}job c did not fail transiently.", output)
             self.assertNotIn("Would rerun", output)
+        self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-3-if-reran", "--exit-4-if-not-transient", "5",
+            status=4,
+        )  # fmt: skip
+        # Status 3, for a rerun, takes precedence over status 4.
+        self.assert_reruns(
+            [self.AZURE_RETRY, "gh run rerun --repo org/repo --job 101"],
+            "--exit-3-if-reran", "--exit-4-if-not-transient", "5",
+            status=3,
+        )  # fmt: skip
+
+    def test_in_progress_not_transient(self) -> None:
+        """A job that did not fail transiently is reported even if another build is running."""
+        self.server.azure_build(500, "inProgress", None)
+        self.server.gha_job(103, "Test failed")
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "5", status=4
+        )
+        self.assertIn(f"{self.NOT_ALL}Azure Pipelines build pipeline is still in progress.", output)
+        self.assertIn("c: not transient", output)
 
     def test_unreadable_log(self) -> None:
         """If some job's log cannot be read, no job is rerun."""

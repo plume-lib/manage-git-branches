@@ -451,7 +451,7 @@ The commands are:
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [--max-attempts N] [--only-if-all-transient] [--exit-3-if-reran]
-  [PR | BRANCH | URL]...`:
+  [--exit-4-if-not-transient] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -463,7 +463,12 @@ The commands are:
   build of it is still in progress.  A cancelled job that a newer run
   replaces does not prevent the other reruns, nor does a check that
   requires action, such as approval.
+  It reruns no job of a build that is still in progress, but it examines
+  the build's completed jobs.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
+  With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
+  if some job that it examined did not fail transiently, even a job of a
+  build that is still in progress.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`.
