@@ -53,7 +53,9 @@ sanitize_git_env "${work}"
 # appended to ${work}/gh.log.
 # The fake `crreview-resolve` appends the name of its directory and its
 # arguments to ${work}/runs.log.  If the directory's name ends in "-fails", it
-# prints a message on standard error and fails.  In proj-branch-feature, it
+# prints a message on standard error and fails.  If the directory's name ends
+# in "-refuses", it prints a message on standard error and exits with status
+# 3, as `crreview-resolve` does when it refuses to run an agent.  In proj-branch-feature, it
 # prints a message on standard output.  Elsewhere, it prints nothing, as
 # `crreview-resolve --quiet` does when there are no comments to address.
 mkdir -p "${work}/bin" "${work}/prs"
@@ -114,6 +116,10 @@ case "\${dir}" in
     echo "crreview-resolve: failing in \${dir}" >&2
     exit 1
     ;;
+  *-refuses)
+    echo "crreview-resolve: refusing in \${dir}" >&2
+    exit 3
+    ;;
   proj-branch-feature) echo "crreview-resolve: addressing comments in \${dir}" ;;
 esac
 exit 0
@@ -145,6 +151,7 @@ make_clone proj-branch-feature feature
 make_clone proj-branch-landed landed
 make_clone proj-branch-feature-copy feature
 make_clone proj-branch-other-fails other
+make_clone proj-branch-dependent-refuses dependent
 make_clone proj-branch-detached detached
 git -C "${scan}/proj-branch-detached" checkout -q --detach
 make_clone proj-branch-theirs theirs
@@ -180,6 +187,7 @@ open_pr() {
 }
 open_pr feature someone/proj me 1
 open_pr other someone/proj me 3
+open_pr dependent someone/proj me 16
 open_pr wt someone/proj me 4
 open_pr detached someone/proj me 5
 # A detached HEAD would be mistaken for a branch named "HEAD".
@@ -208,6 +216,7 @@ if output="$(CDPATH='' cd -- "${scan}" \
 fi
 expected="Zed-dup --quiet --agent codex
 proj-branch-current --quiet --agent codex
+proj-branch-dependent-refuses --quiet --agent codex
 proj-branch-feature --quiet --agent codex
 proj-branch-other-fails --quiet --agent codex
 proj-branch-warns --quiet --agent codex
@@ -249,6 +258,16 @@ case "${output}" in
 proj-branch-other-fails"*) ;;
   *) fail "the output does not report the failed run: ${output}" ;;
 esac
+case "${output}" in
+  *"crreview-resolve failed in:"*"proj-branch-dependent-refuses"*)
+    fail "a refusal is reported as a failure: ${output}"
+    ;;
+esac
+case "${output}" in
+  *"crreview-resolve refused to run an agent in"*"interactive session:
+proj-branch-dependent-refuses"*) ;;
+  *) fail "the output does not report the refusal: ${output}" ;;
+esac
 # A header precedes the output of each run that prints something, and only
 # such a run.
 case "${output}" in
@@ -268,14 +287,15 @@ if grep -q -- 'head=[^ ]*:main ' "${work}/gh.log"; then
   fail "the pull requests of the default branch were queried"
 fi
 
-# -C, and no --agent.
+# -C, and no --agent.  A refusal does not make the exit status nonzero.
 rm -rf "${scan}/proj-branch-other-fails" "${work}/prs/broken.error"
 : > "${work}/runs.log"
 if ! output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"; then
-  fail "the exit status is nonzero although every run succeeded: ${output}"
+  fail "the exit status is nonzero although every run succeeded or refused: ${output}"
 fi
 expected="Zed-dup --quiet
 proj-branch-current --quiet
+proj-branch-dependent-refuses --quiet
 proj-branch-feature --quiet
 proj-branch-warns --quiet
 proj-branch-wt --quiet

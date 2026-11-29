@@ -44,15 +44,18 @@
 # command prints both the standard output and the standard error of
 # `crreview-resolve` on its standard output.  It continues after a run fails,
 # and at the end it lists the directories where `crreview-resolve` failed.
+# It also lists the directories where `crreview-resolve` refused to run an
+# agent (exit status 3), as it does for a pull request that lands after
+# another pull request; address their comments in an interactive session.
 #
 #   --dry-run  run nothing; just print each directory where this command
 #              would run `crreview-resolve`, and its pull request
 #   --agent    the AI agent, which is passed to `crreview-resolve`
 #   -C DIR     the directory that holds the working copy directories
 #
-# The exit status is 0 if every run of `crreview-resolve` succeeded and the
-# pull request of every working copy directory could be determined, and 1
-# otherwise.  It is 2 for a usage error.
+# The exit status is 0 if every run of `crreview-resolve` succeeded or
+# refused to run an agent and the pull request of every working copy
+# directory could be determined, and 1 otherwise.  It is 2 for a usage error.
 
 SCRIPT_NAME="$(basename -- "$0")"
 
@@ -258,6 +261,9 @@ print_with_header() {
 
 # The directories where `crreview-resolve` failed, one per line.
 failed=""
+# The directories where `crreview-resolve` refused to run an agent, one per
+# line.
+refused=""
 while IFS="${tab}" read -r action url dir chosen <&3; do
   if [ "${action}" = skip ]; then
     echo "${SCRIPT_NAME}: skipping ${dir}, whose pull request ${url} is also in ${chosen}"
@@ -274,13 +280,26 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
     (cd -- "${base}/${dir}" && crreview-resolve --quiet "$@") 2>&1
     echo "$?" > "${work}/run-status"
   } | print_with_header "===== ${dir}: ${url}"
-  if [ "$(cat "${work}/run-status")" -ne 0 ]; then
-    failed="${failed}${dir}
+  case "$(cat "${work}/run-status")" in
+    0) ;;
+    3)
+      refused="${refused}${dir}
 "
-    status=1
-  fi
+      ;;
+    *)
+      failed="${failed}${dir}
+"
+      status=1
+      ;;
+  esac
 done 3< "${work}/plan"
 
+if [ -n "${refused}" ]; then
+  echo "${SCRIPT_NAME}: crreview-resolve refused to run an agent in the following" \
+    "directories; address their comments with the crreview-resolve skill in an" \
+    "interactive session:"
+  printf '%s' "${refused}"
+fi
 if [ -n "${failed}" ]; then
   echo "${SCRIPT_NAME}: crreview-resolve failed in:" >&2
   printf '%s' "${failed}" >&2
