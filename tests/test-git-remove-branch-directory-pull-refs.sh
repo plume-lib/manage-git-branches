@@ -40,19 +40,18 @@ sanitize_git_env "${work}"
 
 # The repository that stands in for GitHub's someone/proj, which holds the
 # pull requests, and the one that stands in for me/proj, a fork of it that
-# the clones' `origin` names.  The fork has no pull requests.
+# the clones' `origin` names.  The fork has no pull requests, except as
+# the tests near the end add.
 github="${work}/github.git"
 fork="${work}/fork.git"
 
 # The fake `gh`.  `gh repo view` prints the upstream repository of every
-# repository, someone/proj, and its default branch, main.  `gh api` for the
-# pull requests of someone/proj prints ${FAKE_GH_PULLS}, the lines that the
-# real `gh` would print after applying the `--jq` filter, and for those of
-# any other repository prints nothing.  `gh api` for a comparison of two
-# commits prints the comparison's status, which it computes in ${github},
-# and fails if ${github} lacks either commit, as GitHub does.  All fail if
-# ${FAKE_GH_FAIL} is non-empty.  Each call's arguments are appended to
-# ${work}/gh.log.
+# repository, someone/proj, and its default branch, main.  Every other use
+# fails, as does `gh repo view` if ${FAKE_GH_FAIL} is non-empty.  Each
+# call's arguments are appended to ${work}/gh.log.  The pull requests
+# themselves are listed and fetched with git, from the refs
+# `refs/pull/NUMBER/head` of the local repositories that stand in for
+# GitHub's.
 mkdir -p "${work}/bin"
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
@@ -60,30 +59,6 @@ printf '%s\n' "\$*" >> "${work}/gh.log"
 if [ -n "\${FAKE_GH_FAIL}" ]; then exit 1; fi
 case "\$1 \$2" in
   'repo view') echo 'someone/proj main' ;;
-  'api -X')
-    case "\$4" in
-      repos/someone/proj/pulls) if [ -n "\${FAKE_GH_PULLS}" ]; then printf '%s\n' "\${FAKE_GH_PULLS}"; fi ;;
-      */pulls) ;;
-      */compare/*)
-        basehead="\${4##*/compare/}"
-        base="\${basehead%...*}"
-        head="\${basehead#*...}"
-        git --git-dir="${github}" cat-file -e "\${base}^{commit}" 2> /dev/null \\
-          && git --git-dir="${github}" cat-file -e "\${head}^{commit}" 2> /dev/null \\
-          || exit 1
-        if [ "\${base}" = "\${head}" ]; then
-          echo identical
-        elif git --git-dir="${github}" merge-base --is-ancestor "\${base}" "\${head}"; then
-          echo ahead
-        elif git --git-dir="${github}" merge-base --is-ancestor "\${head}" "\${base}"; then
-          echo behind
-        else
-          echo diverged
-        fi
-        ;;
-      *) exit 1 ;;
-    esac
-    ;;
   *) exit 1 ;;
 esac
 EOF
@@ -177,15 +152,10 @@ check_kept() {
   fi
 }
 
-pull1="$(make_pull 1)"
-pull2="$(make_pull 2)"
-pull3="$(make_pull 3)"
-pull4="$(make_pull 4)"
-FAKE_GH_PULLS="1 ${pull1}
-2 ${pull2}
-3 ${pull3}
-4 ${pull4}"
-export FAKE_GH_PULLS
+make_pull 1 > /dev/null
+make_pull 2 > /dev/null
+make_pull 3 > /dev/null
+make_pull 4 > /dev/null
 
 # The pull requests of the fork's parent, which no remote names, hold the
 # commits of refs named in several ways.
@@ -200,39 +170,24 @@ fi
 : > "${work}/gh.log"
 run_command "copies of pull requests' last commits" 0 "${work}/same"
 check_removed "copies of pull requests' last commits" same
-if ! grep -q -F 'repos/someone/proj/pulls' "${work}/gh.log"; then
-  fail "copies of pull requests' last commits: gh was not asked about the pull requests of the fork's parent"
-fi
-if grep -q -F '/compare/' "${work}/gh.log"; then
-  fail "copies of pull requests' last commits: gh was asked to compare commits that are identical"
+if ! grep -q -F 'repo view github.com/me/proj' "${work}/gh.log"; then
+  fail "copies of pull requests' last commits: gh was not asked about the fork's parent"
 fi
 
 # A pull request that gained commits after the fetch still holds the
-# fetched commit.  GitHub decides when the clone lacks the later commit.
+# fetched commit.  The clone lacks the later commit, which is fetched.
 make_clone stale
 fetch_pull stale 1 refs/pr/1
-pull1="$(extend_pull 1)"
-FAKE_GH_PULLS="1 ${pull1}
-2 ${pull2}
-3 ${pull3}
-4 ${pull4}"
-: > "${work}/gh.log"
+extend_pull 1 > /dev/null
 run_command 'a pull request with later commits' 0 "${work}/stale"
 check_removed 'a pull request with later commits' stale
-if ! grep -q -F '/compare/' "${work}/gh.log"; then
-  fail "a pull request with later commits: gh was not asked to compare the commits"
-fi
 
-# The same, when the clone has the later commit too:  git decides.
+# The same, when the clone has the later commit too.
 make_clone stalelocal
 fetch_pull stalelocal 1 refs/pull/1/head
 git -C "${work}/stalelocal" update-ref refs/pr/1 'refs/pull/1/head~1'
-: > "${work}/gh.log"
 run_command 'a pull request with later commits that the clone has' 0 "${work}/stalelocal"
 check_removed 'a pull request with later commits that the clone has' stalelocal
-if grep -q -F '/compare/' "${work}/gh.log"; then
-  fail "a pull request with later commits that the clone has: gh was asked to compare the commits"
-fi
 
 # A commit on top of a pull request's last commit is not on GitHub.
 make_clone ontop
@@ -252,10 +207,6 @@ git -C "${work}/seed" add pull-3.txt
 git -C "${work}/seed" commit -q -m "Replaced pull request 3"
 git -C "${work}/seed" push -q -f origin "HEAD:refs/pull/3/head"
 git -C "${work}/seed" checkout -q main
-FAKE_GH_PULLS="1 ${pull1}
-2 ${pull2}
-3 $(git -C "${work}/seed" rev-parse pull-3)
-4 ${pull4}"
 run_command 'a force-pushed pull request' 1 "${work}/forced"
 check_kept 'a force-pushed pull request' forced 1
 
@@ -265,7 +216,83 @@ fetch_pull nopull 4 refs/pr/99
 run_command 'a ref whose number names no pull request' 1 "${work}/nopull"
 check_kept 'a ref whose number names no pull request' nopull 1
 
-# When GitHub cannot be asked, nothing is known, so the commits count.
+# Removing several clones of one project in one run asks GitHub about each
+# repository once.
+make_clone severala
+fetch_pull severala 1 refs/pr/1
+make_clone severalb
+fetch_pull severalb 2 refs/pr/2
+: > "${work}/gh.log"
+run_command 'several clones' 0 "${work}/severala" "${work}/severalb"
+check_removed 'several clones' severala
+check_removed 'several clones' severalb
+if [ "$(grep -c -F 'repo view github.com/me/proj' "${work}/gh.log")" -ne 1 ]; then
+  fail "several clones: gh was not asked about the fork exactly once: $(cat -- "${work}/gh.log")"
+fi
+
+## Usage: make_fork_pull NUMBER [BRANCH]
+## Makes pull request NUMBER in ${fork}, whose last commit is unrelated to
+## that of pull request NUMBER of someone/proj.  If BRANCH is given, the
+## commit is also pushed to the fork's branch BRANCH, so that a later clone
+## has it.
+make_fork_pull() {
+  git -C "${work}/seed" checkout -q -b "fork-pull-$1" main
+  echo "fork pull $1" > "${work}/seed/fork-pull-$1.txt"
+  git -C "${work}/seed" add "fork-pull-$1.txt"
+  git -C "${work}/seed" commit -q -m "Fork's pull request $1"
+  git -C "${work}/seed" push -q "${fork}" "HEAD:refs/pull/$1/head"
+  if [ -n "${2:-}" ]; then
+    git -C "${work}/seed" push -q "${fork}" "HEAD:refs/heads/$2"
+  fi
+  git -C "${work}/seed" checkout -q main
+}
+
+# The fork, which is asked first, has a pull request with the same number
+# but an unrelated last commit, which the clone lacks.  The parent's pull
+# request still holds the copy.
+make_pull 5 > /dev/null
+make_fork_pull 5
+make_clone samenumber
+fetch_pull samenumber 5 refs/pr/5
+run_command 'a pull request number in both repositories' 0 "${work}/samenumber"
+check_removed 'a pull request number in both repositories' samenumber
+
+# The same, when the clone has the fork's unrelated commit.
+make_pull 6 > /dev/null
+make_fork_pull 6 fork-6
+make_clone samenumberlocal
+fetch_pull samenumberlocal 6 refs/pr/6
+run_command 'a pull request number in both repositories, with both commits' 0 "${work}/samenumberlocal"
+check_removed 'a pull request number in both repositories, with both commits' samenumberlocal
+
+# A pull request's last commit that cannot be fetched holds nothing, and the
+# failure is reported.  A failing `git pack-objects` breaks the fetch but
+# not the listing.
+make_clone nofetch
+fetch_pull nofetch 2 refs/pr/2
+extend_pull 2 > /dev/null
+git config --global uploadpack.packObjectsHook false
+run_command 'a failing fetch' 1 "${work}/nofetch"
+git config --global --unset uploadpack.packObjectsHook
+check_kept 'a failing fetch' nofetch 1
+if ! printf '%s\n' "${out}" | grep -q -F 'cannot fetch the last commits of pull requests of someone/proj'; then
+  fail "a failing fetch: the output does not report the failure: ${out}"
+fi
+
+# When GitHub cannot be reached, nothing is known, so the commits count,
+# and the failure is reported.
+make_clone unreachable
+fetch_pull unreachable 4 refs/pr/4
+mv -- "${github}" "${github}.away"
+run_command 'an unreachable GitHub' 1 "${work}/unreachable"
+mv -- "${github}.away" "${github}"
+check_kept 'an unreachable GitHub' unreachable 1
+if ! printf '%s\n' "${out}" | grep -q -F 'cannot list the pull requests of someone/proj'; then
+  fail "an unreachable GitHub: the output does not report the failure: ${out}"
+fi
+
+# Without gh's answer, the fork's parent is unknown, and the fork has no
+# pull request 4, so the commits count.
 make_clone failing
 fetch_pull failing 4 refs/pr/4
 FAKE_GH_FAIL=1
