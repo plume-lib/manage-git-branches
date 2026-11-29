@@ -170,7 +170,9 @@ made before the failure stand.  A caller can use
 this option when it will push a fix if any job needs one, because the push starts a new
 CI run, which makes a rerun of the other jobs a waste.
 
-The exit status is 1 if some build could not be examined or rerun, and 0 otherwise.
+The exit status is 1 if some build could not be examined or rerun, and 0 otherwise.  A
+build, workflow, or workflow run that is still in progress and could not be fully
+examined does not make the exit status 1, because a later invocation examines it again.
 With `--exit-3-if-reran`, the exit status is instead 3 if this command reran some job,
 even if some other build could not be examined or rerun.  A caller can use it to tell
 that some check of a pull request is about to run again, which GitHub might not show
@@ -224,6 +226,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 PROGRAM = Path(sys.argv[0]).name
+# The advice for a build that is still in progress.  Even if some completed job of the
+# build did not fail transiently, running again can rerun the build's other jobs.
+RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
 
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
@@ -1441,8 +1446,8 @@ class Rerunner:
         only_if_all_transient: True if, for each pull request or URL, this should rerun
             nothing unless it would rerun every failed or cancelled job that it examines
             for it.
-        status: the exit status so far:  1 if some build could not be examined or
-            rerun, and 0 otherwise.
+        status: the exit status so far:  1 if some build that is not in progress could
+            not be examined or rerun, and 0 otherwise.
         reran: True if some job has been rerun.
         real_failure: True if some job that has been examined did not fail
             transiently, including one that ran longer than its time limit.
@@ -1501,17 +1506,21 @@ class Rerunner:
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
 
-    def warn(self, message: str) -> None:
-        """Print the given warning and make the exit status a failure.
+    def warn(self, message: str, in_progress: bool = False) -> None:
+        """Print the given warning and, unless in_progress, make the exit status a failure.
 
         This also calls not_rerun, because the warning means that some build or job
         could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
+            in_progress: True if the warning is about a build that is still in progress.
+                Such a warning is not a failure, because nothing of the build can be
+                rerun until it finishes, and a later invocation examines it again.
         """
         print(f"{PROGRAM}: {message}", file=sys.stderr)
-        self.status = 1
+        if not in_progress:
+            self.status = 1
         self.not_rerun("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
@@ -1622,9 +1631,7 @@ class Rerunner:
         # completed might fail too, but its completed jobs are examined.
         in_progress = build_json["status"] != "completed"
         if in_progress:
-            print(
-                f"  Its status is {build_json['status']}.  Run {PROGRAM} again after it finishes."
-            )
+            print(f"  Its status is {build_json['status']}.  {RUN_AGAIN}")
             self.not_rerun(f"Azure Pipelines build {build_name} is still in progress")
         elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
@@ -1635,11 +1642,14 @@ class Rerunner:
             return
 
         try:
-            records = ci_build.azure_get(f"{api}/timeline?api-version=7.1")["records"]
+            # The timeline of a build that has not started is empty.
+            timeline = ci_build.azure_get(f"{api}/timeline?api-version=7.1") or {}
+            records = timeline.get("records") or []
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the timeline of Azure Pipelines build {build_url}:"
-                f" {request_util.failure(e)}"
+                f" {request_util.failure(e)}",
+                in_progress=in_progress,
             )
             return
 
@@ -1684,7 +1694,10 @@ class Rerunner:
                 self.report_real_failure(job["name"])
                 result = "not transient"
             else:
-                self.warn(f"cannot read the log of Azure Pipelines job {job['name']} ({job['id']})")
+                self.warn(
+                    f"cannot read the log of Azure Pipelines job {job['name']} ({job['id']})",
+                    in_progress=in_progress,
+                )
                 result = "unreadable"
             stage_results.setdefault(name, set()).add(result)
         if not stage_results:
@@ -1920,7 +1933,7 @@ class Rerunner:
         # completed might fail too, but its completed jobs are examined.
         in_progress = wf["status"] not in {"failed", "error", CIRCLECI_CANCELLED}
         if in_progress:
-            print(f"  Its status is {wf['status']}.  Run {PROGRAM} again after it finishes.")
+            print(f"  Its status is {wf['status']}.  {RUN_AGAIN}")
             self.not_rerun(f"CircleCI workflow {wf['name']} is still in progress")
 
         try:
@@ -1931,7 +1944,8 @@ class Rerunner:
             ]
         except request_util.REQUEST_ERRORS as e:
             self.warn(
-                f"cannot read the jobs of CircleCI workflow {workflow}: {request_util.failure(e)}"
+                f"cannot read the jobs of CircleCI workflow {workflow}: {request_util.failure(e)}",
+                in_progress=in_progress,
             )
             return
         if only_job is not None:
@@ -1963,7 +1977,8 @@ class Rerunner:
                 except request_util.REQUEST_ERRORS as e:
                     self.warn(
                         f"cannot read the log of CircleCI job {job['name']}"
-                        f" ({job['job_number']}): {request_util.failure(e)}"
+                        f" ({job['job_number']}): {request_util.failure(e)}",
+                        in_progress=in_progress,
                     )
                     all_transient = False
                     continue
@@ -2061,7 +2076,7 @@ class Rerunner:
         # might fail too, but its completed jobs are examined.
         in_progress = run_json["status"] != "completed"
         if in_progress:
-            print(f"  Its status is {run_json['status']}.  Run {PROGRAM} again after it finishes.")
+            print(f"  Its status is {run_json['status']}.  {RUN_AGAIN}")
             self.not_rerun(f"GitHub Actions workflow run {run_json['name']} is still in progress")
         elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
@@ -2079,7 +2094,8 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the jobs of GitHub Actions workflow run {run}:"
-                f" {request_util.failure(e)}"
+                f" {request_util.failure(e)}",
+                in_progress=in_progress,
             )
             return
         # The failure annotations of each job whose annotations have been read, or None
@@ -2250,7 +2266,8 @@ class Rerunner:
                 # if its log shows a transient failure.
                 self.warn(
                     f"cannot read the annotations of cancelled GitHub Actions job"
-                    f" {job['name']} ({job['id']})"
+                    f" {job['name']} ({job['id']})",
+                    in_progress=in_progress,
                 )
                 all_transient = False
                 unknown_timeout = unknown_timeout or job["name"]
@@ -2332,7 +2349,8 @@ class Rerunner:
                 else:
                     self.warn(
                         f"cannot read the log of the failed steps of GitHub Actions job"
-                        f" {job['name']} ({job['id']})"
+                        f" {job['name']} ({job['id']})",
+                        in_progress=in_progress,
                     )
                 all_transient = False
                 continue
@@ -2472,7 +2490,8 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the newer runs for the branch of GitHub Actions workflow run"
-                f" {run_json['id']}: {request_util.failure(e)}"
+                f" {run_json['id']}: {request_util.failure(e)}",
+                in_progress=run_json["status"] != "completed",
             )
             return None
         if newer is not None:

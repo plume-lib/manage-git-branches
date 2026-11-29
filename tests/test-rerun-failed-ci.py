@@ -302,7 +302,7 @@ class FakeServer:
     def azure_timeline(
         self,
         build: int,
-        *jobs: tuple[str, int, str, str, str | None],
+        *jobs: tuple[str, int, str, str | None, str | None],
         issue: dict[str, str] | None = None,
     ) -> None:
         """Serve the timeline of the given Azure Pipelines build.
@@ -310,7 +310,8 @@ class FakeServer:
         Args:
             build: the id of a build.
             jobs: for each job, its stage, the stage's attempts, the job's name, the
-                job's result, and the log of its only task (None for an unreadable log).
+                job's result (None for a job that has not completed), and the log of its
+                only task (None for an unreadable log).
                 A job's id is its name.
             issue: an issue that each job's task reports, in addition to an error.
         """
@@ -433,14 +434,15 @@ class FakeServer:
     ###
 
     def gha_run(
-        self, status: str, conclusion: str | None, jobs: list[tuple[int, str, str]]
+        self, status: str, conclusion: str | None, jobs: list[tuple[int, str, str | None]]
     ) -> None:
         """Serve GitHub Actions run 100, whose latest attempt has the given jobs.
 
         Args:
             status: the run's status.
             conclusion: the run's conclusion.
-            jobs: the id, name, and conclusion of each job of the latest attempt.
+            jobs: the id, name, and conclusion of each job of the latest attempt (None
+                for a job that has not completed).
         """
         self.gh["repos/org/repo/actions/runs/100"] = {
             "id": 100,
@@ -1961,6 +1963,21 @@ class AzureTest(RerunTestCase):
         self.assertIn("a: not transient", output)
         self.assertNotIn("c:", output)
 
+    def test_in_progress_unreadable_log(self) -> None:
+        """An unreadable log of a build that is in progress does not make the status 1."""
+        self.server.azure_build(500, "inProgress", None)
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", None), ("s2", 1, "c", None, None))
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("cannot read the log of Azure Pipelines job a", output)
+
+    def test_not_started(self) -> None:
+        """A build that has not started, and whose timeline is empty, has no failed job."""
+        self.server.azure_build(500, "notStarted", None)
+        self.server.urls[f"{AZURE}/500/timeline"] = ""
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("Its status is notStarted.", output)
+        self.assertIn("It has no failed or cancelled job.", output)
+
     def test_no_credentials(self) -> None:
         """Rerunning requires credentials."""
         with mock.patch.object(ci_build, "azure_headers", dict):
@@ -2890,6 +2907,12 @@ class GithubActionsTest(RerunTestCase):
         self.assertNotIn("b:", output)
         # Without the option, the exit status does not show it.
         self.assert_reruns([], self.RUN)
+
+    def test_in_progress_unreadable_log(self) -> None:
+        """An unreadable log of a run that is in progress does not make the status 1."""
+        self.server.gha_run("in_progress", None, [(104, "d", "failure"), (102, "b", None)])
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("cannot read the log of the failed steps of GitHub Actions job d", output)
 
     def test_attempts_of_each_job(self) -> None:
         """The attempt limit counts each job's runs, not the run's attempts or job ids."""

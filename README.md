@@ -466,7 +466,7 @@ The commands are:
   replaces does not prevent the other reruns, nor does a check that
   requires action, such as approval.
   It reruns no job of a build that is still in progress, but it examines
-  the build's completed jobs.
+  the build's completed failed and cancelled jobs.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a
