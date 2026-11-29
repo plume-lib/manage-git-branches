@@ -4,7 +4,8 @@ A transient failure is one such as a network error or a rate limit, rather than 
 problem with the code.
 
 Usage:
-  rerun-failed-ci [--dry-run] [--max-attempts N] [--exit-3-if-reran] [PR | BRANCH | URL]...
+  rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
+                  [--exit-3-if-reran] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -125,6 +126,24 @@ this command, when it is run repeatedly, from rerunning a job forever whose fail
 resembles a transient one but is not.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
+
+With `--only-if-all-transient`, this command reruns nothing unless it would rerun
+every failed or cancelled job that it examines.  It first examines every build,
+workflow, and workflow run, and then it makes the reruns, each under the build's name.
+It reruns nothing, and it prints "Not rerunning any job:" and the reason, if one of the
+following holds:
+ * some job did not fail transiently, including one that ran longer than its time limit,
+ * some job, build, workflow, or workflow run could not be examined, as when its log
+   cannot be read,
+ * some failed build, workflow, or workflow run is still in progress,
+ * some job that failed transiently has already been run the maximum number of times
+   (see `--max-attempts`), or
+ * some failed check of a pull request is from an unsupported CI service.
+A job that is not rerun because a newer run replaces its run, or because its build has
+been rerun since the failure, does not prevent the other reruns, nor does a check that
+requires action, such as approval.  A caller can use this option when it will push a
+fix if any job needs one, because the push starts a new CI run, which makes a rerun of
+the other jobs a waste.
 
 The exit status is 1 if some build could not be examined or rerun, and 0 otherwise.
 With `--exit-3-if-reran`, the exit status is instead 3 if this command reran some job,
@@ -1351,6 +1370,19 @@ def classify(files: list[str]) -> int:
 ###
 
 
+class DeferredRerun(NamedTuple):
+    """A rerun that `--only-if-all-transient` makes only after every build is examined.
+
+    Attributes:
+        header: the line that names the rerun jobs' build, workflow, or workflow run,
+            such as "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+        rerun: a function of no arguments that makes the rerun and prints that it did.
+    """
+
+    header: str
+    rerun: Callable[[], None]
+
+
 class Rerunner:
     """Reruns the transiently failed or cancelled jobs of CI builds.
 
@@ -1360,21 +1392,53 @@ class Rerunner:
     Attributes:
         dry_run: True if the reruns should be printed rather than made.
         max_attempts: the most times that a job can have been run before this reruns it.
+        only_if_all_transient: True if this should rerun nothing unless it would rerun
+            every failed or cancelled job that it examines.
         status: the exit status so far:  1 if some build could not be examined or
             rerun, and 0 otherwise.
         reran: True if some job has been rerun.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
+        header: the line that names the build, workflow, or workflow run that is being
+            examined, or "" before the first one.
+        deferred: the reruns that only_if_all_transient defers until every build is
+            examined.
+        not_all_transient: why some examined failed or cancelled job is not to be rerun,
+            such as "job a did not fail transiently", or None if every such job is to be
+            rerun.
     """
 
-    def __init__(self, dry_run: bool, max_attempts: int) -> None:
+    def __init__(self, dry_run: bool, max_attempts: int, only_if_all_transient: bool) -> None:
         """Create a Rerunner."""
         self.dry_run = dry_run
         self.max_attempts = max_attempts
+        self.only_if_all_transient = only_if_all_transient
         self.status = 0
         self.reran = False
         self.examined: set[tuple[Any, ...]] = set()
+        self.header = ""
+        self.deferred: list[DeferredRerun] = []
+        self.not_all_transient: str | None = None
+
+    def begin(self, header: str) -> None:
+        """Print the given line, which names the build that is examined next.
+
+        Args:
+            header: a line that names a build, workflow, or workflow run, such as
+                "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+        """
+        print(header)
+        self.header = header
+
+    def not_rerun(self, reason: str) -> None:
+        """Record that some failed or cancelled job is not to be rerun, for the given reason.
+
+        Args:
+            reason: why, such as "job a did not fail transiently".
+        """
+        if self.not_all_transient is None:
+            self.not_all_transient = reason
 
     def warn(self, message: str) -> None:
         """Print the given warning and make the exit status a failure.
@@ -1400,22 +1464,63 @@ class Rerunner:
         self.examined.add(key)
         return True
 
-    def rerun(self, what: str, rerunning: Callable[[], str | None]) -> None:
+    def rerun(
+        self,
+        what: str,
+        rerunning: Callable[[], str | None],
+        failed: Callable[[Exception], None],
+        then: Callable[[], None] | None = None,
+    ) -> None:
         """Rerun the given jobs and print that it did, or with --dry-run print that it would.
 
-        If rerunning raises an exception, this raises it too.
+        With --only-if-all-transient, this defers the rerun, or the printing, until
+        rerun_deferred is called.
 
         Args:
             what: a description of some jobs, such as "the failed jobs".
             rerunning: a function of no arguments that reruns the jobs, and that returns
                 the URL of the rerun jobs, or None if it does not know it.
+            failed: a function that reports an exception that rerunning raised.
+            then: a function of no arguments that is called after rerunning succeeds,
+                or None.
         """
-        if self.dry_run:
-            print(f"  Would rerun {what}.")
+
+        def act() -> None:
+            if self.dry_run:
+                print(f"  Would rerun {what}.")
+                return
+            try:
+                url = rerunning()
+            except request_util.REQUEST_ERRORS as e:
+                failed(e)
+                return
+            self.reran = True
+            print(f"  Reran {what}: {url}" if url else f"  Reran {what}.")
+            if then is not None:
+                then()
+
+        if self.only_if_all_transient:
+            self.deferred.append(DeferredRerun(self.header, act))
+        else:
+            act()
+
+    def rerun_deferred(self) -> None:
+        """Make the reruns that rerun deferred, unless some job is not to be rerun.
+
+        A job is not to be rerun if not_rerun was called or if some build could not be
+        examined.
+        """
+        if not self.deferred:
             return
-        url = rerunning()
-        self.reran = True
-        print(f"  Reran {what}: {url}" if url else f"  Reran {what}.")
+        reason = self.not_all_transient
+        if reason is None and self.status != 0:
+            reason = "some build or job could not be examined"
+        if reason is not None:
+            print(f"Not rerunning any job:  {reason}.")
+            return
+        for deferred in self.deferred:
+            print(deferred.header)
+            deferred.rerun()
 
     ###########################################################################
     ### Azure Pipelines
@@ -1438,11 +1543,13 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(f"cannot read Azure Pipelines build {build_url}: {request_util.failure(e)}")
             return
-        print(f"Azure Pipelines build {build_json['definition']['name']}: {build_url}")
+        build_name = build_json["definition"]["name"]
+        self.begin(f"Azure Pipelines build {build_name}: {build_url}")
         if build_json["status"] != "completed":
             print(
                 f"  Its status is {build_json['status']}.  Run {PROGRAM} again after it finishes."
             )
+            self.not_rerun(f"Azure Pipelines build {build_name} is still in progress")
             return
         if build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
@@ -1496,6 +1603,7 @@ class Rerunner:
                     cancelled_jobs.append((name, job))
             elif log.read:
                 print(f"  {job['name']}: not transient")
+                self.not_rerun(f"job {job['name']} did not fail transiently")
                 result = "not transient"
             else:
                 self.warn(f"cannot read the log of Azure Pipelines job {job['name']} ({job['id']})")
@@ -1517,6 +1625,9 @@ class Rerunner:
             attempts = max(stage_attempts.values())
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning:  the build has already been run {attempts} times.")
+                self.not_rerun(
+                    f"Azure Pipelines build {build_name} has already been run {attempts} times"
+                )
                 return
             url, body = f"{api}?retry=true&api-version=7.1", {}
             rerun_cancelled = cancelled_jobs
@@ -1548,6 +1659,10 @@ class Rerunner:
                         f"  Not rerunning stage {name}:  it has already been run"
                         f" {stage_attempts[name]} times."
                     )
+                    self.not_rerun(
+                        f"stage {name} of Azure Pipelines build {build_name} has already been"
+                        f" run {stage_attempts[name]} times"
+                    )
                 else:
                     stages.append(name)
             if not stages:
@@ -1562,9 +1677,7 @@ class Rerunner:
         def rerunning() -> None:
             ci_build.azure_request("PATCH", url, ci_build.azure_headers(), body)
 
-        try:
-            self.rerun(what, rerunning)
-        except request_util.REQUEST_ERRORS as e:
+        def failed(e: Exception) -> None:
             hint = (
                 "do the credentials have the Build (Read & execute) scope?"
                 if ci_build.azure_headers()
@@ -1573,9 +1686,12 @@ class Rerunner:
             self.warn(
                 f"cannot rerun Azure Pipelines build {build_url}: {request_util.failure(e)}; {hint}"
             )
-            return
-        if rerun_cancelled and not self.dry_run:
-            self.azure_check_reran(api, build_url, rerun_cancelled)
+
+        def then() -> None:
+            if rerun_cancelled:
+                self.azure_check_reran(api, build_url, rerun_cancelled)
+
+        self.rerun(what, rerunning, failed, then)
 
     def azure_check_reran(
         self, api: str, build_url: str, jobs: list[tuple[str, dict[str, Any]]]
@@ -1686,7 +1802,7 @@ class Rerunner:
         pipeline = (
             f"https://app.circleci.com/pipelines/{wf['project_slug']}/{wf['pipeline_number']}"
         )
-        print(f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}")
+        self.begin(f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}")
 
         # The workflows of the pipeline that have the same name, oldest first.
         # Rerunning a workflow creates another one in the same pipeline.
@@ -1715,6 +1831,7 @@ class Rerunner:
             return
         if wf["status"] not in {"failed", "error", CIRCLECI_CANCELLED}:
             print(f"  Its status is {wf['status']}.  Run {PROGRAM} again after it finishes.")
+            self.not_rerun(f"CircleCI workflow {wf['name']} is still in progress")
             return
 
         try:
@@ -1762,6 +1879,7 @@ class Rerunner:
                 reason = transient_reason(log)
                 if reason is None:
                     print(f"  {job['name']}: not transient")
+                    self.not_rerun(f"job {job['name']} did not fail transiently")
                     all_transient = False
                     real_failure = real_failure or job["name"]
                     continue
@@ -1775,6 +1893,7 @@ class Rerunner:
             return
         if attempts >= self.max_attempts:
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
+            self.not_rerun(f"CircleCI workflow {wf['name']} has already been run {attempts} times")
             return
         if all_transient and only_job is None:
             # Rerunning a workflow from its failed jobs also reruns its cancelled jobs and
@@ -1792,11 +1911,11 @@ class Rerunner:
             new_workflow = result.get("workflow_id")
             return f"{pipeline}/workflows/{new_workflow}" if new_workflow else None
 
-        try:
-            self.rerun(what, rerunning)
-        except request_util.REQUEST_ERRORS as e:
+        def failed(e: Exception) -> None:
             hint = "" if ci_build.circleci_token() else "; there is no CircleCI token"
             self.warn(f"cannot rerun CircleCI workflow {workflow}: {request_util.failure(e)}{hint}")
+
+        self.rerun(what, rerunning, failed)
 
     def circleci_rerun_failed_url(self, url: str, whole_workflow: bool = False) -> None:
         """Rerun the transiently failed or cancelled jobs that the given CircleCI URL names.
@@ -1839,12 +1958,13 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(f"cannot read GitHub Actions workflow run {run}: {request_util.failure(e)}")
             return
-        print(
+        self.begin(
             f"GitHub Actions workflow run {run_json['name']}:"
             f" https://github.com/{repo}/actions/runs/{run}"
         )
         if run_json["status"] != "completed":
             print(f"  Its status is {run_json['status']}.  Run {PROGRAM} again after it finishes.")
+            self.not_rerun(f"GitHub Actions workflow run {run_json['name']} is still in progress")
             return
         if run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
@@ -2038,6 +2158,8 @@ class Rerunner:
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
                     print(f"  {job['name']}: {'timed out, ' if timed_out else ''}not transient")
+                    failure = "timed out" if timed_out else "did not fail transiently"
+                    self.not_rerun(f"job {job['name']} {failure}")
                     real_failure = real_failure or job["name"]
                 else:
                     self.warn(
@@ -2050,6 +2172,7 @@ class Rerunner:
             attempts = len(runs_of_job.get(job["name"], ()))
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
+                self.not_rerun(f"job {job['name']} has already been run {attempts} times")
                 all_transient = False
                 continue
             rerun_ids.append(job["id"])
@@ -2119,10 +2242,10 @@ class Rerunner:
         def rerunning() -> None:
             request_util.run(["gh", "run", "rerun", "--repo", repo, *args])
 
-        try:
-            self.rerun(what, rerunning)
-        except request_util.REQUEST_ERRORS as e:
+        def failed(e: Exception) -> None:
             self.warn(f"cannot rerun GitHub Actions workflow run {run}: {request_util.failure(e)}")
+
+        self.rerun(what, rerunning, failed)
 
     def gha_cancellation(
         self,
@@ -2287,6 +2410,7 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
+                self.not_rerun(f"check {check['name']} is from an unsupported CI service")
 
 
 def is_no_pr_error(error: BaseException) -> bool:
@@ -2646,6 +2770,11 @@ def main() -> int:
         "--max-attempts", type=positive_integer, default=3, help="the most runs of a job"
     )
     parser.add_argument(
+        "--only-if-all-transient",
+        action="store_true",
+        help="rerun nothing unless every failed or cancelled job is to be rerun",
+    )
+    parser.add_argument(
         "--exit-3-if-reran", action="store_true", help="exit with status 3 if a job was rerun"
     )
     parser.add_argument(
@@ -2659,12 +2788,13 @@ def main() -> int:
 
     if shutil.which("gh") is None:
         sys.exit(f"{PROGRAM}: requires the gh command")
-    rerunner = Rerunner(args.dry_run, args.max_attempts)
+    rerunner = Rerunner(args.dry_run, args.max_attempts, args.only_if_all_transient)
     if not args.args:
         rerunner.pr_rerun_failed()
     for arg in args.args:
         if not rerunner.url_rerun_failed(arg):
             rerunner.pr_rerun_failed(arg)
+    rerunner.rerun_deferred()
     if args.exit_3_if_reran and rerunner.reran:
         return 3
     return rerunner.status

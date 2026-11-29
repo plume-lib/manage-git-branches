@@ -2848,5 +2848,90 @@ class PullRequestTest(RerunTestCase):
         self.assertIn('no pull requests found for branch "feature"', output)
 
 
+class OnlyIfAllTransientTest(RerunTestCase):
+    """Tests for --only-if-all-transient."""
+
+    AZURE_RETRY = f"PATCH {AZURE}/500?retry=true&api-version=7.1 {{}}"
+    GHA_RERUN = "gh run rerun --repo org/repo --failed 100"
+    NOT_ALL = "Not rerunning any job:  "
+
+    def setUp(self) -> None:
+        """Serve pull request 5, whose Azure and GitHub Actions jobs failed transiently."""
+        super().setUp()
+        s = self.server
+        s.azure_build(500, "completed", "failed")
+        s.azure_timeline(500, ("s1", 1, "p", "failed", "Connection reset"))
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "failure")])
+        s.gha_job(101, GRADLE_429)
+        s.gha_job(103, "Read timed out")
+        azure = "https://dev.azure.com/org/proj/_build/results?buildId=500&view=logs&jobId="
+        s.pr_checks["5"] = [
+            {"name": "p", "bucket": "fail", "link": f"{azure}p"},
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+            {"name": "c", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/103"},
+            {"name": "approve", "bucket": "fail", "state": "ACTION_REQUIRED", "link": "https://github.com/org/repo/pull/5"},
+        ]  # fmt: skip
+
+    def test_all_transient(self) -> None:
+        """If every failed job is to be rerun, each is rerun, after every build is examined."""
+        output = self.assert_reruns(
+            [self.AZURE_RETRY, self.GHA_RERUN],
+            "--only-if-all-transient",
+            "--exit-3-if-reran",
+            "5",
+            status=3,
+        )
+        self.assertNotIn(self.NOT_ALL, output)
+        # The reruns follow the examination of the last build, each under its build's name.
+        self.assertLess(output.index("c: transient"), output.index("Reran"))
+        self.assertIn(
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "  Reran the failed jobs.",
+            output,
+        )
+        output = self.assert_reruns([], "--only-if-all-transient", "--dry-run", "5")
+        self.assertIn("Would rerun the failed jobs.", output)
+
+    def test_not_transient(self) -> None:
+        """If some job did not fail transiently, no job is rerun, even in another build."""
+        self.server.gha_job(103, "Test failed")
+        # Without the option, the transiently failed jobs are rerun.
+        self.assert_reruns([self.AZURE_RETRY, "gh run rerun --repo org/repo --job 101"], "5")
+        for args in [[], ["--dry-run"]]:
+            output = self.assert_reruns(
+                [], "--only-if-all-transient", "--exit-3-if-reran", *args, "5"
+            )
+            self.assertIn(f"{self.NOT_ALL}job c did not fail transiently.", output)
+            self.assertNotIn("Would rerun", output)
+
+    def test_unreadable_log(self) -> None:
+        """If some job's log cannot be read, no job is rerun."""
+        self.server.azure_timeline(500, ("s1", 1, "p", "failed", None))
+        output = self.assert_reruns([], "--only-if-all-transient", "5", status=1)
+        self.assertIn(f"{self.NOT_ALL}some build or job could not be examined.", output)
+
+    def test_in_progress(self) -> None:
+        """If some failed build is still in progress, no job is rerun."""
+        self.server.azure_build(500, "inProgress", None)
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(f"{self.NOT_ALL}Azure Pipelines build pipeline is still in progress.", output)
+
+    def test_at_limit(self) -> None:
+        """If some job that failed transiently has been run the maximum times, no job is rerun."""
+        self.server.azure_timeline(500, ("s1", 3, "p", "failed", "Connection reset"))
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(
+            f"{self.NOT_ALL}Azure Pipelines build pipeline has already been run 3 times.", output
+        )
+
+    def test_unsupported_service(self) -> None:
+        """If some failed check is from an unsupported CI service, no job is rerun."""
+        self.server.pr_checks["5"].append(
+            {"name": "other", "bucket": "fail", "link": "https://example.com/build/1"}
+        )
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(f"{self.NOT_ALL}check other is from an unsupported CI service.", output)
+
+
 if __name__ == "__main__":
     unittest.main()
