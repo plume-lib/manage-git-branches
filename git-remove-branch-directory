@@ -83,6 +83,21 @@
 #    commits that the local branch lacks, from another clone, for example,
 #    which `git-outgoing` cannot recognize.  Asking GitHub needs the `gh`
 #    command; without it, or if GitHub cannot be reached, such commits count.
+#    For a clone or a bare repository, a commit also counts as held if GitHub
+#    holds it as a pull request's last commit or its history, when the
+#    commit is in the history of a local copy of that pull request's last
+#    commit, such as `git fetch origin pull/123/head:refs/pr/123` makes.
+#    GitHub keeps every pull request's last commit, even after the pull
+#    request's branch is deleted.  A local copy is a ref outside
+#    `refs/heads/`, `refs/remotes/`, and `refs/tags/` whose name ends with a
+#    pull request's number, as in `refs/pr/123`, `refs/prs/123`,
+#    `refs/pull/origin/123`, or `refs/pull/123/head`.  GitHub is asked about
+#    pull request 123 of each GitHub repository that a remote names and of
+#    each one's upstream repository, such as a fork's parent.  So the
+#    commits of a copy that was fetched before the pull request gained more
+#    commits are held, but a local commit made on top of a copy is not, nor
+#    is a copy's commit that a force-push removed from the pull request.
+#    Without `gh`, or if GitHub cannot be reached, such commits count.
 #    Finally, a commit counts as held if its changes are saved in their final
 #    form.  Call a tip each commit that the removal would lose and that is
 #    the parent of no other such commit, such as the last commit of an
@@ -560,6 +575,125 @@ ${count_pr_unlanded_ref}"
       fi
     fi
   done
+}
+
+# Usage: pull_holders DIRECTORY HELD-REV-PARSE-ARGS...
+# Prints, one per line, revisions of the repository of DIRECTORY whose
+# commits GitHub holds as the last commits of pull requests, or as their
+# history, for the local copies of pull requests' last commits that hold some
+# commit that none of the refs that `git rev-parse HELD-REV-PARSE-ARGS`
+# names, such as `--remotes --tags`, holds.  Each revision is either the full
+# name of such a copy, such as `refs/pr/123`, or the hash of a pull request's
+# last commit that the repository has.  Prints nothing if `gh` is not
+# installed.
+#
+# A local copy of a pull request's last commit is what a command such as
+# `git fetch origin pull/123/head:refs/pr/123` makes.  Such a ref is
+# recognized by its name:  a ref outside `refs/heads/`, `refs/remotes/`, and
+# `refs/tags/` whose last component is a number N, such as 123, or whose last
+# two components are N and "head", as in `refs/prs/123`,
+# `refs/pull/origin/123`, and `refs/pull/123/head`.  Its name says which pull
+# request to ask about, but GitHub's answer says what is held:  the last
+# commit of pull request N, in each repository that GitHub is asked about,
+# and its history.  GitHub keeps every pull request's last commit, whether
+# the pull request is open, closed, or landed, and even after its branch is
+# deleted.  So the ref's commit is held if that last commit is the ref's
+# commit or descends from it, whichever repository the ref was fetched from,
+# and even if the pull request gained commits after the fetch; and if the
+# ref holds a local commit on top of the pull request's last commit, the
+# pull request's own commits are still held.  If the pull request's branch
+# was force-pushed after the fetch, its last commit might not descend from
+# the ref's commit, which then counts as not held.
+#
+# The hash of a pull request's last commit is printed if the repository has
+# that commit, and git then decides what it holds.  Otherwise GitHub is asked
+# whether the last commit descends from the ref's commit, and the ref is
+# printed if so.
+#
+# GitHub is asked about the GitHub repositories that the repository's
+# remotes name and about their upstream repositories, as `github_upstream`
+# describes them, so that a clone of a fork that a user owns finds the pull
+# requests of the fork's parent, even if no remote names the parent.  A
+# repository that GitHub cannot be asked about holds nothing.
+pull_holders() {
+  pull_holders_dir="$1"
+  shift
+  command -v gh > /dev/null 2>&1 || return 0
+  # Each line is "COMMIT NUMBER REF".
+  pull_holders_copies="$(git -C "${pull_holders_dir}" for-each-ref \
+    --format='%(objecttype) %(objectname) %(refname)' 2> /dev/null \
+    | awk '$1 == "commit" && $3 !~ /^refs\/(heads|remotes|tags)\// {
+        n = split($3, part, "/")
+        number = part[n]
+        if (number == "head" && n > 3) number = part[n - 1]
+        if (number ~ /^[1-9][0-9]*$/) print $2, number, $3
+      }')"
+  [ -n "${pull_holders_copies}" ] || return 0
+  # A copy matters only if its commit is not held:  the history of a held
+  # commit is held too.  A `--not` among the arguments does not apply to the
+  # revisions that git reads from standard input.
+  if ! pull_holders_unheld="$(printf '%s\n' "${pull_holders_copies}" \
+    | cut -d ' ' -f 1 | sort -u \
+    | git -C "${pull_holders_dir}" rev-list --stdin --not "$@" 2> /dev/null)"; then
+    return 0
+  fi
+  pull_holders_copies="$({ printf '%s\n' "${pull_holders_unheld}" | sed 's/^/U /'
+      printf '%s\n' "${pull_holders_copies}" | sed 's/^/C /'; } \
+    | awk '$1 == "U" { unheld[$2] = 1; next }
+        $1 == "C" && ($2 in unheld) { print $2, $3, $4 }')"
+  [ -n "${pull_holders_copies}" ] || return 0
+
+  pull_holders_remotes="$(cd -- "${pull_holders_dir}" && github_remote_slugs \
+    | cut -d ' ' -f 2)"
+  pull_holders_repos=''
+  for pull_holders_repo in ${pull_holders_remotes}; do
+    pull_holders_repos="${pull_holders_repos}
+${pull_holders_repo}"
+    if github_upstream "${pull_holders_repo}" 2> /dev/null; then
+      # shellcheck disable=SC2154 # set by `github_upstream`, in common-functions.sh
+      pull_holders_repos="${pull_holders_repos}
+${github_upstream_repo}"
+    fi
+  done
+  # GitHub ignores the case of a repository's name.
+  pull_holders_repos="$(printf '%s\n' "${pull_holders_repos}" \
+    | awk 'NF > 0 && !seen[tolower($0)]++')"
+
+  pull_holders_result=''
+  for pull_holders_repo in ${pull_holders_repos}; do
+    # Each line is "NUMBER COMMIT" for a pull request and its last commit.
+    pull_holders_pulls="$(gh_query "cannot list the pull requests of ${pull_holders_repo}" \
+      gh api -X GET "repos/${pull_holders_repo}/pulls" -f state=all -f per_page=100 \
+      --hostname github.com --paginate --jq '.[] | "\(.number) \(.head.sha)"')" \
+      || continue
+    # Each line is "COMMIT HEAD REF", where HEAD is the last commit of the
+    # pull request whose number the copy's name ends with.  The copies that
+    # an earlier repository's answer printed are left out.
+    pull_holders_pairs="$({ printf '%s\n' "${pull_holders_result}" | sed 's/^/R /'
+        printf '%s\n' "${pull_holders_pulls}" | sed 's/^/P /'
+        printf '%s\n' "${pull_holders_copies}" | sed 's/^/C /'; } \
+      | awk '$1 == "R" { printed[$2] = 1; next }
+          $1 == "P" { head[$2] = $3; next }
+          $1 == "C" && !($4 in printed) && ($3 in head) { print $2, head[$3], $4 }')"
+    pull_holders_result="${pull_holders_result}
+$(printf '%s\n' "${pull_holders_pairs}" \
+      | while read -r pull_holders_commit pull_holders_head pull_holders_ref; do
+        [ -n "${pull_holders_ref}" ] || continue
+        if git -C "${pull_holders_dir}" cat-file -e \
+          "${pull_holders_head}^{commit}" 2> /dev/null; then
+          printf '%s\n' "${pull_holders_head}"
+        else
+          # "ahead" means that the pull request's last commit descends from
+          # the copy's commit.
+          case "$(with_timeout "${github_query_seconds}" \
+            gh api -X GET "repos/${pull_holders_repo}/compare/${pull_holders_commit}...${pull_holders_head}" \
+            -f per_page=1 --hostname github.com --jq .status < /dev/null 2> /dev/null)" in
+            ahead | identical) printf '%s\n' "${pull_holders_ref}" ;;
+          esac
+        fi
+      done)"
+  done
+  printf '%s\n' "${pull_holders_result}" | sed '/^$/d' | sort -u
 }
 
 # Usage: surviving_refs KIND [DOOMED]
@@ -1664,9 +1798,13 @@ remove_branch_directory() {
     # A tag counts as holding them too.  With this code, work that a local tag
     # alone names is not caught; however, a commit is nearly always also on a
     # branch, HEAD, or the stash, and each of those still counts.
-    # shellcheck disable=SC2046 # surviving_refs is meant to be split.
-    count_unlanded "${remove_dir}" --all --all --not \
-      $(surviving_refs "${remove_kind}")
+    # So does a pull request's last commit that GitHub holds, for the local
+    # copies of such commits, such as `refs/pr/123`, as `pull_holders`
+    # decides.  A clone used for reviewing can hold hundreds of them.
+    remove_surviving="$(surviving_refs "${remove_kind}")"
+    # shellcheck disable=SC2046,SC2086 # The revisions are meant to be split.
+    count_unlanded "${remove_dir}" --all --all --not ${remove_surviving} \
+      $(pull_holders "${remove_dir}" ${remove_surviving})
     report_unlanded "${remove_dir}" "${count_unlanded_listed}" \
       "${count_unlanded_lost}" 'remote-tracking ref or tag' '' '' \
       "${count_unlanded_saved}"
