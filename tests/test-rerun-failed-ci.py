@@ -2319,6 +2319,38 @@ class GithubActionsTest(RerunTestCase):
         jobs.pop(1)
         s.gha_job(101, "Connection reset")
 
+        # Rerunning every failed job would rerun all_green, which has already been run the
+        # maximum number of times, so only job a is rerun.  An earlier attempt ran
+        # all_green too.
+        all_pages = s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"]
+        all_pages.append({"jobs": [{**jobs[1], "id": 3, "started_at": "2026-11-26T20:00:00Z"}]})
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --job 101"], "--max-attempts", "2", self.RUN
+        )
+        self.assertIn("Not rerunning all_green:  it has already been run 2 times.", output)
+        self.assert_reruns([], "--only-if-all-transient", "--max-attempts", "2", self.RUN)
+        all_pages.pop()
+
+        # Two such jobs that run at the same time do not prevent each other's recognition.
+        s.gha_job(
+            104,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        jobs.append(
+            {
+                **jobs[1],
+                "id": 104,
+                "name": "all_green_2",
+                "started_at": "2026-11-26T21:10:03Z",
+                "completed_at": "2026-11-26T21:10:06Z",
+            }
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        for name in ["all_green", "all_green_2"]:
+            self.assertIn(f"{name}: failed only because other jobs failed", output)
+        jobs.pop()
+
         # A job that started before another job failed did not fail because of it.
         jobs[1]["started_at"] = "2026-11-26T21:09:00Z"
         output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)

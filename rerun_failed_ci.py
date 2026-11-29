@@ -95,10 +95,13 @@ would show whether it ran longer than its time limit.
 
 A failed GitHub Actions job that failed only because other jobs of its workflow run
 failed, such as a job that runs `if: always()` and fails if a job that it needs did not
-succeed, is rerun if those other jobs are, and it does not by itself prevent any rerun.
-Such a job is recognized by its log, which shows no failure other than a step's exit
-status, and by its start time, which is no earlier than the completion of every other
-failed job of its run.
+succeed, is not rerun on its own account.  It is rerun when every failed job of its run
+is rerun, or when a job that it needs is rerun, because GitHub then reruns the jobs that
+need that job.  Unless it has already been run the maximum number of times, it does not
+prevent rerunning every failed job.  Such a job is recognized by its log, which shows no
+failure other than a step's exit status, and by its start time:  each other failed job
+of its run either completed no later than it started, or (as another such job does)
+started no earlier than the last of those jobs completed.
 
 For each build (Azure Pipelines), workflow (CircleCI), or workflow run (GitHub
 Actions) that has a job to rerun (one that failed transiently or was cancelled), this
@@ -2119,25 +2122,36 @@ class Rerunner:
             )
 
         def started_after_failures(job: dict[str, Any]) -> bool:
-            """Return True if the given job started after every other failed job of the run.
+            """Return True if the given job started after the other failed jobs of the run.
 
-            A job of a workflow run starts after the jobs that it needs complete.
+            A job of a workflow run starts after the jobs that it needs complete.  Another
+            job that needs the same jobs can start at about the same time, so a failed job
+            that started no earlier than those jobs completed is not required to have
+            completed.
 
             Args:
                 job: a job of the latest attempt of the run, as for gha_jobs.
 
             Returns:
-                True if some other job of the latest attempt failed, and every such job
-                completed no later than the given job started.
+                True if some other job of the latest attempt failed and completed no later
+                than the given job started, and every other failed job either did so too
+                or started no earlier than the last such job completed.
             """
+            started = job.get("started_at")
+            if not started:
+                return False
             others = [
                 j for j in latest_jobs if j["id"] != job["id"] and j["conclusion"] in GITHUB_FAILED
             ]
-            started = job.get("started_at")
-            return (
-                bool(others)
-                and bool(started)
-                and all(j.get("completed_at") and j["completed_at"] <= started for j in others)
+
+            def completed_before(j: dict[str, Any]) -> bool:
+                return bool(j.get("completed_at")) and j["completed_at"] <= started
+
+            # The time at which the last failed job that completed before the given job
+            # started completed, a timestamp such as "2026-11-24T23:36:11Z".
+            ready = max((j["completed_at"] for j in others if completed_before(j)), default=None)
+            return ready is not None and all(
+                completed_before(j) or (j.get("started_at") or "") >= ready for j in others
             )
 
         # The text that says why a job that started after a cancellation failed.
@@ -2159,7 +2173,8 @@ class Rerunner:
         # The ids of the jobs to rerun that failed because the jobs that they need were
         # cancelled.
         started_after_ids = set()
-        # The first job that failed only because other jobs of the run failed.
+        # The name of the first job that failed only because other jobs of the run failed,
+        # or None if there is none.
         needs_failed = None
         # The name of the first failed or cancelled job of the run that has already been
         # run the maximum number of times, or None if there is none.  Rerunning every
@@ -2252,6 +2267,15 @@ class Rerunner:
                 # reruns it, and so does rerunning a job that it needs, so it is rerun if
                 # the other failed jobs are, and it is not rerun on its own account.
                 print(f"  {job['name']}: failed only because other jobs failed")
+                attempts = len(runs_of_job.get(job["name"], ()))
+                if attempts >= self.max_attempts:
+                    # Rerunning every failed job would rerun it.
+                    print(
+                        f"  Not rerunning {job['name']}:  it has already been run {attempts} times."
+                    )
+                    self.not_rerun(f"job {job['name']} has already been run {attempts} times")
+                    all_transient = False
+                    continue
                 if needs_failed is None and needs_cancelled is None and only_job is not None:
                     # Whether it is rerun depends on the other failed jobs, so they must
                     # be examined too.
