@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cancel the unfinished CI builds of blocked PRs, and redundant CI builds.
+"""Cancel the unfinished CI builds of blocked PRs, and stale CI builds.
 
 The implementation is in cancel_blocked_ci.py, which other programs and the tests import.
 """

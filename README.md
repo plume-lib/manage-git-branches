@@ -447,9 +447,18 @@ The commands are:
   changes that have not been merged into the current branch do not appear.
 * [`cancel-blocked-ci`](cancel-blocked-ci) `[--dry-run]`:  Cancels certain
   CI builds: for blocked pull requests (ones that depend on another open
-  pull request), and ones that are redundant because of a more recent build
-  of the same branch.  Run it in a directory that holds the working copy
-  directories.  Works for Azure Pipelines, CircleCI, and GitHub Actions.
+  pull request), and the stale ones that `cancel-stale-ci` cancels.  Run it
+  in a directory that holds the working copy directories.  Works for Azure
+  Pipelines, CircleCI, and GitHub Actions.
+  This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
+* [`cancel-stale-ci`](cancel-stale-ci) `[--dry-run]`:  Cancels stale CI
+  builds:  those that a push or a pull request started, and that are
+  redundant because of a more recent build of the same branch, or whose pull
+  request was landed or closed, or whose branch was deleted, or whose commit
+  is no longer the head of its branch or pull request.  Run it in a
+  directory that holds the working copy directories; it examines the
+  repositories that `pr-status` reports on.  Works for Azure Pipelines,
+  CircleCI, and GitHub Actions.
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [--max-attempts N] [--only-if-all-transient] [--exit-3-if-reran]
