@@ -32,7 +32,8 @@ The supported CI systems are Azure Pipelines, CircleCI, and GitHub Actions.  The
 Pipelines projects of a repository are those that built the head commit of its default
 branch or of any of its 5 most recently created open PRs.  The CircleCI projects of a
 repository are those that built the head commit of its default branch, and only their
-pipelines from the past day can be stale.
+pipelines from the past day can be stale.  Of those, only the pipelines of commits that
+GitHub shows with an unfinished CircleCI check are examined.
 
 Cancelling a build requires credentials, as described in `ci_build.py`.
 
@@ -966,19 +967,128 @@ def circleci_projects(gh: str, head_urls: Iterable[str]) -> list[str]:
     return sorted(projects)
 
 
-def redundant_circleci_workflows(label: str, projects: Iterable[str]) -> list[StaleBuild]:
-    """Return the redundant unfinished workflows of the given CircleCI projects.
+# A GraphQL selection, on a git object, of the states and URLs of the first 100 check runs
+# and commit statuses of a commit.
+CHECK_STATES_SELECTION = (
+    "... on Commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage }"
+    " nodes { ... on CheckRun { status detailsUrl } ... on StatusContext { state targetUrl } }"
+    " } } }"
+)
+# The most commits that one GraphQL request of circleci_busy_commits asks about.
+COMMITS_PER_REQUEST = 50
+# The statuses of a check run, and the states of a commit status, that GitHub's GraphQL API
+# reports for a finished CI job.
+FINISHED_CHECK_STATES = {"COMPLETED", "SUCCESS", "FAILURE", "ERROR"}
+
+
+def circleci_busy_commits(gh: str, shas: Iterable[str]) -> set[str]:
+    """Return those of the given commits that might have an unfinished CircleCI build.
+
+    This function makes one GraphQL request per COMMITS_PER_REQUEST commits.
 
     Args:
-        label: the label of the projects' repository.
-        projects: the CircleCI project slugs of a repository, such as "gh/ORG/REPO".
+        gh: a repository's GitHub slug, such as "ORG/REPO".
+        shas: the SHAs of some commits in that repository.
+
+    Returns:
+        The commits among shas that GitHub does not have, that have more than 100 check
+        runs and commit statuses, or that have an unfinished check run or commit status
+        whose URL is of CircleCI.
+    """
+    owner, name = gh.split("/")
+    shas = sorted(set(shas))
+    chunks = [shas[i : i + COMMITS_PER_REQUEST] for i in range(0, len(shas), COMMITS_PER_REQUEST)]
+
+    def busy(chunk: list[str]) -> set[str]:
+        """Return those of the given commits that might have an unfinished CircleCI build.
+
+        Args:
+            chunk: the SHAs of some commits in gh.
+
+        Returns:
+            The commits among chunk that circleci_busy_commits returns.
+        """
+        aliases = "".join(
+            f" c{i}: object(expression: {json.dumps(sha)}) {{ {CHECK_STATES_SELECTION} }}"
+            for i, sha in enumerate(chunk)
+        )
+        query = (
+            f"{{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{{aliases} }} }}"
+        )
+        response = json.loads(request_util.run(["gh", "api", "graphql", "-f", f"query={query}"]))
+        repository = request_util.json_object(response, query)["data"]["repository"]
+        result = set()
+        for i, sha in enumerate(chunk):
+            commit = repository[f"c{i}"]
+            if commit is None:
+                result.add(sha)
+                continue
+            rollup = commit.get("statusCheckRollup")
+            if rollup is None:
+                continue
+            contexts = rollup["contexts"]
+            if contexts["pageInfo"]["hasNextPage"] or any(
+                (c.get("status") or c.get("state")) not in FINISHED_CHECK_STATES
+                and ci_build.CircleciUrlParts.from_url(
+                    c.get("detailsUrl") or c.get("targetUrl") or ""
+                )
+                is not None
+                for c in contexts["nodes"]
+            ):
+                result.add(sha)
+        return result
+
+    return set().union(*concurrently(busy, chunks))
+
+
+def active_circleci_pipelines(
+    label: str, gh: str, projects: Iterable[str]
+) -> list[CircleciPipeline]:
+    """Return the recent pipelines of the given CircleCI projects that might be unfinished.
+
+    Args:
+        label: the repository's label.
+        gh: a repository's GitHub slug, such as "ORG/REPO".
+        projects: the CircleCI project slugs of gh, such as "gh/ORG/REPO".
+
+    Returns:
+        The CircleciPipeline of each pipeline that recent_pipelines returns, except those
+        whose commit circleci_busy_commits does not return.  If GitHub does not report the
+        states of the commits' checks, this warns and returns every recent pipeline.
+    """
+    pipelines = [p for project in projects for p in recent_pipelines(project)]
+    shas = {sha for p in pipelines if (sha := p.api_pipeline["vcs"].get("revision"))}
+    try:
+        busy = circleci_busy_commits(gh, shas)
+    except request_util.REQUEST_ERRORS as e:
+        print(
+            f"{label}: failed to find the states of CircleCI checks, so examining every recent"
+            f" CircleCI pipeline: {request_util.failure(e)}",
+            file=sys.stderr,
+        )
+        return pipelines
+    return [
+        p
+        for p in pipelines
+        if (sha := p.api_pipeline["vcs"].get("revision")) is None or sha in busy
+    ]
+
+
+def redundant_circleci_workflows(
+    label: str, pipelines: Iterable[CircleciPipeline]
+) -> list[StaleBuild]:
+    """Return the redundant unfinished workflows of the given CircleCI pipelines.
+
+    Args:
+        label: the label of the pipelines' repository.
+        pipelines: the CircleciPipelines of a repository, such as those that
+            active_circleci_pipelines returns.
 
     Returns:
         The StaleBuild of each redundant workflow.
     """
-    # the CircleciPipeline of each recent pipeline that can be redundant
-    pipelines = [p for project in projects for p in recent_pipelines(project)]
     # A pipeline's workflows can be redundant only if its branch has another pipeline.
+    pipelines = list(pipelines)
     counts = collections.Counter((p.project, p.branch) for p in pipelines)
     pipelines = [p for p in pipelines if counts[p.project, p.branch] > 1]
     # the CircleciWorkflow of each unfinished workflow
@@ -1025,19 +1135,19 @@ def circleci_pipeline_builds(pipeline: str) -> list[Build]:
     ]
 
 
-def circleci_candidates(label: str, projects: Iterable[str]) -> list[Candidate]:
-    """Return the Candidates of the recent pipelines of the given CircleCI projects.
+def circleci_candidates(label: str, pipelines: Iterable[CircleciPipeline]) -> list[Candidate]:
+    """Return the Candidates of the given CircleCI pipelines.
 
     Args:
-        label: the label of the projects' repository.
-        projects: the CircleCI project slugs of a repository, such as "gh/ORG/REPO".
+        label: the label of the pipelines' repository.
+        pipelines: the CircleciPipelines of a repository, such as those that
+            active_circleci_pipelines returns.
 
     Returns:
-        The Candidate of each pipeline that recent_pipelines returns, except a pipeline of a
-        tag.
+        The Candidate of each pipeline among pipelines, except a pipeline of a tag.
     """
     result = []
-    for p in (p for project in projects for p in recent_pipelines(project)):
+    for p in pipelines:
         vcs = p.api_pipeline["vcs"]
         branch = vcs.get("branch")
         if vcs.get("tag") or not branch:
@@ -1515,9 +1625,9 @@ def stale_builds(
         redundant += project_redundant
         candidates += project_candidates
     try:
-        projects = circleci_projects(gh, urls["HEAD"])
-        redundant += redundant_circleci_workflows(label, projects)
-        candidates += circleci_candidates(label, projects)
+        pipelines = active_circleci_pipelines(label, gh, circleci_projects(gh, urls["HEAD"]))
+        redundant += redundant_circleci_workflows(label, pipelines)
+        candidates += circleci_candidates(label, pipelines)
     except request_util.REQUEST_ERRORS as e:
         report_failure(
             f"{label}: failed to find stale CircleCI workflows: {request_util.failure(e)}"

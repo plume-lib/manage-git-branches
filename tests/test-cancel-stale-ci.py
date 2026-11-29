@@ -11,6 +11,7 @@ import datetime as dt
 import functools
 import io
 import json
+import re
 import sys
 import unittest
 import urllib.error
@@ -202,7 +203,10 @@ class CancelStaleCiTest(unittest.TestCase):
             projects = cancel_stale_ci.circleci_projects(
                 "org/repo", ["https://app.circleci.com/workflow/x"]
             )
-            result = cancel_stale_ci.redundant_circleci_workflows("repo", projects)
+            pipelines = [
+                p for project in projects for p in cancel_stale_ci.recent_pipelines(project)
+            ]
+            result = cancel_stale_ci.redundant_circleci_workflows("repo", pipelines)
         self.assertEqual(sorted(requested), sorted([*pages, deleted]))
         self.assertEqual(
             [(build.key, reason) for _, build, reason in result],
@@ -736,7 +740,8 @@ class CancelStaleCiTest(unittest.TestCase):
             mock.patch.object(request_util, "http", http),
             mock.patch.object(ci_build, "circleci_token", return_value="token"),
         ):
-            result = cancel_stale_ci.circleci_candidates("repo", ["gh/org/repo"])
+            pipelines = cancel_stale_ci.recent_pipelines("gh/org/repo")
+            result = cancel_stale_ci.circleci_candidates("repo", pipelines)
             self.assertEqual(requested, [f"{CIRCLECI}/project/gh/org/repo/pipeline"])
             self.assertEqual(
                 [(c.subject, c.branch, c.pr, c.sha) for c in result],
@@ -779,6 +784,82 @@ class CancelStaleCiTest(unittest.TestCase):
                 f"repo main: {action} queued run 1 (ci), made redundant by run 3\n"
                 f"repo #5: {action} queued run 2 (ci)\n",
             )
+
+    def test_circleci_busy_commits(self) -> None:
+        """A commit is busy if a CircleCI check of it is unfinished, or if it might be.
+
+        A commit might be busy if GitHub does not have it, or if it has more than 100 check
+        runs and commit statuses.  Many commits take more than one request.
+        """
+        circleci = "https://app.circleci.com/pipelines/gh/org/repo/1/workflows/w"
+        github = "https://github.com/org/repo/actions/runs/1"
+
+        def contexts(*nodes: dict[str, Any], more: bool = False) -> dict[str, Any]:
+            return {
+                "statusCheckRollup": {
+                    "contexts": {"pageInfo": {"hasNextPage": more}, "nodes": list(nodes)}
+                }
+            }
+
+        commits = {
+            "queued": contexts({"status": "QUEUED", "detailsUrl": circleci}),
+            "pending": contexts(
+                {"state": "SUCCESS", "targetUrl": circleci},
+                {"state": "PENDING", "targetUrl": circleci},
+            ),
+            "done": contexts(
+                {"status": "COMPLETED", "detailsUrl": circleci},
+                {"state": "FAILURE", "targetUrl": circleci},
+                # An unfinished check of another CI service.
+                {"status": "IN_PROGRESS", "detailsUrl": github},
+                {"state": "PENDING", "targetUrl": None},
+            ),
+            "many": contexts({"status": "COMPLETED", "detailsUrl": circleci}, more=True),
+            "unchecked": {"statusCheckRollup": None},
+            "missing": None,
+        }
+        queries = []
+
+        def run(cmd: list[str]) -> str:
+            query = cmd[-1]
+            queries.append(query)
+            shas = re.findall(r'object\(expression: "(\w+)"\)', query)
+            repository = {f"c{i}": commits.get(sha, commits["done"]) for i, sha in enumerate(shas)}
+            return json.dumps({"data": {"repository": repository}})
+
+        filler = [f"x{i}" for i in range(cancel_stale_ci.COMMITS_PER_REQUEST)]
+        with mock.patch.object(request_util, "run", run):
+            result = cancel_stale_ci.circleci_busy_commits("org/repo", [*commits, *filler])
+            self.assertEqual(cancel_stale_ci.circleci_busy_commits("org/repo", []), set())
+        self.assertEqual(result, {"queued", "pending", "many", "missing"})
+        self.assertEqual(len(queries), 2)
+
+    def test_active_circleci_pipelines(self) -> None:
+        """Only the pipelines of busy commits are active, unless GitHub does not say which."""
+        pipelines = [
+            cancel_stale_ci.CircleciPipeline("gh/org/repo", "main", {"vcs": vcs})
+            for vcs in [{"revision": "busy"}, {"revision": "done"}, {}]
+        ]
+        with (
+            mock.patch.object(cancel_stale_ci, "recent_pipelines", return_value=pipelines),
+            mock.patch.object(cancel_stale_ci, "circleci_busy_commits", return_value={"busy"}),
+        ):
+            result = cancel_stale_ci.active_circleci_pipelines("repo", "org/repo", ["gh/org/repo"])
+        self.assertEqual(result, [pipelines[0], pipelines[2]])
+        with (
+            mock.patch.object(cancel_stale_ci, "recent_pipelines", return_value=pipelines),
+            mock.patch.object(
+                cancel_stale_ci,
+                "circleci_busy_commits",
+                side_effect=urllib.error.URLError("unreachable"),
+            ),
+            mock.patch.object(cancel_stale_ci, "failed", new=False),
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            result = cancel_stale_ci.active_circleci_pipelines("repo", "org/repo", ["gh/org/repo"])
+            self.assertFalse(cancel_stale_ci.failed)
+        self.assertEqual(result, pipelines)
+        self.assertIn("repo: failed to find the states of CircleCI checks", stderr.getvalue())
 
 
 if __name__ == "__main__":
