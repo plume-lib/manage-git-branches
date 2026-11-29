@@ -43,19 +43,23 @@
 # is preceded by a line that names its directory and pull request.  This
 # command prints both the standard output and the standard error of
 # `crreview-resolve` on its standard output.  It continues after a run fails,
-# and at the end it lists the directories where `crreview-resolve` failed.
-# It also lists the directories where `crreview-resolve` refused to run an
-# agent (exit status 3), as it does for a pull request that lands after
-# another pull request; address their comments in an interactive session.
+# and at the end it lists, on its standard error, the directories where
+# `crreview-resolve` failed.  It also lists there the directories where
+# `crreview-resolve` refused to run an agent (exit status 3), as
+# `crreview-resolve` does for a pull request that targets the default branch
+# and lands after another pull request that is still open; address their
+# comments in an interactive session.
 #
 #   --dry-run  run nothing; just print each directory where this command
 #              would run `crreview-resolve`, and its pull request
 #   --agent    the AI agent, which is passed to `crreview-resolve`
 #   -C DIR     the directory that holds the working copy directories
 #
-# The exit status is 0 if every run of `crreview-resolve` succeeded or
-# refused to run an agent and the pull request of every working copy
-# directory could be determined, and 1 otherwise.  It is 2 for a usage error.
+# The exit status is 0 if every run of `crreview-resolve` succeeded and the
+# pull request of every working copy directory could be determined.  It is 1
+# if a run failed or a pull request could not be determined.  Otherwise, it
+# is 3 if `crreview-resolve` refused to run an agent in some directory.  It is
+# 2 for a usage error.
 
 SCRIPT_NAME="$(basename -- "$0")"
 
@@ -297,8 +301,11 @@ done 3< "${work}/plan"
 if [ -n "${refused}" ]; then
   echo "${SCRIPT_NAME}: crreview-resolve refused to run an agent in the following" \
     "directories; address their comments with the crreview-resolve skill in an" \
-    "interactive session:"
-  printf '%s' "${refused}"
+    "interactive session:" >&2
+  printf '%s' "${refused}" >&2
+  if [ "${status}" -eq 0 ]; then
+    status=3
+  fi
 fi
 if [ -n "${failed}" ]; then
   echo "${SCRIPT_NAME}: crreview-resolve failed in:" >&2
