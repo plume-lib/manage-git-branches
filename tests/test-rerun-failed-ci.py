@@ -2853,7 +2853,7 @@ class OnlyIfAllTransientTest(RerunTestCase):
 
     AZURE_RETRY = f"PATCH {AZURE}/500?retry=true&api-version=7.1 {{}}"
     GHA_RERUN = "gh run rerun --repo org/repo --failed 100"
-    NOT_ALL = "Not rerunning any job:  "
+    NOT_ALL = "Rerunning no job:  "
 
     def setUp(self) -> None:
         """Serve pull request 5, whose Azure and GitHub Actions jobs failed transiently."""
@@ -2931,6 +2931,48 @@ class OnlyIfAllTransientTest(RerunTestCase):
         )
         output = self.assert_reruns([], "--only-if-all-transient", "5")
         self.assertIn(f"{self.NOT_ALL}check other is from an unsupported CI service.", output)
+
+    def test_run_failed_without_job(self) -> None:
+        """If some workflow run failed but no job of it failed, no job is rerun."""
+        self.server.gha_run("completed", "startup_failure", [])
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(
+            f"{self.NOT_ALL}GitHub Actions workflow run CI has conclusion startup_failure.", output
+        )
+        self.server.gha_run("completed", "failure", [])
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(
+            f"{self.NOT_ALL}GitHub Actions workflow run CI failed but no job of it failed.", output
+        )
+
+    def test_build_failed_without_job(self) -> None:
+        """If some Azure Pipelines build failed but no job of it failed, no job is rerun."""
+        self.server.azure_timeline(500)
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(
+            f"{self.NOT_ALL}Azure Pipelines build pipeline failed but no job of it failed.", output
+        )
+
+    def test_circleci_failed_without_job(self) -> None:
+        """If some CircleCI workflow failed but no job of it failed, no job is rerun."""
+        self.server.circleci_workflow(1, "failed")
+        self.server.circleci_jobs(1, [])
+        link = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}"
+        self.server.pr_checks["5"].append({"name": "build", "bucket": "fail", "link": link})
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(
+            f"{self.NOT_ALL}CircleCI workflow build failed but no job of it failed.", output
+        )
+        self.server.circleci_workflow(1, "unauthorized")
+        output = self.assert_reruns([], "--only-if-all-transient", "5")
+        self.assertIn(f"{self.NOT_ALL}CircleCI workflow build is not authorized to run.", output)
+
+    def test_rerun_request_fails(self) -> None:
+        """If a rerun request fails, no further rerun is made."""
+        with mock.patch.object(ci_build, "azure_headers", return_value={}):
+            output = self.assert_reruns([], "--only-if-all-transient", "5", status=1)
+        self.assertIn("cannot rerun Azure Pipelines build", output)
+        self.assertIn("Rerunning no other job:  a rerun request failed.", output)
 
 
 if __name__ == "__main__":
