@@ -457,9 +457,12 @@ The commands are:
   current branch).  In a clone of a fork, the pull request for a branch can
   be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
-  With `--only-if-all-transient`, it reruns nothing if some failed or
-  cancelled job is not to be rerun, as when that job did not fail
-  transiently.
+  With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
+  URL if some failed job of it did not fail transiently, has already been
+  run the maximum number of times, or could not be examined, or if some
+  build of it is still in progress.  A cancelled job that a newer run
+  replaces does not prevent the other reruns, nor does a check that
+  requires action, such as approval.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
