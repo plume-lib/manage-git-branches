@@ -6,12 +6,13 @@ GitHub requests go through the `gh` command, which handles authentication.
 from __future__ import annotations
 
 import contextlib
-import datetime as dt
 import email.utils
 import gzip
 import json
+import math
 import re
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -29,7 +30,9 @@ HTTP_TIMEOUT = 60
 # How many times http retries a request that the server refuses with status 429 (Too Many
 # Requests), as CircleCI does when a client makes more than 50 requests in a second.
 HTTP_RATE_LIMIT_RETRIES = 5
-# The most seconds that http waits before it retries a request.
+# The most seconds that http waits before it retries a request.  If the server asks for a
+# longer wait, http does not retry the request, because a request made too soon can extend
+# the server's rate limit.
 HTTP_MAX_RETRY_WAIT = 60.0
 
 # The errors that a command or an HTTP request can raise.
@@ -164,6 +167,11 @@ def http(
 ) -> bytes:
     """Make the given HTTP request, and return the response body.
 
+    If the server refuses the request with status 429 (Too Many Requests), this waits as
+    retry_wait says and retries the request, up to HTTP_RATE_LIMIT_RETRIES times, with a
+    notice on standard error.  It does not retry if the wait would exceed
+    HTTP_MAX_RETRY_WAIT.
+
     Args:
         method: an HTTP method, such as "GET".
         url: a URL.
@@ -171,9 +179,6 @@ def http(
         body: a request body, which is sent as JSON, or None for no body.
         refusals: a map from each successful status with which the server refuses the
             request, such as one that a sign-in page has, to a description of it.
-
-    If the server refuses the request with status 429 (Too Many Requests), this waits as
-    retry_wait says and retries the request, up to HTTP_RATE_LIMIT_RETRIES times.
 
     Returns:
         The response body, decompressed if the server compressed it.
@@ -196,7 +201,14 @@ def http(
             if e.code != HTTPStatus.TOO_MANY_REQUESTS or retries >= HTTP_RATE_LIMIT_RETRIES:
                 raise
             wait = retry_wait(e, retries)
+            if wait > HTTP_MAX_RETRY_WAIT:
+                raise
             e.close()
+        print(
+            f"{url}: the server refused the request with status 429 (Too Many Requests);"
+            f" retrying in {wait:g} seconds",
+            file=sys.stderr,
+        )
         time.sleep(wait)
         retries += 1
 
@@ -237,19 +249,25 @@ def retry_wait(error: urllib.error.HTTPError, retries: int) -> float:
         retries: how many times the request has been retried, such as 0.
 
     Returns:
-        The wait that the "Retry-After" header requests, or else 2 ** retries seconds; but
-        at least 0 and at most HTTP_MAX_RETRY_WAIT.
+        The wait that the "Retry-After" header requests, but at least 0; or, if the header
+        is absent or is neither a number nor a time, 2 ** retries seconds, but at most
+        HTTP_MAX_RETRY_WAIT.
     """
-    wait = 2.0**retries
+    wait = min(2.0**retries, HTTP_MAX_RETRY_WAIT)
     if value := (error.headers.get("Retry-After") if error.headers else None):
+        requested = math.nan
         try:
-            wait = float(value)
+            requested = float(value)
         except ValueError:
-            # A time without a time zone makes the subtraction raise a TypeError.
+            # Python 3.9 raises a TypeError for a value that is not a time.
             with contextlib.suppress(TypeError, ValueError):
                 retry_at = email.utils.parsedate_to_datetime(value)
-                wait = (retry_at - dt.datetime.now(dt.UTC)).total_seconds()
-    return min(max(wait, 0.0), HTTP_MAX_RETRY_WAIT)
+                # A time without a time zone, such as one in "-0000", is ambiguous.
+                if retry_at.tzinfo is not None:
+                    requested = retry_at.timestamp() - time.time()
+        if not math.isnan(requested):
+            wait = requested
+    return max(wait, 0.0)
 
 
 class _HeadPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):
