@@ -302,7 +302,7 @@ class FakeServer:
     def azure_timeline(
         self,
         build: int,
-        *jobs: tuple[str, int, str, str, str | None],
+        *jobs: tuple[str, int, str, str | None, str | None],
         issue: dict[str, str] | None = None,
     ) -> None:
         """Serve the timeline of the given Azure Pipelines build.
@@ -310,7 +310,8 @@ class FakeServer:
         Args:
             build: the id of a build.
             jobs: for each job, its stage, the stage's attempts, the job's name, the
-                job's result, and the log of its only task (None for an unreadable log).
+                job's result (None for a job that has not completed), and the log of its
+                only task (None for an unreadable log).
                 A job's id is its name.
             issue: an issue that each job's task reports, in addition to an error.
         """
@@ -433,14 +434,15 @@ class FakeServer:
     ###
 
     def gha_run(
-        self, status: str, conclusion: str | None, jobs: list[tuple[int, str, str]]
+        self, status: str, conclusion: str | None, jobs: list[tuple[int, str, str | None]]
     ) -> None:
         """Serve GitHub Actions run 100, whose latest attempt has the given jobs.
 
         Args:
             status: the run's status.
             conclusion: the run's conclusion.
-            jobs: the id, name, and conclusion of each job of the latest attempt.
+            jobs: the id, name, and conclusion of each job of the latest attempt (None
+                for a job that has not completed).
         """
         self.gh["repos/org/repo/actions/runs/100"] = {
             "id": 100,
@@ -1950,6 +1952,32 @@ class AzureTest(RerunTestCase):
         self.server.azure_timeline(500, ("s1", 3, "a", "failed", "Connection reset"))
         self.assert_reruns([], self.BUILD)
 
+    def test_in_progress_not_transient(self) -> None:
+        """The completed jobs of a build that is in progress are examined, but not rerun."""
+        self.server.azure_build(500, "inProgress", None)
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "c", None, None)
+        )
+        output = self.assert_reruns([], "--exit-4-if-not-transient", self.BUILD, status=4)
+        self.assertIn("Its status is inProgress.", output)
+        self.assertIn("a: not transient", output)
+        self.assertNotIn("c:", output)
+
+    def test_in_progress_unreadable_log(self) -> None:
+        """An unreadable log of a build that is in progress does not make the status 1."""
+        self.server.azure_build(500, "inProgress", None)
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", None), ("s2", 1, "c", None, None))
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("cannot read the log of Azure Pipelines job a", output)
+
+    def test_not_started(self) -> None:
+        """A build that has not started, and whose timeline is empty, has no failed job."""
+        self.server.azure_build(500, "notStarted", None)
+        self.server.urls[f"{AZURE}/500/timeline"] = ""
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("Its status is notStarted.", output)
+        self.assertIn("It has no failed or cancelled job.", output)
+
     def test_no_credentials(self) -> None:
         """Rerunning requires credentials."""
         with mock.patch.object(ci_build, "azure_headers", dict):
@@ -2066,6 +2094,24 @@ class CircleciTest(RerunTestCase):
         self.assert_reruns(
             [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
         )
+
+    def test_in_progress_not_transient(self) -> None:
+        """The completed jobs of a workflow that is in progress are examined, but not rerun."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        s.circleci_workflow(3, "failing")
+        s.circleci_jobs(3, [(31, "failed"), (32, "failed"), (33, "running")])
+        s.circleci_job(31, "Connection reset")
+        s.circleci_job(32, "Test failed")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", url, status=4)
+        self.assertIn("Its status is failing.", output)
+        self.assertIn("job31: transient: Connection reset", output)
+        self.assertIn("job32: not transient", output)
+        # A workflow that is in progress and that has no failed job is not an error.
+        s.circleci_workflow(3, "running")
+        s.circleci_jobs(3, [(33, "running")])
+        output = self.assert_reruns([], "--exit-4-if-not-transient", url)
+        self.assertIn("It has no failed or cancelled job.", output)
 
 
 ###########################################################################
@@ -2839,6 +2885,35 @@ class GithubActionsTest(RerunTestCase):
         output = self.assert_reruns([], f"{self.RUN}/job/101")
         self.assertIn("Its status is in_progress.", output)
 
+    def test_in_progress_not_transient(self) -> None:
+        """The completed jobs of a run that is in progress are examined, but not rerun."""
+        s = self.server
+        s.gha_run(
+            "in_progress",
+            None,
+            [(101, "a", "failure"), (102, "b", None), (103, "c", "timed_out")],
+        )
+        s.gha_job(103, "Tests hung", "The job has exceeded the maximum execution time of 1m0s")
+        # A run that is in progress has a job that failed transiently.
+        output = self.assert_reruns(
+            [], "--exit-4-if-not-transient", "--exit-3-if-reran", f"{self.RUN}/job/101"
+        )
+        self.assertIn("Its status is in_progress.", output)
+        self.assertIn("a: transient", output)
+        # A job of it did not fail transiently.
+        output = self.assert_reruns([], "--exit-4-if-not-transient", self.RUN, status=4)
+        self.assertIn("a: transient", output)
+        self.assertIn("c: timed out, not transient", output)
+        self.assertNotIn("b:", output)
+        # Without the option, the exit status does not show it.
+        self.assert_reruns([], self.RUN)
+
+    def test_in_progress_unreadable_log(self) -> None:
+        """An unreadable log of a run that is in progress does not make the status 1."""
+        self.server.gha_run("in_progress", None, [(104, "d", "failure"), (102, "b", None)])
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("cannot read the log of the failed steps of GitHub Actions job d", output)
+
     def test_attempts_of_each_job(self) -> None:
         """The attempt limit counts each job's runs, not the run's attempts or job ids."""
 
@@ -3020,6 +3095,26 @@ class OnlyIfAllTransientTest(RerunTestCase):
             )
             self.assertIn(f"{self.NOT_ALL}job c did not fail transiently.", output)
             self.assertNotIn("Would rerun", output)
+        self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-3-if-reran", "--exit-4-if-not-transient", "5",
+            status=4,
+        )  # fmt: skip
+        # Status 3, for a rerun, takes precedence over status 4.
+        self.assert_reruns(
+            [self.AZURE_RETRY, "gh run rerun --repo org/repo --job 101"],
+            "--exit-3-if-reran", "--exit-4-if-not-transient", "5",
+            status=3,
+        )  # fmt: skip
+
+    def test_in_progress_not_transient(self) -> None:
+        """A job that did not fail transiently is reported even if another build is running."""
+        self.server.azure_build(500, "inProgress", None)
+        self.server.gha_job(103, "Test failed")
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "5", status=4
+        )
+        self.assertIn(f"{self.NOT_ALL}Azure Pipelines build pipeline is still in progress.", output)
+        self.assertIn("c: not transient", output)
 
     def test_unreadable_log(self) -> None:
         """If some job's log cannot be read, no job is rerun."""
