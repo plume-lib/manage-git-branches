@@ -93,6 +93,13 @@ cancelled jobs cannot be read, because its concurrency group might have cancelle
 GitHub Actions job whose annotations cannot be read is not rerun itself, because they
 would show whether it ran longer than its time limit.
 
+A failed GitHub Actions job that failed only because other jobs of its workflow run
+failed, such as a job that runs `if: always()` and fails if a job that it needs did not
+succeed, is rerun if those other jobs are, and it does not by itself prevent any rerun.
+Such a job is recognized by its log, which shows no failure other than a step's exit
+status, and by its start time, which is no earlier than the completion of every other
+failed job of its run.
+
 For each build (Azure Pipelines), workflow (CircleCI), or workflow run (GitHub
 Actions) that has a job to rerun (one that failed transiently or was cancelled), this
 command reruns:
@@ -108,7 +115,10 @@ Rerunning a job also reruns the jobs that depend on it.  A GitHub Actions job th
 failed transiently because it started after another job was cancelled failed because the
 jobs that it needs were cancelled, and rerunning a job does not rerun the jobs that it
 needs, so for such a job this command reruns every failed job of its run, even for a
-URL that names only that job; then it examines every failed job, as for the run.  If some
+URL that names only that job; then it examines every failed job, as for the run.  For
+a URL that names only a job that failed only because other jobs of its run failed,
+this command likewise examines every failed job of the run, and it reruns the jobs
+that it would rerun for the run.  If some
 failed job of the run has already been run the maximum number of times (see
 `--max-attempts`), then this command does not rerun such a job, because rerunning every
 failed job would rerun that one too.
@@ -2108,6 +2118,28 @@ class Rerunner:
                 None,
             )
 
+        def started_after_failures(job: dict[str, Any]) -> bool:
+            """Return True if the given job started after every other failed job of the run.
+
+            A job of a workflow run starts after the jobs that it needs complete.
+
+            Args:
+                job: a job of the latest attempt of the run, as for gha_jobs.
+
+            Returns:
+                True if some other job of the latest attempt failed, and every such job
+                completed no later than the given job started.
+            """
+            others = [
+                j for j in latest_jobs if j["id"] != job["id"] and j["conclusion"] in GITHUB_FAILED
+            ]
+            started = job.get("started_at")
+            return (
+                bool(others)
+                and bool(started)
+                and all(j.get("completed_at") and j["completed_at"] <= started for j in others)
+            )
+
         # The text that says why a job that started after a cancellation failed.
         started_after_text = (
             "started after the run was cancelled"
@@ -2127,6 +2159,8 @@ class Rerunner:
         # The ids of the jobs to rerun that failed because the jobs that they need were
         # cancelled.
         started_after_ids = set()
+        # The first job that failed only because other jobs of the run failed.
+        needs_failed = None
         # The name of the first failed or cancelled job of the run that has already been
         # run the maximum number of times, or None if there is none.  Rerunning every
         # failed job would rerun it, whether or not this command examines it.
@@ -2205,6 +2239,25 @@ class Rerunner:
                     reason += f": {why}"
                 started_after = True
                 cancelled_ids.add(job["id"])
+            elif (
+                reason is None
+                and not timed_out
+                and job["conclusion"] in GITHUB_FAILED
+                and log.read
+                and gha_only_exit_status(log.text)
+                and started_after_failures(job)
+            ):
+                # It is probably a job that checks the results of the jobs that it needs,
+                # and it failed because one of them failed.  Rerunning every failed job
+                # reruns it, and so does rerunning a job that it needs, so it is rerun if
+                # the other failed jobs are, and it is not rerun on its own account.
+                print(f"  {job['name']}: failed only because other jobs failed")
+                if needs_failed is None and needs_cancelled is None and only_job is not None:
+                    # Whether it is rerun depends on the other failed jobs, so they must
+                    # be examined too.
+                    to_examine.extend(j for j in run_failed_jobs if j["id"] != only_job)
+                needs_failed = needs_failed or job["name"]
+                continue
             if reason is None:
                 if job["conclusion"] == GITHUB_CANCELLED and not timed_out:
                     # A cancelled job has no failed steps, so the only part of its log
@@ -2235,7 +2288,7 @@ class Rerunner:
             rerun_ids.append(job["id"])
             if started_after:
                 started_after_ids.add(job["id"])
-                if needs_cancelled is None and only_job is not None:
+                if needs_cancelled is None and needs_failed is None and only_job is not None:
                     # Rerunning it alone would not rerun the cancelled jobs that it needs,
                     # so every failed job is rerun, and they must be examined too.
                     to_examine.extend(j for j in run_failed_jobs if j["id"] != only_job)
@@ -2270,7 +2323,7 @@ class Rerunner:
             )
             rerun_ids = [i for i in rerun_ids if i not in started_after_ids]
             needs_cancelled = None
-        if only_job is not None and needs_cancelled is None:
+        if only_job is not None and needs_cancelled is None and needs_failed is None:
             # The loop might have examined the other jobs, but only the selected job is to
             # be rerun.
             rerun_ids = [i for i in rerun_ids if i == only_job]
@@ -2280,7 +2333,7 @@ class Rerunner:
         failed_jobs_text = failed_or_cancelled(
             any(j["conclusion"] == GITHUB_CANCELLED for j in latest_jobs)
         )
-        if all_transient and only_job is None:
+        if all_transient and (only_job is None or needs_failed is not None):
             args, what = ["--failed", str(run)], f"the {failed_jobs_text} jobs"
         elif needs_cancelled is not None:
             args = ["--failed", str(run)]
