@@ -407,12 +407,11 @@ class CancelStaleCiTest(unittest.TestCase):
         tag, or PR is None or absent.
         """
 
-        def pr(n: int, owner: str | None, state: str, closed: str | None) -> dict[str, Any]:
+        def pr(n: int, owner: str | None, state: str) -> dict[str, Any]:
             return {
                 "number": n,
                 "state": state,
                 "headRefOid": f"sha{n}",
-                "closedAt": closed,
                 "headRepositoryOwner": {"login": owner} if owner else None,
             }
 
@@ -424,8 +423,8 @@ class CancelStaleCiTest(unittest.TestCase):
                     "t0": None,
                     "p0": {
                         "nodes": [
-                            pr(2, "Org", "OPEN", None),
-                            pr(1, None, "MERGED", "2026-10-31T00:00:00Z"),
+                            pr(2, "Org", "OPEN"),
+                            pr(1, None, "MERGED"),
                         ]
                     },
                     # The branch name "v1", a deleted branch with an annotated tag.
@@ -433,7 +432,7 @@ class CancelStaleCiTest(unittest.TestCase):
                     "t1": {"target": {"oid": "tagobject", "target": {"oid": "tagged"}}},
                     "p1": {"nodes": []},
                     # PR 7.
-                    "n2": pr(7, "fork", "CLOSED", "2026-10-31T00:00:00Z"),
+                    "n2": pr(7, "fork", "CLOSED"),
                     # PR 8, which GitHub does not report.
                     "n3": None,
                 }
@@ -451,7 +450,6 @@ class CancelStaleCiTest(unittest.TestCase):
         self.assertIn('h0: ref(qualifiedName: "refs/heads/feature")', queries[0])
         self.assertIn('t1: ref(qualifiedName: "refs/tags/v1")', queries[0])
         self.assertIn("n3: pullRequest(number: 8)", queries[0])
-        closed = dt.datetime(2026, 10, 31, tzinfo=dt.UTC)
         self.assertEqual(
             facts,
             cancel_stale_ci.RefFacts(
@@ -460,13 +458,13 @@ class CancelStaleCiTest(unittest.TestCase):
                         "head0",
                         None,
                         [
-                            cancel_stale_ci.PrFacts(2, "org", "OPEN", "sha2", None),
-                            cancel_stale_ci.PrFacts(1, "", "MERGED", "sha1", closed),
+                            cancel_stale_ci.PrFacts(2, "org", "OPEN", "sha2"),
+                            cancel_stale_ci.PrFacts(1, "", "MERGED", "sha1"),
                         ],
                     ),
                     "v1": cancel_stale_ci.BranchFacts(None, "tagged", []),
                 },
-                {7: cancel_stale_ci.PrFacts(7, "fork", "CLOSED", "sha7", closed)},
+                {7: cancel_stale_ci.PrFacts(7, "fork", "CLOSED", "sha7")},
             ),
         )
 
@@ -491,9 +489,6 @@ class CancelStaleCiTest(unittest.TestCase):
 
     def test_outdated_reason(self) -> None:
         """A build is stale if its branch or PR has moved on or is gone, and not otherwise."""
-        before = dt.datetime(2026, 10, 30, tzinfo=dt.UTC)
-        started = dt.datetime(2026, 10, 31, tzinfo=dt.UTC)
-        after = dt.datetime(2026, 11, 1, tzinfo=dt.UTC)
         facts = cancel_stale_ci.RefFacts(
             {
                 "feature": cancel_stale_ci.BranchFacts("head", None, []),
@@ -502,44 +497,49 @@ class CancelStaleCiTest(unittest.TestCase):
                 # A branch whose name is also the name of a tag.
                 "both": cancel_stale_ci.BranchFacts("head", "tagged", []),
                 "main": cancel_stale_ci.BranchFacts(
-                    "head", None, [PrFacts(9, "org", "MERGED", "head", after)]
+                    "head", None, [PrFacts(9, "org", "MERGED", "head")]
                 ),
                 "landed": cancel_stale_ci.BranchFacts(
                     "head",
                     None,
                     [
-                        PrFacts(3, "fork", "CLOSED", "head", after),
-                        PrFacts(2, "org", "MERGED", "head", after),
+                        PrFacts(3, "fork", "CLOSED", "head"),
+                        PrFacts(2, "org", "MERGED", "head"),
                     ],
                 ),
                 "reopened": cancel_stale_ci.BranchFacts(
                     "head",
                     None,
                     [
-                        PrFacts(5, "org", "OPEN", "head", None),
-                        PrFacts(4, "org", "CLOSED", "head", after),
+                        PrFacts(5, "org", "OPEN", "head"),
+                        PrFacts(4, "org", "CLOSED", "head"),
                     ],
                 ),
                 "fix": cancel_stale_ci.BranchFacts(
                     None,
                     None,
                     [
-                        PrFacts(6, "fork", "OPEN", "new", None),
-                        PrFacts(7, "other", "CLOSED", "old", after),
+                        PrFacts(6, "fork", "OPEN", "new"),
+                        PrFacts(7, "other", "CLOSED", "old"),
                     ],
                 ),
                 "cleanup": cancel_stale_ci.BranchFacts(
-                    None, None, [PrFacts(8, "fork", "MERGED", "old", before)]
+                    None,
+                    None,
+                    [PrFacts(13, "fork", "MERGED", "old"), PrFacts(8, "fork", "CLOSED", "old")],
+                ),
+                "abandoned": cancel_stale_ci.BranchFacts(
+                    "head", None, [PrFacts(12, "org", "CLOSED", "older")]
                 ),
             },
             {
-                10: PrFacts(10, "fork", "OPEN", "new", None),
-                11: PrFacts(11, "fork", "CLOSED", "old", after),
+                10: PrFacts(10, "fork", "OPEN", "new"),
+                11: PrFacts(11, "fork", "CLOSED", "old"),
             },
         )
 
         def reason(branch: str | None, pr: Any, sha: str | None) -> str | None:
-            candidate = cancel_stale_ci.Candidate("repo x", branch, pr, sha, started, list)
+            candidate = cancel_stale_ci.Candidate("repo x", branch, pr, sha, list)
             return cancel_stale_ci.outdated_reason(candidate, facts, "org", lambda: {"main"})
 
         for branch, pr, sha, expected in [
@@ -558,9 +558,10 @@ class CancelStaleCiTest(unittest.TestCase):
             (None, PrHead("fork", "fix"), "new", None),
             (None, PrHead("fork", "fix"), "old", ", whose commit is not the head of #6"),
             (None, PrHead("other", "fix"), "old", ", whose PR #7 was closed"),
-            # A PR that closed before the build started, as for a workflow that runs when
-            # a PR closes.
-            (None, PrHead("fork", "cleanup"), "old", None),
+            # The most recent of the closed PRs from a branch is named.
+            (None, PrHead("fork", "cleanup"), "old", ", whose PR #13 was landed"),
+            # A push build of a commit that no PR had as its head is not for a closed PR.
+            ("abandoned", None, "head", None),
             (None, 10, "new", None),
             (None, 10, None, None),
             (None, 10, "old", ", whose commit is not the head of #10"),
@@ -570,12 +571,11 @@ class CancelStaleCiTest(unittest.TestCase):
             with self.subTest(branch=branch, pr=pr, sha=sha):
                 self.assertEqual(reason(branch, pr, sha), expected)
         # If GitHub does not report the shared branches, a push build is not for a PR.
-        candidate = cancel_stale_ci.Candidate("repo x", "landed", None, "head", started, list)
+        candidate = cancel_stale_ci.Candidate("repo x", "landed", None, "head", list)
         self.assertIsNone(cancel_stale_ci.outdated_reason(candidate, facts, "org", lambda: None))
 
     def test_outdated_builds(self) -> None:
         """A build of an open PR's head commit is not looked up, and failures are reported."""
-        started = dt.datetime(2026, 10, 31, tzinfo=dt.UTC)
         prs = {5: {"owner": "Org", "headRefName": "feature", "headRefOid": "head"}}
 
         def build(n: int) -> cancel_stale_ci.Build:
@@ -585,24 +585,23 @@ class CancelStaleCiTest(unittest.TestCase):
             raise urllib.error.URLError("unreachable")
 
         current = [
-            cancel_stale_ci.Candidate("repo feature", "feature", None, "head", started, list),
+            cancel_stale_ci.Candidate("repo feature", "feature", None, "head", list),
             cancel_stale_ci.Candidate(
                 "repo feature",
                 None,
                 cancel_stale_ci.PrHead("org", "feature"),
                 "head",
-                started,
                 list,
             ),
-            cancel_stale_ci.Candidate("repo #5", None, 5, "head", started, list),
+            cancel_stale_ci.Candidate("repo #5", None, 5, "head", list),
         ]
         with mock.patch.object(cancel_stale_ci, "ref_facts", side_effect=AssertionError):
             self.assertEqual(cancel_stale_ci.outdated_builds("repo", "org/repo", prs, current), [])
 
         gone = cancel_stale_ci.Candidate(
-            "repo gone", "gone", None, "old", started, functools.partial(list, [build(1)])
+            "repo gone", "gone", None, "old", functools.partial(list, [build(1)])
         )
-        failing = cancel_stale_ci.Candidate("repo gone2", "gone", None, "old", started, unreachable)
+        failing = cancel_stale_ci.Candidate("repo gone2", "gone", None, "old", unreachable)
         facts = cancel_stale_ci.RefFacts({"gone": cancel_stale_ci.BranchFacts(None, None, [])}, {})
         with (
             mock.patch.object(cancel_stale_ci, "ref_facts", return_value=facts),
@@ -662,7 +661,6 @@ class CancelStaleCiTest(unittest.TestCase):
                 ("repo fork:feature", None, ("fork", "feature"), "sha4"),
             ],
         )
-        self.assertEqual(result[0].created_at, dt.datetime(2026, 10, 31, tzinfo=dt.UTC))
         self.assertEqual([b.key for b in result[2].builds()], [("github", 4)])
 
     def test_azure_candidate(self) -> None:

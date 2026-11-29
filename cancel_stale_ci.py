@@ -7,7 +7,7 @@ Usage (run in the directory that holds the working copy directories):
 A build is stale if it is unfinished, a push or a pull request started it, and one of
 these holds:
  * A more recent build makes it redundant.
- * Its PR is no longer open:  the PR was landed or closed after the build started.
+ * Its PR is no longer open:  the PR was landed or closed.
  * Its branch has been deleted.
  * Its commit is no longer the head of its branch or of its PR, as when a more recent push
    started no build (for example, because of "[skip ci]" or a path filter).
@@ -417,7 +417,6 @@ class Candidate:
         sha: the SHA of the commit that the builds test (for PR builds, the PR's head
             commit, not a commit that merges it into its base branch), or None if the CI
             service does not report it.
-        created_at: when the builds were created.
         builds: a function of no arguments that returns the unfinished Builds.  If the CI
             service does not provide them, the function raises an exception in
             request_util.REQUEST_ERRORS.
@@ -427,7 +426,6 @@ class Candidate:
     branch: str | None
     pr: PrHead | int | None
     sha: str | None
-    created_at: dt.datetime
     builds: Callable[[], list[Build]]
 
     def facts_branch(self) -> str | None:
@@ -449,14 +447,12 @@ class PrFacts(NamedTuple):
             if the repository is gone.
         state: the PR's state:  "OPEN", "CLOSED", or "MERGED".
         head_sha: the SHA of the PR's head commit.
-        closed_at: when the PR was landed or closed, or None if it is open.
     """
 
     number: int
     owner: str
     state: str
     head_sha: str
-    closed_at: dt.datetime | None
 
 
 class BranchFacts(NamedTuple):
@@ -802,7 +798,6 @@ def azure_candidate(label: str, org: str, project: str, b: dict[str, Any]) -> Ca
         branch,
         pr,
         sha,
-        dt.datetime.fromisoformat(b["queueTime"]),
         functools.partial(list, [azure_build(org, project, b)]),
     )
 
@@ -1054,7 +1049,6 @@ def circleci_candidates(label: str, projects: Iterable[str]) -> list[Candidate]:
                 None if match else branch,
                 int(match[1]) if match else None,
                 vcs.get("revision"),
-                dt.datetime.fromisoformat(p.api_pipeline["created_at"]),
                 functools.partial(circleci_pipeline_builds, p.api_pipeline["id"]),
             )
         )
@@ -1197,7 +1191,6 @@ def run_candidates(label: str, gh: str, runs: RunsByBranch) -> list[Candidate]:
                     branch,
                     pr,
                     r["head_sha"],
-                    dt.datetime.fromisoformat(r["created_at"]),
                     functools.partial(list, [Build.from_github_actions_run(gh, r)]),
                 )
             )
@@ -1205,7 +1198,7 @@ def run_candidates(label: str, gh: str, runs: RunsByBranch) -> list[Candidate]:
 
 
 # A GraphQL selection, on a pull request, of the fields that pr_facts reads.
-PR_FACTS_SELECTION = "number state headRefOid closedAt headRepositoryOwner { login }"
+PR_FACTS_SELECTION = "number state headRefOid headRepositoryOwner { login }"
 # A GraphQL selection, on a git ref, of the commit that the ref names; for an annotated
 # tag, of both the tag object and the commit that the tag names.
 REF_COMMIT_SELECTION = "target { oid ... on Tag { target { oid } } }"
@@ -1225,13 +1218,11 @@ def pr_facts(node: dict[str, Any]) -> PrFacts:
     Returns:
         The PrFacts of the pull request.
     """
-    closed_at = node["closedAt"]
     return PrFacts(
         node["number"],
         ((node["headRepositoryOwner"] or {}).get("login") or "").lower(),
         node["state"],
         node["headRefOid"],
-        dt.datetime.fromisoformat(closed_at) if closed_at else None,
     )
 
 
@@ -1315,21 +1306,20 @@ def ref_facts(gh: str, branches: Iterable[str], numbers: Iterable[int]) -> RefFa
     return result
 
 
-def closed_pr_reason(prs: Iterable[PrFacts], created_at: dt.datetime) -> str | None:
-    """Return why builds are stale if one of the given PRs closed after the builds started.
+def closed_pr_reason(prs: list[PrFacts]) -> str | None:
+    """Return why builds are stale because the given PRs that they test are closed.
 
     Args:
-        prs: PRs that builds test.
-        created_at: when the builds started.
+        prs: the PRs that builds test, none of which is open, most recently created first.
 
     Returns:
         A reason, as a suffix for output, such as ", whose PR #555 was landed", or None if
-        no PR among prs was landed or closed after created_at.
+        prs is empty.
     """
-    for pr in prs:
-        if pr.closed_at is not None and pr.closed_at > created_at:
-            return f", whose PR #{pr.number} was {'landed' if pr.state == 'MERGED' else 'closed'}"
-    return None
+    if not prs:
+        return None
+    pr = prs[0]
+    return f", whose PR #{pr.number} was {'landed' if pr.state == 'MERGED' else 'closed'}"
 
 
 def outdated_reason(
@@ -1353,7 +1343,7 @@ def outdated_reason(
         A reason, as a suffix for output, such as ", whose branch was deleted", or None if
         the candidate's builds are not stale for the reasons that this function checks.
     """
-    sha, created_at = candidate.sha, candidate.created_at
+    sha = candidate.sha
     if candidate.branch is not None:
         branch = facts.branches[candidate.branch]
         if sha is not None and sha == branch.tag:  # A build of a tag.
@@ -1369,7 +1359,7 @@ def outdated_reason(
         prs = [pr for pr in branch.prs if pr.owner == owner]
         if any(pr.state == "OPEN" for pr in prs):
             return None
-        return closed_pr_reason((pr for pr in prs if pr.head_sha == sha), created_at)
+        return closed_pr_reason([pr for pr in prs if pr.head_sha == sha])
     if isinstance(candidate.pr, PrHead):
         pr_owner, pr_branch = candidate.pr
         prs = [pr for pr in facts.branches[pr_branch].prs if pr.owner == pr_owner]
@@ -1377,7 +1367,7 @@ def outdated_reason(
         prs = [facts.prs[candidate.pr]] if candidate.pr in facts.prs else []
     open_prs = [pr for pr in prs if pr.state == "OPEN"]
     if not open_prs:
-        return closed_pr_reason(prs, created_at)
+        return closed_pr_reason(prs)
     if sha is None or any(pr.head_sha == sha for pr in open_prs):
         return None
     return f", whose commit is not the head of #{open_prs[0].number}"
