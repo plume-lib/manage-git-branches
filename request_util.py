@@ -5,12 +5,18 @@ GitHub requests go through the `gh` command, which handles authentication.
 
 from __future__ import annotations
 
+import contextlib
+import email.utils
 import gzip
 import json
+import math
 import re
 import subprocess
+import sys
+import time
 import urllib.error
 import urllib.request
+from http import HTTPStatus
 from http.client import HTTPException
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +27,13 @@ if TYPE_CHECKING:
 COMMAND_TIMEOUT = 300
 # How long, in seconds, http waits for the server to connect or to send data.
 HTTP_TIMEOUT = 60
+# How many times http retries a request that the server refuses with status 429 (Too Many
+# Requests), as CircleCI does when a client makes more than 50 requests in a second.
+HTTP_RATE_LIMIT_RETRIES = 5
+# The most seconds that http waits before it retries a request.  If the server asks for a
+# longer wait, http does not retry the request, because a request made too soon can extend
+# the server's rate limit.
+HTTP_MAX_RETRY_WAIT = 60.0
 
 # The errors that a command or an HTTP request can raise.
 REQUEST_ERRORS = (
@@ -154,6 +167,11 @@ def http(
 ) -> bytes:
     """Make the given HTTP request, and return the response body.
 
+    If the server refuses the request with status 429 (Too Many Requests), this waits as
+    retry_wait says and retries the request, up to HTTP_RATE_LIMIT_RETRIES times, with a
+    notice on standard error.  It does not retry if the wait would exceed
+    HTTP_MAX_RETRY_WAIT.
+
     Args:
         method: an HTTP method, such as "GET".
         url: a URL.
@@ -175,6 +193,42 @@ def http(
         data = json.dumps(body).encode()
         headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    retries = 0
+    while True:
+        try:
+            return http_once(req, refusals)
+        except urllib.error.HTTPError as e:
+            if e.code != HTTPStatus.TOO_MANY_REQUESTS or retries >= HTTP_RATE_LIMIT_RETRIES:
+                raise
+            wait = retry_wait(e, retries)
+            if wait > HTTP_MAX_RETRY_WAIT:
+                raise
+            e.close()
+        print(
+            f"{url}: the server refused the request with status 429 (Too Many Requests);"
+            f" retrying in {wait:g} seconds",
+            file=sys.stderr,
+        )
+        time.sleep(wait)
+        retries += 1
+
+
+def http_once(req: urllib.request.Request, refusals: Mapping[int, str] | None) -> bytes:
+    """Make the given HTTP request once, and return the response body.
+
+    Args:
+        req: an HTTP request.
+        refusals: a map from each successful status with which the server refuses the
+            request, such as one that a sign-in page has, to a description of it.
+
+    Returns:
+        The response body, decompressed if the server compressed it.
+
+    Raises:
+        urllib.error.HTTPError: if the server refuses the request, with an error status
+            or with a status in refusals.
+    """
+    url = req.full_url
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as response:
         if refusals and response.status in refusals:
             msg = refusals[response.status]
@@ -183,6 +237,37 @@ def http(
         if response.headers.get("Content-Encoding") == "gzip":
             content = gzip.decompress(content)
     return content
+
+
+def retry_wait(error: urllib.error.HTTPError, retries: int) -> float:
+    """Return how many seconds to wait before retrying the request that the server refused.
+
+    Args:
+        error: the server's refusal of a request, whose "Retry-After" header, if any,
+            gives a number of seconds, such as "1", or a time, such as
+            "Sun, 29 Nov 2026 22:56:30 GMT".
+        retries: how many times the request has been retried, such as 0.
+
+    Returns:
+        The wait that the "Retry-After" header requests, but at least 0; or, if the header
+        is absent or is neither a number nor a time, 2 ** retries seconds, but at most
+        HTTP_MAX_RETRY_WAIT.
+    """
+    wait = min(2.0**retries, HTTP_MAX_RETRY_WAIT)
+    if value := (error.headers.get("Retry-After") if error.headers else None):
+        requested = math.nan
+        try:
+            requested = float(value)
+        except ValueError:
+            # Python 3.9 raises a TypeError for a value that is not a time.
+            with contextlib.suppress(TypeError, ValueError):
+                retry_at = email.utils.parsedate_to_datetime(value)
+                # A time without a time zone, such as one in "-0000", is ambiguous.
+                if retry_at.tzinfo is not None:
+                    requested = retry_at.timestamp() - time.time()
+        if not math.isnan(requested):
+            wait = requested
+    return max(wait, 0.0)
 
 
 class _HeadPreservingRedirectHandler(urllib.request.HTTPRedirectHandler):

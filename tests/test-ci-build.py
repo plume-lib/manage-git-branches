@@ -5,6 +5,7 @@ The tests contact no server:  fakes replace the HTTP requests that the modules m
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import subprocess
@@ -248,6 +249,80 @@ class CiBuildTest(unittest.TestCase):
                 ci_build.azure_get(url)
             self.assertEqual(ci_build.azure_get(url), {})
         self.assertEqual(calls, [False, False])
+
+    def test_http_retries_rate_limited_request(self) -> None:
+        """A request that the server refuses with status 429 is retried after a wait.
+
+        A request is retried at most HTTP_RATE_LIMIT_RETRIES times, with a notice on standard
+        error.  A refusal with another status, or one that asks for a wait longer than
+        HTTP_MAX_RETRY_WAIT, is not retried.
+        """
+
+        def refusal(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
+            headers = Message()
+            if retry_after is not None:
+                headers["Retry-After"] = retry_after
+            return urllib.error.HTTPError("https://x/", code, "refused", headers, io.BytesIO())
+
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.headers = Message()
+        response.read.return_value = b"body"
+        limit = request_util.HTTP_RATE_LIMIT_RETRIES
+        for outcomes, expected, waits in [
+            ([refusal(429, "1"), refusal(429), response], b"body", [1.0, 2.0]),
+            ([refusal(500), response], 500, []),
+            ([refusal(429, "0")] * (limit + 1) + [response], 429, [0.0] * limit),
+            ([refusal(429, "100000"), response], 429, []),
+        ]:
+            sleeps: list[float] = []
+            stderr = io.StringIO()
+            with (
+                self.subTest(expected=expected, waits=waits),
+                contextlib.redirect_stderr(stderr),
+                mock.patch.object(request_util.urllib.request, "urlopen", side_effect=outcomes),
+                mock.patch.object(request_util, "time") as fake_time,
+            ):
+                fake_time.sleep.side_effect = sleeps.append
+                if isinstance(expected, bytes):
+                    self.assertEqual(request_util.http("GET", "https://x/"), expected)
+                else:
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        request_util.http("GET", "https://x/")
+                    self.assertEqual(cm.exception.code, expected)
+                    cm.exception.close()
+            self.assertEqual(sleeps, waits)
+            self.assertEqual(stderr.getvalue().count("retrying in"), len(waits))
+
+    def test_retry_wait(self) -> None:
+        """The wait is what "Retry-After" requests, or else doubles with each retry.
+
+        The wait is at least 0, and a wait that doubles is at most HTTP_MAX_RETRY_WAIT.
+        """
+
+        def wait(retry_after: str | None, retries: int = 0) -> float:
+            headers = Message()
+            if retry_after is not None:
+                headers["Retry-After"] = retry_after
+            with urllib.error.HTTPError("https://x/", 429, "refused", headers, None) as error:
+                return request_util.retry_wait(error, retries)
+
+        self.assertEqual(wait("3"), 3.0)
+        self.assertEqual(wait("0.5"), 0.5)
+        self.assertEqual(wait("-1"), 0.0)
+        self.assertEqual(wait("100000"), 100000.0)
+        self.assertEqual(wait(None), 1.0)
+        self.assertEqual(wait(None, 2), 4.0)
+        self.assertEqual(wait(None, 20), request_util.HTTP_MAX_RETRY_WAIT)
+        self.assertEqual(wait("soon", 1), 2.0)
+        self.assertEqual(wait("nan", 1), 2.0)
+        self.assertEqual(wait("Sun, 29 Nov 2026 22:56:30 -0000", 1), 2.0)
+        self.assertEqual(wait("Sun, 29 Nov 1998 22:56:30 GMT"), 0.0)
+        future = time.time() + 30
+        self.assertAlmostEqual(
+            wait(time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(future))), 30, delta=2
+        )
 
 
 if __name__ == "__main__":
