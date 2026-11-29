@@ -2256,6 +2256,123 @@ class GithubActionsTest(RerunTestCase):
             "Not rerunning the cancelled jobs:  all_green did not fail transiently.", output
         )
 
+    def test_needs_failed(self) -> None:
+        """A job that failed only because the jobs that it needs failed is rerun with them."""
+        s = self.server
+        # Job a failed transiently.  Job all_green, which runs even if the jobs that it
+        # needs do not succeed, started after that and failed because job a failed.
+        s.gha_run("completed", "failure", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "a",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:00:00Z",
+                "completed_at": "2026-11-26T21:10:00Z",
+            },
+            {
+                "id": 103,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:10:02Z",
+                "completed_at": "2026-11-26T21:10:05Z",
+            },
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gha_job(101, "Connection reset")
+        s.gha_job(
+            103,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        for args in [[], ["--only-if-all-transient"]]:
+            with self.subTest(args=args):
+                output = self.assert_reruns(
+                    ["gh run rerun --repo org/repo --failed 100"], *args, self.RUN
+                )
+                for message in [
+                    "a: transient: Connection reset",
+                    "all_green: failed only because other jobs failed",
+                    "Reran the failed jobs.",
+                ]:
+                    self.assertIn(message, output)
+                self.assertNotIn("not transient", output)
+        # A URL that names job all_green reruns every failed job, which it examines.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
+        )
+        self.assertIn("a: transient: Connection reset", output)
+        # If job a did not fail transiently, no job is rerun, even for that URL.
+        s.gha_job(101, "Test failed")
+        for url in [self.RUN, f"{self.RUN}/job/103"]:
+            with self.subTest(url=url):
+                output = self.assert_reruns([], url)
+                self.assertIn("a: not transient", output)
+                self.assertNotIn("all_green: not transient", output)
+        # Another job that failed transiently is rerun alone, which reruns all_green too.
+        s.gha_job(104, "Read timed out")
+        jobs.insert(1, {**jobs[0], "id": 104, "name": "d"})
+        for url in [self.RUN, f"{self.RUN}/job/103"]:
+            with self.subTest(url=url):
+                self.assert_reruns(["gh run rerun --repo org/repo --job 104"], url)
+        jobs.pop(1)
+        s.gha_job(101, "Connection reset")
+
+        # Rerunning every failed job would rerun all_green, which has already been run the
+        # maximum number of times, so only job a is rerun.  An earlier attempt ran
+        # all_green too.
+        all_pages = s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"]
+        all_pages.append({"jobs": [{**jobs[1], "id": 3, "started_at": "2026-11-26T20:00:00Z"}]})
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --job 101"], "--max-attempts", "2", self.RUN
+        )
+        self.assertIn("Not rerunning all_green:  it has already been run 2 times.", output)
+        self.assert_reruns([], "--only-if-all-transient", "--max-attempts", "2", self.RUN)
+        all_pages.pop()
+
+        # Two such jobs that run at the same time do not prevent each other's recognition.
+        s.gha_job(
+            104,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        jobs.append(
+            {
+                **jobs[1],
+                "id": 104,
+                "name": "all_green_2",
+                "started_at": "2026-11-26T21:10:03Z",
+                "completed_at": "2026-11-26T21:10:06Z",
+            }
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        for name in ["all_green", "all_green_2"]:
+            self.assertIn(f"{name}: failed only because other jobs failed", output)
+        jobs.pop()
+
+        # A job that started before another job failed did not fail because of it.
+        jobs[1]["started_at"] = "2026-11-26T21:09:00Z"
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("all_green: not transient", output)
+        jobs[1]["started_at"] = "2026-11-26T21:10:02Z"
+        # A job whose log shows its own failure did not fail only because of job a.
+        s.gha_job(
+            103,
+            "src/Main.java:3: error: lint failure\n##[error]Process completed with exit code 1.",
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("all_green: not transient", output)
+        # A job that failed when no other job failed is not transient.
+        s.gha_job(
+            103,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        jobs.pop(0)
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("all_green: not transient", output)
+
     def test_replaced_run(self) -> None:
         """No job of a run that a newer run replaces is rerun, even one that failed transiently.
 
