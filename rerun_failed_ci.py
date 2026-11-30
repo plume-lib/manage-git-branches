@@ -399,6 +399,24 @@ BUILD_FAILED_RE = re.compile(r"\bBUILD FAILED\b")
 
 # Matches the line in which Maven reports that a run failed, "[INFO] BUILD FAILURE".
 MAVEN_BUILD_FAILURE_RE = re.compile(r"\s*\[INFO\] BUILD FAILURE\s*$")
+# Matches the line in which Maven reports that a run failed because Maven could not read
+# the POMs of some projects, such as "[ERROR] The build could not read 1 project -> [Help
+# 1]".  Maven prints it instead of the line that MAVEN_BUILD_FAILURE_RE matches.
+MAVEN_UNREADABLE_PROJECTS_RE = re.compile(r"\s*\[ERROR\] The build could not read \d+ projects?\b")
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, with which
+# Maven starts its list of the problems in the POM of a project that it could not read,
+# such as "The project com.example:app:1.0 (/a/app/pom.xml) has 4 errors".
+MAVEN_PROJECT_ERRORS_RE = re.compile(r"The project \S+ \(.*\) has \d+ errors?")
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, of a
+# build extension that Maven could not resolve, such as "Unresolvable build extension:
+# Plugin org.apache.felix:maven-bundle-plugin:5.1.8 or one of its dependencies could not
+# be resolved:".  MAVEN_UNRESOLVED_RE also matches it.
+MAVEN_UNRESOLVED_EXTENSION_RE = re.compile(r"Unresolvable build extension: ")
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, of a
+# packaging that no plugin or build extension that Maven resolved defines, such as
+# "Unknown packaging: bundle @ line 12, column 3".  A build extension that Maven could not
+# resolve, as MAVEN_UNRESOLVED_EXTENSION_RE matches, can define the packaging.
+MAVEN_UNKNOWN_PACKAGING_RE = re.compile(r"Unknown packaging: ")
 # Matches the line in which Maven reports that a run succeeded, "[INFO] BUILD SUCCESS".
 MAVEN_BUILD_SUCCESS_RE = re.compile(r"\s*\[INFO\] BUILD SUCCESS\s*$")
 # Matches the line with which Maven starts a run, "[INFO] Scanning for projects...".
@@ -1161,10 +1179,14 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     record, then the rerun fails in the same way until the record expires (after a day,
     by default); only `--max-attempts` limits the reruns of such a failure.
 
-    The last run of Maven failed if a line that matches MAVEN_BUILD_FAILURE_RE is followed
-    by no line that matches MAVEN_BUILD_SUCCESS_RE or MAVEN_RUN_START_RE.  Maven describes
-    the failures in the lines that follow it and that match MAVEN_ERROR_RE, other than
-    those that MAVEN_ADVICE_RE matches.  Each nonempty description must match
+    The last run of Maven failed if a line that matches MAVEN_BUILD_FAILURE_RE or
+    MAVEN_UNREADABLE_PROJECTS_RE is followed by no line that matches
+    MAVEN_BUILD_SUCCESS_RE or MAVEN_RUN_START_RE.  Maven describes the failures in the
+    lines that follow it and that match MAVEN_ERROR_RE, other than those that
+    MAVEN_ADVICE_RE or MAVEN_PROJECT_ERRORS_RE matches.  A description that
+    MAVEN_UNKNOWN_PACKAGING_RE matches is also skipped if some description matches
+    MAVEN_UNRESOLVED_EXTENSION_RE, because the build extension that Maven did not resolve
+    can define the packaging.  Each other nonempty description must match
     MAVEN_UNRESOLVED_RE or one of MAVEN_NOT_FOUND_RES, and at least one must match one of
     MAVEN_NOT_FOUND_RES.  A description that matches MAVEN_UNRESOLVED_RE but none of
     MAVEN_NOT_FOUND_RES, such as "Plugin ... or one of its dependencies could not be
@@ -1197,7 +1219,12 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         transient failure.
     """
     last_failure = max(
-        (i for i, line in enumerate(lines) if MAVEN_BUILD_FAILURE_RE.match(line)), default=None
+        (
+            i
+            for i, line in enumerate(lines)
+            if MAVEN_BUILD_FAILURE_RE.match(line) or MAVEN_UNREADABLE_PROJECTS_RE.match(line)
+        ),
+        default=None,
     )
     if last_failure is None:
         return None
@@ -1210,6 +1237,11 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         for line in after_failure
     ):
         return None
+    # True if Maven did not resolve a build extension, which can define a packaging.
+    unresolved_extension = any(
+        (error := MAVEN_ERROR_RE.match(line)) and MAVEN_UNRESOLVED_EXTENSION_RE.search(error[1])
+        for line in after_failure
+    )
     urls: list[str] = []
     # True if the last description matched MAVEN_UNRESOLVED_RE or MAVEN_DEPENDENCY_RE but
     # named no missing artifact, so the next description must give its cause.
@@ -1222,7 +1254,12 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         if not error:
             continue
         description = MAVEN_HELP_RE.sub("", error[1]).strip()
-        if not description or MAVEN_ADVICE_RE.match(description):
+        if (
+            not description
+            or MAVEN_ADVICE_RE.match(description)
+            or MAVEN_PROJECT_ERRORS_RE.fullmatch(description)
+            or (unresolved_extension and MAVEN_UNKNOWN_PACKAGING_RE.match(description))
+        ):
             if awaiting_cause:
                 return None
             dependency_allowed = False
