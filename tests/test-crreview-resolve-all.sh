@@ -256,20 +256,24 @@ esac
 case "${output}" in
   *"cannot find the pull request of proj-local"*) fail "a clone without a GitHub remote is reported: ${output}" ;;
 esac
+# The list of failures extends to the refusals, if any, or else to the end.
+failures=$(printf '%s\n' "${output}" \
+  | sed -n '/^crreview-resolve-all: crreview-resolve failed in:$/,/^crreview-resolve-all: crreview-resolve refused/p')
+case "${failures}" in
+  *"proj-branch-dependent-refuses"*) fail "a refusal is reported as a failure: ${output}" ;;
+esac
 case "${output}" in
   *"crreview-resolve failed in:
-proj-branch-other-fails"*) ;;
+proj-branch-other-fails
+crreview-resolve-all: crreview-resolve refused"*) ;;
   *) fail "the output does not report the failed run: ${output}" ;;
 esac
+# The refusal comes last, with a command that addresses the comments in an
+# interactive session of the agent.
 case "${output}" in
-  *"crreview-resolve failed in:"*"proj-branch-dependent-refuses"*)
-    fail "a refusal is reported as a failure: ${output}"
-    ;;
-esac
-case "${output}" in
-  *"crreview-resolve refused to run an agent in"*"interactive session:
-proj-branch-dependent-refuses"*) ;;
-  *) fail "the output does not report the refusal: ${output}" ;;
+  *"crreview-resolve refused to run an agent in"*"by running each of these commands:
+cd ${scan}/proj-branch-dependent-refuses && codex '\$crreview-resolve'") ;;
+  *) fail "the output does not end with the refusal and its command: ${output}" ;;
 esac
 # A header precedes the output of each run that prints something, and only
 # such a run.
@@ -300,9 +304,9 @@ if [ "${run_status}" -ne 3 ]; then
   fail "the exit status is ${run_status}, not 3, although every run succeeded or refused: ${errors}"
 fi
 case "${errors}" in
-  *"crreview-resolve refused to run an agent in"*"interactive session:
-proj-branch-dependent-refuses"*) ;;
-  *) fail "the standard error does not report the refusal: ${errors}" ;;
+  *"crreview-resolve refused to run an agent in"*"by running each of these commands:
+cd ${scan}/proj-branch-dependent-refuses && claude /crreview-resolve") ;;
+  *) fail "the standard error does not end with the refusal and its command: ${errors}" ;;
 esac
 expected="Zed-dup --quiet
 proj-branch-current --quiet
