@@ -1528,6 +1528,32 @@ class ClassifyTest(unittest.TestCase):
                 (plugin_pom,),
                 (0, f"{plugin_pom} exists now."),
             ),
+            # Likewise, with the stack trace that Gradle prints under --stacktrace, which
+            # repeats the report that Gradle did not find the plugin.
+            (
+                plugin_not_found.replace(
+                    "BUILD FAILED",
+                    "* Exception is:\n"
+                    "org.gradle.api.plugins.UnknownPluginException: Plugin [id:"
+                    " 'org.example.x', version: '1.0'] was not found in any of the"
+                    " following sources:\n"
+                    "\tat org.gradle.plugin.use.internal.DefaultPluginRequestApplicator"
+                    ".resolvePluginRequest(DefaultPluginRequestApplicator.java:222)\n"
+                    "\nBUILD FAILED",
+                ),
+                (plugin_pom,),
+                (0, f"{plugin_pom} exists now."),
+            ),
+            # `gradlew-retry` reported that the Gradle Plugin Portal serves the plugin,
+            # which the portal no longer does.
+            (
+                (
+                    f"{plugin_not_found}\ngradlew-retry: {plugin_pom} exists.\n"
+                    f"{GRADLEW_RETRYING}\n{plugin_not_found}"
+                ),
+                (),
+                (0, f"gradlew-retry: {plugin_pom} exists."),
+            ),
             # The Gradle Plugin Portal serves a plugin, and Maven Central serves an artifact.
             (
                 f"{plugin_not_found}\n{OPTIONS_NOT_FOUND}",
@@ -1560,6 +1586,17 @@ class ClassifyTest(unittest.TestCase):
                     " of the following sources:"
                 ),
                 (plugin_pom,),
+                (1, ""),
+            ),
+            # Gradle reported a plugin, without its repositories, in its report of an
+            # artifact that Maven Central serves.
+            (
+                (
+                    f"{plugin_not_found}\n{OPTIONS_NOT_FOUND}\n"
+                    "     Plugin [id: 'org.example.y', version: '1.0'] was not found in any"
+                    " of the following sources:"
+                ),
+                (plugin_pom, OPTIONS_POM),
                 (1, ""),
             ),
         ]:
