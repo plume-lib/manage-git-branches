@@ -37,16 +37,19 @@
 # first one.  A directory whose HEAD is an older commit would make commits
 # that the push rejects.
 #
-# Each run of `crreview-resolve` gets a `--prerequisite-dir` option for each
-# other directory where this command runs `crreview-resolve` for a pull
-# request of the same repository.  If the pull request lands after another
-# pull request that is still open, as a line such as "Land after #123." in
-# its description says, then CodeRabbit's comments on it can be about the
-# other pull request's code.  `crreview-resolve` lets the AI agent fix such
-# code in the other pull request's directory, and it merges each fix into the
-# branches of the pull requests that land after it, as far as the pull
-# request whose comments it addresses.  So a run can push to the branches of
-# other directories.
+# A pull request's prerequisites are the pull requests that it lands after,
+# as lines such as "Land after #123." in its description say.  If a
+# prerequisite is still open, then CodeRabbit's comments on the pull request
+# can be about the prerequisite's code.  Each run of `crreview-resolve` gets
+# a `--prerequisite-dir` option for each other directory where this command
+# runs `crreview-resolve` for a prerequisite of the same repository, for a
+# prerequisite of that prerequisite, and so on.  `crreview-resolve` lets the
+# AI agent fix a prerequisite's code in the prerequisite's directory, and it
+# merges each fix into the branches of the pull requests that land after it,
+# as far as the pull request whose comments it addresses.  So a run can push
+# to the branches of other directories.  A directory that no longer exists
+# when the run starts, as when it was removed during an earlier run, is not
+# passed.
 #
 # `crreview-resolve` runs in one directory at a time, because each run can
 # start an AI agent session.  A run that finds no CodeRabbit comments to
@@ -66,7 +69,8 @@
 # as a pull request that someone else opened.
 #
 #   --dry-run  run nothing; just print each directory where this command
-#              would run `crreview-resolve`, and its pull request
+#              would run `crreview-resolve`, its pull request, and the
+#              prerequisites' directories that the run could push to
 #   --agent    the AI agent, which is passed to `crreview-resolve`
 #   -C DIR     the directory that holds the working copy directories
 #
@@ -205,7 +209,9 @@ working_copy_directories "${base}" > "${work}/entries"
 
 # Find each working copy directory's pull request.  Each line of
 # ${work}/holders is a pull request's URL, its head commit, the directory's
-# HEAD commit, and the directory.  The loop reads the entries from file
+# HEAD commit, its prerequisites as `open_pull_request` writes them in
+# ${open_pull_request_prerequisites} (or "-" if there are none), and the
+# directory.  The loop reads the entries from file
 # descriptor 3, so that its commands can use the standard input.
 : > "${work}/holders"
 while IFS= read -r dir <&3; do
@@ -224,8 +230,9 @@ while IFS= read -r dir <&3; do
       "is by ${open_pull_request_author}"
     continue
   fi
-  printf '%s\t%s\t%s\t%s\n' "${open_pull_request_url}" "${open_pull_request_head_oid}" \
-    "$(git -C "${path}" rev-parse HEAD)" "${dir}" >> "${work}/holders"
+  printf '%s\t%s\t%s\t%s\t%s\n' "${open_pull_request_url}" "${open_pull_request_head_oid}" \
+    "$(git -C "${path}" rev-parse HEAD)" "${open_pull_request_prerequisites:--}" "${dir}" \
+    >> "${work}/holders"
 done 3< "${work}/entries"
 
 # Choose one directory for each pull request.  Each line of ${work}/plan is
@@ -236,13 +243,13 @@ awk -F "${tab}" '
   {
     n++
     url[n] = $1
-    dir[n] = $4
+    dir[n] = $5
     if (!($1 in chosen)) {
       order[++urls] = $1
-      chosen[$1] = $4
+      chosen[$1] = $5
     }
     if ($2 == $3 && !($1 in current)) {
-      current[$1] = $4
+      current[$1] = $5
     }
   }
   END {
@@ -263,9 +270,16 @@ awk -F "${tab}" '
     }
   }' "${work}/holders" > "${work}/plan"
 
-# Each line of ${work}/runs is the URL and the directory of a "run" line of
-# ${work}/plan.
-awk -F "${tab}" -v OFS="${tab}" '$1 == "run" { print $2, $3 }' "${work}/plan" > "${work}/runs"
+# Each line of ${work}/runs is the URL, the prerequisites, and the directory
+# of a "run" line of ${work}/plan, in the same order.
+awk -F "${tab}" -v OFS="${tab}" '
+  FNR == NR {
+    if ($1 == "run") {
+      run[$3] = 1
+    }
+    next
+  }
+  $5 in run { print $1, $4, $5 }' "${work}/plan" "${work}/holders" > "${work}/runs"
 
 # Copy the standard input to the standard output, preceded by the line $1, or
 # print nothing if the standard input is empty.  A final line that lacks a
@@ -287,33 +301,69 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
     echo "${SCRIPT_NAME}: skipping ${dir}, whose pull request ${url} is also in ${chosen}"
     continue
   fi
-  if [ "${dry_run}" = true ]; then
-    echo "Would run crreview-resolve in ${dir} for ${url}"
-    continue
-  fi
-  # The arguments of `crreview-resolve`, after "--quiet".  The prerequisite
-  # directories are the other directories where `crreview-resolve` runs for
-  # pull requests of the same repository, whose URLs are the same but for
-  # the number.
+  # The arguments of `crreview-resolve`, after "--quiet".
   if [ "${agent_given}" = true ]; then
     set -- --agent "${agent}"
   else
     set --
   fi
-  # A URL holds no backslash, which `awk -v` would interpret, but a
-  # directory's name can.
+  # The directories of the runs for the prerequisites of ${url} that are of
+  # its repository, and for their prerequisites of that repository, and so
+  # on, in the order of ${work}/runs.  A pull request is identified by its
+  # key, as `open_pull_request` writes the prerequisites, such as
+  # "org/repo#123".  A URL holds no backslash, which `awk -v` would
+  # interpret, but a directory's name can.
   awk -F "${tab}" -v url="${url}" '
-    function repository(u) {
-      sub(/\/pull\/[0-9]+$/, "", u)
+    # The key of the pull request whose URL is u.
+    function key(u) {
+      u = tolower(u)
+      sub(/^https:\/\/github\.com\//, "", u)
+      sub(/\/pull\//, "#", u)
       return u
     }
-    repository($1) == repository(url) { print $2 }
-  ' "${work}/runs" > "${work}/prerequisite-dirs"
+    # The repository of the key k, such as "org/repo" for "org/repo#123".
+    function repository(k) {
+      sub(/#[0-9]+$/, "", k)
+      return k
+    }
+    {
+      k = key($1)
+      order[++n] = k
+      prerequisites[k] = $2
+      dir[k] = $3
+    }
+    END {
+      start = key(url)
+      seen[start] = 1
+      queue[queued = 1] = start
+      for (q = 1; q <= queued; q++) {
+        m = split(prerequisites[queue[q]], p, ",")
+        for (i = 1; i <= m; i++) {
+          if ((p[i] in dir) && !(p[i] in seen) && repository(p[i]) == repository(start)) {
+            seen[p[i]] = 1
+            queue[++queued] = p[i]
+          }
+        }
+      }
+      for (i = 1; i <= n; i++) {
+        if (order[i] != start && (order[i] in seen)) {
+          print dir[order[i]]
+        }
+      }
+    }' "${work}/runs" > "${work}/prerequisite-dirs"
+  # The prerequisite directories, separated by ", ", for --dry-run.
+  shown=""
   while IFS= read -r prerequisite_dir; do
-    if [ "${prerequisite_dir}" != "${dir}" ]; then
+    # `crreview-resolve` fails for a directory that does not exist.
+    if [ -d "${base}/${prerequisite_dir}" ]; then
       set -- "$@" --prerequisite-dir "${base}/${prerequisite_dir}"
+      shown="${shown:+${shown}, }${prerequisite_dir}"
     fi
   done < "${work}/prerequisite-dirs"
+  if [ "${dry_run}" = true ]; then
+    echo "Would run crreview-resolve in ${dir} for ${url}${shown:+, which could also push to ${shown}}"
+    continue
+  fi
   # The pipeline's status is that of print_with_header, so the run writes its
   # own status to a file.
   echo 1 > "${work}/run-status"
