@@ -321,9 +321,16 @@ The commands are:
   branch's pull request, in each working copy directory that holds an open
   pull request that you opened:  one whose head is the branch that
   `git push` in the directory pushes to.
+  A pull request's prerequisites are the pull requests that it lands after,
+  as lines such as "Land after #123." in its description say.  The run for a
+  pull request can also fix the code of the prerequisites, and of their
+  prerequisites, that are open pull requests of the same repository in other
+  directories where this command runs `crreview-resolve`.  It makes each fix
+  in the prerequisite's directory, and it merges the fixes into the branches
+  of the pull requests that land after the prerequisite.
 
-  With `--dry-run`, it prints
-  the directories and pull requests but runs nothing.  `--agent` is passed
+  With `--dry-run`, it prints the directories, the pull requests, and the
+  prerequisites' directories, but runs nothing.  `--agent` is passed
   to `crreview-resolve`.  Run it in a directory that holds the working copy
   directories, or pass that directory with `-C`.
 * [`fix-ci-all`](fix-ci-all)

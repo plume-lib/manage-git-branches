@@ -1095,9 +1095,16 @@ pr_repositories() {
 ## working copy directory DIRECTORY holds, such as
 ## "https://github.com/ORG/REPO/pull/123", ${open_pull_request_author} to the
 ## GitHub login of the user who opened it, such as "octocat", and
-## ${open_pull_request_head_oid} to the hash of its head commit.  NAME is how
-## a diagnostic refers to DIRECTORY, such as "proj-branch-feature"; used for
-## diagnostics.
+## ${open_pull_request_head_oid} to the hash of its head commit, and
+## ${open_pull_request_prerequisites} to the pull requests that it lands
+## after, or to the empty string if there are none.  The prerequisites are the
+## pull requests that lines of the pull request's description name, such as
+## "Land after #123.", "land after ORG/REPO#123.", or
+## "Land after https://github.com/ORG/REPO/pull/123.".  Each is written in
+## lower case as its base repository's GitHub slug and its number, such as
+## "org/repo#123", and they are separated by commas, such as
+## "org/repo#12,org/repo#34".  NAME is how a diagnostic refers to DIRECTORY,
+## such as "proj-branch-feature"; used for diagnostics.
 ##
 ## A working copy directory holds a pull request if the pull request's head is
 ## the branch that `git push` in the directory pushes the directory's branch
@@ -1122,8 +1129,18 @@ open_pull_request() {
     return 2
   fi
   pr_repositories "$1" "${open_pull_request_branch}" || return 1
+  # Each line is the author, the head commit, the URL, and the prerequisites,
+  # or "-" if there are none.
+  # shellcheck disable=SC2016 # $base and $prerequisites are jq variables.
   if ! open_pull_request_all="$(branch_pulls "${pr_base_repo}" "${pr_head_repo}" \
-    "${pr_head_branch}" open '"\(.user.login) \(.head.sha) \(.html_url)"')"; then
+    "${pr_head_branch}" open '.base.repo.full_name as $base
+      | ([.body // ""
+          | scan("(?im)^[ \\t]*land[ \\t]+after\\b([^\\n]*)") | .[0]
+          | scan("https://github\\.com/([\\w.-]+/[\\w.-]+)/(?:pull|issues)/([0-9]+)|(?:([\\w.-]+/[\\w.-]+))?#([0-9]+)")
+          | if .[0] then "\(.[0])#\(.[1])" else "\(.[2] // $base)#\(.[3])" end
+          | ascii_downcase]
+         | unique | join(",")) as $prerequisites
+      | "\(.user.login) \(.head.sha) \(.html_url) \(if $prerequisites == "" then "-" else $prerequisites end)"')"; then
     echo "${SCRIPT_NAME}: cannot find the pull request of $2" >&2
     return 2
   fi
@@ -1137,4 +1154,9 @@ open_pull_request() {
   open_pull_request_line="${open_pull_request_line#* }"
   # shellcheck disable=SC2034 # set for the caller
   open_pull_request_url="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  open_pull_request_prerequisites="${open_pull_request_line%% *}"
+  if [ "${open_pull_request_prerequisites}" = - ]; then
+    open_pull_request_prerequisites=""
+  fi
 }

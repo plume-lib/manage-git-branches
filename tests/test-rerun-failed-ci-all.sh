@@ -44,7 +44,8 @@ sanitize_git_env "${work}"
 # the open pull requests of ${work}/prs/BRANCH whose head repository OWNER
 # owns.  Each line of ${work}/prs/BRANCH is "HEAD AUTHOR OID URL", which
 # describes an open pull request whose head branch is BRANCH of the
-# repository HEAD, such as "someone/proj".  The fake fails, printing the
+# repository HEAD, such as "someone/proj", and that lands after no other pull
+# request.  The fake fails, printing the
 # contents of ${work}/prs/BRANCH.error, if that file exists, and it fails
 # unless it is told the host github.com, without which ${GH_HOST} could
 # choose the host, and to return every page of the answer.  Each call's
@@ -87,7 +88,7 @@ case "\$1 \$2" in
       exit 1
     fi
     if [ -f "${work}/prs/\${branch}" ]; then
-      awk -v owner="\${owner}" 'index(tolower(\$1), tolower(owner) "/") == 1 { print \$2, \$3, \$4, \$1 }' \
+      awk -v owner="\${owner}" 'index(tolower(\$1), tolower(owner) "/") == 1 { print \$2, \$3, \$4, "-", \$1 }' \
         "${work}/prs/\${branch}"
     fi
     ;;
