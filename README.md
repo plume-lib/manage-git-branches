@@ -321,6 +321,9 @@ The commands are:
   branch's pull request, in each working copy directory that holds an open
   pull request that you opened:  one whose head is the branch that
   `git push` in the directory pushes to.
+  Each run can also fix, in their own directories, the code of open pull
+  requests that the pull request lands after, and it merges the fixes into
+  the branches of the pull requests that land after them.
 
   With `--dry-run`, it prints
   the directories and pull requests but runs nothing.  `--agent` is passed

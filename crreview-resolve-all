@@ -37,6 +37,17 @@
 # first one.  A directory whose HEAD is an older commit would make commits
 # that the push rejects.
 #
+# Each run of `crreview-resolve` gets a `--prerequisite-dir` option for each
+# other directory where this command runs `crreview-resolve` for a pull
+# request of the same repository.  If the pull request lands after another
+# pull request that is still open, as a line such as "Land after #123." in
+# its description says, then CodeRabbit's comments on it can be about the
+# other pull request's code.  `crreview-resolve` lets the AI agent fix such
+# code in the other pull request's directory, and it merges each fix into the
+# branches of the pull requests that land after it, as far as the pull
+# request whose comments it addresses.  So a run can push to the branches of
+# other directories.
+#
 # `crreview-resolve` runs in one directory at a time, because each run can
 # start an AI agent session.  A run that finds no CodeRabbit comments to
 # address starts no session and prints nothing.  The output of each other run
@@ -50,7 +61,9 @@
 # interactive session of the agent, such as
 # "cd /home/me/proj-branch-feature && claude /crreview-resolve".
 # `crreview-resolve` refuses for a pull request that targets the default
-# branch and lands after another pull request that is still open.
+# branch and lands after another pull request that is still open and that is
+# not in one of the directories that it gets with `--prerequisite-dir`, such
+# as a pull request that someone else opened.
 #
 #   --dry-run  run nothing; just print each directory where this command
 #              would run `crreview-resolve`, and its pull request
@@ -174,11 +187,6 @@ if [ "${dry_run}" = false ] && ! command -v crreview-resolve > /dev/null; then
     "get it from https://github.com/mernst/mdedots/blob/main/share/crreview-resolve" >&2
   exit 1
 fi
-if [ "${agent_given}" = true ]; then
-  set -- --agent "${agent}"
-else
-  set --
-fi
 
 make_temp_dir
 work="${temp_dir}"
@@ -255,6 +263,10 @@ awk -F "${tab}" '
     }
   }' "${work}/holders" > "${work}/plan"
 
+# Each line of ${work}/runs is the URL and the directory of a "run" line of
+# ${work}/plan.
+awk -F "${tab}" -v OFS="${tab}" '$1 == "run" { print $2, $3 }' "${work}/plan" > "${work}/runs"
+
 # Copy the standard input to the standard output, preceded by the line $1, or
 # print nothing if the standard input is empty.  A final line that lacks a
 # newline gets one if it is the only line.
@@ -279,6 +291,29 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
     echo "Would run crreview-resolve in ${dir} for ${url}"
     continue
   fi
+  # The arguments of `crreview-resolve`, after "--quiet".  The prerequisite
+  # directories are the other directories where `crreview-resolve` runs for
+  # pull requests of the same repository, whose URLs are the same but for
+  # the number.
+  if [ "${agent_given}" = true ]; then
+    set -- --agent "${agent}"
+  else
+    set --
+  fi
+  # A URL holds no backslash, which `awk -v` would interpret, but a
+  # directory's name can.
+  awk -F "${tab}" -v url="${url}" '
+    function repository(u) {
+      sub(/\/pull\/[0-9]+$/, "", u)
+      return u
+    }
+    repository($1) == repository(url) { print $2 }
+  ' "${work}/runs" > "${work}/prerequisite-dirs"
+  while IFS= read -r prerequisite_dir; do
+    if [ "${prerequisite_dir}" != "${dir}" ]; then
+      set -- "$@" --prerequisite-dir "${base}/${prerequisite_dir}"
+    fi
+  done < "${work}/prerequisite-dirs"
   # The pipeline's status is that of print_with_header, so the run writes its
   # own status to a file.
   echo 1 > "${work}/run-status"

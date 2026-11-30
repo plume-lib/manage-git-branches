@@ -52,14 +52,18 @@ sanitize_git_env "${work}"
 # and to return every page of the answer.  Each call's arguments are
 # appended to ${work}/gh.log.
 # The fake `crreview-resolve` appends the name of its directory and its
-# arguments to ${work}/runs.log.  If the directory's name ends in "-fails", it
+# arguments other than `--prerequisite-dir DIR` to ${work}/runs.log, and it
+# writes each such DIR, relative to ${scan} if it is in ${scan}, to
+# ${work}/prerequisite-dirs/NAME, where NAME is the name of its directory.  If the directory's name ends in "-fails", it
 # prints a message on standard error and fails.  If the directory's name ends
 # in "-refuses", it prints a message on standard error and exits with status
 # 3, as `crreview-resolve` does when it refuses to run an agent.  In
 # proj-branch-feature, it prints a message on standard output.  Elsewhere, it
 # prints nothing, as `crreview-resolve --quiet` does when there are no
 # comments to address.
-mkdir -p "${work}/bin" "${work}/prs"
+# The directory that holds the working copy directories.
+scan="${work}/scan"
+mkdir -p "${work}/bin" "${work}/prs" "${work}/prerequisite-dirs"
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "${work}/gh.log"
@@ -111,7 +115,21 @@ EOF
 cat > "${work}/bin/crreview-resolve" << EOF
 #!/bin/sh
 dir="\$(basename -- "\$(pwd)")"
-echo "\${dir}" "\$@" >> "${work}/runs.log"
+args=""
+: > "${work}/prerequisite-dirs/\${dir}"
+while [ "\$#" -ne 0 ]; do
+  case "\$1" in
+    --prerequisite-dir)
+      printf '%s\n' "\${2#"${scan}/"}" >> "${work}/prerequisite-dirs/\${dir}"
+      shift 2
+      ;;
+    *)
+      args="\${args} \$1"
+      shift
+      ;;
+  esac
+done
+echo "\${dir}\${args}" >> "${work}/runs.log"
 case "\${dir}" in
   *-fails)
     echo "crreview-resolve: failing in \${dir}" >&2
@@ -132,7 +150,6 @@ export PATH
 # The directory that holds the working copy directories is itself a clone,
 # whose branch has an open pull request, so that an ordinary directory in it
 # is inside a working tree with a pull request.
-scan="${work}/scan"
 git init -q -b outer "${scan}"
 git -C "${scan}" remote add origin https://github.com/someone/outer
 git -C "${scan}" commit -q --allow-empty -m "Outer commit"
@@ -175,6 +192,10 @@ make_clone Zed-dup dup
 make_clone alpha-dup dup
 git -C "${scan}/proj" worktree add -q -b wt "${scan}/proj-branch-wt"
 ln -s proj-branch-feature "${scan}/link-to-feature"
+# A clone of another repository.
+git init -q -b side "${scan}/outer-branch-side"
+git -C "${scan}/outer-branch-side" remote add origin https://github.com/someone/outer
+git -C "${scan}/outer-branch-side" commit -q --allow-empty -m "Commit of outer-branch-side"
 mkdir "${scan}/plain"
 make_clone .hidden hidden
 
@@ -196,6 +217,8 @@ open_pr HEAD someone/proj me 15
 open_pr hidden someone/proj me 6
 echo "someone/outer me 0000000000000000000000000000000000000000 https://github.com/someone/outer/pull/7" \
   > "${work}/prs/outer"
+echo "someone/outer me 0000000000000000000000000000000000000000 https://github.com/someone/outer/pull/17" \
+  > "${work}/prs/side"
 open_pr theirs someone/proj alice 8
 open_pr warns someone/proj me 9
 open_pr local someone/proj me 10
@@ -218,6 +241,7 @@ if [ "${run_status}" -ne 1 ]; then
   fail "the exit status is ${run_status}, not 1, although a crreview-resolve run failed and another refused"
 fi
 expected="Zed-dup --quiet --agent codex
+outer-branch-side --quiet --agent codex
 proj-branch-current --quiet --agent codex
 proj-branch-dependent-refuses --quiet --agent codex
 proj-branch-feature --quiet --agent codex
@@ -230,6 +254,26 @@ if [ "$(cat "${work}/runs.log")" != "${expected}" ]; then
 $(cat "${work}/runs.log")
 not:
 ${expected}"
+fi
+# Each run gets the other directories where a run is for a pull request of
+# the same repository, which might hold its prerequisites, but not the
+# directories that are skipped.
+expected="Zed-dup
+proj-branch-current
+proj-branch-dependent-refuses
+proj-branch-other-fails
+proj-branch-warns
+proj-branch-wt
+proj-fork-me-branch-forked"
+if [ "$(cat "${work}/prerequisite-dirs/proj-branch-feature")" != "${expected}" ]; then
+  fail "the prerequisite directories of proj-branch-feature are:
+$(cat "${work}/prerequisite-dirs/proj-branch-feature")
+not:
+${expected}"
+fi
+if [ -s "${work}/prerequisite-dirs/outer-branch-side" ]; then
+  fail "the prerequisite directories of outer-branch-side, the only one of its repository, are:
+$(cat "${work}/prerequisite-dirs/outer-branch-side")"
 fi
 case "${output}" in
   *"skipping proj-branch-feature-copy, whose pull request https://github.com/someone/proj/pull/1 is also in proj-branch-feature"*) ;;
@@ -309,6 +353,7 @@ cd ${scan}/proj-branch-dependent-refuses && claude /crreview-resolve") ;;
   *) fail "the standard error does not end with the refusal and its command: ${errors}" ;;
 esac
 expected="Zed-dup --quiet
+outer-branch-side --quiet
 proj-branch-current --quiet
 proj-branch-dependent-refuses --quiet
 proj-branch-feature --quiet
