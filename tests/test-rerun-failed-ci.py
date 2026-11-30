@@ -1723,9 +1723,30 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Maven Central does not serve the build extension.
             (BUNDLE_PLUGIN_NOT_FOUND, (), (1, "")),
-            # A packaging is unknown, but Maven resolved every build extension.
+            # A packaging is unknown, and no description names an unresolvable build
+            # extension.
             (
                 BUNDLE_PLUGIN_NOT_FOUND.replace("Unresolvable build extension: ", ""),
+                (BUNDLE_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # The project has no id.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND.replace(
+                    "The project com.google.guava:guava:33.1.0.2-jre (", "The project ("
+                ),
+                (BUNDLE_PLUGIN_JAR,),
+                (0, f"{BUNDLE_PLUGIN_JAR} exists now."),
+            ),
+            # Another project's packaging is unknown, and no build extension that Maven did
+            # not resolve for that project can define it.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND.replace(
+                    "[ERROR] \n[ERROR] To see",
+                    "[ERROR]   The project com.example:app:1.0 (/a/app/pom.xml) has 1 error\n"
+                    "[ERROR]     Unknown packaging: jarr @ line 7, column 14\n"
+                    "[ERROR] \n[ERROR] To see",
+                ),
                 (BUNDLE_PLUGIN_JAR,),
                 (1, ""),
             ),

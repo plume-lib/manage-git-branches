@@ -405,12 +405,15 @@ MAVEN_BUILD_FAILURE_RE = re.compile(r"\s*\[INFO\] BUILD FAILURE\s*$")
 MAVEN_UNREADABLE_PROJECTS_RE = re.compile(r"\s*\[ERROR\] The build could not read \d+ projects?\b")
 # Matches the description, without the "[ERROR]" prefix and leading whitespace, with which
 # Maven starts its list of the problems in the POM of a project that it could not read,
-# such as "The project com.example:app:1.0 (/a/app/pom.xml) has 4 errors".
-MAVEN_PROJECT_ERRORS_RE = re.compile(r"The project \S+ \(.*\) has \d+ errors?")
+# such as "The project com.example:app:1.0 (/a/app/pom.xml) has 4 errors".  If the
+# project has no id, Maven omits it, as in "The project (/a/app/pom.xml) has 4 errors".
+MAVEN_PROJECT_ERRORS_RE = re.compile(r"The project (?:\S+ )?\(.*\) has \d+ errors?")
 # Matches the description, without the "[ERROR]" prefix and leading whitespace, of a
 # build extension that Maven could not resolve, such as "Unresolvable build extension:
 # Plugin org.apache.felix:maven-bundle-plugin:5.1.8 or one of its dependencies could not
-# be resolved:".  MAVEN_UNRESOLVED_RE also matches it.
+# be resolved:".  MAVEN_UNRESOLVED_RE also matches that example, but not every such
+# description, such as "Unresolvable build extension: Error resolving version for plugin
+# ...".
 MAVEN_UNRESOLVED_EXTENSION_RE = re.compile(r"Unresolvable build extension: ")
 # Matches the description, without the "[ERROR]" prefix and leading whitespace, of a
 # packaging that no plugin or build extension that Maven resolved defines, such as
@@ -1184,9 +1187,11 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     MAVEN_BUILD_SUCCESS_RE or MAVEN_RUN_START_RE.  Maven describes the failures in the
     lines that follow it and that match MAVEN_ERROR_RE, other than those that
     MAVEN_ADVICE_RE or MAVEN_PROJECT_ERRORS_RE matches.  A description that
-    MAVEN_UNKNOWN_PACKAGING_RE matches is also skipped if some description matches
-    MAVEN_UNRESOLVED_EXTENSION_RE, because the build extension that Maven did not resolve
-    can define the packaging.  Each other nonempty description must match
+    MAVEN_PROJECT_ERRORS_RE matches starts the list of the problems of one project.  A
+    description that MAVEN_UNKNOWN_PACKAGING_RE matches is also skipped if a description
+    in the same list matches MAVEN_UNRESOLVED_EXTENSION_RE, because the build extension
+    that Maven did not resolve can define the packaging.  Each other nonempty description
+    must match
     MAVEN_UNRESOLVED_RE or one of MAVEN_NOT_FOUND_RES, and at least one must match one of
     MAVEN_NOT_FOUND_RES.  A description that matches MAVEN_UNRESOLVED_RE but none of
     MAVEN_NOT_FOUND_RES, such as "Plugin ... or one of its dependencies could not be
@@ -1237,11 +1242,26 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         for line in after_failure
     ):
         return None
-    # True if Maven did not resolve a build extension, which can define a packaging.
-    unresolved_extension = any(
-        (error := MAVEN_ERROR_RE.match(line)) and MAVEN_UNRESOLVED_EXTENSION_RE.search(error[1])
+    # Pairs of the text after the "[ERROR]" prefix of a line that MAVEN_ERROR_RE matches,
+    # and the description in that text, without leading and trailing whitespace and
+    # without the reference to help that MAVEN_HELP_RE matches.
+    errors = [
+        (error[1], MAVEN_HELP_RE.sub("", error[1]).strip())
         for line in after_failure
-    )
+        if (error := MAVEN_ERROR_RE.match(line))
+    ]
+    # The number of the current project's list of problems:  the number of the
+    # descriptions so far that MAVEN_PROJECT_ERRORS_RE matches.
+    project = 0
+    # The numbers of the lists of problems that name a build extension that Maven did not
+    # resolve, which can define a packaging.
+    unresolved_extension_projects: set[int] = set()
+    for _, description in errors:
+        if MAVEN_PROJECT_ERRORS_RE.fullmatch(description):
+            project += 1
+        elif MAVEN_UNRESOLVED_EXTENSION_RE.match(description):
+            unresolved_extension_projects.add(project)
+    project = 0
     urls: list[str] = []
     # True if the last description matched MAVEN_UNRESOLVED_RE or MAVEN_DEPENDENCY_RE but
     # named no missing artifact, so the next description must give its cause.
@@ -1249,23 +1269,25 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     # True if the next description can match MAVEN_DEPENDENCY_RE, because the last one
     # matched MAVEN_UNRESOLVED_RE or named a missing artifact.
     dependency_allowed = False
-    for line in after_failure:
-        error = MAVEN_ERROR_RE.match(line)
-        if not error:
-            continue
-        description = MAVEN_HELP_RE.sub("", error[1]).strip()
+    for error_text, description in errors:
+        starts_project = bool(MAVEN_PROJECT_ERRORS_RE.fullmatch(description))
+        if starts_project:
+            project += 1
         if (
             not description
             or MAVEN_ADVICE_RE.match(description)
-            or MAVEN_PROJECT_ERRORS_RE.fullmatch(description)
-            or (unresolved_extension and MAVEN_UNKNOWN_PACKAGING_RE.match(description))
+            or starts_project
+            or (
+                project in unresolved_extension_projects
+                and MAVEN_UNKNOWN_PACKAGING_RE.match(description)
+            )
         ):
             if awaiting_cause:
                 return None
             dependency_allowed = False
             continue
         if MAVEN_DEPENDENCY_RE.fullmatch(description):
-            if not dependency_allowed or MAVEN_HELP_RE.search(error[1]):
+            if not dependency_allowed or MAVEN_HELP_RE.search(error_text):
                 return None
             awaiting_cause = True
             dependency_allowed = False
@@ -1289,7 +1311,7 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
             return None
         awaiting_cause = not missing
         dependency_allowed = True
-        if awaiting_cause and MAVEN_HELP_RE.search(error[1]):
+        if awaiting_cause and MAVEN_HELP_RE.search(error_text):
             # The description ends without its cause.
             return None
         missing += [(artifact, missing[0][1]) for artifact in listed]
