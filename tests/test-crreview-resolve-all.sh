@@ -256,15 +256,16 @@ esac
 case "${output}" in
   *"cannot find the pull request of proj-local"*) fail "a clone without a GitHub remote is reported: ${output}" ;;
 esac
-# The list of failures is followed by the refusals, so a refusal that is
-# reported as a failure would appear between them.
+# The list of failures extends to the refusals, if any, or else to the end.
+failures=$(printf '%s\n' "${output}" \
+  | sed -n '/^crreview-resolve-all: crreview-resolve failed in:$/,/^crreview-resolve-all: crreview-resolve refused/p')
+case "${failures}" in
+  *"proj-branch-dependent-refuses"*) fail "a refusal is reported as a failure: ${output}" ;;
+esac
 case "${output}" in
   *"crreview-resolve failed in:
 proj-branch-other-fails
 crreview-resolve-all: crreview-resolve refused"*) ;;
-  *"crreview-resolve failed in:"*"proj-branch-dependent-refuses"*"crreview-resolve refused"*)
-    fail "a refusal is reported as a failure: ${output}"
-    ;;
   *) fail "the output does not report the failed run: ${output}" ;;
 esac
 # The refusal comes last, with a command that addresses the comments in an

@@ -44,13 +44,13 @@
 # command prints both the standard output and the standard error of
 # `crreview-resolve` on its standard output.  It continues after a run fails,
 # and at the end it lists, on its standard error, the directories where
-# `crreview-resolve` failed.  Last, it lists there the directories where
-# `crreview-resolve` refused to run an agent (exit status 3), as
-# `crreview-resolve` does for a pull request that targets the default branch
-# and lands after another pull request that is still open.  For each such
-# directory, it prints a command to copy into a terminal, which addresses the
-# comments in an interactive session of the agent, such as
+# `crreview-resolve` failed.  Last, for each directory where
+# `crreview-resolve` refused to run an agent (exit status 3), it prints there
+# a command to copy into a terminal, which addresses the comments in an
+# interactive session of the agent, such as
 # "cd /home/me/proj-branch-feature && claude /crreview-resolve".
+# `crreview-resolve` refuses for a pull request that targets the default
+# branch and lands after another pull request that is still open.
 #
 #   --dry-run  run nothing; just print each directory where this command
 #              would run `crreview-resolve`, and its pull request
@@ -310,12 +310,11 @@ if [ -n "${refused}" ]; then
   # crreview-resolve skill.  Codex invokes a skill that a prompt names after
   # "$".
   if [ "${agent}" = codex ]; then
-    # shellcheck disable=SC2016 # The "$" is literal.
-    skill_command='codex '"'"'$crreview-resolve'"'"
+    skill_command="codex '\$crreview-resolve'"
   else
     skill_command='claude /crreview-resolve'
   fi
-  echo "${SCRIPT_NAME}: crreview-resolve refused to run an agent in the following" \
+  echo "${SCRIPT_NAME}: crreview-resolve refused to run an agent in some" \
     "directories; address their comments with the crreview-resolve skill in an" \
     "interactive session, by running each of these commands:" >&2
   printf '%s' "${refused}" | while IFS= read -r dir; do
