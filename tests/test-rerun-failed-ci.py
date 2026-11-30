@@ -111,6 +111,50 @@ CLEAN_PLUGIN_ERRORS = (
 )
 # Maven's report of a failed run, in which it did not find the plugin at CLEAN_PLUGIN_JAR.
 CLEAN_PLUGIN_NOT_FOUND = f"{MAVEN_BUILD_FAILURE}\n{CLEAN_PLUGIN_ERRORS}"
+# The location in Maven Central of a Maven build extension that Maven did not find.
+BUNDLE_PLUGIN_JAR = (
+    "https://repo.maven.apache.org/maven2/org/apache/felix/maven-bundle-plugin/5.1.8/"
+    "maven-bundle-plugin-5.1.8.jar"
+)
+# Maven's description of one problem with the build extension at BUNDLE_PLUGIN_JAR, as in
+# a log of a Checker Framework CI job.  Maven gives each problem twice.
+BUNDLE_PLUGIN_PROBLEM = (
+    "[ERROR]     Unresolvable build extension: Plugin org.apache.felix:maven-bundle-plugin:5.1.8"
+    " or one of its dependencies could not be resolved:\n"
+    "[ERROR]     \tCould not find artifact org.apache.felix:maven-bundle-plugin:jar:5.1.8 in"
+    " central (https://repo.maven.apache.org/maven2): The following artifacts could not be"
+    " resolved: org.apache.felix:maven-bundle-plugin:jar:5.1.8 (absent): Could not find"
+    " artifact org.apache.felix:maven-bundle-plugin:jar:5.1.8 in central"
+    " (https://repo.maven.apache.org/maven2)\n"
+    "[ERROR]     -> [Help 2]\n"
+    "[ERROR]     Unknown packaging: bundle @ line 12, column 3\n"
+)
+# Maven's report of a failed run, in which it could not read a POM because it did not find
+# the build extension at BUNDLE_PLUGIN_JAR.  Maven first lists the problems with each
+# POM, and then describes the failure.
+BUNDLE_PLUGIN_NOT_FOUND = (
+    "[INFO] Scanning for projects...\n"
+    "[WARNING] The POM for org.apache.felix:maven-bundle-plugin:jar:5.1.8 is missing, no"
+    " dependency information available\n"
+    "[ERROR] 8 problems were encountered while processing the POMs (4 errors):\n"
+    "\n"
+    "[com.google.guava:guava:33.1.0.2-jre]\n"
+    "  [ERROR] Unresolvable build extension: Plugin org.apache.felix:maven-bundle-plugin:5.1.8"
+    " or one of its dependencies could not be resolved:\n"
+    "\tCould not find artifact org.apache.felix:maven-bundle-plugin:jar:5.1.8 in central"
+    " (https://repo.maven.apache.org/maven2) @ /a/guava/pom.xml\n"
+    "  [ERROR] Unknown packaging: bundle @ file:///a/guava/pom.xml, line 12, column 3\n"
+    "\n"
+    "[ERROR] The build could not read 1 project -> [Help 1]\n"
+    "[ERROR]   \n"
+    "[ERROR]   The project com.google.guava:guava:33.1.0.2-jre (/a/guava/pom.xml) has 4 errors\n"
+    f"{BUNDLE_PLUGIN_PROBLEM}"
+    f"{BUNDLE_PLUGIN_PROBLEM}"
+    "[ERROR] \n"
+    "[ERROR] To see the full stack trace of the errors, re-run Maven with the '-e' switch\n"
+    "[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/ProjectBuildingException\n"
+    "[ERROR] [Help 2] http://cwiki.apache.org/confluence/display/MAVEN/PluginManagerException"
+)
 # The report of `gradlew-retry` that OPTIONS_POM is on a mirror of Maven Central.
 OPTIONS_EXISTS = f"gradlew-retry: {OPTIONS_POM} exists on a mirror of Maven Central."
 # The line that `gradlew-retry` prints before it runs Gradle again.
@@ -1658,6 +1702,71 @@ class ClassifyTest(unittest.TestCase):
             (f"{foo_not_found}\n{gradle_failure}", (foo_jar,), (1, "")),
             # A later run of Gradle failed, and the log shows only the last line of its report.
             (f"{foo_not_found}\nBUILD FAILED in 3s", (foo_jar,), (1, "")),
+        ]:
+            with self.subTest(log=log, existing=existing):
+                self.assertEqual(self.classify(log, existing), expected)
+
+    def test_maven_unreadable_project(self) -> None:
+        """A log in which Maven could not read a POM because of a missing artifact."""
+        for log, existing, expected in [
+            # Maven Central serves a build extension now that Maven did not find.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND,
+                (BUNDLE_PLUGIN_JAR,),
+                (0, f"{BUNDLE_PLUGIN_JAR} exists now."),
+            ),
+            # Maven ran again later, and it still did not find the build extension.
+            (
+                f"{BUNDLE_PLUGIN_NOT_FOUND}\n+ sleep 1m\n{BUNDLE_PLUGIN_NOT_FOUND}",
+                (BUNDLE_PLUGIN_JAR,),
+                (0, f"{BUNDLE_PLUGIN_JAR} exists now."),
+            ),
+            # Maven Central does not serve the build extension.
+            (BUNDLE_PLUGIN_NOT_FOUND, (), (1, "")),
+            # A packaging is unknown, and no description names an unresolvable build
+            # extension.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND.replace("Unresolvable build extension: ", ""),
+                (BUNDLE_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # The project has no id.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND.replace(
+                    "The project com.google.guava:guava:33.1.0.2-jre (", "The project ("
+                ),
+                (BUNDLE_PLUGIN_JAR,),
+                (0, f"{BUNDLE_PLUGIN_JAR} exists now."),
+            ),
+            # Another project's packaging is unknown, and no build extension that Maven did
+            # not resolve for that project can define it.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND.replace(
+                    "[ERROR] \n[ERROR] To see",
+                    "[ERROR]   The project com.example:app:1.0 (/a/app/pom.xml) has 1 error\n"
+                    "[ERROR]     Unknown packaging: jarr @ line 7, column 14\n"
+                    "[ERROR] \n[ERROR] To see",
+                ),
+                (BUNDLE_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # A POM has another problem.
+            (
+                BUNDLE_PLUGIN_NOT_FOUND.replace(
+                    "[ERROR]     Unknown packaging: bundle @ line 12, column 3",
+                    "[ERROR]     'dependencies.dependency.version' for com.example:foo:jar is"
+                    " missing. @ line 40, column 17",
+                    1,
+                ),
+                (BUNDLE_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # A later run of Maven succeeded, so some other command failed.
+            (
+                f"{BUNDLE_PLUGIN_NOT_FOUND}\n[INFO] BUILD SUCCESS\nlint: 3 problems",
+                (BUNDLE_PLUGIN_JAR,),
+                (1, ""),
+            ),
         ]:
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify(log, existing), expected)
