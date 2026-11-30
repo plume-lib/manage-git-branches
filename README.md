@@ -469,7 +469,7 @@ The commands are:
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [--max-attempts N] [--only-if-all-transient] [--exit-3-if-reran]
-  [--exit-4-if-not-transient] [PR | BRANCH | URL]...`:
+  [--exit-4-if-not-transient] [--exit-5-if-blocked] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -483,13 +483,21 @@ The commands are:
   requires action, such as approval.
   It reruns no job of a build that is still in progress, but it examines
   the build's completed failed and cancelled jobs.
+  It reruns no job of a blocked pull request, one that depends on another
+  open pull request as `pr-status` determines it, because
+  `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
+  the failed and cancelled jobs.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a
   build that is still in progress.
+  With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
+  it reran no job of a blocked pull request that has a failed or cancelled
+  check.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
-  `gh`.
+  `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or
+  later.
 * [`rerun-failed-ci-all`](rerun-failed-ci-all)
   `[-n | --dry-run] [--max-attempts N] [-C DIR]`:
   Runs `rerun-failed-ci` for each open pull request that a working copy

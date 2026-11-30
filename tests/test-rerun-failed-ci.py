@@ -226,6 +226,10 @@ class FakeServer:
             "refs/remotes/origin/fix-timeout", or "" if it is unknown.
         repo: the GitHub repository of the current clone, as a dict parsed from the JSON
             of `gh repo view`, with keys "owner" and "parent".
+        pr_urls: a map from a pull request, as for pr_checks, to its URL, which
+            `gh pr view` reports.
+        blocked: the lowercase URLs of the blocked pull requests, such as
+            "https://github.com/org/repo/pull/5".
         reruns: the rerun requests, as strings.
         gh_requests: the paths of the `gh api` requests, in order.
         azure_reruns_cancelled: True if a request to rerun an Azure Pipelines build's
@@ -243,6 +247,8 @@ class FakeServer:
         self.branch = "feature"
         self.push = ""
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
+        self.pr_urls: dict[str, str] = {}
+        self.blocked: set[str] = set()
         self.reruns: list[str] = []
         self.gh_requests: list[str] = []
         self.azure_reruns_cancelled = True
@@ -316,6 +322,9 @@ class FakeServer:
                 stderr = f'no pull requests found for branch "{pr or self.branch}"'
                 raise subprocess.CalledProcessError(1, cmd, "", stderr)
             return json.dumps(self.pr_checks[pr])
+        if cmd[:3] == ["gh", "pr", "view"]:
+            pr = "" if cmd[3].startswith("--") else cmd[3]
+            return json.dumps({"url": self.pr_urls[pr]})
         if cmd == ["git", "branch", "--show-current"]:
             return self.branch + "\n"
         if cmd[:2] == ["git", "for-each-ref"] and cmd[-1] == f"refs/heads/{self.branch}":
@@ -543,6 +552,11 @@ class RerunTestCase(unittest.TestCase):
             ),
             mock.patch.object(rerun_failed_ci.shutil, "which", return_value="/usr/bin/gh"),
             mock.patch.object(rerun_failed_ci, "AZURE_RERUN_CHECK_INTERVAL", 0),
+            mock.patch.object(
+                rerun_failed_ci,
+                "blocked_pr_urls",
+                side_effect=lambda: frozenset(self.server.blocked),
+            ),
         ]:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -3147,6 +3161,123 @@ class PullRequestTest(RerunTestCase):
         """A clone that is not of a fork, and whose current branch has no pull request."""
         output = self.assert_reruns([], status=1)
         self.assertIn('no pull requests found for branch "feature"', output)
+
+
+class BlockedTest(RerunTestCase):
+    """Tests for a blocked pull request, whose jobs cancel-blocked-ci cancels."""
+
+    URL = "https://github.com/org/repo/pull/6"
+
+    def setUp(self) -> None:
+        """Serve pull request 6, whose GitHub Actions job was cancelled."""
+        super().setUp()
+        s = self.server
+        s.gha_run("completed", "cancelled", [(101, "a", "cancelled")])
+        s.gha_job(101, None, "The operation was canceled.")
+        s.pr_checks["6"] = [
+            {"name": "a", "bucket": "cancel", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+        ]  # fmt: skip
+        s.pr_urls["6"] = self.URL
+
+    def test_blocked(self) -> None:
+        """No job of a blocked pull request is rerun, but its jobs are examined."""
+        self.server.blocked = {self.URL}
+        output = self.assert_reruns([], "6")
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        self.assertIn(
+            "Not rerunning the failed or cancelled jobs:  the pull request is blocked.", output
+        )
+        self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
+        self.assert_reruns([], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5)
+
+    def test_blocked_case(self) -> None:
+        """The URLs of blocked pull requests are compared without regard to case."""
+        self.server.blocked = {self.URL}
+        self.server.pr_urls["6"] = "https://github.com/Org/Repo/pull/6"
+        self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
+
+    def test_blocked_not_transient(self) -> None:
+        """A job of a blocked pull request that did not fail transiently needs a fix."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(101, "Test failed")
+        s.pr_checks["6"][0]["bucket"] = "fail"
+        output = self.assert_reruns(
+            [], "--exit-4-if-not-transient", "--exit-5-if-blocked", "6", status=4
+        )
+        self.assertIn("a: not transient", output)
+
+    def test_not_blocked(self) -> None:
+        """The jobs of a pull request that is not blocked are rerun, though others are blocked."""
+        self.server.blocked = {"https://github.com/org/repo/pull/5"}
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], "--exit-5-if-blocked", "6"
+        )
+        self.assertNotIn("blocked", output)
+
+    def test_blocked_unknown(self) -> None:
+        """If the blocked pull requests cannot be determined, the pull request is not blocked."""
+
+        def unknown() -> frozenset[str]:
+            raise rerun_failed_ci.BlockedUnknownError("bad config")
+
+        with mock.patch.object(rerun_failed_ci, "blocked_pr_urls", unknown):
+            output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "6")
+        self.assertIn(
+            "cannot tell whether pull request 6 is blocked: bad config; treating it as not blocked",
+            output,
+        )
+
+
+class BlockedPrUrlsTest(unittest.TestCase):
+    """Tests for blocked_pr_urls."""
+
+    def setUp(self) -> None:
+        """Clear the cache of blocked_pr_urls."""
+        rerun_failed_ci.blocked_pr_urls.cache_clear()
+        self.addCleanup(rerun_failed_ci.blocked_pr_urls.cache_clear)
+
+    @unittest.skipIf(sys.version_info < (3, 11), "pr-status requires Python 3.11")
+    def test_urls(self) -> None:
+        """The URLs are those of the blocked PRs that cancel-blocked-ci finds, in lowercase."""
+        import cancel_blocked_ci  # ruff: ignore[import-outside-top-level]
+        import pr_status  # ruff: ignore[import-outside-top-level]
+
+        repos = [
+            cancel_blocked_ci.RepoBlockedPrs(
+                "repo",
+                "Org/Repo",
+                [cancel_blocked_ci.BlockedPr("repo #5", {"number": 5})],
+                set(),
+                {},
+            )
+        ]
+        with (
+            tempfile.TemporaryDirectory() as base,
+            mock.patch.object(rerun_failed_ci, "working_copies_directory", return_value=Path(base)),
+            mock.patch.object(pr_status, "load_config", return_value={}),
+            mock.patch.object(cancel_blocked_ci, "blocked_prs", return_value=repos),
+        ):
+            self.assertEqual(
+                rerun_failed_ci.blocked_pr_urls(), frozenset({"https://github.com/org/repo/pull/5"})
+            )
+
+    @unittest.skipIf(sys.version_info < (3, 11), "pr-status requires Python 3.11")
+    def test_exit(self) -> None:
+        """If pr-status exits, as for an invalid config, the blocked PRs are unknown."""
+        import pr_status  # ruff: ignore[import-outside-top-level]
+
+        def exit_with_message(program: str) -> dict[str, Any]:
+            sys.exit(f"{program}: pr-status.json: bad config")
+
+        with (
+            tempfile.TemporaryDirectory() as base,
+            mock.patch.object(rerun_failed_ci, "working_copies_directory", return_value=Path(base)),
+            mock.patch.object(pr_status, "load_config", exit_with_message),
+            self.assertRaisesRegex(rerun_failed_ci.BlockedUnknownError, "bad config"),
+        ):
+            rerun_failed_ci.blocked_pr_urls()
 
 
 class OnlyIfAllTransientTest(RerunTestCase):
