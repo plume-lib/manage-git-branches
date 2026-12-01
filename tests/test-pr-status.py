@@ -771,7 +771,10 @@ class ModelTest(unittest.TestCase):
             }
 
         def rollup(state, *contexts):
-            return {"state": state, "contexts": {"nodes": list(contexts)}}
+            return {
+                "state": state,
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": list(contexts)},
+            }
 
         prs = [
             pr(
@@ -789,13 +792,48 @@ class ModelTest(unittest.TestCase):
             pr(4, None),
             pr(5, None, commits=False),
         ]
-        with mock.patch.object(pr_status, "review_thread_query", return_value=prs):
+        with mock.patch.object(pr_status, "paginated_query", return_value=prs):
             result = pr_status.read_reviews_and_ci(REPO)
         self.assertEqual(
             [result.ci_state(n) for n in (1, 2, 3, 4, 5)],
             ["failed", "passed", "pending", "none", "none"],
         )
         self.assertEqual(result.ci_failed, {1: [JOB_URL, None, STATUS_URL]})
+
+    def test_read_reviews_and_ci_reads_checks_beyond_the_first_page(self):
+        """A PR whose failed check is not among its first 100 checks has failed CI."""
+        passed = {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "ok"}
+        failed = {"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": JOB_URL}
+        pr = {
+            "number": 1,
+            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "statusCheckRollup": {
+                                "state": "FAILURE",
+                                "contexts": {
+                                    "pageInfo": {"hasNextPage": True},
+                                    "nodes": [passed] * 100,
+                                },
+                            }
+                        }
+                    }
+                ]
+            },
+        }
+
+        def paginated_query(_repo, query, _jq, *fields):
+            if query == pr_status.PR_CHECKS_QUERY:
+                self.assertEqual(fields, ("number=1",))
+                return [passed] * 100 + [failed]
+            return [pr]
+
+        with mock.patch.object(pr_status, "paginated_query", side_effect=paginated_query):
+            result = pr_status.read_reviews_and_ci(REPO)
+        self.assertEqual(result.ci_state(1), "failed")
+        self.assertEqual(result.ci_failed, {1: [JOB_URL]})
 
     def test_ci_state_is_unknown_if_github_could_not_say(self):
         """Every PR's CI state is "unknown" if GitHub could not say the CI results."""
@@ -806,7 +844,7 @@ class ModelTest(unittest.TestCase):
         """A failure to ask GitHub yields unknown reviews and CI results, and a warning."""
         error = pr_status.CommandError(1, ["gh"], "", "HTTP 502: Bad Gateway\n")
         with (
-            mock.patch.object(pr_status, "review_thread_query", side_effect=error),
+            mock.patch.object(pr_status, "paginated_query", side_effect=error),
             mock.patch("sys.stderr") as stderr,
         ):
             result = pr_status.load_reviews_and_ci(REPO)
@@ -1255,6 +1293,7 @@ class RunTest(unittest.TestCase):
             "Could not resolve host: api.github.com",
             "Post https://api.github.com/graphql: net/http: TLS handshake timeout",
             "GraphQL: Something went wrong while executing your query.",
+            "invalid character '<' looking for beginning of value",
         ]:
             with self.subTest(message=message):
                 outcome, sub = self.run_with(
