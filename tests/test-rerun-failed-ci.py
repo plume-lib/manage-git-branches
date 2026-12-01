@@ -2750,7 +2750,8 @@ Cleaning up orphan processes
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
         self.assertIn("all_green: failed only because other jobs failed", output)
         self.assertNotIn("not transient", output)
-        # A log of only the lines of the "Set up job" and "Complete job" steps is read.
+        # rerun-failed-ci reads a log of only the lines of the "Set up job" and "Complete
+        # job" steps.
         lines = whole_job_log.splitlines(keepends=True)
         set_up_end = next(i for i, line in enumerate(lines) if "Complete job name:" in line)
         s.gh_logs[103] = "".join(lines[: set_up_end + 1] + lines[-1:])
@@ -2768,7 +2769,7 @@ Cleaning up orphan processes
         self.assertIn("all_green: not transient", output)
 
     def test_step_log_like_runner_log(self) -> None:
-        """The log of a step is not trimmed, even if it contains lines like the runner's.
+        """rerun-failed-ci examines every line of a step's log, even lines like the runner's.
 
         A step can print such lines, as when it prints a downloaded job log.
         """

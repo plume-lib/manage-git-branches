@@ -3272,9 +3272,9 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     read = any(part.strip() for part in parts)
     # When `gh` cannot find the log of each step, it prints the whole log of the job,
     # labeling each line "UNKNOWN STEP".  That log includes the lines of the "Set up job"
-    # and "Complete job" steps, which show no failure if the runner set up the job.  The
-    # log of a step is not trimmed, because a step can print lines that look like the
-    # runner's, as when it prints a downloaded job log.
+    # and "Complete job" steps, which show no failure if the runner set up the job.  This
+    # function does not trim the log of a step, because a step can print lines that look
+    # like the runner's, as when it prints a downloaded job log.
     if fields and all(len(f) == 3 and f[1] == "UNKNOWN STEP" for f in fields):
         set_up_end = next((i for i, part in enumerate(parts) if GHA_SET_UP_END_RE.match(part)), -1)
         parts = parts[set_up_end + 1 :]
