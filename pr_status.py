@@ -571,12 +571,21 @@ def branches_conflict(repo: Repo, a: int, b: int) -> bool:
 
 REVIEW_THREAD_FIELDS = "isResolved isOutdated"
 
-# Each page of the query holds 20 PRs.  GitHub stops a GraphQL query that takes longer than
-# about 10 seconds, and a page of 50 PRs of typetools/checker-framework takes about that long.
-REVIEW_THREADS_QUERY = """
+# The number of PRs in each page of REVIEW_THREADS_QUERY.  GitHub stops a GraphQL query that
+# takes longer than about 10 seconds, and a page of 50 PRs of typetools/checker-framework takes
+# about that long.
+PRS_PER_PAGE = 20
+
+# A GraphQL selection, on a check run or commit status, of the fields that failed_check_urls reads.
+CHECK_FIELDS = (
+    "... on CheckRun { status conclusion detailsUrl } ... on StatusContext { state targetUrl }"
+)
+
+REVIEW_THREADS_QUERY = (
+    """
 query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 20, after: $endCursor) {
+    pullRequests(states: OPEN, first: PRS_PER_PAGE, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
@@ -586,12 +595,7 @@ query($owner: String!, $name: String!, $endCursor: String) {
             commit {
               statusCheckRollup {
                 state
-                contexts(first: 100) {
-                  nodes {
-                    ... on CheckRun { status conclusion detailsUrl }
-                    ... on StatusContext { state targetUrl }
-                  }
-                }
+                contexts(first: 100) { pageInfo { hasNextPage } nodes { CHECKS } }
               }
             }
           }
@@ -600,7 +604,10 @@ query($owner: String!, $name: String!, $endCursor: String) {
     }
   }
 }
-""".replace("FIELDS", REVIEW_THREAD_FIELDS)
+""".replace("PRS_PER_PAGE", str(PRS_PER_PAGE))
+    .replace("FIELDS", REVIEW_THREAD_FIELDS)
+    .replace("CHECKS", CHECK_FIELDS)
+)
 
 PR_REVIEW_THREADS_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
@@ -615,8 +622,29 @@ query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
 }
 """.replace("FIELDS", REVIEW_THREAD_FIELDS)
 
+PR_CHECKS_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100, after: $endCursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes { CHECKS }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+""".replace("CHECKS", CHECK_FIELDS)
 
-def review_thread_query(repo: Repo, query: str, jq: str, *fields: str) -> list[Any]:
+
+def paginated_query(repo: Repo, query: str, jq: str, *fields: str) -> list[Any]:
     """Run a paginated GraphQL query about repo, whose variables are $owner, $name, and fields.
 
     Returns:
@@ -779,13 +807,11 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         cannot be asked, raises a subprocess.CalledProcessError.
     """
     result = ReviewsAndCi({}, {}, set(), set())
-    for pr in review_thread_query(
-        repo, REVIEW_THREADS_QUERY, ".data.repository.pullRequests.nodes[]"
-    ):
+    for pr in paginated_query(repo, REVIEW_THREADS_QUERY, ".data.repository.pullRequests.nodes[]"):
         threads = pr["reviewThreads"]["nodes"]
         if pr["reviewThreads"]["pageInfo"]["hasNextPage"]:
             # Query the PR's threads on their own, because --paginate pages only through PRs.
-            threads = review_thread_query(
+            threads = paginated_query(
                 repo,
                 PR_REVIEW_THREADS_QUERY,
                 ".data.repository.pullRequest.reviewThreads.nodes[]",
@@ -798,7 +824,18 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
         if not rollup:
             result.ci_absent.add(pr["number"])
-        elif failed := failed_check_urls(rollup["contexts"]["nodes"]):
+            continue
+        checks = rollup["contexts"]["nodes"]
+        if rollup["contexts"]["pageInfo"]["hasNextPage"]:
+            # Query the PR's checks on their own, because --paginate pages only through PRs.
+            checks = paginated_query(
+                repo,
+                PR_CHECKS_QUERY,
+                ".data.repository.pullRequest.commits.nodes[].commit.statusCheckRollup"
+                ".contexts.nodes[]?",
+                f"number={pr['number']}",
+            )
+        if failed := failed_check_urls(checks):
             result.ci_failed[pr["number"]] = failed
         # The rollup's state is SUCCESS only if every check has completed and passed.
         elif rollup["state"] == "SUCCESS":
