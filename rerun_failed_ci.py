@@ -722,8 +722,11 @@ GHA_EXIT_STATUS_RE = re.compile(r"(?:##\[error\])?Process completed with exit co
 # all_green" (with the timestamp that `gh run view --log-failed` prints).
 GHA_SET_UP_END_RE = re.compile(r"(?:\S+Z )?Complete job name: ")
 # Matches the first line that the GitHub Actions runner writes in the "Complete job" step
-# of a job, such as "2026-12-01T11:54:24.2181346Z Cleaning up orphan processes".
-GHA_COMPLETE_JOB_START_RE = re.compile(r"(?:\S+Z )?Cleaning up orphan processes$")
+# of a job, such as "2026-12-01T11:54:24.2181346Z Cleaning up orphan processes" or, for a
+# job that declares outputs, "2026-12-01T11:54:24.1093812Z Evaluate and set job outputs".
+GHA_COMPLETE_JOB_START_RE = re.compile(
+    r"(?:\S+Z )?(?:Cleaning up orphan processes|Evaluate and set job outputs)$"
+)
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
@@ -3243,7 +3246,9 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     cannot find the log of each step, the log is that of the whole job, without the lines
     of its "Complete job" step and, if the runner set up the job, its "Set up job" step.
     The log is unreadable if `gh` fails or prints nothing, as it does for a job that has
-    no failed step or whose log it cannot find.
+    no failed step or whose log it cannot find.  The log is readable if `gh` prints only
+    the lines of the "Set up job" and "Complete job" steps, though the log in the result
+    is then empty.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -3262,17 +3267,22 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     except request_util.REQUEST_ERRORS:
         log = ""
     # Each line starts with the job name and the step name, each followed by a tab.
-    parts = [line.split("\t", 2)[-1] for line in log.splitlines()]
+    fields = [line.split("\t", 2) for line in log.splitlines()]
+    parts = [line_fields[-1] for line_fields in fields]
+    read = any(part.strip() for part in parts)
     # When `gh` cannot find the log of each step, it prints the whole log of the job,
     # labeling each line "UNKNOWN STEP".  That log includes the lines of the "Set up job"
-    # and "Complete job" steps, which show no failure if the runner set up the job.
-    set_up_end = next((i for i, part in enumerate(parts) if GHA_SET_UP_END_RE.match(part)), -1)
-    parts = parts[set_up_end + 1 :]
-    complete_start = next(
-        (i for i, part in enumerate(parts) if GHA_COMPLETE_JOB_START_RE.match(part)), len(parts)
-    )
-    parts = parts[:complete_start]
-    read = any(part.strip() for part in parts)
+    # and "Complete job" steps, which show no failure if the runner set up the job.  The
+    # log of a step is not trimmed, because a step can print lines that look like the
+    # runner's, as when it prints a downloaded job log.
+    if fields and all(len(f) == 3 and f[1] == "UNKNOWN STEP" for f in fields):
+        set_up_end = next((i for i, part in enumerate(parts) if GHA_SET_UP_END_RE.match(part)), -1)
+        parts = parts[set_up_end + 1 :]
+        complete_start = next(
+            (i for i, part in enumerate(parts) if GHA_COMPLETE_JOB_START_RE.match(part)),
+            len(parts),
+        )
+        parts = parts[:complete_start]
     parts.extend(annotations or [])
     return JobLog("\n".join(parts), read)
 

@@ -2734,18 +2734,60 @@ Cleaning up orphan processes
             f"all_green\tUNKNOWN STEP\t2026-12-01T11:54:23.8693955Z {line}\n"
             for line in log.splitlines()
         )
+        whole_job_log = s.gh_logs[103]
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
         self.assertIn("all_green: failed only because other jobs failed", output)
         self.assertNotIn("not transient", output)
-        # The lines of the "Set up job" step are examined if the runner did not complete
-        # setting up the job.
+        # The "Complete job" step of a job that declares outputs starts by setting them.
+        s.gh_logs[103] = whole_job_log.replace(
+            "Cleaning up orphan processes",
+            "Evaluate and set job outputs\n"
+            "all_green\tUNKNOWN STEP\t2026-12-01T11:54:23.8693955Z Set output 'ok'\n"
+            "all_green\tUNKNOWN STEP\t2026-12-01T11:54:23.8693955Z Cleanup job output\n"
+            "all_green\tUNKNOWN STEP\t2026-12-01T11:54:23.8693955Z"
+            " Cleaning up orphan processes",
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("all_green: failed only because other jobs failed", output)
+        self.assertNotIn("not transient", output)
+        # A log of only the lines of the "Set up job" and "Complete job" steps is read.
+        lines = whole_job_log.splitlines(keepends=True)
+        set_up_end = next(i for i, line in enumerate(lines) if "Complete job name:" in line)
+        s.gh_logs[103] = "".join(lines[: set_up_end + 1] + lines[-1:])
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("all_green: failed only because other jobs failed", output)
+        self.assertNotIn("cannot read the log", output)
+        # rerun-failed-ci examines the lines of the "Set up job" step if the runner did not
+        # complete setting up the job.
         s.gh_logs[103] = "".join(
             line + "\n"
-            for line in s.gh_logs[103].splitlines()
+            for line in whole_job_log.splitlines()
             if not line.endswith("Complete job name: all_green")
         )
         output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
         self.assertIn("all_green: not transient", output)
+
+    def test_step_log_like_runner_log(self) -> None:
+        """The log of a step is not trimmed, even if it contains lines like the runner's.
+
+        A step can print such lines, as when it prints a downloaded job log.
+        """
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(
+            101,
+            "Connection reset\n"
+            "Complete job name: other\n"
+            "##[error]Process completed with exit code 1.",
+        )
+        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        s.gha_job(
+            101,
+            "##[error]Process completed with exit code 1.\n"
+            "Cleaning up orphan processes\n"
+            "Connection reset",
+        )
+        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
 
     def test_replaced_run(self) -> None:
         """No job of a run that a newer run replaces is rerun, even one that failed transiently.
