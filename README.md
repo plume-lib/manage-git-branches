@@ -492,8 +492,8 @@ The commands are:
   if some job that it examined did not fail transiently, even a job of a
   build that is still in progress.
   With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
-  it reran no job of a blocked pull request that has a failed or cancelled
-  check, and it examined every failed or cancelled check; it cannot examine
+  it did not rerun some failed or cancelled job because its pull request is
+  blocked, and it examined every failed or cancelled check; it cannot examine
   a check from an unsupported CI service or a job whose log it cannot read.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and

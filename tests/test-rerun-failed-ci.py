@@ -16,11 +16,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest import mock
 
 TOPLEVEL = Path(__file__).resolve().parent.parent
@@ -554,8 +555,12 @@ class RerunTestCase(unittest.TestCase):
             mock.patch.object(rerun_failed_ci, "AZURE_RERUN_CHECK_INTERVAL", 0),
             mock.patch.object(
                 rerun_failed_ci,
-                "blocked_pr_urls",
-                side_effect=lambda: frozenset(self.server.blocked),
+                "blocked_pr_numbers",
+                side_effect=lambda gh: frozenset(
+                    int(url.rsplit("/", 1)[1])
+                    for url in self.server.blocked
+                    if url.lower().startswith(f"https://github.com/{gh}/pull/")
+                ),
             ),
         ]:
             patcher.start()
@@ -3230,6 +3235,16 @@ class BlockedTest(RerunTestCase):
         )
         self.assertIn("cannot read the log of the failed steps of GitHub Actions job a", output)
 
+    def test_blocked_action_required(self) -> None:
+        """A blocked pull request whose only failed check requires action is not status 5."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.pr_checks["6"] = [
+            {"name": "approve", "bucket": "fail", "state": "ACTION_REQUIRED", "link": self.URL},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-5-if-blocked", "6")
+        self.assertIn("approve: skipping a check that requires action", output)
+
     def test_not_blocked(self) -> None:
         """The jobs of a pull request that is not blocked are rerun, though others are blocked."""
         self.server.blocked = {"https://github.com/org/repo/pull/5"}
@@ -3240,66 +3255,169 @@ class BlockedTest(RerunTestCase):
 
     def test_blocked_unknown(self) -> None:
         """If the blocked pull requests cannot be determined, the pull request is not blocked."""
-
-        def unknown() -> frozenset[str]:
-            raise rerun_failed_ci.BlockedUnknownError("bad config")
-
-        with mock.patch.object(rerun_failed_ci, "blocked_pr_urls", unknown):
-            output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "6")
-        self.assertIn(
-            "cannot tell whether pull request 6 is blocked: bad config; treating it as not blocked",
-            output,
-        )
+        with mock.patch.object(rerun_failed_ci, "blocked_pr_numbers", return_value=None):
+            self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "6")
 
 
-class BlockedPrUrlsTest(unittest.TestCase):
-    """Tests for blocked_pr_urls."""
+def fake_model(gh: str, blocked: list[int]) -> Any:
+    """Return a stand-in for a pr_status.Model.
+
+    Args:
+        gh: a repository's GitHub slug, such as "ORG/REPO".
+        blocked: the numbers of the repository's blocked pull requests, such as [5].
+
+    Returns:
+        An object whose repo.gh is gh and whose blocked() returns blocked.
+    """
+    return types.SimpleNamespace(repo=types.SimpleNamespace(gh=gh), blocked=lambda: blocked)
+
+
+@unittest.skipIf(sys.version_info < (3, 11), "pr-status requires Python 3.11")
+class BlockedPrNumbersTest(unittest.TestCase):
+    """Tests for blocked_pr_numbers."""
+
+    CONFIG: ClassVar[dict[str, Any]] = {
+        "order": ["repo", "other"],
+        "repos": {"repo": {"gh": "Org/Repo"}, "other": {"gh": "org/other"}},
+    }
 
     def setUp(self) -> None:
-        """Clear the cache of blocked_pr_urls."""
-        rerun_failed_ci.blocked_pr_urls.cache_clear()
-        self.addCleanup(rerun_failed_ci.blocked_pr_urls.cache_clear)
-
-    @unittest.skipIf(sys.version_info < (3, 11), "pr-status requires Python 3.11")
-    def test_urls(self) -> None:
-        """The URLs are those of the blocked PRs that cancel-blocked-ci finds, in lowercase."""
-        import cancel_blocked_ci  # ruff: ignore[import-outside-top-level]
+        """Clear the cache of blocked_pr_numbers, and run in a fresh base directory."""
         import pr_status  # ruff: ignore[import-outside-top-level]
 
-        repos = [
-            cancel_blocked_ci.RepoBlockedPrs(
-                "repo",
-                "Org/Repo",
-                [cancel_blocked_ci.BlockedPr("repo #5", {"number": 5})],
-                set(),
-                {},
-            )
-        ]
-        with (
-            tempfile.TemporaryDirectory() as base,
-            mock.patch.object(rerun_failed_ci, "working_copies_directory", return_value=Path(base)),
-            mock.patch.object(pr_status, "load_config", return_value={}),
-            mock.patch.object(cancel_blocked_ci, "blocked_prs", return_value=repos),
-        ):
-            self.assertEqual(
-                rerun_failed_ci.blocked_pr_urls(), frozenset({"https://github.com/org/repo/pull/5"})
-            )
+        self.pr_status = pr_status
+        rerun_failed_ci.blocked_pr_numbers.cache_clear()
+        self.addCleanup(rerun_failed_ci.blocked_pr_numbers.cache_clear)
+        base = tempfile.TemporaryDirectory()
+        self.addCleanup(base.cleanup)
+        patcher = mock.patch.object(
+            rerun_failed_ci, "working_copies_directory", return_value=Path(base.name)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    @unittest.skipIf(sys.version_info < (3, 11), "pr-status requires Python 3.11")
+    def blocked(self, gh: str = "org/repo") -> tuple[frozenset[int] | None, str]:
+        """Return the result of blocked_pr_numbers and what it printed on standard error.
+
+        Args:
+            gh: a repository's GitHub slug, in lowercase, such as "org/repo".
+
+        Returns:
+            The result and the standard error.
+        """
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = rerun_failed_ci.blocked_pr_numbers(gh)
+        return result, stderr.getvalue()
+
+    def test_numbers(self) -> None:
+        """The numbers are those of the blocked PRs of the repository, which alone is read."""
+
+        def load_models(cfg: dict[str, Any], pairwise: bool) -> list[Any]:
+            self.assertEqual(cfg["order"], ["repo"])
+            self.assertFalse(pairwise)
+            print("pr-status: a message that is suppressed", file=sys.stderr)
+            return [fake_model("Org/Repo", [5, 7])]
+
+        with (
+            mock.patch.object(self.pr_status, "load_config", return_value=self.CONFIG),
+            mock.patch.object(self.pr_status, "load_models", load_models),
+        ):
+            self.assertEqual(self.blocked(), (frozenset({5, 7}), ""))
+
+    def test_unconfigured_repository(self) -> None:
+        """No PR of a repository that the config does not describe is blocked."""
+        with (
+            mock.patch.object(self.pr_status, "load_config", return_value=self.CONFIG),
+            mock.patch.object(self.pr_status, "load_models") as load_models,
+        ):
+            self.assertEqual(self.blocked("org/unknown"), (frozenset(), ""))
+        load_models.assert_not_called()
+
+    def test_unreadable_repository(self) -> None:
+        """If pr-status cannot read the repository's PRs, the blocked PRs are unknown."""
+
+        def load_models(*_args: object, **_kwargs: object) -> list[Any]:
+            print("pr-status: warning: cannot read the open PRs of Org/Repo", file=sys.stderr)
+            return []
+
+        with (
+            mock.patch.object(self.pr_status, "load_config", return_value=self.CONFIG),
+            mock.patch.object(self.pr_status, "load_models", load_models),
+        ):
+            result, stderr = self.blocked()
+        self.assertIsNone(result)
+        self.assertIn("pr-status: warning: cannot read the open PRs of Org/Repo", stderr)
+        self.assertIn("cannot tell which pull requests of org/repo are blocked", stderr)
+
     def test_exit(self) -> None:
-        """If pr-status exits, as for an invalid config, the blocked PRs are unknown."""
-        import pr_status  # ruff: ignore[import-outside-top-level]
+        """If pr-status exits, as for an invalid config, the blocked PRs are unknown, once."""
+        program = rerun_failed_ci.PROGRAM
+        load_config = mock.Mock(side_effect=SystemExit(f"{program}: pr-status.json: bad config"))
+        with mock.patch.object(self.pr_status, "load_config", load_config):
+            expected = (
+                f"{program}: cannot tell which pull requests of org/repo are blocked:"
+                " pr-status.json: bad config; treating them as not blocked\n"
+            )
+            self.assertEqual(self.blocked(), (None, expected))
+            self.assertEqual(self.blocked(), (None, ""))
+        load_config.assert_called_once()
 
-        def exit_with_message(program: str) -> dict[str, Any]:
-            sys.exit(f"{program}: pr-status.json: bad config")
+    def test_exit_status(self) -> None:
+        """If pr-status exits with a status rather than a message, the output says so."""
+        with mock.patch.object(self.pr_status, "load_config", side_effect=SystemExit(1)):
+            result, stderr = self.blocked()
+        self.assertIsNone(result)
+        self.assertIn("are blocked: pr-status exited with status 1;", stderr)
 
-        with (
-            tempfile.TemporaryDirectory() as base,
-            mock.patch.object(rerun_failed_ci, "working_copies_directory", return_value=Path(base)),
-            mock.patch.object(pr_status, "load_config", exit_with_message),
-            self.assertRaisesRegex(rerun_failed_ci.BlockedUnknownError, "bad config"),
-        ):
-            rerun_failed_ci.blocked_pr_urls()
+    def test_import_error(self) -> None:
+        """If pr_status cannot be imported, the blocked PRs are unknown."""
+        with mock.patch.dict(sys.modules, {"pr_status": None}):
+            result, stderr = self.blocked()
+        self.assertIsNone(result)
+        self.assertIn("are blocked: cannot import pr_status:", stderr)
+
+
+class WorkingCopiesDirectoryTest(unittest.TestCase):
+    """Tests for working_copies_directory."""
+
+    def setUp(self) -> None:
+        """Create a base directory that holds a working copy directory."""
+        base = tempfile.TemporaryDirectory()
+        self.addCleanup(base.cleanup)
+        self.base = Path(base.name).resolve()
+        self.clone = self.base / "repo"
+        self.init(self.clone)
+        cwd = Path.cwd()
+        self.addCleanup(os.chdir, cwd)
+
+    @staticmethod
+    def init(directory: Path) -> None:
+        """Make directory a git working tree.
+
+        Args:
+            directory: a directory, which this creates if it does not exist.
+        """
+        directory.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(directory)], check=True)
+
+    def test_not_in_working_tree(self) -> None:
+        """Outside every working tree, the directory is the current directory."""
+        os.chdir(self.base)
+        self.assertEqual(rerun_failed_ci.working_copies_directory(), self.base)
+
+    def test_subdirectory(self) -> None:
+        """In a subdirectory of a working tree, the directory is the tree's parent."""
+        (self.clone / "src").mkdir()
+        os.chdir(self.clone / "src")
+        self.assertEqual(rerun_failed_ci.working_copies_directory(), self.base)
+
+    def test_nested_working_tree(self) -> None:
+        """In a working tree nested in another one, the directory is the outer tree's parent."""
+        nested = self.clone / ".claude" / "worktrees" / "fix"
+        self.init(nested)
+        os.chdir(nested)
+        self.assertEqual(rerun_failed_ci.working_copies_directory(), self.base)
 
 
 class OnlyIfAllTransientTest(RerunTestCase):
