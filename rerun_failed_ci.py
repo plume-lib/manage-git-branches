@@ -30,9 +30,10 @@ check from any other service is reported and skipped.
 A job's failure is transient if the log of its failed steps contains a message that
 TRANSIENT_PATTERNS below lists, such as a message about a network problem, an overloaded
 or rate-limited server, or a lost CI runner.  A job's failure is also transient if
-Gradle failed only because it did not find some artifacts and, for each one, some
-location where Gradle searched for it serves it or the Gradle Plugin Portal is the only
-location that Gradle searched for it, or if javac
+Gradle failed only because it did not find some plugins and artifacts and, for each
+plugin, Gradle searched for it in the Gradle Plugin Portal and the portal serves it and,
+for each artifact, some location where Gradle searched for it serves it or the Gradle
+Plugin Portal is the only location that Gradle searched for it, or if javac
 failed only because of -Werror and a Checker Framework warning that type-checking was
 too slow.  A location serves an artifact if the `gradlew-retry` script of
 plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
@@ -353,8 +354,29 @@ SEARCHED_LOCATION_RE = re.compile(r"\s*(?:- (\S+)|([a-zA-Z][a-zA-Z0-9+.-]*:\S+)\
 PLUGIN_PORTAL_URL = "https://plugins.gradle.org/m2/"
 # Matches the line in which Gradle reports a plugin that it did not find, such as
 # "Plugin [id: 'org.example.x', version: '1.0'] was not found in any of the following
-# sources:".  Gradle does not list the URLs where it searched for the plugin.
+# sources:".  Gradle does not list the URLs where it searched for the plugin, but it can
+# list the names of the repositories where it searched, after a line that matches
+# PLUGIN_ARTIFACT_RE.
 PLUGIN_NOT_FOUND_RE = re.compile(r"Plugin \[id: .*\] was not found")
+# Matches the item of Gradle's list of plugin sources in which Gradle reports the
+# artifact of a plugin that it did not find in the plugin repositories, such as "- Plugin
+# Repositories (could not resolve plugin artifact
+# 'org.example.x:org.example.x.gradle.plugin:1.0')".  Groups "group", "name", and
+# "version" are the parts of the artifact's coordinates, such as "org.example.x",
+# "org.example.x.gradle.plugin", and "1.0".  They contain no "/", so the location that
+# is built from them is a file of the Gradle Plugin Portal.
+PLUGIN_ARTIFACT_RE = re.compile(
+    r"\s*- Plugin Repositories \(could not resolve plugin artifact"
+    r" '(?P<group>[\w.-]+):(?P<name>[\w.-]+):(?P<version>[\w.+-]+)'\)\s*"
+)
+# Matches the line that starts Gradle's list of the names of the repositories where it
+# searched for the artifact of a plugin, which follows a line that matches
+# PLUGIN_ARTIFACT_RE.  Group 1 is the line's indentation.  Each later line that is
+# indented more is a repository name, such as "MavenRepo".
+SEARCHED_REPOSITORIES_RE = re.compile(r"(\s*)Searched in the following repositories:")
+# The name that Gradle gives the Gradle Plugin Portal in a list of repositories that
+# follows a line that matches SEARCHED_REPOSITORIES_RE.
+PLUGIN_PORTAL_NAME = "Gradle Central Plugin Repository"
 # Matches a location that this command requests:  one that holds one file of an artifact
 # in a public repository (Maven Central, the Gradle Plugin Portal, or Google's Maven
 # repository), such as
@@ -977,30 +999,22 @@ def server_serves_file(url: str) -> bool:
     return True
 
 
-def only_missing_artifacts(last_run: list[str]) -> bool:
-    """Return True if Gradle reported failures in the given run, all for missing artifacts.
+def failure_blocks(last_run: list[str]) -> list[list[str]]:
+    """Return the descriptions of the failures that Gradle reported in the given run.
 
-    Gradle describes each failure in a block that starts with a line that matches
+    Gradle describes each failure in a block that follows a line that matches
     WHAT_WENT_WRONG_RE and ends before the next line that matches GRADLE_SECTION_RE, such
-    as "* Try:".  The block describes only a failure to find artifacts if some line of it
-    matches COULD_NOT_RESOLVE_RE, and each later line of it that matches CAUSE_LINE_RE
-    also matches COULD_NOT_RESOLVE_RE, COULD_NOT_FIND_RE, or IDENTICAL_FAILURES_RE.  The
-    lines before the first
-    line that matches COULD_NOT_RESOLVE_RE describe what failed because of it.  A later
-    cause, such as "> Could not resolve com.example:x:1.0." followed by a 401 status, "> No
-    matching variant of ...", or "> Conflict found for ...", is another failure.  A
-    compiler warning is not a separate failure, because it is a failure only under
-    -Werror, which Gradle reports as a failure of the compilation task.
+    as "* Try:".
 
     Args:
         last_run: a run of Gradle, as the lines of its log.
 
     Returns:
-        True if Gradle reported at least one failure, and each one is a failure to find
-        artifacts.  The result is False for a run in which Gradle reported that it did not
-        find an artifact but reported no failure, as `./gradlew dependencies` does.
+        The blocks, each a list of the lines of the log that follow a line that matches
+        WHAT_WENT_WRONG_RE, such as ["Execution failed for task ':compileJava'.", "> Could
+        not resolve all files for configuration ':compileClasspath'.", ...].
     """
-    found = False
+    blocks = []
     for i, line in enumerate(last_run):
         if not WHAT_WENT_WRONG_RE.search(line):
             continue
@@ -1008,7 +1022,96 @@ def only_missing_artifacts(last_run: list[str]) -> bool:
             (j for j in range(i + 1, len(last_run)) if GRADLE_SECTION_RE.match(last_run[j])),
             len(last_run),
         )
-        block = last_run[i + 1 : end]
+        blocks.append(last_run[i + 1 : end])
+    return blocks
+
+
+def plugin_portal_location(block: list[str]) -> str | None:
+    """Return the location in the Gradle Plugin Portal of the plugin that Gradle did not find.
+
+    The given block describes only a failure to find a plugin if its first line, and no
+    other line of it, matches PLUGIN_NOT_FOUND_RE, and no line of it matches
+    CAUSE_LINE_RE.  A line that matches CAUSE_LINE_RE, such as "> Could not resolve ...",
+    describes another failure.  Gradle searched the Gradle Plugin Portal for the plugin's
+    artifact if some line of the block matches PLUGIN_ARTIFACT_RE, the next line matches
+    SEARCHED_REPOSITORIES_RE, and PLUGIN_PORTAL_NAME is one of the names of the
+    repositories that Gradle lists after that line.  Gradle gives that name to the
+    repository that `gradlePluginPortal()` declares even if the build changes the
+    repository's URL, as with the system property
+    `org.gradle.internal.plugins.portal.url.override`.  For such a build, the result is a
+    location where Gradle did not search, and only `--max-attempts` limits the reruns of
+    a job whose plugin that location serves.
+
+    Args:
+        block: a description of a failure of Gradle, as an element of the result of
+            failure_blocks, such as ["Plugin [id: 'org.example.x', version: '1.0'] was not
+            found in any of the following sources:", ...].
+
+    Returns:
+        The URL of the .pom file of the plugin's artifact in the Gradle Plugin Portal,
+        such as
+        "https://plugins.gradle.org/m2/org/example/x/org.example.x.gradle.plugin/1.0/org.example.x.gradle.plugin-1.0.pom",
+        or None if the block does not describe only a failure to find a plugin for which
+        Gradle searched the Gradle Plugin Portal.
+    """
+    if (
+        not block
+        or not PLUGIN_NOT_FOUND_RE.match(block[0])
+        or any(PLUGIN_NOT_FOUND_RE.search(line) for line in block[1:])
+        or any(CAUSE_LINE_RE.match(line) for line in block)
+    ):
+        return None
+    for i, line in enumerate(block[:-1]):
+        artifact = PLUGIN_ARTIFACT_RE.fullmatch(line)
+        searched = SEARCHED_REPOSITORIES_RE.match(block[i + 1])
+        if artifact is None or searched is None:
+            continue
+        indentation = len(searched[1])
+        repositories = []
+        for repository in block[i + 2 :]:
+            if not repository.strip() or len(repository) - len(repository.lstrip()) <= indentation:
+                break
+            repositories.append(repository.strip())
+        if PLUGIN_PORTAL_NAME not in repositories:
+            return None
+        group, name, version = artifact.group("group", "name", "version")
+        return f"{PLUGIN_PORTAL_URL}{group.replace('.', '/')}/{name}/{version}/{name}-{version}.pom"
+    return None
+
+
+def only_missing_artifacts(last_run: list[str]) -> bool:
+    """Return True if Gradle reported failures in the given run, all for missing artifacts.
+
+    Gradle describes each failure in a block, an element of the result of failure_blocks.
+    The block describes only a failure to find a plugin if plugin_portal_location returns
+    a location for it.  Otherwise, the block describes only a failure to find artifacts
+    if no line of it matches PLUGIN_NOT_FOUND_RE, some line of it matches
+    COULD_NOT_RESOLVE_RE, and each later line of it that matches
+    CAUSE_LINE_RE also matches COULD_NOT_RESOLVE_RE, COULD_NOT_FIND_RE, or
+    IDENTICAL_FAILURES_RE.  The lines before the first line that matches
+    COULD_NOT_RESOLVE_RE describe what failed because of it.  A later cause, such as ">
+    Could not resolve com.example:x:1.0." followed by a 401 status, "> No matching variant
+    of ...", or "> Conflict found for ...", is another failure.  A compiler warning is not
+    a separate failure, because it is a failure only under -Werror, which Gradle reports
+    as a failure of the compilation task.
+
+    Args:
+        last_run: a run of Gradle, as the lines of its log.
+
+    Returns:
+        True if Gradle reported at least one failure, and each one is a failure to find
+        a plugin in the Gradle Plugin Portal or a failure to find artifacts.  The result
+        is False for a run in which Gradle reported
+        that it did not find an artifact but reported no failure, as `./gradlew
+        dependencies` does.
+    """
+    found = False
+    for block in failure_blocks(last_run):
+        if plugin_portal_location(block) is not None:
+            found = True
+            continue
+        if any(PLUGIN_NOT_FOUND_RE.search(block_line) for block_line in block):
+            return False
         resolution = next(
             (j for j, block_line in enumerate(block) if COULD_NOT_RESOLVE_RE.search(block_line)),
             None,
@@ -1026,19 +1129,22 @@ def only_missing_artifacts(last_run: list[str]) -> bool:
 
 
 def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | None:
-    """Return the line that shows that the artifacts that Gradle did not find exist.
+    """Return the line that shows that the plugins and artifacts that Gradle did not find exist.
 
     The result shows a transient failure only if the last run of Gradle failed only
-    because it did not find artifacts, and for each such artifact, some location where
-    Gradle searched for it serves it, or the Gradle Plugin Portal is the only location
-    that Gradle searched for it.  A location serves an artifact if `gradlew-retry`
-    reported that it does, in a line that matches GRADLEW_RETRY_EXISTS_RE, or if
-    serves_file returns True for it.  A repository such as Maven Central sometimes fails,
-    for a minute or more, to serve an artifact that it holds.  An artifact that no
-    location serves, such as a misspelled one, prevents a transient failure.  So does a
-    plugin that Gradle did not find, because Gradle does not report where it searched
-    for the plugin, and a run for which only_missing_artifacts returns False, such as one
-    in which Gradle also reported another failure.  A failure outside Gradle, such as a
+    because it did not find plugins and artifacts, and for each such plugin, the location
+    that plugin_portal_location returns for it serves it, and for each such artifact,
+    some location where Gradle searched for it serves it, or the Gradle Plugin Portal is
+    the only location that Gradle searched for it.  A location serves a plugin or an
+    artifact if `gradlew-retry` reported that it does, in a line that matches
+    GRADLEW_RETRY_EXISTS_RE, or if serves_file returns True for it.  A repository such as
+    Maven Central sometimes fails, for a minute or more, to serve an artifact that it
+    holds.  A plugin or an artifact that no location serves, such as a misspelled one,
+    prevents a transient failure.  So does a run for which only_missing_artifacts returns
+    False, such as one in which Gradle did not report that it searched the Gradle Plugin
+    Portal for a plugin, or one in which Gradle also reported another failure.  Gradle
+    does not report the URLs where it searched for a plugin, only the names of the
+    repositories.  A failure outside Gradle, such as a
     failure of a later step of the CI job, is not detected.  An artifact also prevents a
     transient failure if the line that reports it, which matches CAUSE_LINE_RE and
     COULD_NOT_FIND_RE, is not followed by a line that matches SEARCHED_LOCATIONS_RE, or if
@@ -1054,7 +1160,12 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
         last_run: the lines of the log from the last run of Gradle, a suffix of lines.
 
     Returns:
-        For the first artifact that the last run did not find, the line in which
+        For the first plugin that the last run did not find, the line in which
+        `gradlew-retry` reported that its location in the Gradle Plugin Portal serves it
+        or, if there is none, a line that names that location, such as
+        "https://plugins.gradle.org/m2/org/example/x/org.example.x.gradle.plugin/1.0/org.example.x.gradle.plugin-1.0.pom
+        exists now.".  If the last run found every plugin, then for the first artifact
+        that the last run did not find, the line in which
         `gradlew-retry` reported a location that serves it or, if there is none and
         Gradle searched only the Gradle Plugin Portal, the line that reports the artifact,
         such as "> Could not find org.slf4j:slf4j-api:1.7.36." or, otherwise, a line
@@ -1064,9 +1175,7 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
         characters.  The result is None if the log does not show such a transient
         failure.
     """
-    if not only_missing_artifacts(last_run) or any(
-        PLUGIN_NOT_FOUND_RE.search(line) for line in last_run
-    ):
+    if not only_missing_artifacts(last_run):
         return None
     # Maps each URL that `gradlew-retry` reported to serve a file, to the first line that
     # reported it.
@@ -1076,6 +1185,16 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
         if match:
             existing.setdefault(match[1], line.lstrip()[:200])
     result = None
+    for block in failure_blocks(last_run):
+        location = plugin_portal_location(block)
+        if location is None:
+            continue
+        reason = existing.get(location)
+        if reason is None:
+            if not serves_file(location):
+                return None
+            reason = f"{location} exists now."[:200]
+        result = result or reason
     for i, line in enumerate(last_run):
         if CAUSE_LINE_RE.match(line) and COULD_NOT_FIND_RE.search(line):
             if (

@@ -1489,6 +1489,120 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify(log, existing), expected)
 
+    def test_missing_plugin_exists(self) -> None:
+        """A log in which Gradle did not find a plugin that exists now is transient."""
+        plugin_pom = (
+            "https://plugins.gradle.org/m2/org/example/x/org.example.x.gradle.plugin/1.0/"
+            "org.example.x.gradle.plugin-1.0.pom"
+        )
+        # Gradle's report that it did not find the plugin at plugin_pom, as in a log of a
+        # Checker Framework CI job, without the repository list that ends it.
+        plugin_not_found_start = (
+            "* Where:\n"
+            "Settings file '/tmp/x/settings.gradle.kts' line: 23\n"
+            "\n"
+            "* What went wrong:\n"
+            "Plugin [id: 'org.example.x', version: '1.0'] was not found in any of the"
+            " following sources:\n"
+            "\n"
+            "- Gradle Core Plugins (plugin is not in 'org.gradle' namespace)\n"
+            "- Included Builds (No included builds contain this plugin)\n"
+            "- Plugin Repositories (could not resolve plugin artifact"
+            " 'org.example.x:org.example.x.gradle.plugin:1.0')\n"
+            "  Searched in the following repositories:\n"
+            "    MavenRepo\n"
+        )
+        # The end of a report of a failed run of Gradle.
+        gradle_end = (
+            "\n* Try:\n> Run with --stacktrace option to get the stack trace.\n\nBUILD FAILED in 6s"
+        )
+        plugin_not_found = (
+            f"{plugin_not_found_start}    Gradle Central Plugin Repository\n{gradle_end}"
+        )
+        for log, existing, expected in [
+            # The Gradle Plugin Portal serves a plugin now that it did not serve to Gradle.
+            (plugin_not_found, (plugin_pom,), (0, f"{plugin_pom} exists now.")),
+            # Likewise, in each of several runs of Gradle, as for several projects.
+            (
+                f"{plugin_not_found}\n+ sleep 60\n{plugin_not_found}",
+                (plugin_pom,),
+                (0, f"{plugin_pom} exists now."),
+            ),
+            # Likewise, with the stack trace that Gradle prints under --stacktrace, which
+            # repeats the report that Gradle did not find the plugin.
+            (
+                plugin_not_found.replace(
+                    "BUILD FAILED",
+                    "* Exception is:\n"
+                    "org.gradle.api.plugins.UnknownPluginException: Plugin [id:"
+                    " 'org.example.x', version: '1.0'] was not found in any of the"
+                    " following sources:\n"
+                    "\tat org.gradle.plugin.use.internal.DefaultPluginRequestApplicator"
+                    ".resolvePluginRequest(DefaultPluginRequestApplicator.java:222)\n"
+                    "\nBUILD FAILED",
+                ),
+                (plugin_pom,),
+                (0, f"{plugin_pom} exists now."),
+            ),
+            # `gradlew-retry` reported that the Gradle Plugin Portal serves the plugin,
+            # which the portal no longer does.
+            (
+                (
+                    f"{plugin_not_found}\ngradlew-retry: {plugin_pom} exists.\n"
+                    f"{GRADLEW_RETRYING}\n{plugin_not_found}"
+                ),
+                (),
+                (0, f"gradlew-retry: {plugin_pom} exists."),
+            ),
+            # The Gradle Plugin Portal serves a plugin, and Maven Central serves an artifact.
+            (
+                f"{plugin_not_found}\n{OPTIONS_NOT_FOUND}",
+                (plugin_pom, OPTIONS_POM),
+                (0, f"{plugin_pom} exists now."),
+            ),
+            # The Gradle Plugin Portal does not serve the plugin, as for a misspelled one.
+            (plugin_not_found, (), (1, "")),
+            # The Gradle Plugin Portal serves the plugin, but no location serves an
+            # artifact.
+            (f"{plugin_not_found}\n{OPTIONS_NOT_FOUND}", (plugin_pom,), (1, "")),
+            # Gradle did not search the Gradle Plugin Portal for the plugin.
+            (f"{plugin_not_found_start}{gradle_end}", (plugin_pom,), (1, "")),
+            # Gradle reported another cause of the failure.
+            (
+                plugin_not_found.replace(
+                    "    Gradle Central Plugin Repository\n",
+                    "    Gradle Central Plugin Repository\n> Some other problem.\n",
+                ),
+                (plugin_pom,),
+                (1, ""),
+            ),
+            # Gradle reported another plugin under another cause, without its repositories.
+            (
+                (
+                    f"{plugin_not_found}\n"
+                    "* What went wrong:\n"
+                    "An exception occurred applying plugin request [id: 'org.example.y']\n"
+                    "   > Plugin [id: 'org.example.y', version: '1.0'] was not found in any"
+                    " of the following sources:"
+                ),
+                (plugin_pom,),
+                (1, ""),
+            ),
+            # Gradle reported a plugin, without its repositories, in its report of an
+            # artifact that Maven Central serves.
+            (
+                (
+                    f"{plugin_not_found}\n{OPTIONS_NOT_FOUND}\n"
+                    "     Plugin [id: 'org.example.y', version: '1.0'] was not found in any"
+                    " of the following sources:"
+                ),
+                (plugin_pom, OPTIONS_POM),
+                (1, ""),
+            ),
+        ]:
+            with self.subTest(log=log, existing=existing):
+                self.assertEqual(self.classify(log, existing), expected)
+
     def test_maven_missing_artifact_exists(self) -> None:
         """A log in which Maven did not find artifacts that exist now is transient."""
         foo_jar = "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0.jar"
