@@ -4361,8 +4361,9 @@ def report_changes(models: list[Model], old: dict[str, Any], new: dict[str, Any]
         )
         oc: dict[str, list[str]] = o["master_conflicts"]
         nc: dict[str, list[str]] = n["master_conflicts"]
+        # Each line gives the numbers of conflicting files, because the lists can be long.
         out.extend(
-            f"master conflicts: {r.ref(k)}: {oc.get(k)} -> {nc[k]}"
+            f"master conflicts: {r.ref(k)}: {len(oc.get(k, []))} -> {len(nc[k])} files"
             for k in sorted(nc, key=int)
             if oc.get(k) != nc[k]
         )

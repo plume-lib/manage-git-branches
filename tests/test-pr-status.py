@@ -1806,6 +1806,35 @@ class ChangeReportTest(unittest.TestCase):
         self.assertIn("--no-change-report is not allowed with --print-unblocked-prs", result.stderr)
 
 
+class ReportChangesTest(unittest.TestCase):
+    """Tests for report_changes."""
+
+    def test_master_conflicts(self):
+        """A change in conflicts with the default branch is reported as numbers of files."""
+        repo = types.SimpleNamespace(name="repo", ref=lambda k: f"#{k}")
+        model = types.SimpleNamespace(repo=repo, open={1, 2, 3})
+        old = {
+            "repo": {
+                "prs": {},
+                "direct": {},
+                "master_conflicts": {"1": ["a", "b"], "3": ["c"]},
+                "unblocked": [],
+            }
+        }
+        new = {
+            "repo": {
+                "prs": {},
+                "direct": {},
+                "master_conflicts": {"1": ["a", "b", "c"], "2": ["d"], "3": ["c"]},
+                "unblocked": [],
+            }
+        }
+        self.assertEqual(
+            pr_status.report_changes([model], old, new),
+            ["master conflicts: #1: 2 -> 3 files", "master conflicts: #2: 0 -> 1 files"],
+        )
+
+
 class FormatPushChainsTest(unittest.TestCase):
     """Tests for format_push_chains."""
 
