@@ -157,7 +157,9 @@ class CommandError(subprocess.CalledProcessError):
 # Matches the standard error of a `gh` command that failed for a reason that might go away
 # by itself, such as "HTTP 502: Bad Gateway", "error connecting to api.github.com", "You
 # have exceeded a secondary rate limit", or GraphQL's "Something went wrong while executing
-# your query.  This may be the result of a timeout".
+# your query.  This may be the result of a timeout".  It also matches "invalid character '<'
+# looking for beginning of value", which `gh` writes when GitHub answers with an HTML error
+# page instead of JSON, as GitHub does when a GraphQL query takes longer than about 10 seconds.
 TRANSIENT_GH_ERROR_RE = re.compile(
     "|".join(
         f"(?:{p})"
@@ -167,6 +169,7 @@ TRANSIENT_GH_ERROR_RE = re.compile(
             r"timed? ?out",
             r"Something went wrong while executing",
             r"unexpected EOF",
+            r"invalid character '<' looking for beginning of value",
         ]
     ),
     re.IGNORECASE,
@@ -568,10 +571,12 @@ def branches_conflict(repo: Repo, a: int, b: int) -> bool:
 
 REVIEW_THREAD_FIELDS = "isResolved isOutdated"
 
+# Each page of the query holds 20 PRs.  GitHub stops a GraphQL query that takes longer than
+# about 10 seconds, and a page of 50 PRs of typetools/checker-framework takes about that long.
 REVIEW_THREADS_QUERY = """
 query($owner: String!, $name: String!, $endCursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 50, after: $endCursor) {
+    pullRequests(states: OPEN, first: 20, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number

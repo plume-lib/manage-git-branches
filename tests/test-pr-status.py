@@ -1255,6 +1255,7 @@ class RunTest(unittest.TestCase):
             "Could not resolve host: api.github.com",
             "Post https://api.github.com/graphql: net/http: TLS handshake timeout",
             "GraphQL: Something went wrong while executing your query.",
+            "invalid character '<' looking for beginning of value",
         ]:
             with self.subTest(message=message):
                 outcome, sub = self.run_with(
