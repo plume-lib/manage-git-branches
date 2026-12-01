@@ -493,7 +493,8 @@ The commands are:
   build that is still in progress.
   With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
   it reran no job of a blocked pull request that has a failed or cancelled
-  check.
+  check, and it examined every failed or cancelled check; it cannot examine
+  a check from an unsupported CI service or a job whose log it cannot read.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or

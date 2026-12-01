@@ -203,8 +203,11 @@ still running.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command reran no job of
 some blocked pull request that has a failed or cancelled check, unless the exit status is
-3 or 4 because of the options above.  A caller can use it to tell that the pull request's
-failed and cancelled jobs are not to be fixed or rerun until its prerequisites land.
+3 or 4 because of the options above, or unless this command could not examine some
+failed or cancelled check, as when the check is from an unsupported CI service or the
+log of one of its jobs cannot be read.  A caller can use it to tell that the pull
+request's failed and cancelled jobs are not to be fixed or rerun until its prerequisites
+land.
 
 With `--classify`, this command reruns nothing and contacts no server other than the
 public repositories, such as Maven Central, where Gradle or Maven searched for an
@@ -1544,6 +1547,9 @@ class Rerunner:
             request, whose jobs are not to be rerun.
         withheld: True if this examined the failed or cancelled checks of some blocked
             pull request, and so reran no job of it.
+        unexamined: True if some failed or cancelled check, build, or job could not be
+            examined or rerun, as when the check is from an unsupported CI service or the
+            log of a job cannot be read.
     """
 
     def __init__(self, dry_run: bool, max_attempts: int, only_if_all_transient: bool) -> None:
@@ -1560,6 +1566,7 @@ class Rerunner:
         self.not_all_transient: str | None = None
         self.examining_blocked = False
         self.withheld = False
+        self.unexamined = False
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -1594,8 +1601,8 @@ class Rerunner:
     def warn(self, message: str, in_progress: bool = False) -> None:
         """Print the given warning and, unless in_progress, make the exit status a failure.
 
-        This also calls not_rerun, because the warning means that some build or job
-        could not be examined or rerun.
+        This also calls not_rerun and sets unexamined, because the warning means that
+        some build or job could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
@@ -1606,6 +1613,7 @@ class Rerunner:
         print(f"{PROGRAM}: {message}", file=sys.stderr)
         if not in_progress:
             self.status = 1
+        self.unexamined = True
         self.not_rerun("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
@@ -2707,6 +2715,7 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
+                self.unexamined = True
                 self.not_rerun(f"check {check['name']} is from an unsupported CI service")
 
     def is_blocked(self, pr: str | None, description: str) -> bool:
@@ -3194,7 +3203,7 @@ def main() -> int:
         return 3
     if args.exit_4_if_not_transient and rerunner.real_failure:
         return 4
-    if args.exit_5_if_blocked and rerunner.withheld:
+    if args.exit_5_if_blocked and rerunner.withheld and not rerunner.unexamined:
         return 5
     return rerunner.status
 

@@ -3208,6 +3208,28 @@ class BlockedTest(RerunTestCase):
         )
         self.assertIn("a: not transient", output)
 
+    def test_blocked_unsupported_service(self) -> None:
+        """A blocked pull request with a check from an unsupported CI service is not status 5."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.pr_checks["6"].append(
+            {"name": "other", "bucket": "fail", "link": "https://example.com/build/1"}
+        )
+        output = self.assert_reruns([], "--exit-5-if-blocked", "6")
+        self.assertIn("other: skipping a check from an unsupported CI service", output)
+
+    def test_blocked_unreadable_log(self) -> None:
+        """A blocked pull request with a job whose log cannot be read is not status 5."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(101, None)
+        s.pr_checks["6"][0]["bucket"] = "fail"
+        output = self.assert_reruns(
+            [], "--exit-4-if-not-transient", "--exit-5-if-blocked", "6", status=1
+        )
+        self.assertIn("cannot read the log of the failed steps of GitHub Actions job a", output)
+
     def test_not_blocked(self) -> None:
         """The jobs of a pull request that is not blocked are rerun, though others are blocked."""
         self.server.blocked = {"https://github.com/org/repo/pull/5"}
