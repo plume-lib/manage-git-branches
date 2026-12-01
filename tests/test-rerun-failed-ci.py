@@ -228,7 +228,7 @@ class FakeServer:
         repo: the GitHub repository of the current clone, as a dict parsed from the JSON
             of `gh repo view`, with keys "owner" and "parent".
         pr_urls: a map from a pull request, as for pr_checks, to its URL, which
-            `gh pr view` reports.
+            `gh pr view` reports, or None if `gh pr view` reports no URL.
         blocked: the lowercase URLs of the blocked pull requests, such as
             "https://github.com/org/repo/pull/5".
         reruns: the rerun requests, as strings.
@@ -248,7 +248,7 @@ class FakeServer:
         self.branch = "feature"
         self.push = ""
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
-        self.pr_urls: dict[str, str] = {}
+        self.pr_urls: dict[str, str | None] = {}
         self.blocked: set[str] = set()
         self.reruns: list[str] = []
         self.gh_requests: list[str] = []
@@ -3234,6 +3234,19 @@ class BlockedTest(RerunTestCase):
             [], "--exit-4-if-not-transient", "--exit-5-if-blocked", "6", status=1
         )
         self.assertIn("cannot read the log of the failed steps of GitHub Actions job a", output)
+
+    def test_blocked_url(self) -> None:
+        """A pull request's URL names its repository and number without a `gh pr view`."""
+        self.server.blocked = {self.URL}
+        self.server.pr_checks[self.URL] = self.server.pr_checks["6"]
+        self.assert_reruns([], "--exit-5-if-blocked", self.URL, status=5)
+
+    def test_no_url(self) -> None:
+        """If `gh pr view` reports no URL, the pull request is not blocked."""
+        self.server.blocked = {self.URL}
+        self.server.pr_urls["6"] = None
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "6")
+        self.assertIn("`gh pr view` reported no pull request URL, but None", output)
 
     def test_blocked_action_required(self) -> None:
         """A blocked pull request whose only failed check requires action is not status 5."""

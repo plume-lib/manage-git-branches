@@ -2737,24 +2737,29 @@ class Rerunner:
         Returns:
             True if the pull request depends on another open pull request.
         """
-        try:
-            view = request_util.run(["gh", "pr", "view", *([pr] if pr else []), "--json", "url"])
-        except request_util.REQUEST_ERRORS as e:
-            print(
-                f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
-                f" {request_util.failure(e)}; treating it as not blocked",
-                file=sys.stderr,
-            )
-            return False
-        url = json.loads(view)["url"]
-        match = PR_URL_RE.fullmatch(url)
+        match = PR_URL_RE.fullmatch(pr) if pr else None
         if match is None:
-            print(
-                f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
-                f" cannot parse its URL {url}; treating it as not blocked",
-                file=sys.stderr,
-            )
-            return False
+            try:
+                view = request_util.run(
+                    ["gh", "pr", "view", *([pr] if pr else []), "--json", "url"]
+                )
+            except request_util.REQUEST_ERRORS as e:
+                print(
+                    f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
+                    f" {request_util.failure(e)}; treating it as not blocked",
+                    file=sys.stderr,
+                )
+                return False
+            url = json.loads(view).get("url")
+            match = PR_URL_RE.fullmatch(url) if isinstance(url, str) else None
+            if match is None:
+                print(
+                    f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
+                    f" `gh pr view` reported no pull request URL, but {url!r};"
+                    " treating it as not blocked",
+                    file=sys.stderr,
+                )
+                return False
         blocked = blocked_pr_numbers(match["gh"].lower())
         return blocked is not None and int(match["number"]) in blocked
 
