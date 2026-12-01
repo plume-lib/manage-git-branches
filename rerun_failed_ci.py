@@ -717,6 +717,13 @@ GHA_CONCURRENCY_CANCEL_RE = re.compile(
 # status, such as "##[error]Process completed with exit code 1." in a job's log or
 # "Process completed with exit code 1." in a failure annotation.
 GHA_EXIT_STATUS_RE = re.compile(r"(?:##\[error\])?Process completed with exit code \d+\.")
+# Matches the last line that the GitHub Actions runner writes in the "Set up job" step of
+# a job that it set up, such as "2026-12-01T11:54:23.9236248Z Complete job name:
+# all_green" (with the timestamp that `gh run view --log-failed` prints).
+GHA_SET_UP_END_RE = re.compile(r"(?:\S+Z )?Complete job name: ")
+# Matches the first line that the GitHub Actions runner writes in the "Complete job" step
+# of a job, such as "2026-12-01T11:54:24.2181346Z Cleaning up orphan processes".
+GHA_COMPLETE_JOB_START_RE = re.compile(r"(?:\S+Z )?Cleaning up orphan processes$")
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
@@ -3232,9 +3239,11 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     """Return the log of the given GitHub Actions job's failed steps, and the given annotations.
 
     The errors in the result are the job's failure annotations.  Warning and notice
-    annotations are omitted, because a step that succeeded can produce them.  The log is
-    unreadable if `gh` fails or prints nothing, as it does for a job that has no failed
-    step or whose log it cannot find.
+    annotations are omitted, because a step that succeeded can produce them.  If `gh`
+    cannot find the log of each step, the log is that of the whole job, without the lines
+    of its "Complete job" step and, if the runner set up the job, its "Set up job" step.
+    The log is unreadable if `gh` fails or prints nothing, as it does for a job that has
+    no failed step or whose log it cannot find.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -3254,6 +3263,15 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
         log = ""
     # Each line starts with the job name and the step name, each followed by a tab.
     parts = [line.split("\t", 2)[-1] for line in log.splitlines()]
+    # When `gh` cannot find the log of each step, it prints the whole log of the job,
+    # labeling each line "UNKNOWN STEP".  That log includes the lines of the "Set up job"
+    # and "Complete job" steps, which show no failure if the runner set up the job.
+    set_up_end = next((i for i, part in enumerate(parts) if GHA_SET_UP_END_RE.match(part)), -1)
+    parts = parts[set_up_end + 1 :]
+    complete_start = next(
+        (i for i, part in enumerate(parts) if GHA_COMPLETE_JOB_START_RE.match(part)), len(parts)
+    )
+    parts = parts[:complete_start]
     read = any(part.strip() for part in parts)
     parts.extend(annotations or [])
     return JobLog("\n".join(parts), read)

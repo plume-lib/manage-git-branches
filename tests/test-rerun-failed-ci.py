@@ -2661,6 +2661,92 @@ class GithubActionsTest(RerunTestCase):
         output = self.assert_reruns([], self.RUN)
         self.assertIn("all_green: not transient", output)
 
+    def test_needs_failed_whole_job_log(self) -> None:
+        """A job's log can include the lines that the runner writes to set up and complete it.
+
+        `gh run view --log-failed` prints the whole log of a job, labeling each line
+        "UNKNOWN STEP", when it cannot find the log of each step.  The lines of the "Set
+        up job" and "Complete job" steps do not show a failure.
+        """
+        s = self.server
+        s.gha_run("completed", "failure", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "a",
+                "conclusion": "failure",
+                "started_at": "2026-12-01T09:22:36Z",
+                "completed_at": "2026-12-01T09:29:25Z",
+            },
+            {
+                "id": 103,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-12-01T11:54:22Z",
+                "completed_at": "2026-12-01T11:54:26Z",
+            },
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gha_job(101, "Connection reset")
+        log = """\
+﻿Current runner version: '2.338.2'
+##[group]Runner Image Provisioner
+Hosted Compute Agent
+Version: 20261111.635
+Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+Build Date: 2026-11-11T01:49:01Z
+Worker ID: {36a3f996-2612-43ed-85a0-f93f46f20f3e}
+Region: westus2
+Cloud: Azure
+##[endgroup]
+##[group]Operating System
+Ubuntu
+26.04.1
+LTS
+##[endgroup]
+##[group]Runner Image
+Image: ubuntu-26.04
+Version: 20261122.9.1
+Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261122.9/images/ubuntu/Ubuntu2604-Readme.md
+Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261122.9
+##[endgroup]
+##[group]GITHUB_TOKEN Permissions
+Contents: read
+Metadata: read
+##[endgroup]
+Secret source: None
+Cache mode: write
+Prepare workflow directory
+Prepare all required actions
+Complete job name: all_green
+##[group]Run exit 1
+\x1b[36;1mexit 1\x1b[0m
+shell: /usr/bin/bash -e {0}
+env:
+  GIT_CONFIG_COUNT: 1
+##[endgroup]
+##[error]Process completed with exit code 1.
+Cleaning up orphan processes
+"""
+        s.gha_job(103, None, "Process completed with exit code 1.")
+        s.gh_logs[103] = "".join(
+            f"all_green\tUNKNOWN STEP\t2026-12-01T11:54:23.8693955Z {line}\n"
+            for line in log.splitlines()
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("all_green: failed only because other jobs failed", output)
+        self.assertNotIn("not transient", output)
+        # The lines of the "Set up job" step are examined if the runner did not complete
+        # setting up the job.
+        s.gh_logs[103] = "".join(
+            line + "\n"
+            for line in s.gh_logs[103].splitlines()
+            if not line.endswith("Complete job name: all_green")
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("all_green: not transient", output)
+
     def test_replaced_run(self) -> None:
         """No job of a run that a newer run replaces is rerun, even one that failed transiently.
 
