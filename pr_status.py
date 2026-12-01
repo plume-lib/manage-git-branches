@@ -4257,7 +4257,6 @@ def facts(models: list[Model]) -> dict[str, Any]:
             "prs": {
                 str(n): {
                     "title": pr["title"],
-                    "head": pr["headRefOid"],
                     "assignees": sorted(m.assignees(n)) if n in m.open else [],
                     "body_sha": hashlib.sha256(pr["body"].encode()).hexdigest(),
                     "stated": sorted(m.stated.get(n, [])),
@@ -4312,8 +4311,6 @@ def report_changes(models: list[Model], old: dict[str, Any], new: dict[str, Any]
                         else ""
                     )
                 )
-            if a["head"] != b["head"]:
-                out.append(f"new commits: {ref}")
         od, nd = o["direct"], n["direct"]
         out.extend(
             f"dependencies: {r.ref(k)}: {od.get(k)} -> {nd[k]}"
