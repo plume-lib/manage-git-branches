@@ -6,7 +6,7 @@ problem with the code.
 Usage:
   rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient]
-                  [PR | BRANCH | URL]...
+                  [--exit-5-if-blocked] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -133,6 +133,23 @@ retrying a stage, reruns its cancelled jobs.  So after it reruns a build or stag
 has a cancelled job, this command reads the build's timeline again, for up to 15
 seconds, and reports each cancelled job that Azure Pipelines has not rerun by then.
 
+This command reruns no job of a pull request that is blocked, because `cancel-blocked-ci`
+deliberately cancels the CI jobs of a blocked pull request, and it would cancel the
+reruns too.  A pull request is blocked if it depends on another open pull request, as
+`pr-status` determines it from its config in the directory that holds the working copy
+directories:  the current directory if it is not in a git working tree, and otherwise
+its closest ancestor that is not in a git working tree.  For example, a pull request
+whose description says "Land after #N", where #N is open, is blocked.  To save time,
+this command reads only the open pull requests of the pull request's own repository, so
+it does not find that a pull request is blocked because it lands with a pull request of
+another repository that has an open prerequisite.  This command
+still examines and reports the failed and cancelled jobs of a blocked pull request, so
+that a caller can learn that some job did not fail transiently and needs a fix (see
+`--exit-4-if-not-transient`).  If `pr-status` cannot determine the blocked pull
+requests, as when the running Python is older than 3.11 or the config is invalid, this
+command says so and treats the pull request as not blocked.  A URL of a build, workflow,
+or job names no pull request, so this command does not ask whether one is blocked.
+
 This command reruns no job of a build, workflow, or workflow run that is still in
 progress, because its jobs that have not completed might fail too.  It does examine and
 report the failed and cancelled jobs of such a build, workflow, or workflow run that
@@ -188,6 +205,14 @@ given and this command reran some job, the exit status is 3.  A caller can use t
 option to tell that some job needs a fix, even if other checks of the pull request are
 still running.
 
+With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
+some failed or cancelled job because its pull request is blocked, unless the exit status
+is 3 or 4 because of the options above, or unless this command could not examine some
+failed or cancelled check, as when the check is from an unsupported CI service or the
+log of one of its jobs cannot be read.  A caller can use it to tell that the pull
+request's failed and cancelled jobs are not to be fixed or rerun until its prerequisites
+land.
+
 With `--classify`, this command reruns nothing and contacts no server other than the
 public repositories, such as Maven Central, where Gradle or Maven searched for an
 artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
@@ -206,8 +231,10 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import enum
 import functools
+import io
 import json
 import operator
 import re
@@ -1639,6 +1666,13 @@ class Rerunner:
         not_all_transient: why some job, build, or check that was examined since the
             previous call to rerun_deferred is not to be rerun, such as "job a did not
             fail transiently", or None if every failed or cancelled job is to be rerun.
+        examining_blocked: True while this examines the checks of a blocked pull
+            request, whose jobs are not to be rerun.
+        withheld: True if this did not rerun some job because its pull request is
+            blocked.
+        unexamined: True if some failed or cancelled check, build, or job could not be
+            examined or rerun, as when the check is from an unsupported CI service or the
+            log of a job cannot be read.
     """
 
     def __init__(self, dry_run: bool, max_attempts: int, only_if_all_transient: bool) -> None:
@@ -1653,6 +1687,9 @@ class Rerunner:
         self.header = ""
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
+        self.examining_blocked = False
+        self.withheld = False
+        self.unexamined = False
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -1687,8 +1724,8 @@ class Rerunner:
     def warn(self, message: str, in_progress: bool = False) -> None:
         """Print the given warning and, unless in_progress, make the exit status a failure.
 
-        This also calls not_rerun, because the warning means that some build or job
-        could not be examined or rerun.
+        This also calls not_rerun and sets unexamined, because the warning means that
+        some build or job could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
@@ -1699,6 +1736,7 @@ class Rerunner:
         print(f"{PROGRAM}: {message}", file=sys.stderr)
         if not in_progress:
             self.status = 1
+        self.unexamined = True
         self.not_rerun("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
@@ -1725,6 +1763,7 @@ class Rerunner:
     ) -> None:
         """Rerun the given jobs and print that it did, or with --dry-run print that it would.
 
+        While examining_blocked is True, this reruns nothing and prints that it does not.
         With --only-if-all-transient, this defers the rerun, or the printing, until
         rerun_deferred is called.  If rerunning raises a request error (one of
         request_util.REQUEST_ERRORS), this passes it to failed; if rerunning raises any
@@ -1738,6 +1777,10 @@ class Rerunner:
             then: a function of no arguments that is called after rerunning succeeds,
                 or None.
         """
+        if self.examining_blocked:
+            print(f"  Not rerunning {what}:  the pull request is blocked.")
+            self.withheld = True
+            return
 
         def act() -> bool:
             if self.dry_run:
@@ -2761,6 +2804,24 @@ class Rerunner:
         if not failed:
             print(f"No failed checks for pull request {description}.")
             return
+        if self.is_blocked(pr, description):
+            print(
+                f"Pull request {description} is blocked by an open prerequisite, so"
+                " cancel-blocked-ci cancels its CI jobs; rerunning none of them."
+            )
+            self.examining_blocked = True
+        try:
+            self.examine_checks(failed)
+        finally:
+            self.examining_blocked = False
+
+    def examine_checks(self, failed: list[dict[str, Any]]) -> None:
+        """Rerun the transiently failed or cancelled jobs of the given checks of a pull request.
+
+        Args:
+            failed: the failed or cancelled checks of a pull request, each as a dict parsed
+                from the JSON of `gh pr checks`, with keys such as "name" and "link".
+        """
         for check in failed:
             if check.get("state") == "ACTION_REQUIRED":
                 print(
@@ -2777,7 +2838,173 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
+                self.unexamined = True
                 self.not_rerun(f"check {check['name']} is from an unsupported CI service")
+
+    def is_blocked(self, pr: str | None, description: str) -> bool:
+        """Return True if the given pull request is blocked, as cancel-blocked-ci determines it.
+
+        If this cannot determine whether the pull request is blocked, it prints why on
+        standard error and returns False.
+
+        Args:
+            pr: a pull request (a number, URL, or branch), or None for the pull request
+                of the current branch.
+            description: how output names the pull request, such as "123" or "for the
+                current branch"; used for diagnostics.
+
+        Returns:
+            True if the pull request depends on another open pull request.
+        """
+        match = PR_URL_RE.fullmatch(pr) if pr else None
+        if match is None:
+            try:
+                view = request_util.run(
+                    ["gh", "pr", "view", *([pr] if pr else []), "--json", "url"]
+                )
+            except request_util.REQUEST_ERRORS as e:
+                print(
+                    f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
+                    f" {request_util.failure(e)}; treating it as not blocked",
+                    file=sys.stderr,
+                )
+                return False
+            url = json.loads(view).get("url")
+            match = PR_URL_RE.fullmatch(url) if isinstance(url, str) else None
+            if match is None:
+                print(
+                    f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
+                    f" `gh pr view` reported no pull request URL, but {url!r};"
+                    " treating it as not blocked",
+                    file=sys.stderr,
+                )
+                return False
+        blocked = blocked_pr_numbers(match["gh"].lower())
+        return blocked is not None and int(match["number"]) in blocked
+
+
+# Matches the URL of a GitHub pull request, such as "https://github.com/ORG/REPO/pull/123",
+# and captures its repository's GitHub slug, such as "ORG/REPO", as "gh" and its number,
+# such as "123", as "number".
+PR_URL_RE = re.compile(r"https://github\.com/(?P<gh>[^/]+/[^/]+)/pull/(?P<number>\d+)")
+
+
+def working_copies_directory() -> Path:
+    """Return the directory that holds the working copy directories.
+
+    Returns:
+        The current directory, if it is not in a git working tree; otherwise its closest
+        ancestor that is not in a git working tree.  For example, it is
+        "/home/me/research/types" for the current directory
+        "/home/me/research/types/daikon/src", and also for
+        "/home/me/research/types/daikon/.claude/worktrees/fix", a working tree that is
+        nested in the working tree "/home/me/research/types/daikon".
+    """
+    directory = Path.cwd()
+    while True:
+        toplevel = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if toplevel.returncode != 0:
+            return directory
+        parent = Path(toplevel.stdout.strip()).parent
+        if parent == directory:  # The working tree is the file system's root.
+            return directory
+        directory = parent
+
+
+def exit_reason(error: SystemExit) -> str:
+    """Return why pr-status exited, without the name of this program.
+
+    Args:
+        error: the SystemExit that pr-status raised, whose code is a message such as
+            "rerun-failed-ci: pr-status.json: bad config", or an exit status.
+
+    Returns:
+        The message, with each line's leading "rerun-failed-ci: " removed and the lines
+        joined by "; ", such as "pr-status.json: bad config"; or, if the code is not a
+        message, a sentence such as "pr-status exited with status 1".
+    """
+    if not isinstance(error.code, str):
+        return f"pr-status exited with status {error.code or 0}"
+    return "; ".join(line.removeprefix(f"{PROGRAM}: ") for line in error.code.splitlines())
+
+
+@functools.cache
+def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
+    """Return the numbers of the blocked pull requests of repository gh.
+
+    A pull request is blocked if it depends on another open pull request, as pr-status
+    determines it from its config in the directory that working_copies_directory returns,
+    and as cancel-blocked-ci determines it.  Determining that reads the open pull requests
+    of repository gh and analyzes their branches; this reads no other repository, so it
+    does not find that a pull request is blocked because it lands with a pull request of
+    another repository that has an open prerequisite.  If the config does not describe
+    repository gh, no pull request of it is blocked, because cancel-blocked-ci cancels no
+    job of it.
+
+    This suppresses the messages that pr-status prints on standard error, unless it cannot
+    determine the blocked pull requests, as when the running Python is older than 3.11,
+    which pr-status requires; when pr_status.py cannot be imported; when the config is
+    invalid; or when pr-status cannot read the open pull requests.  Then it prints those
+    messages and why, and returns None.  The result is cached, so these messages appear at
+    most once for each repository.
+
+    Args:
+        gh: a repository's GitHub slug, in lowercase, such as "org/repo".
+
+    Returns:
+        The numbers of the blocked pull requests, such as {5, 7}, or None if they cannot be
+        determined.
+    """
+    messages = io.StringIO()
+
+    def unknown(reason: str) -> None:
+        """Print pr-status's messages and the given reason, which this program cannot overcome.
+
+        Args:
+            reason: why the blocked pull requests cannot be determined, such as
+                "pr-status.json: bad config".
+        """
+        sys.stderr.write(messages.getvalue())
+        print(
+            f"{PROGRAM}: cannot tell which pull requests of {gh} are blocked: {reason};"
+            " treating them as not blocked",
+            file=sys.stderr,
+        )
+
+    if sys.version_info < (3, 11):
+        unknown("pr-status requires Python 3.11 or later")
+        return None
+    try:
+        with contextlib.redirect_stderr(messages):
+            # pr-status requires a newer Python than this command, so import it only here.
+            # Import it before changing the directory, which can change what a relative
+            # directory in sys.path names.
+            import pr_status  # ruff: ignore[import-outside-top-level]
+
+        with contextlib.chdir(working_copies_directory()), contextlib.redirect_stderr(messages):
+            cfg = pr_status.load_config(PROGRAM)
+            names = [name for name in cfg["order"] if cfg["repos"][name]["gh"].lower() == gh]
+            if not names:
+                return frozenset()
+            models = pr_status.load_models({**cfg, "order": names}, pairwise=False)
+    except ImportError as e:
+        unknown(f"cannot import pr_status: {e}")
+        return None
+    except SystemExit as e:
+        unknown(exit_reason(e))
+        return None
+    except (OSError, subprocess.CalledProcessError) as e:
+        unknown(request_util.failure(e))
+        return None
+    if not models:  # load_models printed why.
+        unknown("pr-status cannot read or analyze its open pull requests")
+        return None
+    return frozenset(n for model in models for n in model.blocked())
 
 
 def is_no_pr_error(error: BaseException) -> bool:
@@ -3150,6 +3377,11 @@ def main() -> int:
         help="exit with status 4 if some job did not fail transiently",
     )
     parser.add_argument(
+        "--exit-5-if-blocked",
+        action="store_true",
+        help="exit with status 5 if a job was not rerun because its pull request is blocked",
+    )
+    parser.add_argument(
         "--classify", action="store_true", help="classify log files; contact no CI server"
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
@@ -3172,6 +3404,8 @@ def main() -> int:
         return 3
     if args.exit_4_if_not_transient and rerunner.real_failure:
         return 4
+    if args.exit_5_if_blocked and rerunner.withheld and not rerunner.unexamined:
+        return 5
     return rerunner.status
 
 
