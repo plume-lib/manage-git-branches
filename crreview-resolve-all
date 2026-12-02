@@ -38,18 +38,25 @@
 # that the push rejects.
 #
 # A pull request's prerequisites are the pull requests that it lands after,
-# as lines such as "Land after #123." in its description say.  If a
-# prerequisite is still open, then CodeRabbit's comments on the pull request
-# can be about the prerequisite's code.  Each run of `crreview-resolve` gets
-# a `--prerequisite-dir` option for each other directory where this command
-# runs `crreview-resolve` for a prerequisite of the same repository, for a
-# prerequisite of that prerequisite, and so on.  `crreview-resolve` lets the
-# AI agent fix a prerequisite's code in the prerequisite's directory, and it
-# merges each fix into the branches of the pull requests that land after it,
-# as far as the pull request whose comments it addresses.  So a run can push
-# to the branches of other directories.  A directory that no longer exists
-# when the run starts, as when it was removed during an earlier run, is not
-# passed.
+# as lines such as "Land after #123." in its description say, and its
+# dependents are the pull requests that land after it.  If a prerequisite is
+# still open, then CodeRabbit's comments on the pull request can be about the
+# prerequisite's code, and a comment's fix might belong in a dependent, as
+# when the dependent rewrites the code that the comment is about.  The
+# related pull requests of a pull request are its prerequisites of the same
+# repository, their prerequisites of that repository, and so on, and its
+# dependents of that repository, their dependents, and so on.  A pull request
+# that is both, because of a cycle of "Land after" lines, counts as a
+# prerequisite.  Only a pull request in a directory where this command runs
+# `crreview-resolve` counts.  Each run of `crreview-resolve` gets a
+# `--prerequisite-dir` option for the directory of each related prerequisite
+# and a `--dependent-dir` option for the directory of each related
+# dependent.  `crreview-resolve` lets the AI agent fix the code of a related
+# pull request in its directory, and it merges each fix into the branches of
+# the related pull requests that land after the one that it is in.  So a run
+# can push to the branches of other directories.  A directory that no longer
+# exists when the run starts, as when it was removed during an earlier run,
+# is not passed.
 #
 # `crreview-resolve` runs in one directory at a time, because each run can
 # start an AI agent session.  A run that finds no CodeRabbit comments to
@@ -58,27 +65,86 @@
 # command prints both the standard output and the standard error of
 # `crreview-resolve` on its standard output.  It continues after a run fails,
 # and at the end it lists, on its standard error, the directories where
-# `crreview-resolve` failed.  Last, for each directory where
-# `crreview-resolve` refused to run an agent (exit status 3), it prints there
-# a command to copy into a terminal, which addresses the comments in an
-# interactive session of the agent, such as
+# `crreview-resolve` failed.
+#
+# `crreview-resolve` refuses to run an agent (exit status 3) for a pull
+# request that targets the default branch and lands after another pull
+# request that is still open and that is not in one of the directories that
+# it gets with `--prerequisite-dir`, such as a pull request that someone else
+# opened.  Its message says to address the comments with the
+# crreview-resolve skill in an interactive session.  Where it refuses, this
+# command instead runs the skill in a non-interactive Claude Code session,
+# whose output follows that of `crreview-resolve`.  The skill, in
+# https://github.com/mernst/mdedots/blob/main/dots/.agents/skills/crreview-resolve/SKILL.md ,
+# runs `crreview-resolve --print-comments`, addresses each comment in the
+# branch of the pull request that owns the code, and commits; it writes its
+# questions to a file AGENT-todo.md in the directory.  This command reads the
+# skill from $CLAUDE_CONFIG_DIR/skills (by default, ~/.claude/skills) or from
+# ~/.agents/skills, and it passes the skill's instructions as the prompt.
+# The prompt replaces the skill's instructions to push and to resolve the
+# review threads, because this command does both after the session.  This
+# command does not run the session in a directory that has uncommitted
+# changes to tracked files, because the session's commits could include
+# them.
+#
+# The session can also edit the directories of the related pull requests.
+# Before the session, this command pulls each related directory's branch
+# from the branch that `git push` there pushes to, merging rather than
+# rebasing, so that the session sees the latest code and the pushes after
+# it fast-forward.  It omits, with a message, a related directory that has
+# uncommitted changes to tracked files, whose branch it cannot pull, or that
+# no longer exists.  The prompt lists each related pull request and its
+# directory, and says whether it lands before or after the pull request.
+#
+# The session runs in Claude Code's restricted mode:  its file tools are
+# confined to the directory and to the related directories, except their
+# git directories, and the only commands that it can run are
+# `crreview-resolve --print-comments` and `crreview-resolve-all-git`, which
+# runs the git commands status, diff, log, show, add, and commit in those
+# directories and rejects arguments that read or write files outside them.
+# The comments are untrusted input, so the session cannot push.
+#
+# After a session that succeeded, this command checks, in each of the
+# session's directories, that the session left no uncommitted changes, that
+# it rewrote no commit that it did not make, and that its commits add no
+# file that was untracked before it started.  If a check fails, it pushes
+# nothing.  Otherwise, it pushes the commits, merges the branch of each
+# prerequisite where the session made commits into the pull request's
+# branch, and merges the pull request's branch into each dependent's
+# branch, if the pull request's branch changed.  Then it runs
+# `crreview-resolve --resolve-printed`, which resolves the review threads of
+# the comments that the session printed, unless the session made commits in
+# a dependent that this command could not merge or push.
+#
+# The skill writes its questions and errors to a file AGENT-todo.md.  If the
+# session creates or changes such a file in the directory or in a related
+# directory, this command reports the file and counts the session as failed,
+# because some comments need attention, and it pushes nothing.
+#
+# Last, for each directory where the session or the steps after it failed,
+# this command prints on its standard error a command to copy into a
+# terminal, which addresses the remaining comments in an interactive Claude
+# Code session, such as
 # "cd /home/me/proj-branch-feature && claude /crreview-resolve".
-# `crreview-resolve` refuses for a pull request that targets the default
-# branch and lands after another pull request that is still open and that is
-# not in one of the directories that it gets with `--prerequisite-dir`, such
-# as a pull request that someone else opened.
+#
+# With `--agent codex`, this command does not run the skill.  Instead, last,
+# for each directory where `crreview-resolve` refused, it prints on its
+# standard error a command to copy into a terminal, which addresses the
+# comments in an interactive Codex session, such as
+# "cd /home/me/proj-branch-feature && codex '$crreview-resolve'".
 #
 #   --dry-run  run nothing; just print each directory where this command
 #              would run `crreview-resolve`, its pull request, and the
-#              prerequisites' directories that the run could push to
+#              related pull requests' directories that the run could push to
 #   --agent    the AI agent, which is passed to `crreview-resolve`
 #   -C DIR     the directory that holds the working copy directories
 #
 # The exit status is 0 if every run of `crreview-resolve` succeeded and the
 # pull request of every working copy directory could be determined.  It is 1
-# if a run failed or a pull request could not be determined.  Otherwise, it
-# is 3 if `crreview-resolve` refused to run an agent in some directory.  It is
-# 2 for a usage error.
+# if a run of `crreview-resolve` or of the skill failed or a pull request
+# could not be determined.  Otherwise, it is 3 if `crreview-resolve` refused
+# to run an agent in some directory and this command printed a command for
+# it.  It is 2 for a usage error.
 
 SCRIPT_NAME="$(basename -- "$0")"
 
@@ -291,11 +357,352 @@ print_with_header() {
   fi
 }
 
-# The directories where `crreview-resolve` failed, one per line.
+# Run the crreview-resolve skill in a non-interactive Claude Code session in
+# the working copy directory $1, which can also edit the directories of the
+# related pull requests that the file $2 lists, and then push the session's
+# commits and resolve the review threads, as finish_skill does.  Each line
+# of $2 is "prerequisite" for a pull request that the pull request in $1
+# lands after or "dependent" for one that lands after it, the related pull
+# request's URL, and its directory's absolute pathname, separated by tabs.
+# Return 0 if the session and finish_skill succeeded.  Otherwise, return the
+# session's exit status, or 1, after printing a diagnostic, if $1 has
+# uncommitted changes, if the skill's file cannot be found, if the session
+# succeeded but created or changed a file AGENT-todo.md, or if finish_skill
+# failed.  The comment at the top of this file describes which related
+# directories the session gets and what it can do.  Restricted mode loads no
+# user skills, so the prompt is the skill's instructions, without the front
+# matter, followed by instructions that replace the skill's instructions to
+# push and to resolve the review threads, and by the list of related pull
+# requests.  Restricted mode also ignores the user's settings files, so this
+# function sets the commit attribution, as `crreview-resolve` does.
+run_skill() {
+  skill_dir="$1"
+  skill_related_file="$2"
+  skill_file=""
+  for candidate in "${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/skills/crreview-resolve/SKILL.md" \
+    "${HOME}/.agents/skills/crreview-resolve/SKILL.md"; do
+    if [ -f "${candidate}" ]; then
+      skill_file="${candidate}"
+      break
+    fi
+  done
+  if [ -z "${skill_file}" ]; then
+    echo "${SCRIPT_NAME}: cannot find the crreview-resolve skill in" \
+      "${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/skills or ${HOME}/.agents/skills;" \
+      "get it from https://github.com/mernst/mdedots/blob/main/dots/.agents/skills/crreview-resolve/SKILL.md"
+    return 1
+  fi
+  # The session commits the files that it changes, which must not include
+  # the user's uncommitted work.
+  if [ -n "$(git -C "${skill_dir}" status --porcelain --untracked-files=no)" ]; then
+    echo "${SCRIPT_NAME}: not running the session in ${skill_dir}," \
+      "because it has uncommitted changes"
+    return 1
+  fi
+  # The command through which the session runs git.  The session's
+  # permission rule for it starts with its pathname, which therefore must
+  # need no quoting in a shell command.
+  skill_git="${work}/git"
+  if [ "$(shell_word "${skill_git}")" != "${skill_git}" ]; then
+    echo "${SCRIPT_NAME}: not running the session in ${skill_dir}, because the" \
+      "pathname of the temporary directory ${work} contains a character that" \
+      "needs quoting in a shell command; set TMPDIR to another directory"
+    return 1
+  fi
+  # The session's working copy directories, one per line:  "self",
+  # "prerequisite", or "dependent", a tab, and the directory's absolute
+  # pathname.  The first line is "self", for ${skill_dir}.
+  skill_wcs="${work}/skill-wcs"
+  printf 'self\t%s\n' "${skill_dir}" > "${skill_wcs}"
+  # The list of the related pull requests, for the prompt.
+  skill_related=""
+  while IFS="${tab}" read -r related_kind related_url related_dir; do
+    if [ ! -d "${related_dir}" ]; then
+      echo "${SCRIPT_NAME}: omitting ${related_dir}, which held ${related_url}," \
+        "from the session, because it no longer exists"
+      continue
+    fi
+    if [ -n "$(git -C "${related_dir}" status --porcelain --untracked-files=no)" ]; then
+      echo "${SCRIPT_NAME}: omitting ${related_dir}, which holds ${related_url}," \
+        "from the session, because it has uncommitted changes"
+      continue
+    fi
+    if ! related_branch="$(git -C "${related_dir}" symbolic-ref --quiet --short HEAD)" \
+      || ! push_destination "${related_dir}" "${related_branch}" \
+      || ! git -C "${related_dir}" pull --quiet --no-rebase --no-edit \
+        "${push_destination_remote}" "${push_destination_branch}" < /dev/null; then
+      git -C "${related_dir}" merge --abort > /dev/null 2>&1
+      echo "${SCRIPT_NAME}: omitting ${related_dir}, which holds ${related_url}," \
+        "from the session, because its branch cannot be pulled"
+      continue
+    fi
+    printf '%s\t%s\n' "${related_kind}" "${related_dir}" >> "${skill_wcs}"
+    if [ "${related_kind}" = prerequisite ]; then
+      related_when=before
+    else
+      related_when=after
+    fi
+    skill_related="${skill_related}- ${related_url}, which lands ${related_when} this one, is checked out in ${related_dir}
+"
+  done < "${skill_related_file}"
+  cut -f 2- "${skill_wcs}" > "${work}/skill-git-dirs"
+  if ! printf '#!/bin/sh\nexec %s %s "$@"\n' \
+    "$(shell_word "${SCRIPT_DIR}/crreview-resolve-all-git")" \
+    "$(shell_word "${work}/skill-git-dirs")" > "${skill_git}" \
+    || ! chmod +x "${skill_git}"; then
+    echo "${SCRIPT_NAME}: cannot create ${skill_git}"
+    return 1
+  fi
+  # For finish_skill, record each working copy's commit and its untracked
+  # files that are not ignored, in files numbered by its line in
+  # ${skill_wcs}.
+  skill_n=0
+  while IFS="${tab}" read -r skill_kind skill_wc; do
+    skill_n=$((skill_n + 1))
+    if ! git -C "${skill_wc}" rev-parse HEAD > "${work}/skill-start-${skill_n}" \
+      || ! sorted_untracked_files "${skill_wc}" > "${work}/skill-untracked-${skill_n}"; then
+      echo "${SCRIPT_NAME}: cannot record the state of ${skill_wc}"
+      return 1
+    fi
+  done < "${skill_wcs}"
+  # The file in which `crreview-resolve --print-comments` records the
+  # comments that it prints, for `crreview-resolve --resolve-printed`.  A
+  # file from an earlier run, whose comments might not have been addressed,
+  # must not lead finish_skill to resolve their threads.
+  if ! skill_printed="$(git -C "${skill_dir}" rev-parse --absolute-git-dir)/crreview-resolve-printed.json" \
+    || ! rm -f -- "${skill_printed}"; then
+    echo "${SCRIPT_NAME}: cannot remove the comments that crreview-resolve printed earlier in ${skill_dir}"
+    return 1
+  fi
+  set -- --allowedTools "Bash(crreview-resolve --print-comments)" "Bash(${skill_git}:*)" \
+    --disallowedTools
+  # A git directory holds hooks and configuration, which can run commands.
+  # A rule that starts with "//" names an absolute pathname.
+  while IFS="${tab}" read -r skill_kind skill_wc; do
+    set -- "$@" "Edit(/${skill_wc}/**/.git)" "Edit(/${skill_wc}/**/.git/**)"
+  done < "${skill_wcs}"
+  while IFS="${tab}" read -r skill_kind skill_wc; do
+    if [ "${skill_kind}" != self ]; then
+      set -- "$@" --add-dir "${skill_wc}"
+    fi
+  done < "${skill_wcs}"
+  # The skill's files of questions and errors before the session.
+  cut -f 2- "${skill_wcs}" | agent_todo_state > "${work}/agent-todo-before"
+  # `command` bypasses a shell function named `claude`, which could add
+  # options such as --dangerously-skip-permissions.  The awk program omits
+  # the front matter, which is between the first two lines that are "---".
+  {
+    awk 'NR == 1 && $0 == "---" { front = 1; next } front && $0 == "---" { front = 0; next } !front' \
+      "${skill_file}"
+    printf '\n%s\n' "Run git only as \`${skill_git}\`, which takes git's \
+arguments but allows only the git commands status, diff, log, show, add, and \
+commit, and only some of their options.  Stage only the files that you edit \
+or create.  Do not push, and do not run \`crreview-resolve \
+--resolve-printed\`; these instructions replace the instructions above to \
+push and to resolve the review threads.  After you finish, the program that \
+started you checks and pushes your commits, merges each fix that you make for \
+a pull request that this one lands after into this one's branch, and \
+resolves the review threads."
+    if [ -n "${skill_related}" ]; then
+      printf '\n%s\n\n%s' "These related pull requests are checked out in other \
+directories, where you can edit files.  Run git there as \
+\`${skill_git} -C DIRECTORY ...\`, with the directory's absolute pathname.  \
+Do not merge one branch into another." "${skill_related}"
+    fi
+  } | (cd -- "${skill_dir}" \
+    && command claude --restricted --strict-mcp-config --model opus \
+      --settings '{"attribution": {"commit": "", "pr": ""}}' \
+      --tools "Bash,Read,Edit,Write,Glob,Grep" --permission-mode acceptEdits \
+      "$@" -p)
+  skill_status="$?"
+  cut -f 2- "${skill_wcs}" | agent_todo_state > "${work}/agent-todo-after"
+  # The files of questions and errors that the session created or changed.
+  skill_todo="$(LC_ALL=C comm -13 "${work}/agent-todo-before" "${work}/agent-todo-after" \
+    | cut -d ' ' -f 3-)"
+  if [ -n "${skill_todo}" ]; then
+    echo "${SCRIPT_NAME}: the session left questions or errors in:"
+    printf '%s\n' "${skill_todo}"
+    if [ "${skill_status}" -eq 0 ]; then
+      skill_status=1
+    fi
+  fi
+  if [ "${skill_status}" -ne 0 ]; then
+    echo "${SCRIPT_NAME}: the session failed, so this command pushes nothing" \
+      "and resolves no review threads"
+    return "${skill_status}"
+  fi
+  finish_skill "${skill_dir}" "${skill_wcs}" "${skill_printed}"
+}
+
+# Print, one per line and sorted in the C locale, the untracked files that
+# are not ignored in the working tree $1, as `untracked_files` prints them.
+sorted_untracked_files() {
+  (CDPATH='' cd -- "$1" && untracked_files > "${work}/untracked-unsorted") \
+    && LC_ALL=C sort "${work}/untracked-unsorted"
+}
+
+# Check the commits that a session of the crreview-resolve skill made in
+# its working copy directories, then push them, merge them into the
+# branches of the pull requests that land after the ones where they are,
+# and resolve the review threads whose comments the session printed.  $1 is
+# the directory where the session ran.  The file $2 lists the session's
+# working copy directories, as run_skill writes ${skill_wcs}, and run_skill
+# has recorded the state of each one before the session.  $3 is the file in
+# which `crreview-resolve --print-comments` records the comments that it
+# prints, which does not exist if the session printed none.  Return 1, after
+# printing a diagnostic, if a step fails; otherwise, return 0.
+#
+# The checks, of every directory before any push, are that the session left
+# no uncommitted changes and no new untracked files other than AGENT-todo.md,
+# that it rewrote no commit that it did not make, as with `git commit
+# --amend`, and that its commits add no file that was untracked before it
+# started, which could be the user's unfinished work.  If a check fails,
+# this function pushes nothing and resolves no review threads.
+#
+# Otherwise, this function pushes each prerequisite's directory where the
+# session made commits, then merges that prerequisite's branch into $1's.
+# It does not merge a prerequisite into another prerequisite, because the
+# order in which they land is unknown here; the run of `crreview-resolve` for
+# that other prerequisite merges it.  Then it pushes $1's branch, if its
+# HEAD changed.  If it changed, it merges $1's branch into each dependent's
+# branch; it pushes each dependent's directory whose HEAD changed.  A failed
+# merge or push of a dependent leaves that dependent unpushed, and this
+# function goes on.  Last, it runs `crreview-resolve --resolve-printed` in
+# $1, unless the session printed no comments or a dependent where the
+# session made commits is not pushed.
+finish_skill() {
+  finish_ok=true
+  finish_n=0
+  while IFS="${tab}" read -r finish_kind finish_wc; do
+    finish_n=$((finish_n + 1))
+    finish_start="$(cat "${work}/skill-start-${finish_n}")"
+    if ! sorted_untracked_files "${finish_wc}" > "${work}/skill-untracked-after"; then
+      echo "${SCRIPT_NAME}: cannot list the untracked files of ${finish_wc}"
+      finish_ok=false
+    elif [ -n "$(git -C "${finish_wc}" status --porcelain --untracked-files=no)" ] \
+      || LC_ALL=C comm -13 "${work}/skill-untracked-${finish_n}" "${work}/skill-untracked-after" \
+      | grep -q -v -i -E '(^|/)agents?-todo\.md$'; then
+      echo "${SCRIPT_NAME}: the session left uncommitted changes in ${finish_wc}"
+      finish_ok=false
+    fi
+    if ! git -C "${finish_wc}" merge-base --is-ancestor "${finish_start}" HEAD; then
+      echo "${SCRIPT_NAME}: the session rewrote commits in ${finish_wc} that it did not make"
+      finish_ok=false
+      continue
+    fi
+    # The files that the session's commits add, as `untracked_files` prints
+    # them, that were untracked before the session.
+    finish_committed="$(git -C "${finish_wc}" diff -z --name-only --no-renames --diff-filter=A \
+      "${finish_start}" HEAD | tr '\n\000' '\001\n' | LC_ALL=C sort \
+      | LC_ALL=C comm -12 "${work}/skill-untracked-${finish_n}" -)"
+    if [ -n "${finish_committed}" ]; then
+      echo "${SCRIPT_NAME}: the session committed these files in ${finish_wc}," \
+        "which were untracked before it started:"
+      printf '%s\n' "${finish_committed}"
+      finish_ok=false
+    fi
+  done < "$2"
+  if [ "${finish_ok}" = false ]; then
+    echo "${SCRIPT_NAME}: so this command pushes nothing and resolves no review threads"
+    return 1
+  fi
+
+  finish_n=0
+  while IFS="${tab}" read -r finish_kind finish_wc; do
+    finish_n=$((finish_n + 1))
+    if [ "${finish_kind}" = prerequisite ] \
+      && [ "$(git -C "${finish_wc}" rev-parse HEAD)" != "$(cat "${work}/skill-start-${finish_n}")" ]; then
+      push_working_copy "${finish_wc}" || return 1
+      merge_working_copy "$1" "${finish_wc}" || return 1
+    fi
+  done < "$2"
+  finish_changed=false
+  if [ "$(git -C "$1" rev-parse HEAD)" != "$(cat "${work}/skill-start-1")" ]; then
+    finish_changed=true
+    push_working_copy "$1" || return 1
+  fi
+  finish_status=0
+  # True while every dependent where the session made commits is pushed.
+  finish_dependents_pushed=true
+  finish_n=0
+  while IFS="${tab}" read -r finish_kind finish_wc; do
+    finish_n=$((finish_n + 1))
+    if [ "${finish_kind}" != dependent ]; then
+      continue
+    fi
+    finish_start="$(cat "${work}/skill-start-${finish_n}")"
+    if [ "$(git -C "${finish_wc}" rev-parse HEAD)" != "${finish_start}" ]; then
+      finish_session_commits=true
+    else
+      finish_session_commits=false
+    fi
+    if { [ "${finish_changed}" = false ] || merge_working_copy "${finish_wc}" "$1"; } \
+      && { [ "$(git -C "${finish_wc}" rev-parse HEAD)" = "${finish_start}" ] \
+        || push_working_copy "${finish_wc}"; }; then
+      continue
+    fi
+    finish_status=1
+    if [ "${finish_session_commits}" = true ]; then
+      finish_dependents_pushed=false
+    fi
+  done < "$2"
+  if [ -f "$3" ]; then
+    if [ "${finish_dependents_pushed}" = false ]; then
+      echo "${SCRIPT_NAME}: not resolving the review threads, because fixes" \
+        "that the session made are not pushed"
+      return 1
+    fi
+    (CDPATH='' cd -- "$1" && crreview-resolve --resolve-printed) || return 1
+  fi
+  return "${finish_status}"
+}
+
+# Push the branch of the working copy directory $1 to the branch that
+# `git push` there pushes to, unless that branch already contains it.
+# Return 1, after printing a diagnostic, if the push fails.
+push_working_copy() {
+  if git -C "$1" merge-base --is-ancestor HEAD '@{push}' > /dev/null 2>&1; then
+    return 0
+  fi
+  if ! push_branch="$(git -C "$1" symbolic-ref --quiet --short HEAD)" \
+    || ! push_destination "$1" "${push_branch}" \
+    || ! git -C "$1" push --quiet "${push_destination_remote}" \
+      "${push_branch}:refs/heads/${push_destination_branch}" < /dev/null; then
+    echo "${SCRIPT_NAME}: cannot push the branch of $1"
+    return 1
+  fi
+}
+
+# Merge the branch of the working copy directory $2 into that of the
+# working copy directory $1.  Return 1, after printing a diagnostic and
+# aborting the merge, if the merge fails.
+merge_working_copy() {
+  if ! merge_branch="$(git -C "$2" symbolic-ref --quiet --short HEAD)" \
+    || ! git -C "$1" pull --quiet --no-rebase --no-edit "$2" "refs/heads/${merge_branch}" \
+      < /dev/null; then
+    git -C "$1" merge --abort > /dev/null 2>&1
+    echo "${SCRIPT_NAME}: cannot merge the branch of $2 into $1; merge it by hand"
+    return 1
+  fi
+}
+
+# Print the checksum, size, and pathname of each file AGENT-todo.md in the
+# directories that the standard input lists, one per line, sorted.  The
+# comparison of the name ignores case, and it also accepts AGENTS-todo.md.
+agent_todo_state() {
+  while IFS= read -r agent_todo_dir; do
+    find "${agent_todo_dir}" -maxdepth 1 -type f \
+      \( -iname 'agent-todo.md' -o -iname 'agents-todo.md' \) -exec cksum {} + 2> /dev/null
+  done | LC_ALL=C sort
+}
+
+# The directories where `crreview-resolve` or the crreview-resolve skill
+# failed, one per line.
 failed=""
-# The directories where `crreview-resolve` refused to run an agent, one per
-# line.
-refused=""
+# The directories where the user should address the comments in an
+# interactive session, because `crreview-resolve` refused to run Codex or
+# the non-interactive session of the skill failed, one per line.
+interactive=""
 while IFS="${tab}" read -r action url dir chosen <&3; do
   if [ "${action}" = skip ]; then
     echo "${SCRIPT_NAME}: skipping ${dir}, whose pull request ${url} is also in ${chosen}"
@@ -307,12 +714,16 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
   else
     set --
   fi
-  # The directories of the runs for the prerequisites of ${url} that are of
-  # its repository, and for their prerequisites of that repository, and so
-  # on, in the order of ${work}/runs.  A pull request is identified by its
-  # key, as `open_pull_request` writes the prerequisites, such as
-  # "org/repo#123".  A URL holds no backslash, which `awk -v` would
-  # interpret, but a directory's name can.
+  # The related pull requests of ${url}, as run_skill describes them, but
+  # with each directory relative to ${base}.  The prerequisites are the runs
+  # for its prerequisites of its repository, for their prerequisites of that
+  # repository, and so on; the dependents are the runs for the pull requests
+  # of its repository whose prerequisites include it, and so on.  A pull
+  # request that is both, because of a cycle, is a prerequisite.  The
+  # prerequisites come first, each group in the order of ${work}/runs.  A
+  # pull request is identified by its key, as `open_pull_request` writes the
+  # prerequisites, such as "org/repo#123".  A URL holds no backslash, which
+  # `awk -v` would interpret, but a directory's name can.
   awk -F "${tab}" -v url="${url}" '
     # The key of the pull request whose URL is u.
     function key(u) {
@@ -331,9 +742,18 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
       order[++n] = k
       prerequisites[k] = $2
       dir[k] = $3
+      address[k] = $1
     }
     END {
       start = key(url)
+      # Each pull request that lands directly after the run k, separated by
+      # commas, is in dependents[k].
+      for (i = 1; i <= n; i++) {
+        m = split(prerequisites[order[i]], p, ",")
+        for (j = 1; j <= m; j++) {
+          dependents[p[j]] = dependents[p[j]] "," order[i]
+        }
+      }
       seen[start] = 1
       queue[queued = 1] = start
       for (q = 1; q <= queued; q++) {
@@ -345,21 +765,41 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
           }
         }
       }
-      for (i = 1; i <= n; i++) {
-        if (order[i] != start && (order[i] in seen)) {
-          print dir[order[i]]
+      later[start] = 1
+      queue[queued = 1] = start
+      for (q = 1; q <= queued; q++) {
+        m = split(dependents[queue[q]], p, ",")
+        for (i = 1; i <= m; i++) {
+          if (p[i] != "" && !(p[i] in later) && repository(p[i]) == repository(start)) {
+            later[p[i]] = 1
+            queue[++queued] = p[i]
+          }
         }
       }
-    }' "${work}/runs" > "${work}/prerequisite-dirs"
-  # The prerequisite directories, separated by ", ", for --dry-run.
+      for (i = 1; i <= n; i++) {
+        if (order[i] != start && (order[i] in seen)) {
+          printf "prerequisite\t%s\t%s\n", address[order[i]], dir[order[i]]
+        }
+      }
+      for (i = 1; i <= n; i++) {
+        if (order[i] != start && (order[i] in later) && !(order[i] in seen)) {
+          printf "dependent\t%s\t%s\n", address[order[i]], dir[order[i]]
+        }
+      }
+    }' "${work}/runs" > "${work}/related"
+  # The related directories, separated by ", ", for --dry-run.
   shown=""
-  while IFS= read -r prerequisite_dir; do
+  # The related pull requests, with absolute pathnames, for run_skill.
+  : > "${work}/skill-related"
+  while IFS="${tab}" read -r related_kind related_url related_dir; do
+    printf '%s\t%s\t%s\n' "${related_kind}" "${related_url}" "${base}/${related_dir}" \
+      >> "${work}/skill-related"
     # `crreview-resolve` fails for a directory that does not exist.
-    if [ -d "${base}/${prerequisite_dir}" ]; then
-      set -- "$@" --prerequisite-dir "${base}/${prerequisite_dir}"
-      shown="${shown:+${shown}, }${prerequisite_dir}"
+    if [ -d "${base}/${related_dir}" ]; then
+      set -- "$@" "--${related_kind}-dir" "${base}/${related_dir}"
+      shown="${shown:+${shown}, }${related_dir}"
     fi
-  done < "${work}/prerequisite-dirs"
+  done < "${work}/related"
   if [ "${dry_run}" = true ]; then
     echo "Would run crreview-resolve in ${dir} for ${url}${shown:+, which could also push to ${shown}}"
     continue
@@ -374,8 +814,23 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
   case "$(cat "${work}/run-status")" in
     0) ;;
     3)
-      refused="${refused}${dir}
+      if [ "${agent}" = codex ]; then
+        interactive="${interactive}${dir}
 "
+      else
+        echo 1 > "${work}/run-status"
+        {
+          run_skill "${base}/${dir}" "${work}/skill-related" 2>&1
+          echo "$?" > "${work}/run-status"
+        } | print_with_header "===== ${dir}: instead, the crreview-resolve skill in a non-interactive session, for ${url}"
+        if [ "$(cat "${work}/run-status")" -ne 0 ]; then
+          failed="${failed}${dir}
+"
+          interactive="${interactive}${dir}
+"
+          status=1
+        fi
+      fi
       ;;
     *)
       failed="${failed}${dir}
@@ -386,24 +841,26 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
 done 3< "${work}/plan"
 
 if [ -n "${failed}" ]; then
-  echo "${SCRIPT_NAME}: crreview-resolve failed in:" >&2
+  echo "${SCRIPT_NAME}: crreview-resolve or the crreview-resolve skill failed in:" >&2
   printf '%s' "${failed}" >&2
 fi
-# The refusals come last, so that the commands are easy to find and copy.
-if [ -n "${refused}" ]; then
-  # The command that starts an interactive session of the agent with the
-  # crreview-resolve skill.  Codex invokes a skill that a prompt names after
-  # "$".
+# The commands for interactive sessions come last, so that they are easy to
+# find and copy.  Codex invokes a skill that a prompt names after "$", and
+# Claude Code invokes one that a prompt names after "/".
+if [ -n "${interactive}" ]; then
   if [ "${agent}" = codex ]; then
-    skill_command="codex '\$crreview-resolve'"
+    echo "${SCRIPT_NAME}: crreview-resolve refused to run an agent in some" \
+      "directories; address their comments with the crreview-resolve skill in an" \
+      "interactive session, by running each of these commands:" >&2
+    interactive_command="codex '\$crreview-resolve'"
   else
-    skill_command='claude /crreview-resolve'
+    echo "${SCRIPT_NAME}: the non-interactive session of the crreview-resolve" \
+      "skill failed in some directories; address their remaining comments with" \
+      "the skill in an interactive session, by running each of these commands:" >&2
+    interactive_command="claude /crreview-resolve"
   fi
-  echo "${SCRIPT_NAME}: crreview-resolve refused to run an agent in some" \
-    "directories; address their comments with the crreview-resolve skill in an" \
-    "interactive session, by running each of these commands:" >&2
-  printf '%s' "${refused}" | while IFS= read -r dir; do
-    echo "cd $(shell_word "${base}/${dir}") && ${skill_command}"
+  printf '%s' "${interactive}" | while IFS= read -r dir; do
+    echo "cd $(shell_word "${base}/${dir}") && ${interactive_command}"
   done >&2
   if [ "${status}" -eq 0 ]; then
     status=3

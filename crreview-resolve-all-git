@@ -1,0 +1,147 @@
+#!/bin/sh
+
+# Runs a git command for the AI agent session that `crreview-resolve-all`
+# starts, unless the command could read or write a file outside the
+# session's working trees.  The session can run git only through this
+# command, because its arguments come from an AI agent that reads untrusted
+# review comments.
+#
+# Usage:
+#   crreview-resolve-all-git DIRS-FILE [-C DIR] SUBCOMMAND [ARGUMENT...]
+#
+# DIRS-FILE lists the absolute pathnames, with no symbolic links, of the
+# top levels of the working trees where a command can run, one per line,
+# such as "/home/me/proj-branch-feature".  The command runs in the working
+# tree that contains DIR, or the current directory if no -C is given.  It
+# runs `git -C DIR SUBCOMMAND ARGUMENT...`, where SUBCOMMAND is status, diff,
+# log, show, add, or commit.
+#
+# This command rejects:
+#  * for commit, any argument other than -a, --all, -q, --quiet, -m MESSAGE,
+#    -am MESSAGE, -mMESSAGE, and --message=MESSAGE.  For example, it rejects
+#    -F FILE and -t FILE, which read a file, also in a group of short
+#    options such as -aF, and --amend, which rewrites a commit.
+#  * for add, any option other than -u, --update, -A, --all, -N,
+#    --intent-to-add, -v, --verbose, and "--".  For example, it rejects
+#    --pathspec-from-file and --force.
+#  * for status, diff, log, and show, an option that writes a file, such as
+#    --output; that compares files outside the working tree (--no-index);
+#    that runs an external diff program (--ext-diff); or that reads names of
+#    files from a file (--pathspec-from-file).  It also rejects an
+#    abbreviation of one of these options, as for --no-inde.
+#  * for add, status, diff, log, and show, an argument that names an
+#    existing file or directory outside the working tree, or a symbolic
+#    link, which could point outside it.  Given such a file, `git diff`
+#    compares files as --no-index does.  This command looks up a relative
+#    pathname in DIR, as git does.
+#
+# The exit status is git's, or 2, after a message on the standard error,
+# for a rejected command.
+
+SCRIPT_NAME="$(basename -- "$0")"
+
+# Print the message $1 on the standard error and exit with status 2.
+reject() {
+  echo "${SCRIPT_NAME}: $1" >&2
+  exit 2
+}
+
+if [ "$#" -lt 2 ]; then
+  reject "usage: ${SCRIPT_NAME} DIRS-FILE [-C DIR] SUBCOMMAND [ARGUMENT...]"
+fi
+dirs_file="$1"
+shift
+dir="."
+if [ "$1" = -C ]; then
+  if [ "$#" -lt 3 ]; then
+    reject "usage: ${SCRIPT_NAME} DIRS-FILE [-C DIR] SUBCOMMAND [ARGUMENT...]"
+  fi
+  dir="$2"
+  shift 2
+fi
+if ! dir="$(CDPATH='' cd -- "${dir}" 2> /dev/null && pwd -P)"; then
+  reject "no such directory: ${dir}"
+fi
+if ! top="$(git -C "${dir}" rev-parse --show-toplevel 2> /dev/null)" \
+  || ! grep -q -F -x -e "${top}" "${dirs_file}"; then
+  reject "${dir} is not in a working tree where you can run git; run git in one of these:
+$(cat "${dirs_file}")"
+fi
+subcommand="$1"
+shift
+
+# Reject the argument $1 if it names an existing file or directory outside
+# ${top}, or a symbolic link.
+check_path() {
+  case "$1" in
+    /*) check_path_name="$1" ;;
+    *) check_path_name="${dir}/$1" ;;
+  esac
+  if [ -L "${check_path_name}" ]; then
+    reject "a symbolic link is not allowed: $1"
+  fi
+  if [ -d "${check_path_name}" ]; then
+    check_path_physical="$(CDPATH='' cd -- "${check_path_name}" && pwd -P)"
+  elif [ -e "${check_path_name}" ]; then
+    check_path_physical="$(CDPATH='' cd -- "$(dirname -- "${check_path_name}")" && pwd -P)"
+  else
+    return 0
+  fi
+  case "${check_path_physical}/" in
+    "${top}/"*) ;;
+    *) reject "a file outside ${top} is not allowed: $1" ;;
+  esac
+}
+
+case "${subcommand}" in
+  commit)
+    # True while the next argument is a message.
+    message_next=false
+    for arg in "$@"; do
+      if [ "${message_next}" = true ]; then
+        message_next=false
+        continue
+      fi
+      case "${arg}" in
+        -a | --all | -q | --quiet | -m?* | --message=*) ;;
+        -m | -am) message_next=true ;;
+        *) reject "for commit, only -a, -q, and -m MESSAGE are allowed, not ${arg}" ;;
+      esac
+    done
+    if [ "${message_next}" = true ]; then
+      reject "-m needs a message"
+    fi
+    ;;
+  add)
+    for arg in "$@"; do
+      case "${arg}" in
+        -u | --update | -A | --all | -N | --intent-to-add | -v | --verbose | --) ;;
+        -*) reject "for add, this option is not allowed: ${arg}" ;;
+        *) check_path "${arg}" ;;
+      esac
+    done
+    ;;
+  status | diff | log | show)
+    after_dashes=false
+    for arg in "$@"; do
+      if [ "${after_dashes}" = false ]; then
+        case "${arg}" in
+          --)
+            after_dashes=true
+            continue
+            ;;
+          --ou* | --no-in* | --ext* | --pathspec-f*)
+            reject "this option is not allowed: ${arg}"
+            ;;
+          -*) continue ;;
+        esac
+      fi
+      check_path "${arg}"
+    done
+    ;;
+  *)
+    reject "only the git subcommands status, diff, log, show, add, and commit are allowed"
+    ;;
+esac
+
+exec git -C "${dir}" "${subcommand}" "$@"

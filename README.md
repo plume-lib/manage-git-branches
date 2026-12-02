@@ -322,15 +322,34 @@ The commands are:
   pull request that you opened:  one whose head is the branch that
   `git push` in the directory pushes to.
   A pull request's prerequisites are the pull requests that it lands after,
-  as lines such as "Land after #123." in its description say.  The run for a
-  pull request can also fix the code of the prerequisites, and of their
-  prerequisites, that are open pull requests of the same repository in other
-  directories where this command runs `crreview-resolve`.  It makes each fix
-  in the prerequisite's directory, and it merges the fixes into the branches
-  of the pull requests that land after the prerequisite.
+  as lines such as "Land after #123." in its description say, and its
+  dependents are the pull requests that land after it.  The run for a pull
+  request can also fix the code of its prerequisites and their
+  prerequisites, and of its dependents and their dependents, that are open
+  pull requests of the same repository in other directories where this
+  command runs `crreview-resolve`.  It makes each fix in the directory of the
+  pull request where the fix belongs, and it merges the fixes into the
+  branches of the pull requests that land after that one.
+
+  Where `crreview-resolve` refuses to run an agent, because the pull request
+  lands after an open pull request that is in none of those directories,
+  this command runs the
+  [crreview-resolve skill](https://github.com/mernst/mdedots/blob/main/dots/.agents/skills/crreview-resolve/SKILL.md)
+  in a non-interactive, restricted Claude Code session instead, which can
+  edit and commit in the same directories, but not push.  The session runs
+  git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
+  which rejects arguments that read or write files outside those
+  directories.  After the session, this command checks the session's
+  commits, pushes them, merges each fix into the branch of the pull request
+  and into the branches of its dependents, and resolves the review threads.
+  A session that writes a question or an error to a file `AGENT-todo.md`
+  counts as failed.  Where the session or the steps after it
+  fail, this command prints a command that runs the skill in an interactive
+  Claude Code session.  With `--agent codex`, it prints a command that runs
+  the skill in an interactive Codex session instead of running the skill.
 
   With `--dry-run`, it prints the directories, the pull requests, and the
-  prerequisites' directories, but runs nothing.  `--agent` is passed
+  related pull requests' directories, but runs nothing.  `--agent` is passed
   to `crreview-resolve`.  Run it in a directory that holds the working copy
   directories, or pass that directory with `-C`.
 * [`fix-ci-all`](fix-ci-all)
