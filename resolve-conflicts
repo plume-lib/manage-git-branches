@@ -38,8 +38,9 @@
 #  * if every chain succeeded, start over, until no chain has conflicts.
 # It fails if a chain or a pull fails, or if chains with conflicts remain
 # after ${max_rounds} rounds.  It ends with a summary of the chains and pulls
-# that failed or that have changes by an AI agent or by a hook to review,
-# each with what `git-push-to --summary` wrote for it, as in
+# that were skipped, that failed, or that have changes by an AI agent or by
+# a hook to review, each with what `git-push-to --summary` wrote for it; the
+# ones that failed come last, just above the count of failed chains, as in
 #   * myrepo-branch-main myrepo-branch-feature myrepo-branch-part2 (failed)
 #       in /home/me/myrepo-branch-feature: claude also changed: README.md
 #       failed to push myrepo-branch-feature into myrepo-branch-part2, while building
@@ -135,11 +136,15 @@ newline='
 '
 tab='	'
 
-# For each run of `git-push-to` that failed or that noted changes to
-# review, in every round, a line "* " followed by the chain, or by the
-# directory that it pulled, then each line of the summary that it wrote,
-# indented.
+# For each run of `git-push-to` that noted changes to review, in every
+# round, a line "* " followed by the chain, or by the directory that it
+# pulled, then each line of the summary that it wrote, indented; and for each
+# chain that was skipped, a line "* " followed by the chain and "(skipped)".
 summary=''
+# Like ${summary}, for each run of `git-push-to` that failed, with "(failed)"
+# after the chain or directory.  print_summary prints it after ${summary}, so
+# that the failures are not lost among the other entries.
+failed_summary=''
 
 ## Usage: run_git_push_to [--no-pull-first] DIRECTORY...
 ## Runs `git-push-to` with ${agent_option}, any "--nocompile" and
@@ -160,11 +165,12 @@ run_git_push_to() {
   return "${run_status}"
 }
 
-## Prints ${summary}, if it is not empty, as a diagnostic.
+## Prints ${summary} and then ${failed_summary}, if either is not empty, as a
+## diagnostic.
 print_summary() {
-  if [ -n "${summary}" ]; then
-    echo "${SCRIPT_NAME}: the dependency chains and pulls that failed or that have changes to review:" >&2
-    printf '%s' "${summary}" >&2
+  if [ -n "${summary}${failed_summary}" ]; then
+    echo "${SCRIPT_NAME}: the dependency chains and pulls that were skipped, that failed, or that have changes to review:" >&2
+    printf '%s' "${summary}${failed_summary}" >&2
   fi
 }
 
@@ -238,7 +244,7 @@ while :; do
               echo "${SCRIPT_NAME}: the pull failed: $1" >&2
               num_unpulled=$((num_unpulled + 1))
               unpulled_dirs="${unpulled_dirs}$1${newline}"
-              summary="${summary}* $1 (failed)${newline}${push_lines}${newline}"
+              failed_summary="${failed_summary}* $1 (failed)${newline}${push_lines}${newline}"
             fi
             ;;
         esac
@@ -272,7 +278,7 @@ while :; do
     if ! run_git_push_to --no-pull-first "$@"; then
       echo "${SCRIPT_NAME}: the chain failed: $*" >&2
       num_failed=$((num_failed + 1))
-      summary="${summary}* $* (failed)${newline}${push_lines}${newline}"
+      failed_summary="${failed_summary}* $* (failed)${newline}${push_lines}${newline}"
       shift
       for dir in "$@"; do
         stale_dirs="${stale_dirs}${dir}${newline}"

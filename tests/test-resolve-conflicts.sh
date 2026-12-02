@@ -192,7 +192,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'git-push-to --claude myrepo
   fail "several: the first directory was not pulled exactly once, before the chains: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that failed or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* myrepo-branch-main no such dir (failed)' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: 1 of 2 dependency chains failed')"
@@ -205,7 +205,8 @@ if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "$
 fi
 
 ## The chains whose first directory cannot be pulled are skipped, and the
-## pull is tried only once.
+## pull is tried only once.  The summary lists the failed pull after the
+## skipped chains.
 setup_case unpulled
 STUB_CHAINS="$(printf 'no such first\tmyrepo-branch-feature\nno such first\tmyrepo-branch-main')"
 resolve_conflicts
@@ -216,11 +217,11 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'no such directory: no such 
   fail "unpulled: the pull was not tried exactly once: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that failed or that have changes to review:' \
-  '* no such first (failed)' \
-  '    failed to pull no such first, while checking no such first' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* no such first myrepo-branch-feature (skipped)' \
   '* no such first myrepo-branch-main (skipped)' \
+  '* no such first (failed)' \
+  '    failed to pull no such first, while checking no such first' \
   'resolve-conflicts: 0 of 2 dependency chains failed, and 2 were skipped; first directories that could not be pulled: 1')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6)" != "${expected}" ]; then
   fail "unpulled: wrong summary: ${resolve_output}"
@@ -228,7 +229,8 @@ fi
 
 ## A chain is skipped if a chain that failed or was skipped would have pushed
 ## into its first directory, but not if that directory is only the first
-## directory of a failed chain.
+## directory of a failed chain.  The summary lists the failed chain after the
+## skipped ones.
 setup_case skipped
 STUB_CHAINS="$(printf '%s\n' \
   "$(printf 'myrepo-branch-main\tno such dir')" \
@@ -240,11 +242,11 @@ if [ "${resolve_status}" -eq 0 ]; then
   fail "skipped: resolve-conflicts succeeded: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that failed or that have changes to review:' \
-  '* myrepo-branch-main no such dir (failed)' \
-  '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* no such dir other dir (skipped)' \
   '* other dir myrepo-branch-feature (skipped)' \
+  '* myrepo-branch-main no such dir (failed)' \
+  '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: 1 of 4 dependency chains failed, and 2 were skipped')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6)" != "${expected}" ]; then
   fail "skipped: wrong summary: ${resolve_output}"
@@ -282,10 +284,15 @@ case "${resolve_output}" in
   *"skipped the chain, because the build of myrepo-branch-feature already failed at its current commit, although no merge broke it: myrepo-branch-other myrepo-branch-feature"*) ;;
   *) fail "broken: the second chain was not skipped: ${resolve_output}" ;;
 esac
+# The summary lists the failed chain after the skipped one.  Its line that
+# starts with "in" names a temporary directory and a commit, so the comparison
+# omits that line.
 expected="$(printf '%s\n' \
   '* myrepo-branch-other myrepo-branch-feature (skipped)' \
+  '* myrepo-branch-main myrepo-branch-feature (failed)' \
+  '    failed to push myrepo-branch-main into myrepo-branch-feature, while building' \
   'resolve-conflicts: 1 of 2 dependency chains failed, and 1 were skipped')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 2)" != "${expected}" ]; then
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 5 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
 fi
 

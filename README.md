@@ -310,9 +310,11 @@ The commands are:
   with `--claude` (or `--codex`), which asks an AI agent for help, and with
   `--no-pull-first`.  Before the first chain that starts with a directory,
   it pulls that directory, with `git-push-to` given that single directory.
-  It ends with a summary of the chains and pulls that failed or that have
-  changes by the agent or by a hook to review, each with what
-  `git-push-to --summary` wrote for it, which names the step that failed.
+  It ends with a summary of the chains and pulls that were skipped, that
+  failed, or that have changes by the agent or by a hook to review, each
+  with what `git-push-to --summary` wrote for it, which names the step that
+  failed.  The ones that failed come last, just above the count of failed
+  chains.
 * [`crreview-resolve-all`](crreview-resolve-all)
   `[--dry-run] [--agent claude|codex] [-C DIR]`:
   Runs
