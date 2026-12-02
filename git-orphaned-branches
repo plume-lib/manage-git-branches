@@ -20,7 +20,9 @@
 # failed on files owned by another user, or holds no leftover at all, such as
 # an empty directory, is not listed; instead, a warning about it is printed on
 # standard error.  So is a directory in a git working tree that tracks none
-# of its files, and a directory in a working tree that git cannot use, such
+# of its files, unless the working tree ignores the directory and the user
+# owns every file in it, as for a copy of a test's input files in a build
+# directory.  So is a directory in a working tree that git cannot use, such
 # as a linked worktree whose main working tree was moved.
 #
 # A directory named `.cache` or `.claude`, such as `~/.cache` or a
@@ -536,8 +538,10 @@ rest_pr_states() {
 # that tracks no file in $1.  Says nothing about a directory that holds a
 # tracked file, such as a subdirectory of a source tree that happens to be
 # named `*-branch-*`, nor about one in a repository that has no working tree,
-# such as a bare repository.  Sets `status` to 1 if the directory's absolute
-# path cannot be determined.
+# such as a bare repository, nor about one that the working tree ignores and
+# in which the user owns every file, such as a copy of a test's input files
+# in a Gradle `build/` directory.  Sets `status` to 1 if the directory's
+# absolute path cannot be determined.
 #
 # Such a directory is usually what a failed removal of a branch directory left
 # behind.  For example, `rm -rf` removes every file that the user can delete,
@@ -551,9 +555,16 @@ rest_pr_states() {
 # repository of configuration files; that working tree does not track the
 # leftover's files.  Such a working tree often ignores the leftover, as a
 # `.gitignore` of `*` or of the directory that holds clones does, so a
-# working tree's ignoring $1 is no evidence that $1 is not a leftover.  An
-# ignored directory that is not a leftover, such as an npm package in
-# `node_modules` whose name matches `*-branch-*`, is warned about too.
+# working tree's ignoring $1 is by itself no evidence that $1 is not a
+# leftover.  But a failed removal leaves behind only what the user could not
+# remove, which is nearly always a file that another user owns, so an ignored
+# directory in which the user owns every file is no leftover of a failed
+# removal.  It is usually build output, such as an npm package in
+# `node_modules` or a copy of a test's input files in a Gradle `build/`
+# directory, whose name matches `*-branch-*` by accident, so no warning is
+# printed about it.  An ignored directory that holds a directory that the
+# user cannot search is warned about, because a file that another user owns
+# can be in that directory.
 #
 # A directory can also be in a working tree that git cannot use, because the
 # working tree's `.git` names a git directory that does not exist (as for a
@@ -595,6 +606,7 @@ warn_if_not_in_working_tree() {
     return 0
   fi
   wnwt_dir="${wnwt_parent%/}/${1##*/}"
+  wnwt_ignored=
   if [ -n "${warned_dir}" ]; then
     case "${wnwt_dir}" in
       "${warned_dir}" | "${warned_dir}"/*) return 0 ;;
@@ -650,17 +662,34 @@ warn_if_not_in_working_tree() {
       return 0
     fi
     wnwt_where="is in the git working tree ${wnwt_toplevel} but holds no file that it tracks"
+    # Of `git check-ignore`, status 0 means that the working tree ignores
+    # $1, whether by a pattern that matches $1 or one that matches an
+    # ancestor.  The trailing `/` lets a pattern that matches only
+    # directories, such as `build/`, match $1.
+    if git -C "${wnwt_parent}" check-ignore -q -- "${1##*/}/" > /dev/null 2>&1 < /dev/null; then
+      wnwt_ignored=1
+    fi
   fi
-  warned_dir="${wnwt_dir}"
 
   # Files that the user does not own are the likeliest reason that the
   # directory is still here, so name one.  `-prune` keeps `find` out of a
   # directory that another user owns:  that directory is itself the example,
   # and when it is ${wnwt_dir}, `find` prints nothing else.  `find` writes one
   # pathname per line, so the example is truncated at a newline in its
-  # pathname, which is harmless in a diagnostic.
-  wnwt_foreign="$(find "${wnwt_dir}" ! -user "$(id -u)" -prune -print 2> /dev/null \
-    | head -n 1)"
+  # pathname, which is harmless in a diagnostic.  `find` exits with a nonzero
+  # status if it cannot search some directory in ${wnwt_dir}.
+  if wnwt_foreign="$(find "${wnwt_dir}" ! -user "$(id -u)" -prune -print 2> /dev/null)"; then
+    wnwt_searched=1
+  else
+    wnwt_searched=
+  fi
+  wnwt_foreign="${wnwt_foreign%%"${wnwt_newline}"*}"
+  # An ignored directory in which the user owns every file is not warned
+  # about.
+  if [ -n "${wnwt_ignored}" ] && [ -n "${wnwt_searched}" ] && [ -z "${wnwt_foreign}" ]; then
+    return 0
+  fi
+  warned_dir="${wnwt_dir}"
   if [ "${wnwt_foreign}" = "${wnwt_dir}" ]; then
     echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where} and which another user owns" >&2
   elif [ -n "${wnwt_foreign}" ]; then
@@ -674,7 +703,8 @@ warn_if_not_in_working_tree() {
 # deleted in the remote or if it holds nothing but leftovers, such as Eclipse
 # `.project` files.  Warns about it if it is in no git working tree but holds
 # anything else or holds no leftover at all, as an empty directory does, or if
-# it is in a working tree that tracks none of its files.
+# it is in a working tree that tracks none of its files, unless that working
+# tree ignores it and the user owns every file in it.
 #
 # `is_deleted_branch` answers about both:  it reports a directory that holds
 # nothing but leftovers as deleted (status 0), which is why this
