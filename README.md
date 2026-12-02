@@ -336,10 +336,17 @@ The commands are:
   this command runs the
   [crreview-resolve skill](https://github.com/mernst/mdedots/blob/main/dots/.agents/skills/crreview-resolve/SKILL.md)
   in a non-interactive, restricted Claude Code session instead, which can
-  edit and push the same directories.  A session that writes a question or
-  an error to a file `AGENT-todo.md` counts as failed.  With
-  `--agent codex`, it prints a command that runs the skill in an interactive
-  Codex session instead.
+  edit and commit in the same directories, but not push.  The session runs
+  git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
+  which rejects arguments that read or write files outside those
+  directories.  After the session, this command checks the session's
+  commits, pushes them, merges each fix into the branch of the pull request
+  and into the branches of its dependents, and resolves the review threads.
+  A session that writes a question or an error to a file `AGENT-todo.md`
+  counts as failed.  Where the session or the steps after it
+  fail, this command prints a command that runs the skill in an interactive
+  Claude Code session.  With `--agent codex`, it prints a command that runs
+  the skill in an interactive Codex session instead of running the skill.
 
   With `--dry-run`, it prints the directories, the pull requests, and the
   related pull requests' directories, but runs nothing.  `--agent` is passed
