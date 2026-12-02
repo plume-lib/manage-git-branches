@@ -36,7 +36,9 @@ fi
 cleanup() {
   chmod 755 "${work}/dot-project/p-branch-unlistable" \
     "${work}/dot-project/p-branch-unenterable" \
-    "${work}/dot-project/p-repo/r-branch-unenterable" 2> /dev/null
+    "${work}/dot-project/p-repo/r-branch-unenterable" \
+    "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub" \
+    "${work}/dot-project/p-repo/build/r-branch-readonly/sub" 2> /dev/null
   rm -rf "${work}"
   if [ -n "${gradle_tmp_tree:-}" ]; then
     rm -rf "${gradle_tmp_tree}"
@@ -234,11 +236,34 @@ git -C "${work}/dot-project/p-repo" commit -q -m 'Track a file'
 mkdir -p "${work}/dot-project/p-repo/r-branch-empty"
 mkdir -p "${work}/dot-project/p-repo/r-branch-untracked"
 touch "${work}/dot-project/p-repo/r-branch-untracked/other"
-# So is one that the working tree ignores by name, as a repository of
-# configuration files ignores the directory that holds clones.
-printf 'r-branch-ignored/\n' > "${work}/dot-project/p-repo/.gitignore"
-mkdir -p "${work}/dot-project/p-repo/r-branch-ignored"
-touch "${work}/dot-project/p-repo/r-branch-ignored/other"
+# `git-orphaned-branches` prints no warning about one that the working tree
+# ignores and that holds nothing that a failed removal leaves behind, whether
+# the working tree ignores it by name or ignores a directory that holds it,
+# as a Gradle build directory holds a copy of a test's input files.  An empty
+# directory that the user cannot write is not such a thing, because `rm -rf`
+# removes it.
+printf 'r-branch-ignored/\nbuild/\n' > "${work}/dot-project/p-repo/.gitignore"
+mkdir -p "${work}/dot-project/p-repo/r-branch-ignored" \
+  "${work}/dot-project/p-repo/build/resources/r-branch-copied"
+touch "${work}/dot-project/p-repo/r-branch-ignored/other" \
+  "${work}/dot-project/p-repo/build/resources/r-branch-copied/other"
+mkdir -p "${work}/dot-project/p-repo/build/resources/r-branch-copied/empty"
+chmod 555 "${work}/dot-project/p-repo/build/resources/r-branch-copied/empty"
+# But `git-orphaned-branches` warns about one that holds a non-empty directory
+# that the user cannot write, or a file that NFS keeps while a process has it
+# open, because a failed removal leaves these behind.
+mkdir -p "${work}/dot-project/p-repo/build/r-branch-readonly/sub" \
+  "${work}/dot-project/p-repo/build/r-branch-nfs"
+touch "${work}/dot-project/p-repo/build/r-branch-readonly/sub/other" \
+  "${work}/dot-project/p-repo/build/r-branch-nfs/.nfs000000000123abcd00000001"
+chmod 555 "${work}/dot-project/p-repo/build/r-branch-readonly/sub"
+# It also warns about one that holds a directory that the user cannot search,
+# because that directory can hold a file that another user owns.
+if [ "${unlistable}" -eq 1 ]; then
+  mkdir -p "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub"
+  touch "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub/other"
+  chmod 000 "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub"
+fi
 # A `*-branch-*` directory in a working tree that git can use, but that the
 # user cannot enter, is warned about as such, and says nothing about the
 # working tree.
@@ -394,12 +419,37 @@ if grep -q -F -- "git cannot use ${work}/dot-project/p-repo " "${work}/dot-proje
   cat "${work}/dot-project.stderr"
   status=1
 fi
-# Each `*-branch-*` directory in a working tree that tracks none of its files
-# is warned about, whether or not the working tree ignores it.
-for d in r-branch-empty r-branch-untracked r-branch-ignored; do
+# `git-orphaned-branches` warns about each `*-branch-*` directory in a working
+# tree that tracks none of its files, unless the working tree ignores it and
+# it holds nothing that a failed removal leaves behind.
+for d in r-branch-empty r-branch-untracked; do
   if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dot-project/p-repo/$d, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks" \
     "${work}/dot-project.stderr"; then
     echo "FAIL: git-orphaned-branches did not warn that p-repo tracks no file in $d:"
+    cat "${work}/dot-project.stderr"
+    status=1
+  fi
+done
+if [ "${unlistable}" -eq 1 ] \
+  && ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dot-project/p-repo/build/r-branch-unsearchable, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks" \
+    "${work}/dot-project.stderr"; then
+  echo "FAIL: git-orphaned-branches did not warn about the ignored p-repo/build/r-branch-unsearchable, which holds a directory that the user cannot search:"
+  cat "${work}/dot-project.stderr"
+  status=1
+fi
+for warning in \
+  "build/r-branch-readonly, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks and holds directories that you cannot write, such as ${work}/dot-project/p-repo/build/r-branch-readonly/sub" \
+  "build/r-branch-nfs, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks and holds files that NFS keeps while a process has them open, such as ${work}/dot-project/p-repo/build/r-branch-nfs/.nfs000000000123abcd00000001"; do
+  if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dot-project/p-repo/${warning}" \
+    "${work}/dot-project.stderr"; then
+    echo "FAIL: git-orphaned-branches did not warn about the ignored p-repo/${warning%%,*}, which holds what a failed removal leaves behind:"
+    cat "${work}/dot-project.stderr"
+    status=1
+  fi
+done
+for d in r-branch-ignored build/resources/r-branch-copied; do
+  if grep -q -F -- "${work}/dot-project/p-repo/$d" "${work}/dot-project.stderr"; then
+    echo "FAIL: git-orphaned-branches warned about the ignored p-repo/$d:"
     cat "${work}/dot-project.stderr"
     status=1
   fi
@@ -486,13 +536,21 @@ fi
 
 # A repository of configuration files in a home directory often has a
 # `.gitignore` of `*`.  Its ignoring a `*-branch-*` directory says nothing
-# about whether the directory is a leftover, so the directory is warned about.
+# about whether the directory is a leftover, so `git-orphaned-branches` warns
+# about the directory if another user owns a file in it, as when a failed
+# removal left that file behind.  Only the superuser can give a file to
+# another user, so a stub `id` stands in for one, as in the section about
+# files that another user owns below.  A directory that holds nothing that a
+# failed removal leaves behind is no leftover of a failed removal, so
+# `git-orphaned-branches` prints no warning about it.
 git init -q -b main "${work}/dotfiles"
 printf '*\n' > "${work}/dotfiles/.gitignore"
 git -C "${work}/dotfiles" add -f .gitignore
 git -C "${work}/dotfiles" commit -q -m 'Ignore everything'
-mkdir -p "${work}/dotfiles/d-branch-x"
+mkdir -p "${work}/dotfiles/d-branch-x" "${work}/stub-id-dotfiles"
 touch "${work}/dotfiles/d-branch-x/other"
+printf '#!/bin/sh\necho 2147483646\n' > "${work}/stub-id-dotfiles/id"
+chmod +x "${work}/stub-id-dotfiles/id"
 if ! output="$(cd "${work}/dotfiles" && "${GIT_ORPHANED_BRANCHES}" \
   2> "${work}/dotfiles.stderr")"; then
   fail "git-orphaned-branches exited with a failure status in a working tree that ignores everything"
@@ -500,10 +558,45 @@ fi
 if [ -n "${output}" ]; then
   fail "git-orphaned-branches printed [${output}] in a working tree that ignores everything, expected no output"
 fi
-if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dotfiles/d-branch-x, which is in the git working tree ${work}/dotfiles but holds no file that it tracks" \
-  "${work}/dotfiles.stderr"; then
-  echo "FAIL: git-orphaned-branches did not warn about d-branch-x in a working tree that ignores everything:"
+if [ -s "${work}/dotfiles.stderr" ]; then
+  echo "FAIL: git-orphaned-branches warned in a working tree that ignores everything, about a directory whose files the user owns:"
   cat "${work}/dotfiles.stderr"
+  status=1
+fi
+if ! output="$(cd "${work}/dotfiles" && PATH="${work}/stub-id-dotfiles:${PATH}" \
+  "${GIT_ORPHANED_BRANCHES}" 2> "${work}/dotfiles-foreign.stderr")"; then
+  fail "git-orphaned-branches exited with a failure status in a working tree that ignores everything, on files that another user owns"
+fi
+if [ -n "${output}" ]; then
+  fail "git-orphaned-branches printed [${output}] in a working tree that ignores everything, on files that another user owns, expected no output"
+fi
+if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dotfiles/d-branch-x, which is in the git working tree ${work}/dotfiles but holds no file that it tracks and which another user owns" \
+  "${work}/dotfiles-foreign.stderr"; then
+  echo "FAIL: git-orphaned-branches did not warn about d-branch-x, which another user owns, in a working tree that ignores everything:"
+  cat "${work}/dotfiles-foreign.stderr"
+  status=1
+fi
+
+# `git-orphaned-branches` warns about a linked worktree whose main working
+# tree was moved, even within an ignored directory that holds nothing that a
+# failed removal leaves behind, because the linked worktree can hold work.
+git init -q -b main "${work}/dotfiles-main"
+git -C "${work}/dotfiles-main" commit -q --allow-empty -m 'Initial commit'
+mkdir -p "${work}/dotfiles/clones-branch-x"
+git -C "${work}/dotfiles-main" worktree add -q -b feat \
+  "${work}/dotfiles/clones-branch-x/wt-branch-y"
+mv "${work}/dotfiles-main" "${work}/dotfiles-main-moved"
+if ! output="$(cd "${work}/dotfiles" && "${GIT_ORPHANED_BRANCHES}" \
+  2> "${work}/dotfiles-worktree.stderr")"; then
+  fail "git-orphaned-branches exited with a failure status in a working tree that ignores everything, on a linked worktree that git cannot use"
+fi
+if [ -n "${output}" ]; then
+  fail "git-orphaned-branches printed [${output}] in a working tree that ignores everything, on a linked worktree that git cannot use, expected no output"
+fi
+if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dotfiles/clones-branch-x/wt-branch-y, which git cannot use as a working tree although ${work}/dotfiles/clones-branch-x/wt-branch-y/.git exists; \`git -C ${work}/dotfiles/clones-branch-x/wt-branch-y status\` says why" \
+  "${work}/dotfiles-worktree.stderr"; then
+  echo "FAIL: git-orphaned-branches did not warn about the linked worktree wt-branch-y, which git cannot use, in the ignored clones-branch-x:"
+  cat "${work}/dotfiles-worktree.stderr"
   status=1
 fi
 
@@ -531,10 +624,14 @@ fi
 # offers neither, the runs do not test that.  The second run starts in a
 # subdirectory of the working tree, so the working tree is an ancestor of the
 # directory that the run starts in.
+#
+# The working trees in this section do not ignore `build/`, as a real one
+# would.  `git-orphaned-branches` prints no warning about a directory that a
+# working tree ignores and that holds nothing that a failed removal leaves
+# behind, whatever its name, so ignoring `build/` would hide which names
+# `git-orphaned-branches` treats as named for a path.
 git init -q -b main "${work}/gradle/w-branch-x"
-printf 'build/\n' > "${work}/gradle/w-branch-x/.gitignore"
-git -C "${work}/gradle/w-branch-x" add .gitignore
-git -C "${work}/gradle/w-branch-x" commit -q -m 'Ignore build output'
+git -C "${work}/gradle/w-branch-x" commit -q --allow-empty -m 'Initial commit'
 gradle_flat="$(printf '%s' "${work}/gradle/w-branch-x" | tr / -)"
 gradle_sibling_flat="$(printf '%s' "${work}/gradle/w-branch-other" | tr / -)"
 gradle_plus_flat="$(printf '%s' "${work}/gradle/w+1-branch-y" | tr / -)"
@@ -602,9 +699,7 @@ done
 if gradle_tmp_tree="$(mktemp -d /tmp/gob-branch-a.XXXXXX)" \
   && [ -n "${gradle_tmp_tree}" ]; then
   git init -q -b main "${gradle_tmp_tree}"
-  printf 'build/\n' > "${gradle_tmp_tree}/.gitignore"
-  git -C "${gradle_tmp_tree}" add .gitignore
-  git -C "${gradle_tmp_tree}" commit -q -m 'Ignore build output'
+  git -C "${gradle_tmp_tree}" commit -q --allow-empty -m 'Initial commit'
   mkdir -p "${gradle_tmp_tree}/build/reports/[-tmp-gob-branch-b.XXXXXX-tests-all]"
   touch "${gradle_tmp_tree}/build/reports/[-tmp-gob-branch-b.XXXXXX-tests-all]/index.html"
   if ! output="$(cd "${gradle_tmp_tree}" && "${GIT_ORPHANED_BRANCHES}" \
@@ -627,9 +722,7 @@ fi
 # flattened path matches `*-branch-*` across the boundary between `branch` and
 # `repo`.
 git init -q -b main "${work}/gradle/branch/repo"
-printf 'build/\n' > "${work}/gradle/branch/repo/.gitignore"
-git -C "${work}/gradle/branch/repo" add .gitignore
-git -C "${work}/gradle/branch/repo" commit -q -m 'Ignore build output'
+git -C "${work}/gradle/branch/repo" commit -q --allow-empty -m 'Initial commit'
 gradle_boundary_flat="$(printf '%s' "${work}/gradle/branch/repo" | tr / -)"
 mkdir -p "${work}/gradle/branch/repo/build/reports/[${gradle_boundary_flat}-tests-all]"
 touch "${work}/gradle/branch/repo/build/reports/[${gradle_boundary_flat}-tests-all]/index.html"

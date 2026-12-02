@@ -419,7 +419,11 @@ The commands are:
   is in no git working tree and either holds more than leftovers, such as
   one whose removal failed on files that another user owns, or holds no
   leftover at all, such as an empty directory; about one that is in a git
-  working tree that tracks none of its files; and about one that is in a
+  working tree that tracks none of its files, unless the working tree
+  ignores it and it holds nothing that a failed removal leaves behind, such
+  as a file that another user owns or a directory that you cannot write
+  (an ignored directory that holds none of these is usually build output,
+  such as a copy of a test's input files); and about one that is in a
   working tree that git cannot use, such as a linked worktree whose main
   working tree was moved.
 
