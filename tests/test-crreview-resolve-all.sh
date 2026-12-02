@@ -53,9 +53,10 @@ sanitize_git_env "${work}"
 # and to return every page of the answer.  Each call's arguments are
 # appended to ${work}/gh.log.
 # The fake `crreview-resolve` appends the name of its directory and its
-# arguments other than `--prerequisite-dir DIR` to ${work}/runs.log, and it
-# writes each such DIR, relative to ${scan} if it is in ${scan}, to
-# ${work}/prerequisite-dirs/NAME, where NAME is the name of its directory.
+# arguments other than `--prerequisite-dir DIR` and `--dependent-dir DIR` to
+# ${work}/runs.log, and it writes each such DIR, relative to ${scan} if it is
+# in ${scan}, to ${work}/prerequisite-dirs/NAME or ${work}/dependent-dirs/NAME,
+# where NAME is the name of its directory.
 # If the directory's name ends in "-fails", it prints a message on standard
 # error and fails.  If the directory's name ends
 # in "-refuses", it prints a message on standard error and exits with status
@@ -64,9 +65,16 @@ sanitize_git_env "${work}"
 # prints nothing, as `crreview-resolve --quiet` does when there are no
 # comments to address; in proj-branch-lands, it also removes that
 # directory, as a user might after its pull request lands.
+# The fake `claude` appends the name of its directory to ${work}/claude.log,
+# writes its arguments, one per line, to ${work}/claude-args, writes its
+# standard input to ${work}/claude-prompt, prints a message on standard
+# output, and exits with status ${FAKE_CLAUDE_STATUS} (by default, 0).  If
+# ${FAKE_CLAUDE_TODO} is set, it first appends it to the file AGENT-todo.md
+# in its directory, as the crreview-resolve skill does with a question.
+# The fake crreview-resolve skill is in ${CLAUDE_CONFIG_DIR}.
 # The directory that holds the working copy directories.
 scan="${work}/scan"
-mkdir -p "${work}/bin" "${work}/prs" "${work}/prerequisite-dirs"
+mkdir -p "${work}/bin" "${work}/prs" "${work}/prerequisite-dirs" "${work}/dependent-dirs"
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "${work}/gh.log"
@@ -136,10 +144,12 @@ cat > "${work}/bin/crreview-resolve" << EOF
 dir="\$(basename -- "\$(pwd)")"
 args=""
 : > "${work}/prerequisite-dirs/\${dir}"
+: > "${work}/dependent-dirs/\${dir}"
 while [ "\$#" -ne 0 ]; do
   case "\$1" in
-    --prerequisite-dir)
-      printf '%s\n' "\${2#"${scan}/"}" >> "${work}/prerequisite-dirs/\${dir}"
+    --prerequisite-dir | --dependent-dir)
+      kind="\${1#--}"
+      printf '%s\n' "\${2#"${scan}/"}" >> "${work}/\${kind}s/\${dir}"
       shift 2
       ;;
     *)
@@ -163,9 +173,26 @@ case "\${dir}" in
 esac
 exit 0
 EOF
-chmod +x "${work}/bin/gh" "${work}/bin/crreview-resolve"
+cat > "${work}/bin/claude" << EOF
+#!/bin/sh
+dir="\$(basename -- "\$(pwd)")"
+echo "\${dir}" >> "${work}/claude.log"
+printf '%s\n' "\$@" > "${work}/claude-args"
+cat > "${work}/claude-prompt"
+if [ -n "\${FAKE_CLAUDE_TODO:-}" ]; then
+  echo "\${FAKE_CLAUDE_TODO}" >> AGENT-todo.md
+fi
+echo "claude: addressing comments in \${dir}"
+exit "\${FAKE_CLAUDE_STATUS:-0}"
+EOF
+chmod +x "${work}/bin/gh" "${work}/bin/crreview-resolve" "${work}/bin/claude"
 PATH="${work}/bin:${PATH}"
 export PATH
+CLAUDE_CONFIG_DIR="${work}/claude-config"
+export CLAUDE_CONFIG_DIR
+mkdir -p "${CLAUDE_CONFIG_DIR}/skills/crreview-resolve"
+printf '%s\n' --- "name: crreview-resolve" --- "" "Address the comments." "---" \
+  > "${CLAUDE_CONFIG_DIR}/skills/crreview-resolve/SKILL.md"
 
 # The directory that holds the working copy directories is itself a clone,
 # whose branch has an open pull request, so that an ordinary directory in it
@@ -219,6 +246,19 @@ git -C "${scan}/outer-branch-side" remote add origin https://github.com/someone/
 git -C "${scan}/outer-branch-side" commit -q --allow-empty -m "Commit of outer-branch-side"
 mkdir "${scan}/plain"
 make_clone .hidden hidden
+make_clone proj-branch-later later
+
+# GitHub's repositories are bare repositories in ${work}/remote, so that the
+# pulls before a session of the skill need no network.  The branches of #4,
+# #12, and #19 are there, but not that of #1, so a pull of #1 fails.  The
+# branch of #19 there has a commit that its directory lacks.
+git init -q --bare "${work}/remote/someone/proj"
+git config --global url."${work}/remote/".insteadOf https://github.com/
+git -C "${scan}/proj-branch-wt" push -q origin wt
+git -C "${scan}/proj-branch-current" push -q origin current
+git -C "${scan}/proj-branch-later" commit -q --allow-empty -m "Pushed commit of later"
+git -C "${scan}/proj-branch-later" push -q origin later
+git -C "${scan}/proj-branch-later" reset -q --hard HEAD~
 
 # Usage: open_pr BRANCH HEAD AUTHOR NUMBER [OID]
 # Records the open pull request NUMBER, which AUTHOR opened, from the branch
@@ -248,6 +288,7 @@ open_pr current someone/proj me 12 "$(git -C "${scan}/proj-branch-current" rev-p
 open_pr main someone/proj me 13
 open_pr dup someone/proj me 14
 open_pr lands someone/proj me 18
+open_pr later someone/proj me 19
 # The prerequisites of #1 are #4, of its repository, and someone/outer#17,
 # of another repository, both of which are in directories where a run is,
 # and #8, whose directory is skipped.  The prerequisites of #4 are #12 and
@@ -256,6 +297,11 @@ open_pr lands someone/proj me 18
 printf '%s\n' "Land after #4." "land after someone/outer#17 and #8." > "${work}/prs/feature.body"
 printf '%s\n' "Land after https://github.com/someone/proj/pull/12." "Land after #18." > "${work}/prs/wt.body"
 printf '%s\n' "Some text." "Land after #1." > "${work}/prs/current.body"
+# #16 lands after #4, and #19 lands after #16, so the session of the skill
+# in the directory of #16 can edit the directories of #4, of #4's
+# prerequisites, and of #19.
+echo "Land after #4." > "${work}/prs/dependent.body"
+echo "Land after #16." > "${work}/prs/later.body"
 echo "HTTP 502: Bad Gateway" > "${work}/prs/broken.error"
 
 # A locale whose order differs from the C locale's, if one is installed.
@@ -276,6 +322,7 @@ proj-branch-current --quiet --agent codex
 proj-branch-dependent-refuses --quiet --agent codex
 proj-branch-feature --quiet --agent codex
 proj-branch-lands --quiet --agent codex
+proj-branch-later --quiet --agent codex
 proj-branch-other-fails --quiet --agent codex
 proj-branch-warns --quiet --agent codex
 proj-branch-wt --quiet --agent codex
@@ -309,6 +356,15 @@ check_prerequisite_dirs proj-branch-current "proj-branch-feature
 proj-branch-lands
 proj-branch-wt"
 check_prerequisite_dirs proj-branch-warns ""
+# Each run gets the directories of the runs for its dependents of the same
+# repository and for theirs, except those that are also prerequisites.
+if [ "$(cat "${work}/dependent-dirs/proj-branch-wt")" != "proj-branch-dependent-refuses
+proj-branch-later" ]; then
+  fail "the dependent directories of proj-branch-wt are: $(cat "${work}/dependent-dirs/proj-branch-wt")"
+fi
+if [ -s "${work}/dependent-dirs/proj-branch-later" ]; then
+  fail "the dependent directories of proj-branch-later are: $(cat "${work}/dependent-dirs/proj-branch-later")"
+fi
 check_prerequisite_dirs outer-branch-side ""
 case "${output}" in
   *"skipping proj-branch-feature-copy, whose pull request https://github.com/someone/proj/pull/1 is also in proj-branch-feature"*) ;;
@@ -337,16 +393,20 @@ case "${output}" in
 esac
 # The list of failures extends to the refusals, if any, or else to the end.
 failures=$(printf '%s\n' "${output}" \
-  | sed -n '/^crreview-resolve-all: crreview-resolve failed in:$/,/^crreview-resolve-all: crreview-resolve refused/p')
+  | sed -n '/^crreview-resolve-all: crreview-resolve or the crreview-resolve skill failed in:$/,/^crreview-resolve-all: crreview-resolve refused/p')
 case "${failures}" in
   *"proj-branch-dependent-refuses"*) fail "a refusal is reported as a failure: ${output}" ;;
 esac
 case "${output}" in
-  *"crreview-resolve failed in:
+  *"crreview-resolve or the crreview-resolve skill failed in:
 proj-branch-other-fails
 crreview-resolve-all: crreview-resolve refused"*) ;;
   *) fail "the output does not report the failed run: ${output}" ;;
 esac
+# With Codex, a refusal runs no session of the skill.
+if [ -s "${work}/claude.log" ]; then
+  fail "with --agent codex, claude ran in: $(cat "${work}/claude.log")"
+fi
 # The refusal comes last, with a command that addresses the comments in an
 # interactive session of the agent.
 case "${output}" in
@@ -373,25 +433,77 @@ if grep -q -- 'head=[^ ]*:main ' "${work}/gh.log"; then
   fail "the pull requests of the default branch were queried"
 fi
 
-# -C, and no --agent.  A refusal, without a failure, makes the exit status 3.
-# The list of refusals is on the standard error.
+# -C, and no --agent.  A refusal runs the skill in a non-interactive Claude
+# Code session, whose success makes the exit status 0.
 rm -rf "${scan}/proj-branch-other-fails" "${work}/prs/broken.error"
 : > "${work}/runs.log"
-errors="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1 > /dev/null)"
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
 run_status="$?"
-if [ "${run_status}" -ne 3 ]; then
-  fail "the exit status is ${run_status}, not 3, although every run succeeded or refused: ${errors}"
+if [ "${run_status}" -ne 0 ]; then
+  fail "the exit status is ${run_status}, not 0, although every run and session succeeded: ${output}"
 fi
-case "${errors}" in
-  *"crreview-resolve refused to run an agent in"*"by running each of these commands:
-cd ${scan}/proj-branch-dependent-refuses && claude /crreview-resolve") ;;
-  *) fail "the standard error does not end with the refusal and its command: ${errors}" ;;
+if [ "$(cat "${work}/claude.log")" != proj-branch-dependent-refuses ]; then
+  fail "claude ran in:
+$(cat "${work}/claude.log")
+not in proj-branch-dependent-refuses alone"
+fi
+case "${output}" in
+  *"===== proj-branch-dependent-refuses: https://github.com/someone/proj/pull/16
+crreview-resolve: refusing in proj-branch-dependent-refuses
+===== proj-branch-dependent-refuses: the crreview-resolve skill, for https://github.com/someone/proj/pull/16
+"*"
+claude: addressing comments in proj-branch-dependent-refuses"*) ;;
+  *) fail "the output of the session does not follow the refusal: ${output}" ;;
 esac
+case "${output}" in
+  *"refused to run an agent"*) fail "a refusal for which the skill ran is reported: ${output}" ;;
+esac
+# The session is non-interactive and restricted, and it can edit and push
+# the directories of the prerequisites and of the dependent, except one
+# whose branch cannot be pulled.
+for arg in -p --restricted --strict-mcp-config \
+  "Bash(crreview-resolve --print-comments)" "Bash(crreview-resolve --resolve-printed)" \
+  "Bash(git push)" "Bash(git commit:*)" \
+  "${scan}/proj-branch-current" "${scan}/proj-branch-wt" "${scan}/proj-branch-later" \
+  "Bash(git -C ${scan}/proj-branch-wt push)" "Bash(git -C ${scan}/proj-branch-wt commit:*)" \
+  "Bash(git -C ${scan}/proj-branch-later push)"; do
+  if ! grep -q -F -x -e "${arg}" "${work}/claude-args"; then
+    fail "the arguments of claude lack ${arg}: $(cat "${work}/claude-args")"
+  fi
+done
+if grep -q -F -e "${scan}/proj-branch-feature" "${work}/claude-args"; then
+  fail "the session can edit a directory whose branch cannot be pulled: $(cat "${work}/claude-args")"
+fi
+case "${output}" in
+  *"omitting ${scan}/proj-branch-feature, which holds https://github.com/someone/proj/pull/1, from the session, because its branch cannot be pulled"*) ;;
+  *) fail "the output does not report the directory that cannot be pulled: ${output}" ;;
+esac
+if [ "$(git -C "${scan}/proj-branch-later" log -1 --format=%s)" != "Pushed commit of later" ]; then
+  fail "the branch of a dependent was not pulled before the session"
+fi
+# The prompt is the skill without its front matter, followed by the related
+# pull requests, prerequisites first.
+case "$(cat "${work}/claude-prompt")" in
+  "
+Address the comments.
+---
+
+These related pull requests are checked out in other directories, where you can edit files."*"
+- https://github.com/someone/proj/pull/12, which lands before this one, is checked out in ${scan}/proj-branch-current
+- https://github.com/someone/proj/pull/4, which lands before this one, is checked out in ${scan}/proj-branch-wt
+- https://github.com/someone/proj/pull/19, which lands after this one, is checked out in ${scan}/proj-branch-later") ;;
+  *) fail "the prompt of claude is: $(cat "${work}/claude-prompt")" ;;
+esac
+if grep -q -e '--dangerously-skip-permissions' -e '^Bash$' -e '^Bash(git push:' "${work}/claude-args"; then
+  fail "the arguments of claude grant too much: $(cat "${work}/claude-args")"
+fi
+
 expected="Zed-dup --quiet
 outer-branch-side --quiet
 proj-branch-current --quiet
 proj-branch-dependent-refuses --quiet
 proj-branch-feature --quiet
+proj-branch-later --quiet
 proj-branch-warns --quiet
 proj-branch-wt --quiet
 proj-fork-me-branch-forked --quiet"
@@ -400,6 +512,58 @@ if [ "$(cat "${work}/runs.log")" != "${expected}" ]; then
 $(cat "${work}/runs.log")
 not:
 ${expected}"
+fi
+
+# A failed session of the skill is reported as a failure.
+: > "${work}/claude.log"
+errors="$(FAKE_CLAUDE_STATUS=1 "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1 > /dev/null)"
+run_status="$?"
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although a session of the skill failed: ${errors}"
+fi
+case "${errors}" in
+  *"crreview-resolve or the crreview-resolve skill failed in:
+proj-branch-dependent-refuses") ;;
+  *) fail "the standard error does not report the failed session: ${errors}" ;;
+esac
+
+# A session that writes a question to AGENT-todo.md is reported as a
+# failure, but a file that the session left unchanged is not.
+output="$(FAKE_CLAUDE_TODO="A question" "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although the session wrote a question: ${output}"
+fi
+case "${output}" in
+  *"the session left questions or errors in:
+${scan}/proj-branch-dependent-refuses/AGENT-todo.md
+"*"failed in:
+proj-branch-dependent-refuses") ;;
+  *) fail "the output does not report the question: ${output}" ;;
+esac
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+if [ "${run_status}" -ne 0 ]; then
+  fail "the exit status is ${run_status}, not 0, although the session wrote no question: ${output}"
+fi
+rm -f "${scan}/proj-branch-dependent-refuses/AGENT-todo.md"
+
+# A missing skill is reported as a failure, and claude does not run.
+: > "${work}/claude.log"
+mkdir "${work}/empty-home"
+output="$(CLAUDE_CONFIG_DIR="${work}/no-such-dir" HOME="${work}/empty-home" \
+  "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although the skill is missing: ${output}"
+fi
+case "${output}" in
+  *"cannot find the crreview-resolve skill"*"failed in:
+proj-branch-dependent-refuses") ;;
+  *) fail "the output does not report the missing skill: ${output}" ;;
+esac
+if [ -s "${work}/claude.log" ]; then
+  fail "claude ran without the skill in: $(cat "${work}/claude.log")"
 fi
 
 # --dry-run runs nothing.
@@ -412,7 +576,7 @@ if [ -s "${work}/runs.log" ]; then
 fi
 case "${output}" in
   *"
-Would run crreview-resolve in proj-branch-feature for https://github.com/someone/proj/pull/1, which could also push to proj-branch-current, proj-branch-wt
+Would run crreview-resolve in proj-branch-feature for https://github.com/someone/proj/pull/1, which could also push to proj-branch-current, proj-branch-wt, proj-branch-dependent-refuses, proj-branch-later
 "*) ;;
   *) fail "--dry-run does not report a run and its prerequisite directories: ${output}" ;;
 esac
