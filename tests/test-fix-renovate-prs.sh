@@ -81,6 +81,7 @@ oid_nocommit="$(renovate_branch nocommit)"
 oid_rewritten="$(renovate_branch rewritten)"
 oid_resumed="$(renovate_branch resumed)"
 oid_untracked="$(renovate_branch untracked)"
+oid_runfix="$(renovate_branch runfix)"
 
 scan="${work}/scan"
 mkdir "${scan}"
@@ -179,6 +180,8 @@ pr_list() {
     pr 12 approval 0000000000000000000000000000000000000000 "${failure}, ${approval}"
     echo ","
     pr 13 untracked "${oid_untracked}" "${failure}"
+    echo ","
+    pr 15 runfix "${oid_runfix}" "${failure}, ${running}"
     echo "]"
   } > "${work}/pr-list.json"
 }
@@ -199,6 +202,7 @@ pr_view() {
 }
 pr_view 1 "${success}, ${failure}, ${startup_failure}"
 pr_view 2 "${error_status}" "An unrelated comment"
+pr_view 4 "${failure}, ${running}"
 pr_view 3 "${failure}" "Explanation
 <!-- fix-renovate-prs: CI cannot pass at ${oid_reported} -->"
 # GitHub does not yet show the rerun of pull request 6's failed check.
@@ -208,6 +212,7 @@ pr_view 8 "${failure}"
 pr_view 10 "${failure}"
 pr_view 11 "${failure}"
 pr_view 13 "${failure}"
+pr_view 15 "${failure}, ${running}"
 
 # The fake `gh` appends its arguments to ${work}/gh.log.  `gh pr list` prints
 # ${work}/pr-list.json and `gh pr view URL` prints ${work}/pr/NUMBER.json,
@@ -218,8 +223,10 @@ pr_view 13 "${failure}"
 #
 # The rest serves `rerun-failed-ci`.  `gh pr checks URL` prints no checks,
 # except for pull request 6, whose failed check is GitHub Actions workflow
-# run 60.  Its one job, 61, failed transiently.  `gh run rerun` appends its
-# arguments to ${work}/reruns.
+# run 60, and pull request 15, whose failed check is run 150.  Run 60's one
+# job, 61, failed transiently.  Run 150 is in progress, and its job 151 did
+# not fail transiently.  `gh run rerun` appends its arguments to
+# ${work}/reruns.
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "${work}/gh.log"
@@ -229,14 +236,21 @@ case "\$1" in
     case "\${path}" in
       */actions/runs/60) echo '{"name": "ci", "status": "completed", "conclusion": "failure"}' ;;
       */actions/runs/60/jobs*) echo '[{"jobs": [{"id": 61, "name": "build", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
-      */check-runs/61/annotations*) echo '[[]]' ;;
+      */check-runs/61/annotations* | */check-runs/151/annotations*) echo '[[]]' ;;
+      */actions/runs/150) echo '{"name": "ci", "status": "in_progress", "conclusion": null}' ;;
+      */actions/runs/150/jobs*) echo '[{"jobs": [{"id": 151, "name": "build", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}, {"id": 152, "name": "test", "conclusion": null}]}]' ;;
       *) echo "unexpected gh api request: \${path}" >&2; exit 1 ;;
     esac
     exit 0
     ;;
   run)
     case "\$2" in
-      view) printf 'build\tstep\tConnection reset by peer\n' ;;
+      view)
+        case "\$*" in
+          *"--job 151"*) printf 'build\tstep\terror: cannot find symbol\n' ;;
+          *) printf 'build\tstep\tConnection reset by peer\n' ;;
+        esac
+        ;;
       rerun) printf '%s\n' "\$*" >> "${work}/reruns" ;;
       *) echo "unexpected gh command: \$*" >&2; exit 1 ;;
     esac
@@ -264,6 +278,8 @@ case "\${cmd}" in
   'pr checks')
     if [ "\${number}" = 6 ]; then
       json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/60/job/61"}]'
+    elif [ "\${number}" = 15 ]; then
+      json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/150/job/151"}]'
     else
       json='[]'
     fi
@@ -280,7 +296,7 @@ EOF
 # The fake `claude` appends the name of its directory and its arguments to
 # ${work}/claude.log, and copies its instructions to
 # ${work}/prompt.BRANCHDIR.  What it does depends on its directory's branch,
-# renovate/NAME:  for "fixable" and "rewritten", it commits a fix and reports
+# renovate/NAME:  for "fixable", "rewritten", and "runfix", it commits a fix and reports
 # FIXED; for "impossible", it commits a partial fix and reports IMPOSSIBLE;
 # for "nocommit" and "resumed", it reports FIXED without committing; for
 # "untracked", it commits a fix but not the new file that the fix needs, and
@@ -302,7 +318,7 @@ echo "\${dir} \$*" >> "${work}/claude.log"
 cat > "${work}/prompt.\${dir}"
 outcome="\$(sed -n -e 's/^\* Finally, write the file \(.*\)\.  Its first line.*/\1/p' "${work}/prompt.\${dir}")"
 case "\$(git symbolic-ref --short HEAD)" in
-  renovate/fixable | renovate/rewritten)
+  renovate/fixable | renovate/rewritten | renovate/runfix)
     echo "fixed" >> deps
     git commit -q -a -m "Fix the build"
     printf '\n**FIXED** \r\nThe build needed a fix.\n' > "\${outcome}"
@@ -338,7 +354,8 @@ proj-branch-renovate-impossible -p --permission-mode bypassPermissions --session
 proj-branch-renovate-nocommit -p --permission-mode bypassPermissions --session-id
 proj-branch-renovate-rewritten -p --permission-mode bypassPermissions --session-id
 proj-branch-renovate-resumed -p --permission-mode bypassPermissions --session-id
-proj-branch-renovate-untracked -p --permission-mode bypassPermissions --session-id"
+proj-branch-renovate-untracked -p --permission-mode bypassPermissions --session-id
+proj-branch-renovate-runfix -p --permission-mode bypassPermissions --session-id"
 actual="$(sed -e 's/ [0-9a-f-]*$//' "${work}/claude.log")"
 if [ "${actual}" != "${expected}" ]; then
   fail "claude ran:
@@ -357,7 +374,14 @@ case "$(cat "${work}/prompt.proj-branch-renovate-fixable")" in
   *) fail "the instructions do not name the pull request and its failed checks: $(cat "${work}/prompt.proj-branch-renovate-fixable")" ;;
 esac
 case "$(cat "${work}/prompt.proj-branch-renovate-fixable")" in
-  *"lint"* | *"earlier attempt"*) fail "the instructions name a check that passed, or earlier commits" ;;
+  *"lint"* | *"earlier attempt"* | *"had not finished"*) fail "the instructions name a check that passed, earlier commits, or running checks" ;;
+esac
+# For a pull request with a check that is still running, Claude runs because
+# a job did not fail transiently, and it is told about the running checks.
+case "$(cat "${work}/prompt.proj-branch-renovate-runfix")" in
+  *"  build: https://example.com/build
+"*"Some other checks had not finished when you started."*) ;;
+  *) fail "the instructions do not mention the running checks: $(cat "${work}/prompt.proj-branch-renovate-runfix")" ;;
 esac
 case "$(cat "${work}/prompt.proj-branch-renovate-resumed")" in
   *"earlier attempt"*"git log ${oid_resumed}..HEAD"*) ;;
@@ -377,7 +401,7 @@ fi
 
 # The fixes are pushed, on top of the pull requests' head commits; nothing
 # else is.
-for name in fixable rewritten; do
+for name in fixable rewritten runfix; do
   oid="$(eval "printf '%s' \"\${oid_${name}}\"")"
   if [ "$(git -C "${remote}" log -1 --format='%s %P' "renovate/${name}")" != "Fix the build ${oid}" ]; then
     fail "the fix of renovate/${name} was not pushed on top of ${oid}"
@@ -419,7 +443,7 @@ case "${output}" in
 esac
 
 # The report is last, and lists each pull request in its group.
-expected="Reran transient CI failures; run fix-renovate-prs again after CI finishes:
+expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun (not made yet)
 Could not handle; a human must look:
 https://github.com/someone/proj/pull/7  ${scan}/proj-branch-renovate-diverged has diverged from the pull request's head commit ${oid_diverged}, and it has commits that the pull request's branch never had; move them onto ${oid_diverged}, or remove ${scan}/proj-branch-renovate-diverged with git-remove-branch-directory
@@ -431,10 +455,11 @@ https://github.com/someone/proj/pull/2  ${scan}/proj-branch-renovate-impossible 
 Pushed fixes; review them:
 https://github.com/someone/proj/pull/1  ${scan}/proj-branch-renovate-fixable
 https://github.com/someone/proj/pull/10  ${scan}/proj-branch-renovate-rewritten
-https://github.com/someone/proj/pull/11  ${scan}/proj-branch-renovate-resumed"
-if [ "$(printf '%s\n' "${output}" | tail -n 13)" != "${expected}" ]; then
+https://github.com/someone/proj/pull/11  ${scan}/proj-branch-renovate-resumed
+https://github.com/someone/proj/pull/15  ${scan}/proj-branch-renovate-runfix"
+if [ "$(printf '%s\n' "${output}" | tail -n 14)" != "${expected}" ]; then
   fail "the report is:
-$(printf '%s\n' "${output}" | tail -n 13)
+$(printf '%s\n' "${output}" | tail -n 14)
 not:
 ${expected}"
 fi
@@ -445,7 +470,7 @@ if [ "$(git -C "${scan}/proj" rev-parse --verify --quiet refs/fix-renovate-prs/r
   != "$(git -C "${scan}/proj-branch-renovate-impossible" rev-parse HEAD)" ]; then
   fail "refs/fix-renovate-prs/renovate/impossible does not keep the partial fix"
 fi
-for name in fixable rewritten resumed; do
+for name in fixable rewritten resumed runfix; do
   if git -C "${scan}/proj" rev-parse --verify --quiet "refs/fix-renovate-prs/renovate/${name}" > /dev/null; then
     fail "refs/fix-renovate-prs/renovate/${name} remains after the push"
   fi
@@ -475,6 +500,11 @@ fi
 case "${output}" in
   *"Would run claude in proj-branch-renovate-fixable for https://github.com/someone/proj/pull/1"*) ;;
   *) fail "--dry-run does not report the existing directory: ${output}" ;;
+esac
+case "${output}" in
+  *"for https://github.com/someone/proj/pull/15
+  Some checks are still running, so claude would run only if"*) ;;
+  *) fail "--dry-run does not report the running checks: ${output}" ;;
 esac
 git -C "${scan}/proj" worktree remove --force "${scan}/proj-branch-renovate-fixable"
 if ! output="$("${FIX_RENOVATE_PRS}" --dry-run -C "${scan}" < /dev/null 2>&1)"; then
@@ -525,7 +555,7 @@ branch_directory unreadable
   echo "]"
 } > "${work}/pr-list.json"
 output="$("${FIX_RENOVATE_PRS}" -C "${scan}" < /dev/null 2>&1)"
-expected="Reran transient CI failures; run fix-renovate-prs again after CI finishes:
+expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun
 Could not handle; a human must look:
 https://github.com/someone/proj/pull/14  cannot read its comments, so claude did not run in ${scan}/proj-branch-renovate-unreadable"
@@ -547,7 +577,7 @@ mkdir "${scan}/proj-branch-renovate-rerun"
   echo "]"
 } > "${work}/pr-list.json"
 output="$("${FIX_RENOVATE_PRS}" -C "${scan}" < /dev/null 2>&1)"
-expected="Reran transient CI failures; run fix-renovate-prs again after CI finishes:
+expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun (exists, but does not push to the pull request's branch)"
 if [ "$(printf '%s\n' "${output}" | tail -n 2)" != "${expected}" ]; then
   fail "the report is:

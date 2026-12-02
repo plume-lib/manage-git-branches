@@ -1043,6 +1043,110 @@ branch_pulls() {
     | awk -v head="$2" 'tolower($(NF)) == tolower(head)'
 }
 
+## Usage: superseded_pulls BASE NUMBERS
+## Prints a line "CLOSED MERGED", such as "7 9", for each pull request CLOSED
+## among NUMBERS that a pull request MERGED supersedes, if MERGED has been
+## merged.  BASE is a GitHub repository's slug, such as "ORG/REPO", and
+## CLOSED and MERGED are numbers of pull requests of BASE.  NUMBERS holds pull
+## request numbers, such as "7", separated by whitespace.  The lines are
+## sorted by CLOSED and then by MERGED.  Prints nothing if GitHub cannot be
+## asked about the pull requests of NUMBERS, and omits a pull request MERGED
+## whose state GitHub does not say.
+##
+## Pull request 9 supersedes pull request 7 if a line of 7's description, or
+## of one of 7's last 100 comments, starts with "Superseded by" (in any case)
+## followed by a reference to 9, as in "Superseded by #9, which makes the same
+## change based on main."  The comment counts only if its author is 7's
+## author or someone whom GitHub calls an owner, a member, or a collaborator
+## of BASE.  A reference is "#9", "ORG/REPO#9", or a URL such as
+## "https://github.com/ORG/REPO/pull/9", where ORG/REPO is BASE, in any case;
+## the URL can start with "http:" or name "www.github.com", and it can say
+## "issues" instead of "pull", as GitHub accepts.  The reference can follow
+## "[" or "<", as in the Markdown link "[#9](URL)" or the autolink "<URL>",
+## and "PR" or "pull request", as in "Superseded by PR #9."  The line can
+## start with spaces and with Markdown emphasis, as in "**Superseded by
+## #9**".  A text that says "superseded by" elsewhere in a line, as in "This
+## is not superseded by #9" or "#5 was superseded by #9", does not count, nor
+## does a quotation, as in "> Superseded by #9", nor a reference to a pull
+## request in some other words, as in "Superseded by [this
+## PR](https://github.com/ORG/REPO/pull/9)".
+##
+## One query asks about the states of all the pull requests that the texts
+## refer to.  That query fails if any reference names a number that is
+## neither an issue nor a pull request of BASE, such as a discussion's
+## number or a mistyped one; then each number is asked about separately, so
+## that the other references still count.
+superseded_pulls() {
+  superseded_pulls_fields=''
+  for superseded_pulls_number in $2; do
+    superseded_pulls_fields="${superseded_pulls_fields} p${superseded_pulls_number}: pullRequest(number: ${superseded_pulls_number}) { number author { login } body comments(last: 100) { nodes { author { login } authorAssociation body } } }"
+  done
+  [ -n "${superseded_pulls_fields}" ] || return 0
+  # Each line is "CLOSED REPOSITORY MERGED" for one reference, where
+  # REPOSITORY is "-" for a reference such as "#9" that names no repository.
+  # shellcheck disable=SC2016 # GraphQL and jq variables, not shell ones.
+  superseded_pulls_mentions="$(with_timeout "${github_query_seconds}" gh api graphql \
+    -f query="query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) {${superseded_pulls_fields} } }" \
+    -f "owner=${1%%/*}" -f "name=${1#*/}" --hostname github.com \
+    --jq '.data.repository[] | .number as $n | (.author.login // "") as $author
+      | ((.body // ""),
+         (.comments.nodes[]
+          | select((.authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR"))
+              or ($author != "" and .author.login == $author))
+          | .body // ""))
+      | scan("(?im)^[ \\t]*[*_]*superseded[ \\t]+by:?[ \\t]+[\\[<]?(?:(?:pr|pull[ \\t]+request)[ \\t]+)?(?:#|https?://(?:www\\.)?github\\.com/([\\w.-]+/[\\w.-]+)/(?:pull|issues)/|([\\w.-]+/[\\w.-]+)#)([0-9]+)")
+      | "\($n) \(.[0] // .[1] // "-") \(.[2])"' \
+    < /dev/null 2> /dev/null)" || return 0
+  # Each line is "CLOSED MERGED" for a reference to another pull request of
+  # BASE.  Removing leading zeros writes MERGED as GraphQL does.  A number
+  # above 2147483647 is no GraphQL Int, so no pull request has it, and a
+  # query that named it would fail.
+  superseded_pulls_pairs="$(printf '%s\n' "${superseded_pulls_mentions}" \
+    | awk -v base="$1" 'NF == 3 && ($2 == "-" || tolower($2) == tolower(base)) {
+        n = $3
+        sub(/^0+/, "", n)
+        if (n != "" && n != $1 && (length(n) < 10 || (length(n) == 10 && n "" <= "2147483647"))) {
+          print $1 " " n
+        }
+      }' | sort -u -k 1,1n -k 2,2n)"
+  [ -n "${superseded_pulls_pairs}" ] || return 0
+  superseded_pulls_numbers="$(printf '%s\n' "${superseded_pulls_pairs}" | cut -d ' ' -f 2 | sort -u -n)"
+  if ! superseded_pulls_merged="$(merged_pulls "$1" "${superseded_pulls_numbers}")"; then
+    superseded_pulls_merged=''
+    for superseded_pulls_number in ${superseded_pulls_numbers}; do
+      if superseded_pulls_one="$(merged_pulls "$1" "${superseded_pulls_number}")"; then
+        superseded_pulls_merged="${superseded_pulls_merged}
+${superseded_pulls_one}"
+      fi
+    done
+  fi
+  printf '%s\n' "${superseded_pulls_pairs}" \
+    | awk -v merged=" $(printf '%s\n' "${superseded_pulls_merged}" | tr '\n' ' ')" \
+      'index(merged, " " $2 " ")'
+}
+
+## Usage: merged_pulls BASE NUMBERS
+## A helper for `superseded_pulls`:  prints, one per line, each number among
+## NUMBERS, which are separated by whitespace, of a pull request of BASE, a
+## GitHub repository's slug such as "ORG/REPO", that has been merged.  Fails
+## if GitHub cannot be asked, as when one of NUMBERS is neither an issue nor
+## a pull request of BASE; then what it prints is no list of numbers, since
+## `gh` prints GitHub's unfiltered answer when the answer reports an error.
+merged_pulls() {
+  merged_pulls_fields=''
+  for merged_pulls_number in $2; do
+    # `issueOrPullRequest` rather than `pullRequest`, so that a reference to
+    # an issue does not make the whole query fail.
+    merged_pulls_fields="${merged_pulls_fields} p${merged_pulls_number}: issueOrPullRequest(number: ${merged_pulls_number}) { ... on PullRequest { number state } }"
+  done
+  # shellcheck disable=SC2016 # GraphQL variables, not shell ones.
+  with_timeout "${github_query_seconds}" gh api graphql \
+    -f query="query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) {${merged_pulls_fields} } }" \
+    -f "owner=${1%%/*}" -f "name=${1#*/}" --hostname github.com \
+    --jq '.data.repository[] | select(.state? == "MERGED") | .number' \
+    < /dev/null 2> /dev/null
+}
+
 ## Usage: pr_repositories DIRECTORY BRANCH [BASE]
 ## Sets ${pr_base_repo} and ${pr_head_repo} to the GitHub slugs, such as
 ## "ORG/REPO", of the base and head repositories of the pull requests from a
@@ -1088,4 +1192,75 @@ pr_repositories() {
   pr_head_remote="${push_destination_remote}"
   # shellcheck disable=SC2034 # set for the caller
   pr_head_branch="${push_destination_branch}"
+}
+
+## Usage: open_pull_request DIRECTORY NAME
+## Sets ${open_pull_request_url} to the URL of the open pull request that the
+## working copy directory DIRECTORY holds, such as
+## "https://github.com/ORG/REPO/pull/123", ${open_pull_request_author} to the
+## GitHub login of the user who opened it, such as "octocat", and
+## ${open_pull_request_head_oid} to the hash of its head commit, and
+## ${open_pull_request_prerequisites} to the pull requests that it lands
+## after, or to the empty string if there are none.  The prerequisites are the
+## pull requests that lines of the pull request's description name, such as
+## "Land after #123.", "land after ORG/REPO#123.", or
+## "Land after https://github.com/ORG/REPO/pull/123.".  Each is written in
+## lower case as its base repository's GitHub slug and its number, such as
+## "org/repo#123", and they are separated by commas, such as
+## "org/repo#12,org/repo#34".  NAME is how a diagnostic refers to DIRECTORY,
+## such as "proj-branch-feature"; used for diagnostics.
+##
+## A working copy directory holds a pull request if the pull request's head is
+## the branch that `git push` in the directory pushes the directory's branch
+## to, as `pr_repositories` determines it.  A branch of the same name in
+## another repository, even the upstream repository of a fork or another
+## repository of the same owner, does not count.
+##
+## Returns 1, setting nothing, if DIRECTORY holds no open pull request, as
+## when its HEAD is not a branch, its clone has no GitHub remote, or its
+## branch is the default branch.  Returns 2, setting nothing, after printing a
+## diagnostic, if GitHub cannot be asked, as when `gh` is not installed or a
+## query fails.
+open_pull_request() {
+  open_pull_request_branch="$(current_branch "$1")" || return 1
+  push_destination "$1" "${open_pull_request_branch}" || return 1
+  # `pr_repositories` discards the diagnostic of `github_upstream` and fails
+  # in the same way whether GitHub cannot be asked or there is no pull
+  # request.  Asking first lets a failure be reported; `pr_repositories` then
+  # reuses the answer.
+  if ! github_upstream "${push_destination_repo}"; then
+    echo "${SCRIPT_NAME}: cannot find the pull request of $2" >&2
+    return 2
+  fi
+  pr_repositories "$1" "${open_pull_request_branch}" || return 1
+  # Each line is the author, the head commit, the URL, and the prerequisites,
+  # or "-" if there are none.
+  # shellcheck disable=SC2016 # $base and $prerequisites are jq variables.
+  if ! open_pull_request_all="$(branch_pulls "${pr_base_repo}" "${pr_head_repo}" \
+    "${pr_head_branch}" open '.base.repo.full_name as $base
+      | ([.body // ""
+          | scan("(?im)^[ \\t]*land[ \\t]+after\\b([^\\n]*)") | .[0]
+          | scan("https://github\\.com/([\\w.-]+/[\\w.-]+)/(?:pull|issues)/([0-9]+)|(?:([\\w.-]+/[\\w.-]+))?#([0-9]+)")
+          | if .[0] then "\(.[0])#\(.[1])" else "\(.[2] // $base)#\(.[3])" end
+          | ascii_downcase]
+         | unique | join(",")) as $prerequisites
+      | "\(.user.login) \(.head.sha) \(.html_url) \(if $prerequisites == "" then "-" else $prerequisites end)"')"; then
+    echo "${SCRIPT_NAME}: cannot find the pull request of $2" >&2
+    return 2
+  fi
+  open_pull_request_line="$(printf '%s\n' "${open_pull_request_all}" | sed -n 1p)"
+  [ -n "${open_pull_request_line}" ] || return 1
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_author="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_head_oid="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  # shellcheck disable=SC2034 # set for the caller
+  open_pull_request_url="${open_pull_request_line%% *}"
+  open_pull_request_line="${open_pull_request_line#* }"
+  open_pull_request_prerequisites="${open_pull_request_line%% *}"
+  if [ "${open_pull_request_prerequisites}" = - ]; then
+    open_pull_request_prerequisites=""
+  fi
 }

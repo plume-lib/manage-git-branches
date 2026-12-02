@@ -269,8 +269,10 @@ The commands are:
   such as "checker-framework"), "gh" (the repository's GitHub slug, such as
   "typetools/checker-framework"), "number" (an integer such as 6008), "url",
   "author" (the GitHub login of the pull request's author, such as
-  "octocat"), "head" (the pull request's head commit, a 40-hexadecimal-digit
-  SHA-1 hash), "directories" (a list of the pull request's working copy directories,
+  "octocat"), "assignees" (a sorted list of the GitHub logins of the pull
+  request's assignees, which is empty if no one is assigned to it), "head"
+  (the pull request's head commit, a 40-hexadecimal-digit SHA-1 hash),
+  "directories" (a list of the pull request's working copy directories,
   which are entries of the directory that holds the working copy
   directories, such as "checker-framework-fork-me-branch-foo"), and "ci"
   ("failed", "none" if the pull request's head commit has no CI checks,
@@ -319,9 +321,35 @@ The commands are:
   branch's pull request, in each working copy directory that holds an open
   pull request that you opened:  one whose head is the branch that
   `git push` in the directory pushes to.
+  A pull request's prerequisites are the pull requests that it lands after,
+  as lines such as "Land after #123." in its description say, and its
+  dependents are the pull requests that land after it.  The run for a pull
+  request can also fix the code of its prerequisites and their
+  prerequisites, and of its dependents and their dependents, that are open
+  pull requests of the same repository in other directories where this
+  command runs `crreview-resolve`.  It makes each fix in the directory of the
+  pull request where the fix belongs, and it merges the fixes into the
+  branches of the pull requests that land after that one.
 
-  With `--dry-run`, it prints
-  the directories and pull requests but runs nothing.  `--agent` is passed
+  Where `crreview-resolve` refuses to run an agent, because the pull request
+  lands after an open pull request that is in none of those directories,
+  this command runs the
+  [crreview-resolve skill](https://github.com/mernst/mdedots/blob/main/dots/.agents/skills/crreview-resolve/SKILL.md)
+  in a non-interactive, restricted Claude Code session instead, which can
+  edit and commit in the same directories, but not push.  The session runs
+  git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
+  which rejects arguments that read or write files outside those
+  directories.  After the session, this command checks the session's
+  commits, pushes them, merges each fix into the branch of the pull request
+  and into the branches of its dependents, and resolves the review threads.
+  A session that writes a question or an error to a file `AGENT-todo.md`
+  counts as failed.  Where the session or the steps after it
+  fail, this command prints a command that runs the skill in an interactive
+  Claude Code session.  With `--agent codex`, it prints a command that runs
+  the skill in an interactive Codex session instead of running the skill.
+
+  With `--dry-run`, it prints the directories, the pull requests, and the
+  related pull requests' directories, but runs nothing.  `--agent` is passed
   to `crreview-resolve`.  Run it in a directory that holds the working copy
   directories, or pass that directory with `-C`.
 * [`fix-ci-all`](fix-ci-all)
@@ -345,7 +373,7 @@ The commands are:
 * [`fix-renovate-prs`](fix-renovate-prs) `[--dry-run] [-C DIR]`:
   For each open pull request that Renovate opened and whose CI fails, in a
   repository that a working copy directory is a clone of, runs
-  `rerun-failed-ci` and then, unless that reran a transient failure, runs
+  `rerun-failed-ci` and then, unless that reran a job, runs
   Claude Code (with every permission) in the directory of the pull
   request's branch, which it makes with `git-checkout-branch --no-pull` if no
   working copy directory has that branch.  Claude either commits a fix, which this
@@ -355,7 +383,9 @@ The commands are:
   to upgrade it, Claude explains that the CI cannot pass.
   A pull request whose CI is running or waits for a human to approve a
   check is skipped, as is one for which such a comment was posted at its
-  current head commit.  The last thing that this
+  current head commit.  But if some check failed and others are still
+  running, Claude runs if `rerun-failed-ci` reports that some job did not
+  fail transiently.  The last thing that this
   command prints is a report, which a human should review.  It gives the
   URL and the directory of each pull request that this command acted on,
   and the URL of each pull request that it could not handle, with an
@@ -399,16 +429,27 @@ The commands are:
   A directory whose branch still exists in the remote, but whose GitHub pull
   requests are all closed or merged, is neither listed nor removed; a warning
   about it is printed instead.
-  If one of the pull requests was merged, the directory has no uncommitted
-  changes to tracked files, and its HEAD is the commit that the remote branch
-  names, the warning also gives the commands that delete the remote branch
-  and then remove the directory.
+  If one of the pull requests was merged, or was closed and a merged pull
+  request supersedes it, and the directory has no uncommitted changes to
+  tracked files, and its HEAD is the commit that the remote branch names,
+  the warning also gives the commands that delete the remote branch and then
+  remove the directory.  Pull request #N supersedes a pull request if a line
+  of the pull request's description, or of one of its last 100 comments
+  whose author is the pull request's author or an owner, a member, or a
+  collaborator of the repository, starts with "Superseded by #N" (or
+  "Superseded by" and a link to #N).
+  `git-remove-branch-directory` accepts such a directory's commits, as it
+  accepts those of a landed pull request, once the remote branch is deleted.
 
   Likewise, a warning is printed about a directory named `*-branch-*` that
   is in no git working tree and either holds more than leftovers, such as
   one whose removal failed on files that another user owns, or holds no
   leftover at all, such as an empty directory; about one that is in a git
-  working tree that tracks none of its files; and about one that is in a
+  working tree that tracks none of its files, unless the working tree
+  ignores it and it holds nothing that a failed removal leaves behind, such
+  as a file that another user owns or a directory that you cannot write
+  (an ignored directory that holds none of these is usually build output,
+  such as a copy of a test's input files); and about one that is in a
   working tree that git cannot use, such as a linked worktree whose main
   working tree was moved.
 
@@ -443,21 +484,60 @@ The commands are:
   changes that have not been merged into the current branch do not appear.
 * [`cancel-blocked-ci`](cancel-blocked-ci) `[--dry-run]`:  Cancels certain
   CI builds: for blocked pull requests (ones that depend on another open
-  pull request), and ones that are redundant because of a more recent build
-  of the same branch.  Run it in a directory that holds the working copy
-  directories.  Works for Azure Pipelines, CircleCI, and GitHub Actions.
+  pull request), and the stale ones that `cancel-stale-ci` cancels.  Run it
+  in a directory that holds the working copy directories.  Works for Azure
+  Pipelines, CircleCI, and GitHub Actions.
+  This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
+* [`cancel-stale-ci`](cancel-stale-ci) `[--dry-run]`:  Cancels stale CI
+  builds:  those that a push or a pull request started, and that are
+  redundant because of a more recent build of the same branch, or whose pull
+  request was landed or closed, or whose branch was deleted, or whose commit
+  is no longer the head of its branch or pull request.  Run it in a
+  directory that holds the working copy directories; it examines the
+  repositories that `pr-status` reports on.  Works for Azure Pipelines,
+  CircleCI, and GitHub Actions.
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
-  `[--dry-run] [--max-attempts N] [--exit-3-if-reran] [PR | BRANCH | URL]...`:
-  For each transient failure of a CI job, reruns it.  Works on the given
-  GitHub pull request (by default, the one for the current branch).  In a
-  clone of a fork, the pull request for a branch can be one in the fork's
-  parent.  A URL names an Azure Pipelines, CircleCI, or GitHub Actions job or
-  workflow.
+  `[--dry-run] [--max-attempts N] [--only-if-all-transient] [--exit-3-if-reran]
+  [--exit-4-if-not-transient] [--exit-5-if-blocked] [PR | BRANCH | URL]...`:
+  For each transient failure of a CI job, and each cancelled CI job, reruns
+  it.  Works on the given GitHub pull request (by default, the one for the
+  current branch).  In a clone of a fork, the pull request for a branch can
+  be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
+  GitHub Actions job or workflow.
+  With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
+  URL if some failed job of it did not fail transiently, has already been
+  run the maximum number of times, or could not be examined, or if some
+  build of it is still in progress.  A cancelled job that a newer run
+  replaces does not prevent the other reruns, nor does a check that
+  requires action, such as approval.
+  It reruns no job of a build that is still in progress, but it examines
+  the build's completed failed and cancelled jobs.
+  It reruns no job of a blocked pull request, one that depends on another
+  open pull request as `pr-status` determines it, because
+  `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
+  the failed and cancelled jobs.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
+  With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
+  if some job that it examined did not fail transiently, even a job of a
+  build that is still in progress.
+  With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
+  it did not rerun some failed or cancelled job because its pull request is
+  blocked, and it examined every failed or cancelled check; it cannot examine
+  a check from an unsupported CI service or a job whose log it cannot read.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
-  `gh`.
+  `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or
+  later.
+* [`rerun-failed-ci-all`](rerun-failed-ci-all)
+  `[-n | --dry-run] [--max-attempts N] [-C DIR]`:
+  Runs `rerun-failed-ci` for each open pull request that a working copy
+  directory holds:  one whose head is the branch that `git push` in the
+  directory pushes to.  It runs once per pull request, even if several
+  directories hold it, and it includes pull requests that someone else
+  opened.  `--dry-run` and `--max-attempts` are passed to `rerun-failed-ci`.
+  Run it in a directory that holds the working copy directories, or pass
+  that directory with `-C`.
 * [`normalize-log`](normalize-log) `[FILE]...`:
   Prints the file (by default, standard input) without formatting that
   affects a terminal:  terminal escape sequences, a leading byte order
@@ -600,7 +680,9 @@ options, both of which require
 ## Testing
 
 To run the tests, run `tests/run-tests.sh`.  Each test creates its
-repositories under a temporary directory and removes them afterward.
+repositories under a temporary directory and removes them afterward.  The tests
+run in parallel, one per processor; `tests/run-tests.sh -j JOBS` runs at most
+JOBS at a time.
 
 ## One branch per directory
 

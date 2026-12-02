@@ -8,10 +8,15 @@
 # A directory whose branch still exists in the remote, but whose GitHub pull
 # requests are all closed or merged, is not listed; instead, a warning about
 # it is printed on standard error.  (This needs the `gh` command.)  If one of
-# the pull requests was merged, the directory has no uncommitted changes to
-# tracked files, and its HEAD is the commit that the remote branch names, the
-# warning also gives the commands that delete the remote branch and then
-# remove the directory.
+# the pull requests was merged, or was closed and superseded by a pull request
+# that was merged, and the directory has no uncommitted changes to tracked
+# files, and its HEAD is the commit that the remote branch names, the warning
+# also gives the commands that delete the remote branch and then remove the
+# directory.  Pull request #N supersedes a pull request if a line of the pull
+# request's description, or of one of its last 100 comments by its author or
+# by an owner, a member, or a collaborator of the repository, starts with
+# "Superseded by #N", as in "Superseded by #12, which makes the same change
+# based on main."  `superseded_pulls` in clone-functions.sh gives the details.
 # Also lists directories that hold nothing but leftovers, such as Eclipse
 # `.project` files and Python `.venv` directories, which is what a branch
 # directory leaves behind when its working tree is gone; `is-deleted-branch`
@@ -20,7 +25,11 @@
 # failed on files owned by another user, or holds no leftover at all, such as
 # an empty directory, is not listed; instead, a warning about it is printed on
 # standard error.  So is a directory in a git working tree that tracks none
-# of its files, and a directory in a working tree that git cannot use, such
+# of its files, unless the working tree ignores the directory and the
+# directory holds nothing that a failed removal leaves behind, such as a file
+# that another user owns or a directory that the user cannot write; such a
+# directory is usually build output, such as a copy of a test's input files.
+# So is a directory in a working tree that git cannot use, such
 # as a linked worktree whose main working tree was moved.
 #
 # A directory named `.cache` or `.claude`, such as `~/.cache` or a
@@ -319,15 +328,20 @@ pr_candidates=''
 # merged.  Such a directory is very likely obsolete, but it is not reported:
 # the branch is still in the remote, so its removal is a decision for the
 # user, who may want to reopen the pull request or to delete the remote branch
-# first.  If one of the pull requests was merged, the warning gives the
-# commands that do both, when `removal_commands` prints them.  A pull request
-# that was closed without landing leaves its work in no other ref, so
-# `git-remove-branch-directory` would refuse to remove the directory after the
-# first command had deleted the remote branch.
+# first.  If one of the pull requests was merged, or was closed and a merged
+# pull request supersedes it, as `superseded_pulls` decides, the warning gives
+# the commands that do both, when `removal_commands` prints them.
+# `git-remove-branch-directory`, which the second command runs, asks the same
+# questions of GitHub after the first command has deleted the remote branch.
+# A pull request that was closed without landing, and that no merged pull
+# request supersedes, usually leaves its work in no other ref, so
+# `git-remove-branch-directory` would refuse to remove the directory then.
 #
 # One GraphQL query asks about up to 50 branches of one base repository, so
 # that a scan of many branch directories costs a few round trips rather than
-# one per directory.  GraphQL filters pull requests by the name of their head
+# one per directory.  Likewise, `superseded_pulls` asks, in two queries,
+# about the pull requests of all of those branches that no merged pull
+# request is from.  GraphQL filters pull requests by the name of their head
 # branch but not by their head repository, so the head repositories are
 # filtered here.  Only the REST API filters by the owner of the head
 # repository, and it answers about one branch at a time, so it is asked only
@@ -380,6 +394,13 @@ warn_about_closed_prs_in() {
       | ((.value.nodes[] | "\($k) \($more) \(.state) \(.number) \(.headRepository.nameWithOwner // "-")"),
          "\($k) \($more) END")' \
     < /dev/null 2> /dev/null)" || return 0
+  # Each line is "INDEX STATE NUMBER" for one pull request from the branch of
+  # the entry at INDEX, such as "3 CLOSED 7", for each entry whose pull
+  # requests are all closed or merged.
+  wacpi_closed=''
+  # The numbers of the pull requests of the entries none of whose pull
+  # requests was merged.
+  wacpi_unmerged=''
   wacpi_index=0
   wacpi_rest="${wacpi_entries}
 "
@@ -403,11 +424,41 @@ warn_about_closed_prs_in() {
     if printf '%s\n' "${wacpi_states}" | grep -q '^OPEN '; then
       continue
     fi
+    wacpi_closed="${wacpi_closed}$(printf '%s\n' "${wacpi_states}" | sed -e "s/^/$((wacpi_index - 1)) /")
+"
+    if ! printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
+      wacpi_unmerged="${wacpi_unmerged} $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')"
+    fi
+  done
+  [ -n "${wacpi_closed}" ] || return 0
+  # Each line is "CLOSED MERGED" for a pull request CLOSED of an entry that a
+  # merged pull request MERGED supersedes.
+  wacpi_superseded="$(superseded_pulls "${wacpi_base}" "${wacpi_unmerged}")"
+  wacpi_index=0
+  wacpi_rest="${wacpi_entries}
+"
+  while [ -n "${wacpi_rest}" ]; do
+    next_pr_candidate
+    wacpi_states="$(printf '%s' "${wacpi_closed}" | awk -v index_="${wacpi_index}" '$1 == index_ { print $2 " " $3 }')"
+    wacpi_index=$((wacpi_index + 1))
+    [ -n "${wacpi_states}" ] || continue
     wacpi_numbers="$(printf '%s\n' "${wacpi_states}" | sed -e 's/^\([A-Z]*\) \(.*\)/#\2 (\1)/' \
       | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')"
     wacpi_warning="${SCRIPT_NAME}: warning: not listing ${wacpi_dir}:  every pull request for branch ${wacpi_branch} of ${wacpi_head_repo} is closed or merged (${wacpi_base} ${wacpi_numbers% }), but the branch still exists in the remote"
-    wacpi_commands=''
+    wacpi_landed=''
     if printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
+      wacpi_landed=1
+    else
+      wacpi_superseding="$(printf '%s\n' "${wacpi_superseded}" \
+        | awk -v numbers=" $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')" \
+          'index(numbers, " " $1 " ") { print; exit }')"
+      if [ -n "${wacpi_superseding}" ]; then
+        wacpi_landed=1
+        wacpi_warning="${wacpi_warning}; #${wacpi_superseding#* }, which supersedes #${wacpi_superseding%% *}, was merged"
+      fi
+    fi
+    wacpi_commands=''
+    if [ -n "${wacpi_landed}" ]; then
       wacpi_commands="$(removal_commands "${wacpi_dir}" "${wacpi_remote}" \
         "${wacpi_branch}" "${wacpi_commit}" < /dev/null)"
     fi
@@ -536,8 +587,10 @@ rest_pr_states() {
 # that tracks no file in $1.  Says nothing about a directory that holds a
 # tracked file, such as a subdirectory of a source tree that happens to be
 # named `*-branch-*`, nor about one in a repository that has no working tree,
-# such as a bare repository.  Sets `status` to 1 if the directory's absolute
-# path cannot be determined.
+# such as a bare repository, nor about one that the working tree ignores and
+# that holds nothing that a failed removal leaves behind (see below), such as
+# a copy of a test's input files in a Gradle `build/` directory.  Sets
+# `status` to 1 if the directory's absolute path cannot be determined.
 #
 # Such a directory is usually what a failed removal of a branch directory left
 # behind.  For example, `rm -rf` removes every file that the user can delete,
@@ -551,9 +604,19 @@ rest_pr_states() {
 # repository of configuration files; that working tree does not track the
 # leftover's files.  Such a working tree often ignores the leftover, as a
 # `.gitignore` of `*` or of the directory that holds clones does, so a
-# working tree's ignoring $1 is no evidence that $1 is not a leftover.  An
-# ignored directory that is not a leftover, such as an npm package in
-# `node_modules` whose name matches `*-branch-*`, is warned about too.
+# working tree's ignoring $1 is by itself no evidence that $1 is not a
+# leftover.  But a failed removal leaves behind only what the user could not
+# remove:  usually a file that another user owns, but also the contents of a
+# directory that the user cannot write, such as Go's module cache, or a file
+# that NFS keeps, under a name such as `.nfs000000000123abcd00000001`, while
+# a process has it open.  An ignored directory that holds none of these is
+# usually build output whose name matches `*-branch-*` by accident, such as
+# an npm package in `node_modules` or a copy of a test's input files in a
+# Gradle `build/` directory, so this function prints no warning about it.
+# This function does warn about an ignored directory that holds a directory
+# that the user cannot search, because that directory can hold a file that
+# another user owns.  An interrupted removal can leave an ignored directory
+# that holds none of these, and this function prints no warning about it.
 #
 # A directory can also be in a working tree that git cannot use, because the
 # working tree's `.git` names a git directory that does not exist (as for a
@@ -581,7 +644,10 @@ rest_pr_states() {
 # before any directory outside it, so ${warned_dir}, the absolute path of the
 # directory that this function last warned about, is the only one that can
 # contain $1.  A directory within it is part of its contents, which the user
-# has to inspect anyway, so the warning about it covers them.
+# has to inspect anyway, so the warning about it covers them.  An ignored
+# directory that this function prints no warning about covers nothing,
+# because a directory within it can be in another working tree, such as a
+# linked worktree that git cannot use.
 warned_dir=
 wnwt_newline='
 '
@@ -595,6 +661,7 @@ warn_if_not_in_working_tree() {
     return 0
   fi
   wnwt_dir="${wnwt_parent%/}/${1##*/}"
+  wnwt_ignored=
   if [ -n "${warned_dir}" ]; then
     case "${wnwt_dir}" in
       "${warned_dir}" | "${warned_dir}"/*) return 0 ;;
@@ -650,21 +717,61 @@ warn_if_not_in_working_tree() {
       return 0
     fi
     wnwt_where="is in the git working tree ${wnwt_toplevel} but holds no file that it tracks"
+    # Of `git check-ignore`, status 0 means that the working tree ignores
+    # $1, whether by a pattern that matches $1 or one that matches an
+    # ancestor.  The trailing `/` lets a pattern that matches only
+    # directories, such as `build/`, match $1.
+    if git -C "${wnwt_parent}" check-ignore -q -- "${1##*/}/" > /dev/null 2>&1 < /dev/null; then
+      wnwt_ignored=1
+    fi
+  fi
+
+  # Name an example of what a failed removal leaves behind, the likeliest
+  # reason that the directory is still here:  a file that another user owns,
+  # a directory that the user can read and search but cannot write (but not
+  # an empty one, which `rm -rf` removes), or a file that NFS keeps while a
+  # process has it open.  A directory that the user cannot read or search is
+  # no example, because `find` cannot look inside it; instead, `find` exits
+  # with a nonzero status, and this function warns anyway.
+  # `find` prefixes the example with a letter that says which of these it is,
+  # and `-quit` stops `find` at the first example, before it enters that
+  # example if it is a directory.  The example is truncated at a newline in
+  # its pathname, which is harmless in a diagnostic.  `find` exits with a
+  # nonzero status if it cannot search some directory in ${wnwt_dir} that it
+  # reaches before it quits.
+  if wnwt_found="$(find "${wnwt_dir}" \( \
+    ! -user "$(id -u)" -exec printf 'f%s\n' {} \; \
+    -o -type d -perm -u+rx ! -perm -u+w ! -empty -exec printf 'w%s\n' {} \; \
+    -o -name '.nfs[0-9a-f]*' -exec printf 'n%s\n' {} \; \
+    \) -quit 2> /dev/null)"; then
+    wnwt_searched=1
+  else
+    wnwt_searched=
+  fi
+  if [ -n "${wnwt_ignored}" ] && [ -n "${wnwt_searched}" ] && [ -z "${wnwt_found}" ]; then
+    return 0
   fi
   warned_dir="${wnwt_dir}"
-
-  # Files that the user does not own are the likeliest reason that the
-  # directory is still here, so name one.  `-prune` keeps `find` out of a
-  # directory that another user owns:  that directory is itself the example,
-  # and when it is ${wnwt_dir}, `find` prints nothing else.  `find` writes one
-  # pathname per line, so the example is truncated at a newline in its
-  # pathname, which is harmless in a diagnostic.
-  wnwt_foreign="$(find "${wnwt_dir}" ! -user "$(id -u)" -prune -print 2> /dev/null \
-    | head -n 1)"
-  if [ "${wnwt_foreign}" = "${wnwt_dir}" ]; then
-    echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where} and which another user owns" >&2
-  elif [ -n "${wnwt_foreign}" ]; then
-    echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where} and holds files that you do not own, such as ${wnwt_foreign}" >&2
+  wnwt_example="${wnwt_found#?}"
+  wnwt_example="${wnwt_example%%"${wnwt_newline}"*}"
+  case "${wnwt_found}" in
+    f*)
+      wnwt_what='files that you do not own'
+      wnwt_self='another user owns'
+      ;;
+    w*)
+      wnwt_what='directories that you cannot write'
+      wnwt_self='you cannot write'
+      ;;
+    *)
+      wnwt_what='files that NFS keeps while a process has them open'
+      wnwt_self='NFS keeps while a process has it open'
+      ;;
+  esac
+  if [ "${wnwt_example}" = "${wnwt_dir}" ]; then
+    echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where} and which ${wnwt_self}" >&2
+  elif [ -n "${wnwt_example}" ]; then
+    echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where} and holds ${wnwt_what}, such as ${wnwt_example}" >&2
   else
     echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where}" >&2
   fi
@@ -674,7 +781,8 @@ warn_if_not_in_working_tree() {
 # deleted in the remote or if it holds nothing but leftovers, such as Eclipse
 # `.project` files.  Warns about it if it is in no git working tree but holds
 # anything else or holds no leftover at all, as an empty directory does, or if
-# it is in a working tree that tracks none of its files.
+# it is in a working tree that tracks none of its files, unless that working
+# tree ignores it and it holds nothing that a failed removal leaves behind.
 #
 # `is_deleted_branch` answers about both:  it reports a directory that holds
 # nothing but leftovers as deleted (status 0), which is why this

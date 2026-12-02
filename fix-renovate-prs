@@ -31,7 +31,13 @@
 #
 # A Renovate pull request is one that the GitHub App "renovate" opened, from
 # a branch of the repository itself.  Its CI is:
-#  * running, if some check has not finished.  Such a pull request is skipped.
+#  * failing-running, if some check failed (as defined below), some check has
+#    not finished, and no check waits for a human (as defined below).  Such a
+#    pull request is handled like a failing one, except that Claude runs only
+#    if `rerun-failed-ci` reports that some job did not fail transiently,
+#    because such a job needs a fix whatever the running checks conclude.
+#  * running, otherwise, if some check has not finished.  Such a pull request
+#    is skipped.
 #  * waiting, otherwise, if some check's conclusion is "action required":  it
 #    waits for a human, for example to approve a deployment.  Such a pull
 #    request is skipped.
@@ -39,15 +45,21 @@
 #    "startup failure", or "timed out", or its state is "error" or
 #    "failure".  A cancelled check is not a failure.
 #  * passing, otherwise.  Such a pull request is skipped.
-# A failing pull request is also skipped if a comment that this command
+# A failing or failing-running pull request is also skipped if a comment that this command
 # posted says that its CI cannot pass at its current head commit.  After
 # Renovate updates the pull request, this command tries it again.
 #
-# For each failing pull request, this command:
-#  1. Runs `rerun-failed-ci` on it, which reruns the CI jobs whose failure
-#     appears to be transient, such as a network error.  If it reran a job,
-#     or if the CI is no longer failing afterward, the pull request is
-#     skipped; run this command again after the checks finish.
+# For each failing or failing-running pull request, this command:
+#  1. Runs `rerun-failed-ci --only-if-all-transient` on it, which reruns the
+#     failed and cancelled CI jobs if every failure appears to be transient,
+#     such as a network error.  If some job failed for another reason, or its
+#     failure could not be classified, it reruns no job, because the push of
+#     a fix would start a new CI run.  If it reran a job, or if the CI is no
+#     longer failing or failing-running afterward, the pull request is
+#     skipped; run this command again after the checks finish.  If the CI is
+#     failing-running afterward, the pull request is skipped unless
+#     `rerun-failed-ci --exit-4-if-not-transient` reported that some job did
+#     not fail transiently, even a job of a build that is still running.
 #  2. Finds or makes the directory for the pull request's branch.  That is a
 #     working copy directory whose branch `git push` pushes to the pull
 #     request's branch, if there is one, and otherwise a new sibling
@@ -74,8 +86,9 @@
 #      * Otherwise, the pull request is skipped and reported.
 #  3. Runs Claude Code non-interactively in that directory, with permission to
 #     run any command (`--permission-mode bypassPermissions`), because making
-#     the CI pass usually requires building and testing the project.  Claude
-#     is told to commit its changes, including any new files, and not to
+#     the CI pass usually requires building and testing the project.  If some
+#     check is still running, Claude is told so, and told not to wait for it.
+#     Claude is told to commit its changes, including any new files, and not to
 #     push.  Claude is told not to upgrade the JDK that the project uses, and
 #     to report that the CI cannot pass if the only fix is to upgrade it.  It
 #     writes its outcome to a file:  either that it made the CI pass, or that
@@ -113,7 +126,8 @@
 #
 #   --dry-run  run nothing, push nothing, and post nothing; just print each
 #              failing pull request and the directory where Claude would run.
-#              `rerun-failed-ci --dry-run` reports what it would rerun.
+#              `rerun-failed-ci --only-if-all-transient --dry-run` reports
+#              what it would rerun.
 #   -C DIR     the directory that holds the working copy directories
 #
 # The exit status is 0 if every pull request that this command examined was
@@ -254,10 +268,12 @@ check_state_def='def check_state:
     end;'
 
 # A jq filter that maps a pull request, as a dict parsed from the GitHub API's
-# JSON with the key "statusCheckRollup", to the state of its CI:  "running",
-# "waiting", "failing", or "passing".
+# JSON with the key "statusCheckRollup", to the state of its CI:
+# "failing-running", "running", "waiting", "failing", or "passing".  `jq`
+# treats 0, which `index` returns for the first element, as true.
 ci_state_jq='[.statusCheckRollup[]? | check_state]
-  | if index("running") then "running" elif index("waiting") then "waiting"
+  | if index("running") and index("failing") and (index("waiting") | not) then "failing-running"
+    elif index("running") then "running" elif index("waiting") then "waiting"
     elif index("failing") then "failing" else "passing" end'
 
 # A jq filter that maps a pull request, as a dict parsed from the GitHub API's
@@ -338,9 +354,9 @@ awk -F "${tab}" '
   END { for (i = 1; i <= n; i++) printf "%s\t%s\n", order[i], chosen[order[i]] }
 ' "${work}/clones" > "${work}/repos"
 
-# List the failing Renovate pull requests.  Each line of ${work}/failing is a
-# GitHub slug, the chosen clone, the pull request's URL, its head branch, and
-# its head commit.
+# List the failing and failing-running Renovate pull requests.  Each line of
+# ${work}/failing is a GitHub slug, the chosen clone, the pull request's URL,
+# its head branch, its head commit, and the state of its CI.
 : > "${work}/failing"
 while IFS="${tab}" read -r slug clone <&3; do
   if ! prs="$(gh_query "cannot list the Renovate pull requests of ${slug}" \
@@ -352,8 +368,8 @@ while IFS="${tab}" read -r slug clone <&3; do
   fi
   printf '%s\n' "${prs}" | while IFS="${tab}" read -r url head_branch head_oid ci; do
     case "${ci}" in
-      failing)
-        printf '%s\t%s\t%s\t%s\t%s\n' "${slug}" "${clone}" "${url}" "${head_branch}" "${head_oid}" \
+      failing | failing-running)
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${slug}" "${clone}" "${url}" "${head_branch}" "${head_oid}" "${ci}" \
           >> "${work}/failing"
         ;;
       running) echo "${SCRIPT_NAME}: skipping ${url}, whose CI is running" ;;
@@ -437,14 +453,15 @@ sync_directory() {
   fi
 }
 
-# Usage: prompt URL SLUG BRANCH CHECKS OUTCOME OID UNPUSHED EARLIER
+# Usage: prompt URL SLUG BRANCH CHECKS OUTCOME OID UNPUSHED EARLIER RUNNING
 # Prints the instructions for Claude for a pull request URL in the GitHub
 # repository SLUG, whose head branch is BRANCH, whose failed checks are
 # CHECKS, one per line, and whose head commit is OID.  OUTCOME is the file to
 # which Claude writes its outcome, UNPUSHED is the number of commits on top
-# of OID in the current directory, and EARLIER is the commits, one per line,
+# of OID in the current directory, EARLIER is the commits, one per line,
 # that an earlier run left unpushed on an older head commit, as
-# `sync_directory` sets ${earlier}.
+# `sync_directory` sets ${earlier}, and RUNNING is "true" if some check of the
+# pull request has not finished, and "false" otherwise.
 prompt() {
   printf '%s\n' "The current directory is a clone of the GitHub repository $2, on the branch
 $3.  That branch is the head branch of the pull request $1, which Renovate
@@ -452,6 +469,11 @@ opened to update dependencies.  The pull request's CI fails.  These checks
 failed:
 $4
 "
+  if [ "$9" = true ]; then
+    printf '%s\n' "Some other checks had not finished when you started.  Fix the failures of
+the checks above; do not wait for the other checks to finish.
+"
+  fi
   if [ "$7" -ne 0 ]; then
     printf '%s\n' "The current branch has commits that the pull request does not have yet,
 such as commits of an earlier attempt at this task that were not pushed;
@@ -508,7 +530,7 @@ count=0
 # "yes" or "no" once `agent_available` has checked whether claude is ready to
 # run, and empty before then.
 claude_ready=''
-while IFS="${tab}" read -r slug clone url head_branch head_oid <&3; do
+while IFS="${tab}" read -r slug clone url head_branch head_oid listed_ci <&3; do
   count=$((count + 1))
   echo "===== ${url}"
 
@@ -552,19 +574,28 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid <&3; do
       blocked) echo "Would not run claude for ${url}, because ${branch_dir} exists but does not push to the pull request's branch" ;;
       absent) echo "Would run claude in a new directory ${branch_dir}, made in ${clone}, for ${url}" ;;
     esac
-    "${SCRIPT_DIR}/rerun-failed-ci" --dry-run "${url}" < /dev/null
+    if [ "${listed_ci}" = failing-running ]; then
+      echo "  Some checks are still running, so claude would run only if rerun-failed-ci reports a job that did not fail transiently."
+    fi
+    "${SCRIPT_DIR}/rerun-failed-ci" --only-if-all-transient --dry-run "${url}" < /dev/null
     continue
   fi
 
-  # Rerun the transient failures.  GitHub might not show a rerun job as
-  # running until some time after the rerun, so skip the pull request if a
-  # job was rerun, whatever its checks say.  Then skip it if its CI is
-  # running, as it might be after a rerun by someone else.
-  "${SCRIPT_DIR}/rerun-failed-ci" --exit-3-if-reran "${url}" < /dev/null
+  # Rerun the transient failures and the cancelled jobs, unless some failure
+  # needs a fix, whose push would start a new CI run.  GitHub might not show
+  # a rerun job as running until some time after the rerun, so skip the pull
+  # request if a job was rerun, whatever its checks say.  Then skip it if its
+  # CI is running, as it might be after a rerun by someone else, unless some
+  # check failed and rerun-failed-ci reported that some job did not fail
+  # transiently (exit status 4).
+  not_transient=false
+  "${SCRIPT_DIR}/rerun-failed-ci" --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
+    "${url}" < /dev/null
   case "$?" in
     0) ;;
+    4) not_transient=true ;;
     3)
-      echo "${SCRIPT_NAME}: skipping ${url}, whose transient CI failures were rerun"
+      echo "${SCRIPT_NAME}: skipping ${url}, whose transiently failed or cancelled CI jobs were rerun"
       case "${dir_state}" in
         usable) note="" ;;
         blocked) note=" (exists, but does not push to the pull request's branch)" ;;
@@ -586,10 +617,19 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid <&3; do
   fi
   ci="$(printf '%s\n' "${checks}" | sed -n -e 1p)"
   checks="$(printf '%s\n' "${checks}" | sed -e 1d)"
+  running=false
   case "${ci}" in
     running)
       echo "${SCRIPT_NAME}: skipping ${url}, whose CI is running"
       continue
+      ;;
+    failing-running)
+      if [ "${not_transient}" = false ]; then
+        echo "${SCRIPT_NAME}: skipping ${url}, whose CI is running"
+        continue
+      fi
+      echo "${SCRIPT_NAME}: some checks of ${url} are still running, but some job did not fail transiently"
+      running=true
       ;;
     waiting)
       echo "${SCRIPT_NAME}: skipping ${url}, whose CI waits for a human to act"
@@ -659,7 +699,7 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid <&3; do
   # The UUID contains no character that field splitting or globbing would
   # change, so the unquoted expansion is one option and its value.
   # shellcheck disable=SC2086
-  prompt "${url}" "${slug}" "${head_branch}" "${checks}" "${outcome}" "${head_oid}" "${unpushed}" "${earlier}" \
+  prompt "${url}" "${slug}" "${head_branch}" "${checks}" "${outcome}" "${head_oid}" "${unpushed}" "${earlier}" "${running}" \
     | (cd -- "${branch_path}" && run_with_time_limit "${time_limit}" \
       claude -p --permission-mode bypassPermissions ${session:+--session-id ${session}})
   claude_status=$?
@@ -782,7 +822,7 @@ if [ "${count}" -eq 0 ] && [ -z "${problems}" ]; then
   echo "${SCRIPT_NAME}: found no failing Renovate pull requests"
 fi
 if [ -n "${reran}" ]; then
-  echo "Reran transient CI failures; run ${SCRIPT_NAME} again after CI finishes:"
+  echo "Reran transiently failed or cancelled CI jobs; run ${SCRIPT_NAME} again after CI finishes:"
   printf '%s' "${reran}"
 fi
 if [ -n "${problems}" ]; then

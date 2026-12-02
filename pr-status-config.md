@@ -1,7 +1,9 @@
 # The format of `pr-status-config.json`
 
 [`pr-status`](pr-status) (and [`cancel-blocked-ci`](cancel-blocked-ci), which
-computes dependencies as `pr-status` does) reads the optional file
+computes dependencies as `pr-status` does, and
+[`cancel-stale-ci`](cancel-stale-ci), which examines the repositories that
+`pr-status` reports on) reads the optional file
 `pr-status-config.json` in the directory that holds the working copy
 directories.  The file is hand-maintained.  It names the repositories to
 report on and the documents to generate, and it records decisions and notes

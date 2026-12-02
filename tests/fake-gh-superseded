@@ -1,0 +1,89 @@
+#!/bin/sh
+
+# A part of the fake `gh` of some tests:  answers the two GraphQL queries of
+# `superseded_pulls` in clone-functions.sh as GitHub would, and applies the
+# query's `--jq` filter with `jq`, so that a test tests the filter, too.
+#
+# Usage:
+#   fake-gh-superseded api graphql ARGUMENT...
+#   fake-gh-superseded --pull-json NUMBER AUTHOR BODY [COMMENT-AUTHOR ASSOCIATION COMMENT-BODY]...
+#
+# The first form, whose arguments are those of the `gh api graphql` call,
+# answers a query of pull requests' descriptions and comments from
+# ${FAKE_GH_PULLS_JSON}, a JSON object that maps each pull request's number,
+# such as "7", to the pull request as GitHub's GraphQL API describes it; and
+# it answers a query of the states of issues and pull requests from
+# ${FAKE_GH_STATES}, whose lines are "NUMBER STATE", such as "9 MERGED", where
+# STATE is a pull request's state, such as "CLOSED" or "MERGED", or "ISSUE"
+# for an issue.  If a query names a number that the variable does not
+# describe, it prints the unfiltered answer, which reports an error, and
+# fails, as the real `gh` does.
+#
+# The second form prints a JSON object for ${FAKE_GH_PULLS_JSON} that describes
+# one pull request NUMBER, whose author is the GitHub login AUTHOR, whose
+# description is BODY, and that has one comment for each COMMENT-AUTHOR,
+# ASSOCIATION, and COMMENT-BODY:  the comment's author's login, the author's
+# association with the repository, such as "NONE" or "MEMBER", and the
+# comment's text.  `jq -s add` combines several such objects.
+
+if [ "$1" = --pull-json ]; then
+  shift
+  pull_json_comments='[]'
+  pull_json_number="$1"
+  pull_json_author="$2"
+  pull_json_body="$3"
+  shift 3
+  while [ "$#" -ge 3 ]; do
+    pull_json_comments="$(printf '%s\n' "${pull_json_comments}" \
+      | jq -c --arg login "$1" --arg association "$2" --arg body "$3" \
+        '. + [{author: {login: $login}, authorAssociation: $association, body: $body}]')"
+    shift 3
+  done
+  jq -n -c --arg number "${pull_json_number}" --arg author "${pull_json_author}" \
+    --arg body "${pull_json_body}" --argjson comments "${pull_json_comments}" \
+    '{($number): {number: ($number | tonumber), author: {login: $author}, body: $body, comments: {nodes: $comments}}}'
+  exit
+fi
+
+query=''
+filter=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    query=*) query="${1#query=}" ;;
+    --jq)
+      shift
+      filter="$1"
+      ;;
+  esac
+  shift
+done
+numbers="$(printf '%s\n' "${query}" | grep -o 'p[0-9]*: [A-Za-z]*(number: [0-9]*)' \
+  | sed -e 's/.*number: //' -e 's/)$//')"
+case "${query}" in
+  *issueOrPullRequest*)
+    json="$(for number in ${numbers}; do
+      state="$(printf '%s\n' "${FAKE_GH_STATES}" | awk -v n="${number}" '$1 == n { print $2; exit }')"
+      case "${state}" in
+        '') printf '{"p%s": null}\n' "${number}" ;;
+        ISSUE) printf '{"p%s": {}}\n' "${number}" ;;
+        *) printf '{"p%s": {"number": %s, "state": "%s"}}\n' "${number}" "${number}" "${state}" ;;
+      esac
+    done)"
+    if printf '%s\n' "${json}" | grep -q ': null}$'; then
+      # Like the real `gh`, print the unfiltered answer, with its error.
+      printf '%s\n' "${json}" \
+        | jq -s -c '{data: {repository: add}, errors: [{type: "NOT_FOUND", message: "Could not resolve to an issue or pull request."}]}'
+      exit 1
+    fi
+    ;;
+  *)
+    pulls_json="${FAKE_GH_PULLS_JSON:-}"
+    [ -n "${pulls_json}" ] || pulls_json='{}'
+    json="$(for number in ${numbers}; do
+      printf '%s\n' "${pulls_json}" \
+        | jq -c --arg n "${number}" '{("p" + $n): (.[$n] // error("not found"))}' 2> /dev/null \
+        || exit 1
+    done)" || exit 1
+    ;;
+esac
+printf '%s\n' "${json}" | jq -s '{data: {repository: (add // {})}}' | jq -r "${filter}"

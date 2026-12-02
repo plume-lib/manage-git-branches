@@ -21,6 +21,15 @@ import pr_status_config  # ruff: ignore[module-import-not-at-top-of-file]
 
 REPO = types.SimpleNamespace(gh="owner/repo", keywords=[])
 
+# The page of a failed GitHub Actions job.
+JOB_URL = "https://github.com/owner/repo/actions/runs/7/job/8"
+# The page of a failed commit status, as CircleCI posts one.
+STATUS_URL = "https://app.circleci.com/pipelines/gh/owner/repo/7"
+
+# The pages of an Azure Pipelines build and of one of its jobs.
+AZURE_BUILD_URL = "https://dev.azure.com/org/4dcb7892/_build/results?buildId=20808"
+AZURE_JOB_URL = AZURE_BUILD_URL + "&view=logs&jobId=07b675cd-c556-55f2-87f8-eb4969b48193"
+
 
 class TableRowTest(unittest.TestCase):
     """Tests for table_row."""
@@ -709,11 +718,12 @@ class ModelTest(unittest.TestCase):
             {1: "Land after #2.", 2: "Land after #3.", 3: "", 4: "Land after #3."}, set()
         )
         repo = model.repo
-        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, set(), set(), set())
+        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set())
         repo.master_conflicts = {1: ["c.txt"], 3: ["c.txt"]}
         repo.pair_conflicts = {(1, 2): ["b.txt"], (1, 3): ["c.txt"], (2, 3): ["a.txt"]}
         repo.link = lambda n, **_: f"#{n}"
         repo.links = lambda ns, **_: pr_status.and_list(f"#{n}" for n in sorted(ns))
+        repo.failed_link = lambda n: f"[❌](checks/{n})"
         return model
 
     def test_unresolved_threads_shows_conflict_with_direct_prerequisite(self):
@@ -734,17 +744,17 @@ class ModelTest(unittest.TestCase):
         """The cell's parts are separated by one space, with none at either end."""
         model = self.conflicting_model()
         model.repo.reviews_and_ci = pr_status.ReviewsAndCi(
-            {1: [True, False], 4: [False]}, {1, 2}, {1, 4}, {3}
+            {1: [True, False], 4: [False]}, {1: [None], 2: [None]}, {1, 4}, {3}
         )
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
-            ["2 (1 outdated) ❌ 🔀", "❌ 🔀", "🔀", "1 ✅"],
+            ["2 (1 outdated) [❌](checks/1) 🔀", "[❌](checks/2) 🔀", "🔀", "1 ✅"],
         )
 
     def test_unresolved_threads_shows_unknown_reviews_and_ci(self):
         """The cell shows "?" for the threads and CI results if GitHub could not say them."""
         model = self.conflicting_model()
-        model.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, set(), set(), set(), known=False)
+        model.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)], ["? 🔀", "? 🔀", "? 🔀", "?"]
         )
@@ -761,36 +771,84 @@ class ModelTest(unittest.TestCase):
             }
 
         def rollup(state, *contexts):
-            return {"state": state, "contexts": {"nodes": list(contexts)}}
+            return {
+                "state": state,
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": list(contexts)},
+            }
 
         prs = [
-            pr(1, rollup("FAILURE", {"status": "COMPLETED", "conclusion": "FAILURE"})),
+            pr(
+                1,
+                rollup(
+                    "FAILURE",
+                    {"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": JOB_URL},
+                    {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "ok"},
+                    {"state": "ERROR", "targetUrl": None},
+                    {"state": "FAILURE", "targetUrl": STATUS_URL},
+                ),
+            ),
             pr(2, rollup("SUCCESS", {"status": "COMPLETED", "conclusion": "SUCCESS"})),
             pr(3, rollup("PENDING", {"status": "IN_PROGRESS", "conclusion": None})),
             pr(4, None),
             pr(5, None, commits=False),
         ]
-        with mock.patch.object(pr_status, "review_thread_query", return_value=prs):
+        with mock.patch.object(pr_status, "paginated_query", return_value=prs):
             result = pr_status.read_reviews_and_ci(REPO)
         self.assertEqual(
             [result.ci_state(n) for n in (1, 2, 3, 4, 5)],
             ["failed", "passed", "pending", "none", "none"],
         )
+        self.assertEqual(result.ci_failed, {1: [JOB_URL, None, STATUS_URL]})
+
+    def test_read_reviews_and_ci_reads_checks_beyond_the_first_page(self):
+        """A PR whose failed check is not among its first 100 checks has failed CI."""
+        passed = {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "ok"}
+        failed = {"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": JOB_URL}
+        pr = {
+            "number": 1,
+            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "commits": {
+                "nodes": [
+                    {
+                        "commit": {
+                            "statusCheckRollup": {
+                                "state": "FAILURE",
+                                "contexts": {
+                                    "pageInfo": {"hasNextPage": True},
+                                    "nodes": [passed] * 100,
+                                },
+                            }
+                        }
+                    }
+                ]
+            },
+        }
+
+        def paginated_query(_repo, query, _jq, *fields):
+            if query == pr_status.PR_CHECKS_QUERY:
+                self.assertEqual(fields, ("number=1",))
+                return [passed] * 100 + [failed]
+            return [pr]
+
+        with mock.patch.object(pr_status, "paginated_query", side_effect=paginated_query):
+            result = pr_status.read_reviews_and_ci(REPO)
+        self.assertEqual(result.ci_state(1), "failed")
+        self.assertEqual(result.ci_failed, {1: [JOB_URL]})
 
     def test_ci_state_is_unknown_if_github_could_not_say(self):
         """Every PR's CI state is "unknown" if GitHub could not say the CI results."""
-        reviews_and_ci = pr_status.ReviewsAndCi({}, {1}, {2}, {3}, known=False)
+        reviews_and_ci = pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {3}, known=False)
         self.assertEqual([reviews_and_ci.ci_state(n) for n in (1, 2, 3, 4)], ["unknown"] * 4)
 
     def test_load_reviews_and_ci_survives_github_failure(self):
         """A failure to ask GitHub yields unknown reviews and CI results, and a warning."""
         error = pr_status.CommandError(1, ["gh"], "", "HTTP 502: Bad Gateway\n")
         with (
-            mock.patch.object(pr_status, "review_thread_query", side_effect=error),
+            mock.patch.object(pr_status, "paginated_query", side_effect=error),
             mock.patch("sys.stderr") as stderr,
         ):
             result = pr_status.load_reviews_and_ci(REPO)
-        self.assertEqual(result, pr_status.ReviewsAndCi({}, set(), set(), set(), known=False))
+        self.assertEqual(result, pr_status.ReviewsAndCi({}, {}, set(), set(), known=False))
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
         self.assertIn("cannot read the review threads and CI results of owner/repo", written)
         self.assertIn("HTTP 502: Bad Gateway", written)
@@ -957,6 +1015,12 @@ class DependsOnTest(unittest.TestCase):
     def repo(gh, failed, prefix="#"):
         """Build a Repo whose CI results are loaded.
 
+        Args:
+            gh: a GitHub slug, such as "ORG/REPO".
+            failed: a map from the number of each PR whose CI failed to the URLs of its
+                failed checks, as ReviewsAndCi.ci_failed.
+            prefix: the repository's prefix, such as "#" or "repo#".
+
         Returns:
             A Repo with GitHub slug gh and the given prefix, whose PRs in failed failed CI.
         """
@@ -971,7 +1035,7 @@ class DependsOnTest(unittest.TestCase):
                 "default_branch": "master",
             },
         )
-        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, set(failed), set(), set())
+        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, failed, set(), set())
         return repo
 
     def prerequisites_model(self, prefix="#", other_prefix="#"):
@@ -983,9 +1047,10 @@ class DependsOnTest(unittest.TestCase):
 
         Returns:
             The model of owner/repo, united with the model of other/repo, in which the CI of
-            #3 and of other/repo#5 failed.
+            #3 and of other/repo#5 failed.  One check of #3 failed, whose page is JOB_URL;
+            two checks of other/repo#5 failed.
         """
-        repo = self.repo("owner/repo", {3}, prefix)
+        repo = self.repo("owner/repo", {3: [JOB_URL]}, prefix)
         repo.prs = {
             n: {"body": body, "baseRefName": "master", "owner": "owner", "headRefName": f"b{n}"}
             for n, body in {
@@ -994,7 +1059,7 @@ class DependsOnTest(unittest.TestCase):
                 3: "",
             }.items()
         }
-        other = self.repo("other/repo", {5}, other_prefix)
+        other = self.repo("other/repo", {5: [JOB_URL, None]}, other_prefix)
         other.prs = {
             5: {"body": "", "baseRefName": "master", "owner": "owner", "headRefName": "b5"}
         }
@@ -1015,20 +1080,67 @@ class DependsOnTest(unittest.TestCase):
         return f"[{'#' if gh == 'owner/repo' else gh + '#'}{n}](https://github.com/{gh}/pull/{n})"
 
     def test_marks_failed_prerequisites(self):
-        """A direct, transitive, or external prerequisite whose CI failed has a red X."""
+        """A direct, transitive, or external prerequisite whose CI failed has a red X.
+
+        The red X links to the failed check, or to the Checks tab if more than one failed.
+        """
         model = self.prerequisites_model()
         link = self.link
+        failed3 = f"[❌]({JOB_URL})"
+        failed5 = "[❌](https://github.com/other/repo/pull/5/checks)"
         self.assertEqual(
             pr_status.depends_on(model, 2, mark_failed=True),
-            f"{link('owner/repo', 3)} ❌ and {link('other/repo', 5)} ❌",
+            f"{link('owner/repo', 3)} {failed3} and {link('other/repo', 5)} {failed5}",
         )
         self.assertEqual(
             pr_status.depends_on(model, 1, mark_failed=True),
-            f"{link('owner/repo', 2)} (and transitively {link('owner/repo', 3)} ❌)",
+            f"{link('owner/repo', 2)} (and transitively {link('owner/repo', 3)} {failed3})",
         )
         self.assertEqual(
             pr_status.depends_on(model, 2),
             f"{link('owner/repo', 3)} and {link('other/repo', 5)}",
+        )
+
+    def test_failed_link_targets_the_only_failed_check(self):
+        """The red X links to the failed check only if it is the only one and has a page."""
+        repo = self.repo("owner/repo", {1: [JOB_URL], 2: [JOB_URL, JOB_URL], 3: [None]})
+        checks = "https://github.com/owner/repo/pull/{}/checks".format
+        self.assertEqual(
+            [repo.failed_link(n) for n in (1, 2, 3)],
+            [f"[❌]({JOB_URL})", f"[❌]({checks(2)})", f"[❌]({checks(3)})"],
+        )
+
+    def test_failed_link_encodes_characters_that_end_a_link_target(self):
+        """The red X's link target percent-encodes spaces and parentheses."""
+        repo = self.repo("owner/repo", {1: ["https://ci.example.com/build (42)"]})
+        self.assertEqual(repo.failed_link(1), "[❌](https://ci.example.com/build%20%2842%29)")
+
+    def test_failed_link_targets_the_failed_job_of_a_failed_azure_build(self):
+        """The red X links to the failed Azure Pipelines job, whose build also failed.
+
+        The build counts as a failed check if no job of it failed, or if another check failed.
+        """
+        other_build = AZURE_BUILD_URL.replace("20808", "20809")
+        repo = self.repo(
+            "owner/repo",
+            {
+                1: [AZURE_BUILD_URL, AZURE_JOB_URL],
+                2: [AZURE_JOB_URL, AZURE_BUILD_URL],
+                3: [AZURE_BUILD_URL],
+                4: [other_build, AZURE_JOB_URL],
+                5: [AZURE_BUILD_URL, AZURE_JOB_URL, JOB_URL],
+            },
+        )
+        checks = "https://github.com/owner/repo/pull/{}/checks".format
+        self.assertEqual(
+            [repo.failed_link(n) for n in (1, 2, 3, 4, 5)],
+            [
+                f"[❌]({AZURE_JOB_URL})",
+                f"[❌]({AZURE_JOB_URL})",
+                f"[❌]({AZURE_BUILD_URL})",
+                f"[❌]({checks(4)})",
+                f"[❌]({checks(5)})",
+            ],
         )
 
     def test_table_cells_omit_prefix_of_same_repository(self):
@@ -1079,7 +1191,7 @@ class DependsOnTest(unittest.TestCase):
         """An open prerequisite has a "?" if GitHub could not say what its CI results are."""
         model = self.prerequisites_model()
         for m in model.by_gh.values():
-            m.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, set(), set(), set(), known=False)
+            m.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)
         link = self.link
         self.assertEqual(
             pr_status.depends_on(model, 2, mark_failed=True),
@@ -1181,6 +1293,7 @@ class RunTest(unittest.TestCase):
             "Could not resolve host: api.github.com",
             "Post https://api.github.com/graphql: net/http: TLS handshake timeout",
             "GraphQL: Something went wrong while executing your query.",
+            "invalid character '<' looking for beginning of value",
         ]:
             with self.subTest(message=message):
                 outcome, sub = self.run_with(
@@ -1564,7 +1677,7 @@ class NewSnapshotTest(unittest.TestCase):
                 [],
             ),
         ]
-        unblocked = [{"repo": "a", "number": 1, "directories": ["a-branch-x"]}]
+        unblocked = [dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS)]
         snapshot = json.loads(
             json.dumps(
                 pr_status.new_snapshot(
@@ -1691,6 +1804,46 @@ class ChangeReportTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 2)
         self.assertIn("--no-change-report is not allowed with --print-unblocked-prs", result.stderr)
+
+
+class ReportChangesTest(unittest.TestCase):
+    """Tests for report_changes."""
+
+    def test_master_conflicts(self):
+        """A change in conflicts with the default branch is reported as numbers of files."""
+        repo = types.SimpleNamespace(name="repo", ref=lambda k: f"#{k}")
+        model = types.SimpleNamespace(repo=repo, open={1, 2, 3, 4, 5})
+        old = {
+            "repo": {
+                "prs": {},
+                "direct": {},
+                "master_conflicts": {
+                    "1": ["a", "b"],
+                    "3": ["c"],
+                    "4": ["a", "b"],
+                    "5": ["e", "f"],
+                    "6": ["g"],
+                },
+                "unblocked": [],
+            }
+        }
+        new = {
+            "repo": {
+                "prs": {},
+                "direct": {},
+                "master_conflicts": {"1": ["a", "b", "c"], "2": ["d"], "3": ["c"], "4": ["a", "c"]},
+                "unblocked": [],
+            }
+        }
+        # #4 conflicts in as many files as before, and #6 is no longer open.
+        self.assertEqual(
+            pr_status.report_changes([model], old, new),
+            [
+                "master conflicts: #1: 2 -> 3 files",
+                "master conflicts: #2: 0 -> 1 files",
+                "master conflicts: #5: 2 -> 0 files",
+            ],
+        )
 
 
 class FormatPushChainsTest(unittest.TestCase):
@@ -1901,7 +2054,7 @@ class UnblockedPrsTest(unittest.TestCase):
     """Tests for unblocked_prs."""
 
     @staticmethod
-    def model(name, unblocked, reviews_and_ci):
+    def model(name, unblocked, reviews_and_ci, assignees=None):
         """Return a model of a repository.
 
         Args:
@@ -1909,11 +2062,14 @@ class UnblockedPrsTest(unittest.TestCase):
             unblocked: the numbers of the repository's unblocked PRs, such as [1, 2]
             reviews_and_ci: the CI results of the repository's PRs, as a ReviewsAndCi, or
                 None if reading them is an error
+            assignees: a map from a PR's number to the GitHub logins of its assignees, such
+                as {1: ["bob", "alice"]}, or None if no PR has an assignee
 
         Returns:
             A model whose repository's GitHub slug is "org/NAME".
         """
         gh = f"org/{name}"
+        assignees = assignees or {}
 
         class Repo:
             """A repository whose CI results are reviews_and_ci."""
@@ -1922,7 +2078,12 @@ class UnblockedPrsTest(unittest.TestCase):
                 self.name = name
                 self.gh = gh
                 self.prs = {
-                    n: {"number": n, "author": {"login": f"user{n}"}, "headRefOid": f"{n:040x}"}
+                    n: {
+                        "number": n,
+                        "author": {"login": f"user{n}"},
+                        "assignees": [{"login": login} for login in assignees.get(n, [])],
+                        "headRefOid": f"{n:040x}",
+                    }
                     for n in unblocked
                 }
 
@@ -1937,7 +2098,9 @@ class UnblockedPrsTest(unittest.TestCase):
                     raise AssertionError(msg)
                 return reviews_and_ci
 
-        return types.SimpleNamespace(repo=Repo(), unblocked=lambda: sorted(unblocked))
+        model = types.SimpleNamespace(repo=Repo(), unblocked=lambda: sorted(unblocked))
+        model.assignees = lambda n: pr_status.Model.assignees(model, n)
+        return model
 
     def test_prs(self):
         """Each unblocked PR is described, in the order of the repositories and then by number.
@@ -1945,8 +2108,13 @@ class UnblockedPrsTest(unittest.TestCase):
         The CI results of repository c, which has no unblocked PR, are not read.
         """
         models = [
-            self.model("a", [3, 1, 2, 4], pr_status.ReviewsAndCi({}, {1}, {2}, {4})),
-            self.model("b", [5], pr_status.ReviewsAndCi({}, set(), set(), set(), known=False)),
+            self.model(
+                "a",
+                [3, 1, 2, 4],
+                pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {4}),
+                {1: ["bob", "alice"], 3: ["carol"]},
+            ),
+            self.model("b", [5], pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)),
             self.model("c", [], None),
         ]
         directories = {1: ["a-branch-x", "a-branch-y"], 5: ["b-branch-z"]}
@@ -1965,6 +2133,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 1,
                     "url": "https://github.com/org/a/pull/1",
                     "author": "user1",
+                    "assignees": ["alice", "bob"],
                     "head": "0000000000000000000000000000000000000001",
                     "directories": ["a-branch-x", "a-branch-y"],
                     "ci": "failed",
@@ -1975,6 +2144,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 2,
                     "url": "https://github.com/org/a/pull/2",
                     "author": "user2",
+                    "assignees": [],
                     "head": "0000000000000000000000000000000000000002",
                     "directories": [],
                     "ci": "passed",
@@ -1985,6 +2155,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 3,
                     "url": "https://github.com/org/a/pull/3",
                     "author": "user3",
+                    "assignees": ["carol"],
                     "head": "0000000000000000000000000000000000000003",
                     "directories": [],
                     "ci": "pending",
@@ -1995,6 +2166,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 4,
                     "url": "https://github.com/org/a/pull/4",
                     "author": "user4",
+                    "assignees": [],
                     "head": "0000000000000000000000000000000000000004",
                     "directories": [],
                     "ci": "none",
@@ -2005,6 +2177,7 @@ class UnblockedPrsTest(unittest.TestCase):
                     "number": 5,
                     "url": "https://github.com/org/b/pull/5",
                     "author": "user5",
+                    "assignees": [],
                     "head": "0000000000000000000000000000000000000005",
                     "directories": ["b-branch-z"],
                     "ci": "unknown",
@@ -2024,6 +2197,12 @@ class FormatUnblockedPrsTest(unittest.TestCase):
     def test_no_prs(self):
         """A snapshot that records no unblocked PR yields an empty JSON array."""
         self.assertEqual(pr_status.format_unblocked_prs({"unblocked_prs": []}), ["[]"])
+
+    def test_missing_pr_key(self):
+        """A snapshot that omits a key of an unblocked PR is an error that names the key."""
+        pr = dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS - {"assignees"})
+        with self.assertRaisesRegex(ValueError, 'does not record "assignees" for every'):
+            pr_status.format_unblocked_prs({"unblocked_prs": [pr]})
 
 
 class PreviousHighlightTest(unittest.TestCase):
@@ -2192,6 +2371,9 @@ class PrintConflictingPushChainsTest(unittest.TestCase):
                 "gh": "o/a",
                 "number": 1,
                 "url": "https://github.com/o/a/pull/1",
+                "author": "octocat",
+                "assignees": [],
+                "head": "1" * 40,
                 "directories": ["a-branch-x"],
                 "ci": "passed",
             }

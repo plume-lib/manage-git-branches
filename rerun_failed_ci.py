@@ -1,10 +1,12 @@
-"""Rerun each failed CI job whose failure appears to be transient.
+"""Rerun each failed CI job whose failure appears to be transient, and each cancelled one.
 
 A transient failure is one such as a network error or a rate limit, rather than a
 problem with the code.
 
 Usage:
-  rerun-failed-ci [--dry-run] [--max-attempts N] [--exit-3-if-reran] [PR | BRANCH | URL]...
+  rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
+                  [--exit-3-if-reran] [--exit-4-if-not-transient]
+                  [--exit-5-if-blocked] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -28,11 +30,17 @@ check from any other service is reported and skipped.
 A job's failure is transient if the log of its failed steps contains a message that
 TRANSIENT_PATTERNS below lists, such as a message about a network problem, an overloaded
 or rate-limited server, or a lost CI runner.  A job's failure is also transient if
-Gradle did not find an artifact and the Gradle Plugin Portal is the only location that
-Gradle searched for it, or if Gradle did not find some artifacts and, for each one, the
-`gradlew-retry` script of plume-lib/plume-scripts reported that some location where
-Gradle searched for it serves it, or if javac failed only because of -Werror and a
-Checker Framework warning that type-checking was too slow.  If the log shows that
+Gradle failed only because it did not find some plugins and artifacts and, for each
+plugin, Gradle searched for it in the Gradle Plugin Portal and the portal serves it and,
+for each artifact, some location where Gradle searched for it serves it or the Gradle
+Plugin Portal is the only location that Gradle searched for it, or if javac
+failed only because of -Werror and a Checker Framework warning that type-checking was
+too slow.  A location serves an artifact if the `gradlew-retry` script of
+plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
+as Maven Central, and serves the artifact when this command requests it.  A job's
+failure is also transient if the last run of Maven failed only because it did not find
+some artifacts, and each one is in a public repository where Maven did not find it, and
+that repository serves it when this command requests it.  If the log shows that
 `gradlew-retry` ran Gradle again, then only the output of the last run of Gradle is
 examined, except for the reports of `gradlew-retry` about locations that serve
 artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
@@ -48,55 +56,170 @@ such as `#Retry on Connection reset` is examined, as are the commands that a she
 echoes under `set -o verbose`.  Two kinds of tool output also start with `#` and are
 examined:  the diagnostics that follow a failed test (`not ok`) in TAP output, as from
 Bats or Perl's `prove`, and the first lines of a Java virtual machine's fatal error
-report, which name the signal that crashed the JVM.  An Azure Pipelines job that was
-abandoned, such as one whose agent stopped responding, is examined like a failed one.  A
-CircleCI job whose status is `infrastructure_fail` is transient.  A cancelled GitHub
-Actions job is examined too, because GitHub Actions cancels a job whose runner shuts
-down.  A GitHub Actions job also failed transiently if
-the concurrency group of its workflow run cancelled the run in favor of a waiting
-request, as an annotation of the job such as "Canceling since a higher priority waiting
-request for CI-8598 exists" shows, and the repository has no newer workflow run for the
+report, which name the signal that crashed the JVM.  A GitHub API response that a script
+of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a warning that
+the response yields no answer is ignored.  So are the line before the warning that names
+the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the lines that the
+script prints after that line, such as advice to authenticate and the messages of
+`wget`; those lines are ignored even if no warning about the response follows them.
+After such a warning, the script usually finds the answer elsewhere and continues, so a
+message in the response, such as "API rate limit exceeded", did not cause a failure.
+The ignored lines are examined if the script then reports that it cannot determine the
+branch or that it uses the organization of the clone's origin instead, because then the
+response can have caused the failure.  An Azure Pipelines job that was abandoned, such
+as one whose agent stopped responding, is examined like a failed one.  A CircleCI job
+whose status is `infrastructure_fail` is transient.
+
+A cancelled job is rerun like a job that failed transiently, whoever cancelled it:  a
+user, the CI service (as when a GitHub Actions runner shuts down), or the failure of
+another job.  So is a GitHub Actions job that started after another job of its workflow
+run was cancelled for a reason other than its time limit (as when a user cancels the run
+or a matrix's fail-fast cancels the job), such as a job that runs `if: always()` and
+fails because the jobs that it needs were cancelled.  In a workflow run that failed
+rather than being cancelled, a job can start after a cancellation for an unrelated
+reason, such as waiting for a runner, so such a job is rerun only if its log shows no
+failure other than a step's exit status.  There are three exceptions.
+First, a job that Azure Pipelines or GitHub Actions cancelled because it ran longer than
+its time limit is examined like a failed job, because the hang is usually a problem with
+the code; so is a cancelled Azure Pipelines job that has a failed task.  Second, the
+jobs above are not rerun if another examined job of their build, workflow, or workflow
+run did not fail transiently, because the code needs a change anyway.  (A job whose log
+cannot be read is not known to have failed transiently or not.)  Third, a GitHub Actions
+workflow run that its concurrency group cancelled in favor of a waiting request, as an
+annotation of a job such as "Canceling since a higher priority waiting request for
+CI-8598 exists" shows, is rerun only if the repository has no newer workflow run for the
 same branch, so that the waiting request never became a run and the branch was left
 with no CI result.  (A run of another workflow for the same commit is not considered
-newer.)  So did a job of such a run that started after the cancellation, such as a job
-that runs `if: always()` and fails because the jobs that it needs were cancelled.  A
-cancelled job that did not fail transiently, such as one that a user or the failure of
-another job cancelled, is ignored.
+newer.)  The same holds for a cancelled workflow run if the annotations of one of its
+cancelled jobs cannot be read, because its concurrency group might have cancelled it.  A
+GitHub Actions job whose annotations cannot be read is not rerun itself, because they
+would show whether it ran longer than its time limit.
+
+A failed GitHub Actions job that failed only because other jobs of its workflow run
+failed, such as a job that runs `if: always()` and fails if a job that it needs did not
+succeed, is not rerun on its own account.  It is rerun when every failed job of its run
+is rerun, or when a job that it needs is rerun, because GitHub then reruns the jobs that
+need that job.  Unless it has already been run the maximum number of times, it does not
+prevent rerunning every failed job.  Such a job is recognized by its log, which shows no
+failure other than a step's exit status, and by its start time:  each other failed job
+of its run either completed no later than it started, or (as another such job does)
+started no earlier than the last of those jobs completed.
 
 For each build (Azure Pipelines), workflow (CircleCI), or workflow run (GitHub
-Actions) that has a job that failed transiently, this command reruns:
- * every failed job, if every failed job failed transiently, or
- * otherwise, only the jobs that failed transiently.  Azure Pipelines reruns only all
-   the failed jobs of a stage together, so this command reruns a stage only if every
-   failed job of the stage failed transiently, and it reruns only one stage at a time.
+Actions) that has a job to rerun (one that failed transiently or was cancelled), this
+command reruns:
+ * every failed or cancelled job, if every such job is one to rerun, or
+ * otherwise, only the jobs to rerun.  Azure Pipelines reruns only all the failed jobs
+   of a stage together, and this command treats a stage's cancelled jobs the same way,
+   so it reruns a stage only if every failed or cancelled job of the stage is one to
+   rerun, and it reruns only one stage at a time.
    GitHub Actions does not permit a job to be rerun while its workflow run is in
    progress, so this command reruns only one of them; run this command again after
    the workflow run completes.
 Rerunning a job also reruns the jobs that depend on it.  A GitHub Actions job that
-failed transiently because it started after its run was cancelled failed because the
+failed transiently because it started after another job was cancelled failed because the
 jobs that it needs were cancelled, and rerunning a job does not rerun the jobs that it
-needs, so for such a job this command reruns every failed job of its run.
+needs, so for such a job this command reruns every failed job of its run, even for a
+URL that names only that job; then it examines every failed job, as for the run.  For
+a URL that names only a job that failed only because other jobs of its run failed,
+this command likewise examines every failed job of the run, and it reruns the jobs
+that it would rerun for the run.  If some
+failed job of the run has already been run the maximum number of times (see
+`--max-attempts`), then this command does not rerun such a job, because rerunning every
+failed job would rerun that one too.
 
-This command does nothing to a build, workflow, or workflow run that is still in
-progress or that has been rerun since the failure.  It also does not rerun an Azure
-Pipelines stage, a CircleCI workflow, or a GitHub Actions job that has already been run
-N times in total, where N is given by `--max-attempts` (default 3).  The limit keeps
-this command, when it is run repeatedly, from rerunning a job forever whose failure
-resembles a transient one but is not.
+Azure Pipelines does not document whether rerunning the failed jobs of a build, or
+retrying a stage, reruns its cancelled jobs.  So after it reruns a build or stage that
+has a cancelled job, this command reads the build's timeline again, for up to 15
+seconds, and reports each cancelled job that Azure Pipelines has not rerun by then.
+
+This command reruns no job of a pull request that is blocked, because `cancel-blocked-ci`
+deliberately cancels the CI jobs of a blocked pull request, and it would cancel the
+reruns too.  A pull request is blocked if it depends on another open pull request, as
+`pr-status` determines it from its config in the directory that holds the working copy
+directories:  the current directory if it is not in a git working tree, and otherwise
+its closest ancestor that is not in a git working tree.  For example, a pull request
+whose description says "Land after #N", where #N is open, is blocked.  To save time,
+this command reads only the open pull requests of the pull request's own repository, so
+it does not find that a pull request is blocked because it lands with a pull request of
+another repository that has an open prerequisite.  This command
+still examines and reports the failed and cancelled jobs of a blocked pull request, so
+that a caller can learn that some job did not fail transiently and needs a fix (see
+`--exit-4-if-not-transient`).  If `pr-status` cannot determine the blocked pull
+requests, as when the running Python is older than 3.11 or the config is invalid, this
+command says so and treats the pull request as not blocked.  A URL of a build, workflow,
+or job names no pull request, so this command does not ask whether one is blocked.
+
+This command reruns no job of a build, workflow, or workflow run that is still in
+progress, because its jobs that have not completed might fail too.  It does examine and
+report the failed and cancelled jobs of such a build, workflow, or workflow run that
+have completed, so that a caller can learn that some job did not fail transiently
+without waiting for the other jobs (see `--exit-4-if-not-transient`).  This command
+does nothing to a build, workflow, or workflow run that has been rerun since the
+failure.  It also does not rerun an Azure Pipelines stage, a CircleCI workflow, or a
+GitHub Actions job that has already been run N times in total, where N is given by
+`--max-attempts` (default 3).  The limit keeps this command, when it is run repeatedly,
+from rerunning a job forever whose failure resembles a transient one but is not.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
-The exit status is 1 if some build could not be examined or rerun, and 0 otherwise.
+With `--only-if-all-transient`, for each PR, BRANCH, or URL, this command reruns
+nothing unless it would rerun every failed or cancelled job that it examines for that
+argument.  It first examines every build, workflow, and workflow run of the argument,
+and then it makes the reruns, each under the build's name.  It reruns nothing for the
+argument, and it prints "Rerunning no job:" and the reason, if one of the following
+holds:
+ * some job did not fail transiently, including one that ran longer than its time limit,
+ * some build, workflow, or workflow run failed but no job of it failed, as when its
+   configuration is invalid or it is not authorized to run,
+ * some build, workflow, or workflow run has an unexpected result, such as an Azure
+   Pipelines build whose result is "none",
+ * some job, build, workflow, or workflow run could not be examined, as when its log
+   cannot be read,
+ * some build, workflow, or workflow run that it examines is still in progress,
+ * some job that failed transiently has already been run the maximum number of times
+   (see `--max-attempts`), or
+ * some failed check of a pull request is from an unsupported CI service.
+A job that is not rerun because a newer run replaces its run, or because its build has
+been rerun since the failure, does not prevent the other reruns, nor does a check,
+workflow, or workflow run that requires action, such as approval.  If a rerun request
+fails, this command makes no further reruns for the argument, but the reruns that it
+made before the failure stand.  A caller can use
+this option when it will push a fix if any job needs one, because the push starts a new
+CI run, which makes a rerun of the other jobs a waste.
+
+The exit status is 1 if some build could not be examined or rerun, and 0 otherwise.  A
+build, workflow, or workflow run that is still in progress and could not be fully
+examined does not make the exit status 1, because a later invocation examines it again.
 With `--exit-3-if-reran`, the exit status is instead 3 if this command reran some job,
 even if some other build could not be examined or rerun.  A caller can use it to tell
 that some check of a pull request is about to run again, which GitHub might not show
 until some time after the rerun.
 
-With `--classify`, this command reruns nothing and contacts no server.  It reads each
-LOG-FILE (or standard input), and for each one that shows a transient failure, it
-prints the line that shows it.  It does not recognize a run that its concurrency group
-cancelled, because that requires asking GitHub about newer runs.  The exit status is 0
-if every LOG-FILE shows a transient failure, and 1 otherwise.
+With `--exit-4-if-not-transient`, the exit status is instead 4 if some job that this
+command examined did not fail transiently, including one that ran longer than its time
+limit and one of a build, workflow, or workflow run that is still in progress, even if
+some other build could not be examined or rerun.  Such a job is one for which this
+command prints a line such as "  build: not transient".  If `--exit-3-if-reran` is also
+given and this command reran some job, the exit status is 3.  A caller can use this
+option to tell that some job needs a fix, even if other checks of the pull request are
+still running.
+
+With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
+some failed or cancelled job because its pull request is blocked, unless the exit status
+is 3 or 4 because of the options above, or unless this command could not examine some
+failed or cancelled check, as when the check is from an unsupported CI service or the
+log of one of its jobs cannot be read.  A caller can use it to tell that the pull
+request's failed and cancelled jobs are not to be fixed or rerun until its prerequisites
+land.
+
+With `--classify`, this command reruns nothing and contacts no server other than the
+public repositories, such as Maven Central, where Gradle or Maven searched for an
+artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
+one that shows a transient failure, it prints the line that shows it.  It does not
+recognize a run that its concurrency group cancelled, because that requires asking
+GitHub about newer runs.  The exit status is 0 if every LOG-FILE shows a transient
+failure, and 1 otherwise.
 
 This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
@@ -107,13 +230,19 @@ project's jobs does not require credentials.
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
+import enum
 import functools
+import io
 import json
 import operator
 import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -125,6 +254,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 PROGRAM = Path(sys.argv[0]).name
+# The advice for a build that is still in progress.  Even if some completed job of the
+# build did not fail transiently, running again can rerun the build's other jobs.
+RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
 
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
@@ -166,9 +298,35 @@ TRANSIENT_PATTERNS = [
     # cause is a `runs-on` label that matches no runner or a self-hosted runner that is
     # offline.
     r"job was not acquired by Runner of type hosted",
+    # The line in which `set-ci-org-and-branch` of plume-lib/plume-scripts reports that a
+    # GitHub API request that it needed failed transiently, as in "set-ci-org-and-branch:
+    # the request may succeed if it is made again later."  It follows the line in which
+    # the script reports that it cannot determine the branch.  The pattern is anchored,
+    # so that it does not match the script's own text, which a shell echoes under `set -o
+    # verbose`, as in `echo "${SCRIPT_NAME}: the request may succeed ..." >&2`.
+    r"^\s*[\w.-]+: the request may succeed if it is made again later\.$",
 ]
 # Matches a line of a log that shows a transient failure.
 TRANSIENT_RE = re.compile("|".join(f"(?:{p})" for p in TRANSIENT_PATTERNS), re.IGNORECASE)
+
+# Matches a line in which git shows a message from the server, such as the server's
+# explanation of why it refused a request:  "remote: Permission to ORG/REPO.git denied to
+# github-actions[bot].", "remote: Write access to repository not granted.", or "remote:
+# This repository was archived so it is read-only.".  GitHub explains a refusal that
+# recurs on every run, but GitHub also responds with status 403 to a client that exceeds
+# its rate limit, and git reports both in the same way.  An explanation of a rate limit,
+# such as "remote: API rate limit exceeded", matches TRANSIENT_RE itself.
+GIT_REMOTE_MESSAGE_RE = re.compile(r"\bremote: ")
+# Matches git's report that a server refused its request with a 4xx status other than 408
+# (Request Timeout) or 429 (Too Many Requests), as in "error: RPC failed; HTTP 403 curl 22
+# The requested URL returned error: 403".
+GIT_CLIENT_ERROR_RE = re.compile(r"RPC failed; HTTP 4(?!08|29)[0-9][0-9]\b")
+# Matches git's report that its connection to the server ended, as in "fatal: the remote
+# end hung up unexpectedly" or "fatal: early EOF".
+GIT_DISCONNECT_RE = re.compile(r"remote end hung up unexpectedly|early EOF", re.IGNORECASE)
+# Matches one of git's error messages, as in "fatal: early EOF" or "send-pack: unexpected
+# disconnect while reading sideband packet".
+GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -191,13 +349,30 @@ COMPILER_DIAGNOSTIC_RE = re.compile(
     r"\.java:(?:\d+: (?:error|warning):|\[\d+,\d+\] )|^\s*(?:\[\w+\] )?warning: \["
 )
 
+# Matches the line in which Gradle reports an artifact that it did not find, such as
+# "> Could not find org.slf4j:slf4j-api:1.7.36." or "> Could not find any version that
+# matches com.example:foo:2.+.".
+COULD_NOT_FIND_RE = re.compile(r"Could not find ")
+# Matches the line in which Gradle reports that no version satisfies a dynamic version
+# such as "2.+", as in "> Could not find any version that matches com.example:foo:2.+."
+# or "> Could not find any matches for com.example:foo:2.+ as no versions of
+# com.example:foo are available.".
+DYNAMIC_VERSION_NOT_FOUND_RE = re.compile(
+    r"Could not find any (?:version that matches|matches for) "
+)
 # Matches the line that starts Gradle's list of the locations where it searched for an
 # artifact that it did not find.  The line follows one that names the artifact, such as
-# "> Could not find org.slf4j:slf4j-api:1.7.36.".
+# "> Could not find org.slf4j:slf4j-api:1.7.36.", or, for a dynamic version such as
+# "2.+", the list of the versions that do not match it.
 SEARCHED_LOCATIONS_RE = re.compile(r"\s*Searched in the following locations:")
 # Matches an item of that list.  Group 1 is the location, a URL such as
 # "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
-SEARCHED_LOCATION_RE = re.compile(r"\s*- (\S+)")
+# Gradle starts each item with "- " for a module that it did not find, as in "> Could not
+# find org.slf4j:slf4j-api:1.7.36.", but not for a file of a module that it found, as in
+# "> Could not find slf4j-api-1.7.36.jar (org.slf4j:slf4j-api:1.7.36).".  An item without
+# "- " must be a URL alone on its line, so that a later line such as "Required by:" is
+# not an item.
+SEARCHED_LOCATION_RE = re.compile(r"\s*(?:- (\S+)|([a-zA-Z][a-zA-Z0-9+.-]*:\S+)\s*$)")
 # The prefix of every location in the Gradle Plugin Portal.  The portal serves the Maven
 # Central artifacts that plugins depend on, such as slf4j-api, and it sometimes fails to
 # find them.  A Gradle failure to find an artifact is transient only if the portal is
@@ -206,8 +381,171 @@ SEARCHED_LOCATION_RE = re.compile(r"\s*- (\S+)")
 PLUGIN_PORTAL_URL = "https://plugins.gradle.org/m2/"
 # Matches the line in which Gradle reports a plugin that it did not find, such as
 # "Plugin [id: 'org.example.x', version: '1.0'] was not found in any of the following
-# sources:".  Gradle does not list the URLs where it searched for the plugin.
+# sources:".  Gradle does not list the URLs where it searched for the plugin, but it can
+# list the names of the repositories where it searched, after a line that matches
+# PLUGIN_ARTIFACT_RE.
 PLUGIN_NOT_FOUND_RE = re.compile(r"Plugin \[id: .*\] was not found")
+# Matches the item of Gradle's list of plugin sources in which Gradle reports the
+# artifact of a plugin that it did not find in the plugin repositories, such as "- Plugin
+# Repositories (could not resolve plugin artifact
+# 'org.example.x:org.example.x.gradle.plugin:1.0')".  Groups "group", "name", and
+# "version" are the parts of the artifact's coordinates, such as "org.example.x",
+# "org.example.x.gradle.plugin", and "1.0".  They contain no "/", so the location that
+# is built from them is a file of the Gradle Plugin Portal.
+PLUGIN_ARTIFACT_RE = re.compile(
+    r"\s*- Plugin Repositories \(could not resolve plugin artifact"
+    r" '(?P<group>[\w.-]+):(?P<name>[\w.-]+):(?P<version>[\w.+-]+)'\)\s*"
+)
+# Matches the line that starts Gradle's list of the names of the repositories where it
+# searched for the artifact of a plugin, which follows a line that matches
+# PLUGIN_ARTIFACT_RE.  Group 1 is the line's indentation.  Each later line that is
+# indented more is a repository name, such as "MavenRepo".
+SEARCHED_REPOSITORIES_RE = re.compile(r"(\s*)Searched in the following repositories:")
+# The name that Gradle gives the Gradle Plugin Portal in a list of repositories that
+# follows a line that matches SEARCHED_REPOSITORIES_RE.
+PLUGIN_PORTAL_NAME = "Gradle Central Plugin Repository"
+# Matches a location that this command requests:  one that holds one file of an artifact
+# in a public repository (Maven Central, the Gradle Plugin Portal, or Google's Maven
+# repository), such as
+# "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
+# It does not match a location in another repository, because the build of a pull
+# request can make Gradle list any URL, such as one of a host in the private network of
+# whoever runs this command.  Nor does it match a location of another scheme, such as
+# "file:/home/runner/.m2/...", which mavenLocal() yields, or a location that lists an
+# artifact's versions, such as ".../org/slf4j/slf4j-api/maven-metadata.xml", which exists
+# whenever some version exists, including when no version satisfies a dynamic version
+# such as "2.+".
+PROBED_LOCATION_RE = re.compile(
+    r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
+    r"/\S+\.(?:jar|module|pom)"
+)
+# Matches the line that starts Gradle's description of a failure, "* What went wrong:".
+# With `--continue`, Gradle describes each failure this way.
+WHAT_WENT_WRONG_RE = re.compile(r"\* What went wrong:")
+# Matches a line that starts a section of Gradle's report of a failure, such as "* What
+# went wrong:" or "* Try:".
+GRADLE_SECTION_RE = re.compile(r"\s*\* [A-Z]")
+# Matches a line in which Gradle gives a cause of a failure, such as "> Could not find
+# org.slf4j:slf4j-api:1.7.36." or "   > Could not GET '...'. Received status code 401
+# from server: Unauthorized".
+CAUSE_LINE_RE = re.compile(r"\s*> ")
+# Matches a line in which Gradle says that it omits failures like one that it reported,
+# such as "> There is 1 more failure with an identical cause." or "> There are 2 more
+# failures with identical causes.".  It reports no other cause.
+IDENTICAL_FAILURES_RE = re.compile(
+    r"There (?:is|are) \d+ more failures? with (?:an )?identical cause"
+)
+# Matches the line in which Gradle reports that it did not find some dependencies, such
+# as "Could not resolve all files for configuration ':compileClasspath'." or "> Could not
+# resolve all artifacts for configuration ':classpath'.".  It can follow lines that
+# describe what failed because of it, such as "Execution failed for task
+# ':compileJava'." and "> Error while evaluating property 'filteredArgumentsMap' of task
+# ':compileKotlin'.".
+COULD_NOT_RESOLVE_RE = re.compile(r"Could not resolve all ")
+# Matches the line in which Gradle (or Ant) reports that a run failed, such as "BUILD
+# FAILED in 3s".
+BUILD_FAILED_RE = re.compile(r"\bBUILD FAILED\b")
+
+# Matches the line in which Maven reports that a run failed, "[INFO] BUILD FAILURE".
+MAVEN_BUILD_FAILURE_RE = re.compile(r"\s*\[INFO\] BUILD FAILURE\s*$")
+# Matches the line in which Maven reports that a run failed because Maven could not read
+# the POMs of some projects, such as "[ERROR] The build could not read 1 project -> [Help
+# 1]".  Maven prints it instead of the line that MAVEN_BUILD_FAILURE_RE matches.
+MAVEN_UNREADABLE_PROJECTS_RE = re.compile(r"\s*\[ERROR\] The build could not read \d+ projects?\b")
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, with which
+# Maven starts its list of the problems in the POM of a project that it could not read,
+# such as "The project com.example:app:1.0 (/a/app/pom.xml) has 4 errors".  If the
+# project has no id, Maven omits it, as in "The project (/a/app/pom.xml) has 4 errors".
+MAVEN_PROJECT_ERRORS_RE = re.compile(r"The project (?:\S+ )?\(.*\) has \d+ errors?")
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, of a
+# build extension that Maven could not resolve, such as "Unresolvable build extension:
+# Plugin org.apache.felix:maven-bundle-plugin:5.1.8 or one of its dependencies could not
+# be resolved:".  MAVEN_UNRESOLVED_RE also matches that example, but not every such
+# description, such as "Unresolvable build extension: Error resolving version for plugin
+# ...".
+MAVEN_UNRESOLVED_EXTENSION_RE = re.compile(r"Unresolvable build extension: ")
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, of a
+# packaging that no plugin or build extension that Maven resolved defines, such as
+# "Unknown packaging: bundle @ line 12, column 3".  A build extension that Maven could not
+# resolve, as MAVEN_UNRESOLVED_EXTENSION_RE matches, can define the packaging.
+MAVEN_UNKNOWN_PACKAGING_RE = re.compile(r"Unknown packaging: ")
+# Matches the line in which Maven reports that a run succeeded, "[INFO] BUILD SUCCESS".
+MAVEN_BUILD_SUCCESS_RE = re.compile(r"\s*\[INFO\] BUILD SUCCESS\s*$")
+# Matches the line with which Maven starts a run, "[INFO] Scanning for projects...".
+# Maven does not print it if it is run with the "-q" option.
+MAVEN_RUN_START_RE = re.compile(r"\s*\[INFO\] Scanning for projects\.\.\.\s*$")
+# Matches a line in which Maven describes a failure, such as "[ERROR] Plugin
+# org.apache.maven.plugins:maven-clean-plugin:3.4.0 or one of its dependencies could not
+# be resolved:".  Group 1 is the description, which can be empty, as in "[ERROR] ".
+MAVEN_ERROR_RE = re.compile(r"\s*\[ERROR\](.*)")
+# Matches the reference to the help that ends Maven's description of a failure, as in
+# "[ERROR] -> [Help 1]" or "[ERROR] ... in central (https://repo.maven.apache.org/maven2)
+# -> [Help 1]".  Maven describes each failure of a run, such as each failure of a run with
+# the "-fae" option, and ends each description with its own reference.
+MAVEN_HELP_RE = re.compile(r"\s*-> \[Help \d+\]")
+# Matches the general advice that Maven gives after it describes the failures of a run,
+# without the "[ERROR]" prefix and leading whitespace, such as "To see the full stack trace
+# of the errors, re-run Maven with the '-e' switch", "[Help 1]
+# http://cwiki.apache.org/confluence/display/MAVEN/PluginResolutionException", or
+# "mvn <args> -rf :app".
+MAVEN_ADVICE_RE = re.compile(
+    r"To see the full stack trace of the errors, re-run Maven with "
+    r"|Re-run Maven using the "
+    r"|For more information about the errors and possible solutions, "
+    r"|\[Help \d+\] https?://"
+    r"|After correcting the problems, you can resume the build with the command"
+    r"|mvn .* -rf :"
+)
+# Matches Maven's description of a failure to find some artifacts, such as "Plugin
+# org.apache.maven.plugins:maven-clean-plugin:3.4.0 or one of its dependencies could not
+# be resolved:" or "Failed to execute goal on project app: Could not resolve dependencies
+# for project com.example:app:jar:1.0: ...".
+MAVEN_UNRESOLVED_RE = re.compile(
+    r"Plugin \S+ or one of its dependencies could not be resolved"
+    r"|Could not resolve dependencies for project "
+)
+# Matches the description, without the "[ERROR]" prefix and leading whitespace, in which
+# Maven 3.9.7 and later names a dependency that it could not resolve, such as
+# "dependency: com.example:foo:jar:1.0 (compile)".  It follows a description that
+# MAVEN_UNRESOLVED_RE matches, or the cause of the dependency before it, and the cause
+# of the dependency follows it, as in "\tCould not find artifact com.example:foo:jar:1.0
+# in central (https://repo.maven.apache.org/maven2)".
+MAVEN_DEPENDENCY_RE = re.compile(r"dependency: \S+ \([^)]*\)")
+# Matches Maven's list of the artifacts that one request did not resolve, such as "The
+# following artifacts could not be resolved: com.example:foo:jar:1.0 (absent),
+# com.example:bar:jar:1.0 (absent)".  Group "artifacts" is the list, such as
+# "com.example:foo:jar:1.0 (absent), com.example:bar:jar:1.0 (absent)".  Maven follows the
+# list with the reason for only the first artifact in it, such as ": Could not find
+# artifact com.example:foo:jar:1.0 in central (https://repo.maven.apache.org/maven2)".
+MAVEN_UNRESOLVED_LIST_RE = re.compile(
+    r"The following artifacts could not be resolved: "
+    r"(?P<artifacts>\S+?(?: \([^)]*\))?(?:, \S+?(?: \([^)]*\))?)*)(?=: |:?$)"
+)
+# Matches an element of a list that MAVEN_UNRESOLVED_LIST_RE matches, such as
+# "com.example:foo:jar:1.0 (absent)" or "com.example:foo:jar:1.0".  Group "artifact" is the
+# artifact's coordinates, such as "com.example:foo:jar:1.0".
+MAVEN_LISTED_ARTIFACT_RE = re.compile(r"(?P<artifact>[^\s,]+?)(?: \([^)]*\))?(?:, |$)")
+# Matches Maven's report of a request for an artifact that failed for a reason other than
+# that the repository does not hold it, such as "Could not transfer artifact
+# com.example:foo:jar:1.0 from/to private (https://repo.example.com/maven2): status code:
+# 401, reason phrase: Unauthorized (401)".  A transfer failure that is transient, such as
+# one with status 503, matches TRANSIENT_RE.
+MAVEN_TRANSFER_FAILED_RE = re.compile(r"Could not transfer artifact ")
+# Regular expressions, each of which matches Maven's report of an artifact that a
+# repository did not serve.  Group "artifact" is the artifact's coordinates, of the form
+# GROUP:ARTIFACT:EXTENSION:VERSION or GROUP:ARTIFACT:EXTENSION:CLASSIFIER:VERSION, such
+# as "com.example:foo:jar:1.0" or "com.example:foo:jar:sources:1.0".  Group "repository"
+# is the URL of the repository, such as "https://repo.maven.apache.org/maven2".
+MAVEN_NOT_FOUND_RES = [
+    # Matches a report such as "Could not find artifact com.example:foo:jar:1.0 in central
+    # (https://repo.maven.apache.org/maven2)".
+    re.compile(r"Could not find artifact (?P<artifact>\S+) in \S+ \((?P<repository>[^)\s]+)\)"),
+    # Matches a report such as "org.apache.maven.plugins:maven-clean-plugin:jar:3.4.0 was
+    # not found in https://repo.maven.apache.org/maven2 during a previous attempt.".  Maven
+    # did not request the artifact again, because its local repository records that an
+    # earlier request failed.
+    re.compile(r"(?P<artifact>\S+) was not found in (?P<repository>\S+) during a previous attempt"),
+]
 
 # The `gradlew-retry` script of plume-lib/plume-scripts runs Gradle, and if Gradle fails
 # in a way that a retry might fix, then it prints a line about the failure, prints a line
@@ -263,15 +601,110 @@ ECHOED_SCRIPTS = [
     (re.compile(r"##\[group\]Run "), re.compile(r"##\[endgroup\]")),
 ]
 
+# The scripts of plume-lib/plume-scripts, such as `set-ci-org-and-branch` and `ci-info`,
+# print a GitHub API response that yields no answer, as in:
+#   set-ci-org-and-branch warning: bad output for https://api.github.com/repos/ORG/REPO/pulls/5
+#   ---- start of curl output ----
+#   {"message":"API rate limit exceeded for 203.0.113.7. ..."}
+#   ---- end of curl output ----
+# A line "auth_token is set." can come between the first two lines.  The response is one
+# line, because the scripts delete its control characters.  When a request fails,
+# `set-ci-org-and-branch` prints a line that names the HTTP status, such as
+# "set-ci-org-and-branch warning: HTTP 429 (throttled or forbidden) for URL", which a
+# line of advice or the messages of BusyBox `wget` can follow.  A warning about the
+# response usually follows those lines, but not when the script needs no answer from the
+# response, as for the branch of a CircleCI job, which falls back to $CIRCLE_BRANCH.
+# Under `set -x`, the shell also traces each command that prints one of those lines.
+# Under `set -o verbose`, a client that runs `eval` on the output of `ci-info` also
+# echoes each command that `ci-info` writes, as in "echo 'auth_token is set.';".
+# (`set-ci-org-and-branch` is sourced, so under `set -o verbose` the shell echoes its
+# text once, when the shell reads it.)  After a warning, the script usually finds the
+# answer elsewhere and continues, so the response did not cause a failure.  If the
+# script finds no branch elsewhere, it prints a line such as "set-ci-org-and-branch:
+# cannot determine the branch of URL" and fails, so the response can show a transient
+# failure.  If it finds no organization elsewhere, it prints a line such as
+# "set-ci-org-and-branch: using the organization of this clone's origin instead," and
+# continues, but that organization can be wrong, so the response can show a transient
+# failure too.  So does a response after an error, as in "ci-info error: bad output for
+# URL", after which the script exits.  These expressions match the messages of those
+# scripts, so a change to their wording requires a change here.
+#
+# Matches the line in which `set-ci-org-and-branch` reports the HTTP status of a failed
+# request, such as "set-ci-org-and-branch warning: HTTP 429 (throttled or forbidden) for
+# https://api.github.com/repos/ORG/REPO/pulls/5" or "set-ci-org-and-branch warning: no
+# response for https://api.github.com/repos/ORG/REPO/pulls/5".  Group 1 is the script's
+# name, and group 2 is the URL.
+HTTP_STATUS_WARNING_RE = re.compile(r"\s*(\S+) warning: (?:HTTP \d+.*|no response) for (\S+)$")
+# Matches the line of advice that `set-ci-org-and-branch` can print after a line that
+# HTTP_STATUS_WARNING_RE matches, such as "  The request was unauthenticated; setting
+# GITHUB_PAT or GH_TOKEN raises the rate limit."
+STATUS_ADVICE_RE = re.compile(r"\s+The request was unauthenticated;")
+# Matches a message of BusyBox `wget`, which `set-ci-org-and-branch` can print after a
+# line that HTTP_STATUS_WARNING_RE matches, such as "wget: can't connect to remote host
+# (140.82.112.6): Connection refused".  (GNU `wget -q` prints no such message.)
+WGET_MESSAGE_RE = re.compile(r"wget: ")
+# Matches the line in which such a script warns that a response yields no answer, such
+# as "set-ci-org-and-branch warning: bad output for https://api.github.com/repos/ORG/REPO".
+# Group 1 is the script's name, and group 2 is the URL.
+BAD_OUTPUT_WARNING_RE = re.compile(r"\s*(\S+) warning: bad output for (\S+)$")
+# Matches the line that such a script can print between that warning and the response.
+AUTH_TOKEN_SET_RE = re.compile(r"\s*auth_token is set\.$")
+# Matches the line that starts the response, such as "---- start of curl output ----".
+RESPONSE_START_RE = re.compile(r"\s*---- start of \S+ output ----$")
+# Matches the line that ends the response, such as "---- end of curl output ----".
+RESPONSE_END_RE = re.compile(r"\s*---- end of \S+ output ----$")
+# Matches a command that `ci-info` writes for its client to `eval`, as a shell echoes it
+# under `set -o verbose` before running it, such as "echo 'auth_token is set.';".
+EMITTED_ECHO_RE = re.compile(r"\s*echo '.*';$")
+# The line in which such a script reports that, after such a warning, it failed because
+# it found no branch elsewhere, such as "set-ci-org-and-branch: cannot determine the
+# branch of https://api.github.com/repos/ORG/REPO/pulls/5".  The fields are the script's
+# name and the URL.
+BAD_OUTPUT_FAILURE = "{}: cannot determine the branch of {}"
+# The line in which such a script reports that, after such a warning, it found no
+# organization elsewhere and uses one that can be wrong, such as "set-ci-org-and-branch:
+# using the organization of this clone's origin instead,".  The field is the script's
+# name.
+BAD_OUTPUT_FALLBACK = "{}: using the organization of this clone's origin instead,"
+
 # The results of a failed Azure Pipelines job or task.  Azure Pipelines abandons a job
 # whose agent stops responding.
 AZURE_FAILED = ("failed", "abandoned")
+# The result of a cancelled Azure Pipelines job.
+AZURE_CANCELLED = "canceled"
+# The results of an Azure Pipelines build that did not fail.
+AZURE_BUILD_NOT_FAILED = ("succeeded", "partiallySucceeded")
 # The statuses of a failed CircleCI job.
 CIRCLECI_FAILED = ("failed", "infrastructure_fail", "timedout")
+# How many times, and how many seconds apart, this command reads the timeline of an Azure
+# Pipelines build after rerunning it, to see whether Azure Pipelines reran its cancelled
+# jobs.
+AZURE_RERUN_CHECKS = 4
+AZURE_RERUN_CHECK_INTERVAL = 5
+# The status of a cancelled CircleCI job or workflow.
+CIRCLECI_CANCELLED = "canceled"
+# The status of a CircleCI workflow that waits for approval.
+CIRCLECI_ON_HOLD = "on_hold"
 # The conclusions of a failed GitHub Actions job.
 GITHUB_FAILED = ("failure", "timed_out")
 # The conclusion of a cancelled GitHub Actions job, such as one whose runner shut down.
 GITHUB_CANCELLED = "cancelled"
+# The conclusions of a GitHub Actions workflow run that did not fail or that requires action,
+# such as approval.
+GITHUB_RUN_NOT_FAILED = ("success", "neutral", "skipped", "stale", "action_required")
+# The statuses of a GitHub Actions workflow run that requires action, such as approval of a
+# deployment to an environment.
+GITHUB_RUN_ACTION_REQUIRED = ("waiting", "action_required")
+
+
+class Cancelled(enum.Enum):
+    """The type of CANCELLED, which is distinct from str so that no log line equals it."""
+
+    CANCELLED = "cancelled"
+
+
+# The reason to rerun a cancelled job that did not fail transiently.
+CANCELLED = Cancelled.CANCELLED
 # The `gh pr checks` buckets of a check that failed or was cancelled.
 PR_CHECK_FAILED = ("fail", "cancel")
 # Matches the failure annotation of a GitHub Actions job whose workflow run its
@@ -279,6 +712,28 @@ PR_CHECK_FAILED = ("fail", "cancel")
 # higher priority waiting request for CI-8598 exists", in which "CI-8598" is the group.
 GHA_CONCURRENCY_CANCEL_RE = re.compile(
     r"Canceling since a higher priority waiting request for .* exists"
+)
+# Matches the error that GitHub Actions reports for a step that exited with a nonzero
+# status, such as "##[error]Process completed with exit code 1." in a job's log or
+# "Process completed with exit code 1." in a failure annotation.
+GHA_EXIT_STATUS_RE = re.compile(r"(?:##\[error\])?Process completed with exit code \d+\.")
+# Matches the last line that the GitHub Actions runner writes in the "Set up job" step of
+# a job that it set up, such as "2026-12-01T11:54:23.9236248Z Complete job name:
+# all_green" (with the timestamp that `gh run view --log-failed` prints).
+GHA_SET_UP_END_RE = re.compile(r"(?:\S+Z )?Complete job name: ")
+# Matches the first line that the GitHub Actions runner writes in the "Complete job" step
+# of a job, such as "2026-12-01T11:54:24.2181346Z Cleaning up orphan processes" or, for a
+# job that declares outputs, "2026-12-01T11:54:24.1093812Z Evaluate and set job outputs".
+GHA_COMPLETE_JOB_START_RE = re.compile(
+    r"(?:\S+Z )?(?:Cleaning up orphan processes|Evaluate and set job outputs)$"
+)
+# Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
+# longer than its time limit, which the CI service reports as cancelled, such as "The
+# job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
+# (Azure Pipelines) or "The job running on runner GitHub Actions 2 has exceeded the
+# maximum execution time of 360 minutes." (GitHub Actions).
+JOB_TIMEOUT_RE = re.compile(
+    r"ran longer than the maximum time of|has exceeded the maximum execution time of"
 )
 
 
@@ -312,6 +767,160 @@ def normalize_log(log: str) -> str:
         sys.exit(f"{PROGRAM}: cannot run {NORMALIZE_LOG}: {request_util.failure(e)}")
 
 
+def is_shell_echo(line: str) -> bool:
+    """Return True if the given line is a command that a shell printed before running it.
+
+    Args:
+        line: a line of a log.
+
+    Returns:
+        True if the line is a shell trace line, as `set -x` prints it, or a command that
+        `ci-info` writes for its client to `eval`, as `set -o verbose` echoes it.
+    """
+    return bool(TRACE_LINE_RE.match(line) or EMITTED_ECHO_RE.match(line))
+
+
+class WarnedResponse(NamedTuple):
+    """A GitHub API response that a script of plume-lib/plume-scripts warned about.
+
+    Attributes:
+        end: the index of the line that follows the response, in a list of the lines of
+            a log.
+        failures: the lines that report that the response can have caused a failure,
+            that is, the line that BAD_OUTPUT_FAILURE gives for the response, such as
+            "set-ci-org-and-branch: cannot determine the branch of URL", and the line that
+            BAD_OUTPUT_FALLBACK gives for the script.
+        lines: the lines that the script printed about the response, from the line that
+            HTTP_STATUS_WARNING_RE or BAD_OUTPUT_WARNING_RE matches through the line before
+            end, without the commands that a shell echoes among them.
+    """
+
+    end: int
+    failures: tuple[str, str]
+    lines: list[str]
+
+
+def response_end(lines: list[str], start: int) -> int | None:
+    """Return the index of the line that follows the response that starts at the given line.
+
+    The response follows a line that BAD_OUTPUT_WARNING_RE matches.  It consists of an
+    optional line that AUTH_TOKEN_SET_RE matches, a line that RESPONSE_START_RE matches,
+    the response itself, which is one line, and a line that RESPONSE_END_RE matches.
+    Commands that a shell echoes, as `is_shell_echo` determines, can come among those
+    lines.  If the line that follows the response itself does not match RESPONSE_END_RE,
+    then the response ends with the response itself.
+
+    Args:
+        lines: the lines of a log.
+        start: the index of a line in lines.
+
+    Returns:
+        The index of the line that follows the response, or None if the lines from the
+        given one on are not a response of that form.
+    """
+    i = start
+    while i < len(lines) and (is_shell_echo(lines[i]) or AUTH_TOKEN_SET_RE.match(lines[i])):
+        i += 1
+    if i == len(lines) or not RESPONSE_START_RE.match(lines[i]):
+        return None
+    i += 1
+    while i < len(lines) and is_shell_echo(lines[i]):
+        i += 1
+    end = min(i + 1, len(lines))
+    i = end
+    while i < len(lines) and is_shell_echo(lines[i]):
+        i += 1
+    if i < len(lines) and RESPONSE_END_RE.match(lines[i]):
+        end = i + 1
+    return end
+
+
+def warned_response(lines: list[str], start: int) -> WarnedResponse | None:
+    """Return the warned GitHub API response that starts at the given line.
+
+    A warned response starts with a line that HTTP_STATUS_WARNING_RE or
+    BAD_OUTPUT_WARNING_RE matches.  After a line that HTTP_STATUS_WARNING_RE matches come
+    the lines that STATUS_ADVICE_RE or WGET_MESSAGE_RE matches, and then, if the next line
+    is a warning that BAD_OUTPUT_WARNING_RE matches about the same URL, that warning.
+    After a line that BAD_OUTPUT_WARNING_RE matches comes the response, as `response_end`
+    describes.  Commands that a shell echoes, as `is_shell_echo` determines, can come
+    among those lines.  If no such warning and response follow a line that
+    HTTP_STATUS_WARNING_RE matches, the warned response ends before the first line after
+    it that is none of those.
+
+    Args:
+        lines: the lines of a log.
+        start: the index of a line in lines.
+
+    Returns:
+        The warned response, or None if no warned response starts at the line.
+    """
+    status = HTTP_STATUS_WARNING_RE.match(lines[start])
+    i = start
+    if status:
+        i += 1
+        while i < len(lines) and (
+            is_shell_echo(lines[i])
+            or STATUS_ADVICE_RE.match(lines[i])
+            or WGET_MESSAGE_RE.match(lines[i])
+        ):
+            i += 1
+    warning = BAD_OUTPUT_WARNING_RE.match(lines[i]) if i < len(lines) else None
+    end = None
+    if warning and not (status and status.groups() != warning.groups()):
+        end = response_end(lines, i + 1)
+    if end is None:
+        warning = None
+        end = i
+    match = status or warning
+    if not match:
+        return None
+    script, url = match.groups()
+    return WarnedResponse(
+        end,
+        (BAD_OUTPUT_FAILURE.format(script, url), BAD_OUTPUT_FALLBACK.format(script)),
+        [line for line in lines[start:end] if not is_shell_echo(line)],
+    )
+
+
+def omit_warned_responses(lines: list[str]) -> list[str]:
+    """Return the given lines without the GitHub API responses that scripts warned about.
+
+    A warned response, as `warned_response` determines it, is omitted, because after
+    such a warning, a script of plume-lib/plume-scripts usually finds the answer
+    elsewhere and continues, so the response did not cause a failure.  If the script
+    later reports that the response can have caused a failure, in one of the lines that
+    BAD_OUTPUT_FAILURE and BAD_OUTPUT_FALLBACK give, then the lines of the warned response
+    appear just before that line.
+
+    Args:
+        lines: the lines of a log.
+
+    Returns:
+        The lines, without the warned responses that did not cause a failure.
+    """
+    result = []
+    # Maps each line that reports that a warned response can have caused a failure to the
+    # latest warned response that the line would report.
+    reported: dict[str, WarnedResponse] = {}
+    i = 0
+    while i < len(lines):
+        response = warned_response(lines, i)
+        if response:
+            reported.update(dict.fromkeys(response.failures, response))
+            i = response.end
+            continue
+        cause = reported.get(lines[i].strip())
+        if cause:
+            result.extend(cause.lines)
+            for failure in cause.failures:
+                if reported.get(failure) is cause:
+                    del reported[failure]
+        result.append(lines[i])
+        i += 1
+    return result
+
+
 def examined_lines(log: str) -> list[str]:
     """Return the lines of the given log that are examined for a transient failure.
 
@@ -324,6 +933,8 @@ def examined_lines(log: str) -> list[str]:
     a Java virtual machine's fatal error report up to the line that gives the JVM's
     version, which follows the line that names the signal that crashed the JVM.  Other
     lines, such as another process's output, can come between the lines of the report.
+    The GitHub API responses that scripts of plume-lib/plume-scripts warn about are
+    omitted, as `omit_warned_responses` describes.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -339,7 +950,7 @@ def examined_lines(log: str) -> list[str]:
     # True if the line follows the start of a Java virtual machine's fatal error report
     # but does not follow the line that gives the JVM's version.
     in_jvm_report = False
-    for line in normalize_log(log).splitlines():
+    for line in omit_warned_responses(normalize_log(log).splitlines()):
         if end_of_echo:
             if end_of_echo.match(line):
                 end_of_echo = None
@@ -375,32 +986,234 @@ def searched_locations(lines: list[str]) -> list[str]:
         match = SEARCHED_LOCATION_RE.match(line)
         if not match:
             break
-        locations.append(match[1])
+        locations.append(match[1] or match[2])
     return locations
 
 
-def gradlew_retry_reason(lines: list[str], last_run: list[str]) -> str | None:
-    """Return the line in which `gradlew-retry` reports that a missing artifact exists.
+def serves_file(url: str) -> bool:
+    """Return True if the given URL serves a file now.
 
-    The result is a line that matches GRADLEW_RETRY_EXISTS_RE.  It shows a transient
-    failure only if the last run of Gradle failed only because it did not find artifacts,
-    and for each such artifact, `gradlew-retry` reported that some location where Gradle
-    searched for the artifact serves it.  A repository such as Maven Central sometimes
-    fails, for a minute or more, to serve an artifact that it holds.  `gradlew-retry`
-    reports at most one URL each time it runs Gradle again, so a last run that did not
-    find several artifacts usually does not show a transient failure.  A plugin that
-    Gradle did not find prevents a transient failure, because Gradle does not report
-    where it searched for the plugin.
+    The server's answer for the URL is requested at most once per process, because Gradle
+    often reports the same location for several configurations and projects.  A server
+    that cannot be reached is asked again the next time.
+
+    Args:
+        url: a URL, such as
+            "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
+
+    Returns:
+        True if the server responds to a HEAD request of the URL with a successful status,
+        after following redirects; False if it responds with an error status or cannot
+        be reached.
+    """
+    try:
+        return server_serves_file(url)
+    except request_util.REQUEST_ERRORS:
+        return False
+
+
+@functools.cache
+def server_serves_file(url: str) -> bool:
+    """Return True if the server of the given URL serves the file at it.
+
+    The result for each URL is computed once per process.  If the server cannot be
+    reached, as for a timeout, the exception in request_util.REQUEST_ERRORS that
+    request_util.head raises propagates, so the failure is not remembered.  The request
+    transfers no file, even after a redirect.
+
+    Args:
+        url: a URL, such as
+            "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
+
+    Returns:
+        True if the server responds to a HEAD request of the URL with a successful status,
+        after following redirects; False if it responds with an error status.
+    """
+    try:
+        request_util.head(url)
+    except urllib.error.HTTPError:
+        return False
+    return True
+
+
+def failure_blocks(last_run: list[str]) -> list[list[str]]:
+    """Return the descriptions of the failures that Gradle reported in the given run.
+
+    Gradle describes each failure in a block that follows a line that matches
+    WHAT_WENT_WRONG_RE and ends before the next line that matches GRADLE_SECTION_RE, such
+    as "* Try:".
+
+    Args:
+        last_run: a run of Gradle, as the lines of its log.
+
+    Returns:
+        The blocks, each a list of the lines of the log that follow a line that matches
+        WHAT_WENT_WRONG_RE, such as ["Execution failed for task ':compileJava'.", "> Could
+        not resolve all files for configuration ':compileClasspath'.", ...].
+    """
+    blocks = []
+    for i, line in enumerate(last_run):
+        if not WHAT_WENT_WRONG_RE.search(line):
+            continue
+        end = next(
+            (j for j in range(i + 1, len(last_run)) if GRADLE_SECTION_RE.match(last_run[j])),
+            len(last_run),
+        )
+        blocks.append(last_run[i + 1 : end])
+    return blocks
+
+
+def plugin_portal_location(block: list[str]) -> str | None:
+    """Return the location in the Gradle Plugin Portal of the plugin that Gradle did not find.
+
+    The given block describes only a failure to find a plugin if its first line, and no
+    other line of it, matches PLUGIN_NOT_FOUND_RE, and no line of it matches
+    CAUSE_LINE_RE.  A line that matches CAUSE_LINE_RE, such as "> Could not resolve ...",
+    describes another failure.  Gradle searched the Gradle Plugin Portal for the plugin's
+    artifact if some line of the block matches PLUGIN_ARTIFACT_RE, the next line matches
+    SEARCHED_REPOSITORIES_RE, and PLUGIN_PORTAL_NAME is one of the names of the
+    repositories that Gradle lists after that line.  Gradle gives that name to the
+    repository that `gradlePluginPortal()` declares even if the build changes the
+    repository's URL, as with the system property
+    `org.gradle.internal.plugins.portal.url.override`.  For such a build, the result is a
+    location where Gradle did not search, and only `--max-attempts` limits the reruns of
+    a job whose plugin that location serves.
+
+    Args:
+        block: a description of a failure of Gradle, as an element of the result of
+            failure_blocks, such as ["Plugin [id: 'org.example.x', version: '1.0'] was not
+            found in any of the following sources:", ...].
+
+    Returns:
+        The URL of the .pom file of the plugin's artifact in the Gradle Plugin Portal,
+        such as
+        "https://plugins.gradle.org/m2/org/example/x/org.example.x.gradle.plugin/1.0/org.example.x.gradle.plugin-1.0.pom",
+        or None if the block does not describe only a failure to find a plugin for which
+        Gradle searched the Gradle Plugin Portal.
+    """
+    if (
+        not block
+        or not PLUGIN_NOT_FOUND_RE.match(block[0])
+        or any(PLUGIN_NOT_FOUND_RE.search(line) for line in block[1:])
+        or any(CAUSE_LINE_RE.match(line) for line in block)
+    ):
+        return None
+    for i, line in enumerate(block[:-1]):
+        artifact = PLUGIN_ARTIFACT_RE.fullmatch(line)
+        searched = SEARCHED_REPOSITORIES_RE.match(block[i + 1])
+        if artifact is None or searched is None:
+            continue
+        indentation = len(searched[1])
+        repositories = []
+        for repository in block[i + 2 :]:
+            if not repository.strip() or len(repository) - len(repository.lstrip()) <= indentation:
+                break
+            repositories.append(repository.strip())
+        if PLUGIN_PORTAL_NAME not in repositories:
+            return None
+        group, name, version = artifact.group("group", "name", "version")
+        return f"{PLUGIN_PORTAL_URL}{group.replace('.', '/')}/{name}/{version}/{name}-{version}.pom"
+    return None
+
+
+def only_missing_artifacts(last_run: list[str]) -> bool:
+    """Return True if Gradle reported failures in the given run, all for missing artifacts.
+
+    Gradle describes each failure in a block, an element of the result of failure_blocks.
+    The block describes only a failure to find a plugin if plugin_portal_location returns
+    a location for it.  Otherwise, the block describes only a failure to find artifacts
+    if no line of it matches PLUGIN_NOT_FOUND_RE, some line of it matches
+    COULD_NOT_RESOLVE_RE, and each later line of it that matches
+    CAUSE_LINE_RE also matches COULD_NOT_RESOLVE_RE, COULD_NOT_FIND_RE, or
+    IDENTICAL_FAILURES_RE.  The lines before the first line that matches
+    COULD_NOT_RESOLVE_RE describe what failed because of it.  A later cause, such as ">
+    Could not resolve com.example:x:1.0." followed by a 401 status, "> No matching variant
+    of ...", or "> Conflict found for ...", is another failure.  A compiler warning is not
+    a separate failure, because it is a failure only under -Werror, which Gradle reports
+    as a failure of the compilation task.
+
+    Args:
+        last_run: a run of Gradle, as the lines of its log.
+
+    Returns:
+        True if Gradle reported at least one failure, and each one is a failure to find
+        a plugin in the Gradle Plugin Portal or a failure to find artifacts.  The result
+        is False for a run in which Gradle reported
+        that it did not find an artifact but reported no failure, as `./gradlew
+        dependencies` does.
+    """
+    found = False
+    for block in failure_blocks(last_run):
+        if plugin_portal_location(block) is not None:
+            found = True
+            continue
+        if any(PLUGIN_NOT_FOUND_RE.search(block_line) for block_line in block):
+            return False
+        resolution = next(
+            (j for j, block_line in enumerate(block) if COULD_NOT_RESOLVE_RE.search(block_line)),
+            None,
+        )
+        if resolution is None or any(
+            CAUSE_LINE_RE.match(block_line)
+            and not COULD_NOT_RESOLVE_RE.search(block_line)
+            and not COULD_NOT_FIND_RE.search(block_line)
+            and not IDENTICAL_FAILURES_RE.search(block_line)
+            for block_line in block[resolution + 1 :]
+        ):
+            return False
+        found = True
+    return found
+
+
+def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | None:
+    """Return the line that shows that the plugins and artifacts that Gradle did not find exist.
+
+    The result shows a transient failure only if the last run of Gradle failed only
+    because it did not find plugins and artifacts, and for each such plugin, the location
+    that plugin_portal_location returns for it serves it, and for each such artifact,
+    some location where Gradle searched for it serves it, or the Gradle Plugin Portal is
+    the only location that Gradle searched for it.  A location serves a plugin or an
+    artifact if `gradlew-retry` reported that it does, in a line that matches
+    GRADLEW_RETRY_EXISTS_RE, or if serves_file returns True for it.  A repository such as
+    Maven Central sometimes fails, for a minute or more, to serve an artifact that it
+    holds.  A plugin or an artifact that no location serves, such as a misspelled one,
+    prevents a transient failure.  So does a run for which only_missing_artifacts returns
+    False, such as one in which Gradle did not report that it searched the Gradle Plugin
+    Portal for a plugin, or one in which Gradle also reported another failure.  Gradle
+    does not report the URLs where it searched for a plugin, only the names of the
+    repositories.  A failure outside Gradle, such as a
+    failure of a later step of the CI job, is not detected.  An artifact also prevents a
+    transient failure if the line that reports it, which matches CAUSE_LINE_RE and
+    COULD_NOT_FIND_RE, is not followed by a line that matches SEARCHED_LOCATIONS_RE, or if
+    it matches DYNAMIC_VERSION_NOT_FOUND_RE.  No version satisfies such a dynamic version,
+    such as "2.+", even if a location that Gradle lists for it, such as maven-metadata.xml
+    or the .pom of a version that a rule rejected, exists.  The locations are requested
+    only for an artifact for which `gradlew-retry` reported no location, and only those
+    that PROBED_LOCATION_RE matches.  So an artifact that Gradle searched for only in a
+    repository that is not public prevents a transient failure.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job.
         last_run: the lines of the log from the last run of Gradle, a suffix of lines.
 
     Returns:
-        The first line that reports a URL that serves an artifact that the last run did
-        not find, without leading whitespace and truncated to 200 characters, or None if
-        the log does not show such a transient failure.
+        For the first plugin that the last run did not find, the line in which
+        `gradlew-retry` reported that its location in the Gradle Plugin Portal serves it
+        or, if there is none, a line that names that location, such as
+        "https://plugins.gradle.org/m2/org/example/x/org.example.x.gradle.plugin/1.0/org.example.x.gradle.plugin-1.0.pom
+        exists now.".  If the last run found every plugin, then for the first artifact
+        that the last run did not find, the line in which
+        `gradlew-retry` reported a location that serves it or, if there is none and
+        Gradle searched only the Gradle Plugin Portal, the line that reports the artifact,
+        such as "> Could not find org.slf4j:slf4j-api:1.7.36." or, otherwise, a line
+        that names the first location that serves it now, such as
+        "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom
+        exists now.".  The line is without leading whitespace and truncated to 200
+        characters.  The result is None if the log does not show such a transient
+        failure.
     """
+    if not only_missing_artifacts(last_run):
+        return None
     # Maps each URL that `gradlew-retry` reported to serve a file, to the first line that
     # reported it.
     existing: dict[str, str] = {}
@@ -408,17 +1221,45 @@ def gradlew_retry_reason(lines: list[str], last_run: list[str]) -> str | None:
         match = GRADLEW_RETRY_EXISTS_RE.search(line)
         if match:
             existing.setdefault(match[1], line.lstrip()[:200])
-    if not existing or any(PLUGIN_NOT_FOUND_RE.search(line) for line in last_run):
-        return None
     result = None
-    for i, line in enumerate(last_run):
-        if SEARCHED_LOCATIONS_RE.match(line):
-            reason = next(
-                (existing[loc] for loc in searched_locations(last_run[i + 1 :]) if loc in existing),
-                None,
-            )
-            if reason is None:
+    for block in failure_blocks(last_run):
+        location = plugin_portal_location(block)
+        if location is None:
+            continue
+        reason = existing.get(location)
+        if reason is None:
+            if not serves_file(location):
                 return None
+            reason = f"{location} exists now."[:200]
+        result = result or reason
+    for i, line in enumerate(last_run):
+        if CAUSE_LINE_RE.match(line) and COULD_NOT_FIND_RE.search(line):
+            if (
+                DYNAMIC_VERSION_NOT_FOUND_RE.search(line)
+                or i + 1 == len(last_run)
+                or not SEARCHED_LOCATIONS_RE.match(last_run[i + 1])
+            ):
+                return None
+            locations = searched_locations(last_run[i + 2 :])
+            reason = next((existing[loc] for loc in locations if loc in existing), None)
+            if (
+                reason is None
+                and locations
+                and all(loc.startswith(PLUGIN_PORTAL_URL) for loc in locations)
+            ):
+                reason = line.lstrip()[:200]
+            if reason is None:
+                served = next(
+                    (
+                        loc
+                        for loc in locations
+                        if PROBED_LOCATION_RE.fullmatch(loc) and serves_file(loc)
+                    ),
+                    None,
+                )
+                if served is None:
+                    return None
+                reason = f"{served} exists now."[:200]
             result = result or reason
     return result
 
@@ -454,24 +1295,246 @@ def slow_typechecking_reason(lines: list[str]) -> str | None:
     return result if found_werror else None
 
 
+def maven_artifact_url(artifact: str, repository: str) -> str | None:
+    """Return the URL of the given artifact's file in the given Maven repository.
+
+    Args:
+        artifact: an artifact's coordinates, of the form GROUP:ARTIFACT:EXTENSION:VERSION
+            or GROUP:ARTIFACT:EXTENSION:CLASSIFIER:VERSION, such as
+            "org.apache.maven.plugins:maven-clean-plugin:jar:3.4.0".
+        repository: the URL of a Maven repository, such as
+            "https://repo.maven.apache.org/maven2".
+
+    Returns:
+        The URL, such as "https://repo.maven.apache.org/maven2/org/apache/maven/plugins/
+        maven-clean-plugin/3.4.0/maven-clean-plugin-3.4.0.jar", or None if the
+        coordinates are not of either form.
+    """
+    parts = artifact.split(":")
+    if len(parts) == 4:
+        group, name, extension, version = parts
+        suffix = ""
+    elif len(parts) == 5:
+        group, name, extension, classifier, version = parts
+        suffix = f"-{classifier}"
+    else:
+        return None
+    path = f"{group.replace('.', '/')}/{name}/{version}/{name}-{version}{suffix}.{extension}"
+    return f"{repository.rstrip('/')}/{path}"
+
+
+def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
+    """Return the line that shows that the artifacts that Maven did not find exist.
+
+    The result shows a transient failure only if the last run of Maven in the given lines
+    failed, and Maven described only failures to find artifacts, and for each such
+    artifact, the repository where Maven did not find it serves it now.  A repository
+    such as Maven Central sometimes fails, for a minute or more, to serve an artifact that
+    it holds.  Maven records such a failure in its local repository, and until the
+    record expires, a later run of Maven reports that the artifact "was not found ...
+    during a previous attempt" without requesting it again.  The record need not come
+    from a run of Maven that the log shows:  it can come from a container image or from
+    a restored cache of the local repository.  If the rerun of the CI job gets the same
+    record, then the rerun fails in the same way until the record expires (after a day,
+    by default); only `--max-attempts` limits the reruns of such a failure.
+
+    The last run of Maven failed if a line that matches MAVEN_BUILD_FAILURE_RE or
+    MAVEN_UNREADABLE_PROJECTS_RE is followed by no line that matches
+    MAVEN_BUILD_SUCCESS_RE or MAVEN_RUN_START_RE.  Maven describes the failures in the
+    lines that follow it and that match MAVEN_ERROR_RE, other than those that
+    MAVEN_ADVICE_RE or MAVEN_PROJECT_ERRORS_RE matches.  A description that
+    MAVEN_PROJECT_ERRORS_RE matches starts the list of the problems of one project.  A
+    description that MAVEN_UNKNOWN_PACKAGING_RE matches is also skipped if a description
+    in the same list matches MAVEN_UNRESOLVED_EXTENSION_RE, because the build extension
+    that Maven did not resolve can define the packaging.  Each other nonempty description
+    must match
+    MAVEN_UNRESOLVED_RE or one of MAVEN_NOT_FOUND_RES, and at least one must match one of
+    MAVEN_NOT_FOUND_RES.  A description that matches MAVEN_UNRESOLVED_RE but none of
+    MAVEN_NOT_FOUND_RES, such as "Plugin ... or one of its dependencies could not be
+    resolved:", must be followed immediately by a description of its cause that matches
+    one of MAVEN_NOT_FOUND_RES, so the cause of a failure of a later run of Maven with the
+    "-q" option is not taken from an earlier run.  Between the two, Maven 3.9.7 and later
+    names the dependency that it could not resolve, in a description that matches
+    MAVEN_DEPENDENCY_RE; the cause of that dependency can be followed by another such
+    description and its cause.  A description that matches MAVEN_TRANSFER_FAILED_RE
+    prevents a transient failure, even if it also matches MAVEN_UNRESOLVED_RE.  A
+    description that lists artifacts (MAVEN_UNRESOLVED_LIST_RE) must also match one of
+    MAVEN_NOT_FOUND_RES, and each listed artifact must be served now by the repository
+    that that match names, because Maven gives the reason for only the first listed
+    artifact but searched the same repositories for each.  So another failure, such as a
+    compilation error, a 401 (Unauthorized) status from a repository, or a failure of a
+    later run of Maven with the "-q" option, prevents a transient failure.  So does a
+    failure of a later run of Gradle, which is shown by a line that matches
+    WHAT_WENT_WRONG_RE or BUILD_FAILED_RE.  Another failure that prints no line that
+    MAVEN_ERROR_RE matches, such as a failure of a later step of the CI job, is not
+    detected.  Only a file that PROBED_LOCATION_RE matches is requested, so an artifact in
+    a repository that is not public prevents a transient failure.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job.
+
+    Returns:
+        A line that names the file of the first artifact that Maven did not find, such as
+        "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0.jar exists
+        now.", truncated to 200 characters, or None if the log does not show such a
+        transient failure.
+    """
+    last_failure = max(
+        (
+            i
+            for i, line in enumerate(lines)
+            if MAVEN_BUILD_FAILURE_RE.match(line) or MAVEN_UNREADABLE_PROJECTS_RE.match(line)
+        ),
+        default=None,
+    )
+    if last_failure is None:
+        return None
+    after_failure = lines[last_failure + 1 :]
+    if any(
+        MAVEN_BUILD_SUCCESS_RE.match(line)
+        or MAVEN_RUN_START_RE.match(line)
+        or WHAT_WENT_WRONG_RE.search(line)
+        or BUILD_FAILED_RE.search(line)
+        for line in after_failure
+    ):
+        return None
+    # Pairs of the text after the "[ERROR]" prefix of a line that MAVEN_ERROR_RE matches,
+    # and the description in that text, without leading and trailing whitespace and
+    # without the reference to help that MAVEN_HELP_RE matches.
+    errors = [
+        (error[1], MAVEN_HELP_RE.sub("", error[1]).strip())
+        for line in after_failure
+        if (error := MAVEN_ERROR_RE.match(line))
+    ]
+    # The number of the current project's list of problems:  the number of the
+    # descriptions so far that MAVEN_PROJECT_ERRORS_RE matches.
+    project = 0
+    # The numbers of the lists of problems that name a build extension that Maven did not
+    # resolve, which can define a packaging.
+    unresolved_extension_projects: set[int] = set()
+    for _, description in errors:
+        if MAVEN_PROJECT_ERRORS_RE.fullmatch(description):
+            project += 1
+        elif MAVEN_UNRESOLVED_EXTENSION_RE.match(description):
+            unresolved_extension_projects.add(project)
+    project = 0
+    urls: list[str] = []
+    # True if the last description matched MAVEN_UNRESOLVED_RE or MAVEN_DEPENDENCY_RE but
+    # named no missing artifact, so the next description must give its cause.
+    awaiting_cause = False
+    # True if the next description can match MAVEN_DEPENDENCY_RE, because the last one
+    # matched MAVEN_UNRESOLVED_RE or named a missing artifact.
+    dependency_allowed = False
+    for error_text, description in errors:
+        starts_project = bool(MAVEN_PROJECT_ERRORS_RE.fullmatch(description))
+        if starts_project:
+            project += 1
+        if (
+            not description
+            or MAVEN_ADVICE_RE.match(description)
+            or starts_project
+            or (
+                project in unresolved_extension_projects
+                and MAVEN_UNKNOWN_PACKAGING_RE.match(description)
+            )
+        ):
+            if awaiting_cause:
+                return None
+            dependency_allowed = False
+            continue
+        if MAVEN_DEPENDENCY_RE.fullmatch(description):
+            if not dependency_allowed or MAVEN_HELP_RE.search(error_text):
+                return None
+            awaiting_cause = True
+            dependency_allowed = False
+            continue
+        # Pairs of an artifact's coordinates and the URL of a repository that did not serve it.
+        missing = [
+            (match["artifact"], match["repository"])
+            for regex in MAVEN_NOT_FOUND_RES
+            for match in regex.finditer(description)
+        ]
+        listed = [
+            match["artifact"]
+            for artifacts in MAVEN_UNRESOLVED_LIST_RE.finditer(description)
+            for match in MAVEN_LISTED_ARTIFACT_RE.finditer(artifacts["artifacts"])
+        ]
+        if (
+            MAVEN_TRANSFER_FAILED_RE.search(description)
+            or (listed and not missing)
+            or (not missing and (awaiting_cause or not MAVEN_UNRESOLVED_RE.search(description)))
+        ):
+            return None
+        awaiting_cause = not missing
+        dependency_allowed = True
+        if awaiting_cause and MAVEN_HELP_RE.search(error_text):
+            # The description ends without its cause.
+            return None
+        missing += [(artifact, missing[0][1]) for artifact in listed]
+        for artifact, repository in missing:
+            url = maven_artifact_url(artifact, repository)
+            if url is None or not PROBED_LOCATION_RE.fullmatch(url):
+                return None
+            if url not in urls:
+                urls.append(url)
+    if awaiting_cause or not urls or not all(serves_file(url) for url in urls):
+        return None
+    return f"{urls[0]} exists now."[:200]
+
+
+def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
+    """Return True if the given line reports a refusal of git's request that recurs.
+
+    That is the case for a line in which git reports that GitHub refused its request with
+    status 403, if it immediately follows a line that GIT_REMOTE_MESSAGE_RE matches, in
+    which GitHub explains the refusal.  It is also the case for a line that
+    GIT_DISCONNECT_RE matches, if it follows a line that GIT_CLIENT_ERROR_RE matches and
+    every line between them is one of git's error messages.  Git prints such lines after
+    a server refused its request:
+
+        error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403
+        send-pack: unexpected disconnect while reading sideband packet
+        fatal: the remote end hung up unexpectedly
+
+    Args:
+        lines: a list of lines of a log, as examined_lines returns them.
+        i: the index of a line in lines.
+
+    Returns:
+        True if the line reports a refusal of git's request that recurs on every run.
+    """
+    line = lines[i]
+    if re.search(request_util.GIT_GITHUB_403_RE, line, re.IGNORECASE):
+        return i > 0 and bool(GIT_REMOTE_MESSAGE_RE.search(lines[i - 1]))
+    if GIT_DISCONNECT_RE.search(line):
+        for previous in reversed(lines[:i]):
+            if GIT_CLIENT_ERROR_RE.search(previous):
+                return True
+            if not GIT_ERROR_MESSAGE_RE.match(previous):
+                break
+    return False
+
+
 def transient_reason(log: str) -> str | None:
-    """Return the first line of the given log that shows a transient failure.
+    """Return the line that shows that the failure in the given log is transient.
 
     Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
-    Of those lines, one shows a transient failure if it matches TRANSIENT_RE, or if it
-    names an artifact that Gradle did not find and the Gradle Plugin Portal is the only
-    location that Gradle searched for it.  Otherwise, the result is as for
-    slow_typechecking_reason or, if that is None, as for gradlew_retry_reason.  The lines
-    that `examined_lines` omits are ignored.
+    Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
+    is_recurring_git_refusal returns False for it.  If no line shows a transient failure,
+    the result is as for slow_typechecking_reason or, if that is None, as for
+    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
+    The lines that `examined_lines` omits are ignored.
 
     Args:
         log: a log of the failed steps of a CI job.
 
     Returns:
-        The first line that shows a transient failure, without leading whitespace and
-        truncated to 200 characters, or None if there is none.
+        The first line of the log that shows a transient failure, or the line that
+        missing_artifacts_reason or maven_missing_artifacts_reason constructs, without
+        leading whitespace and truncated to 200 characters, or None if the log shows no
+        transient failure.
     """
     lines = examined_lines(log)
     last_retry = max(
@@ -479,13 +1542,63 @@ def transient_reason(log: str) -> str | None:
     )
     last_run = lines[last_retry + 1 :]
     for i, line in enumerate(last_run):
-        if TRANSIENT_RE.search(line):
+        if TRANSIENT_RE.search(line) and not is_recurring_git_refusal(last_run, i):
             return line.lstrip()[:200]
-        if i > 0 and SEARCHED_LOCATIONS_RE.match(line):
-            locations = searched_locations(last_run[i + 1 :])
-            if locations and all(loc.startswith(PLUGIN_PORTAL_URL) for loc in locations):
-                return last_run[i - 1].lstrip()[:200]
-    return slow_typechecking_reason(last_run) or gradlew_retry_reason(lines, last_run)
+    return (
+        slow_typechecking_reason(last_run)
+        or missing_artifacts_reason(lines, last_run)
+        or maven_missing_artifacts_reason(last_run)
+    )
+
+
+def gha_only_exit_status(log: str) -> bool:
+    """Return True if the given log shows no failure other than a step's exit status.
+
+    The lines that `examined_lines` omits, such as the script that GitHub Actions echoes
+    before running a step, are ignored.  The log of a job that only checks the results
+    of the jobs that it needs, and that exits with a nonzero status if one of them did
+    not succeed, is such a log.
+
+    Args:
+        log: a log of the failed steps of a GitHub Actions job, as gha_job_log returns
+            it.
+
+    Returns:
+        True if every examined line of the log is blank or is the error that GitHub
+        Actions reports for a step's nonzero exit status, such as
+        "##[error]Process completed with exit code 1.".
+    """
+    return all(
+        not line.strip() or GHA_EXIT_STATUS_RE.fullmatch(line.strip())
+        for line in examined_lines(log)
+    )
+
+
+def rerun_label(reason: str | Cancelled) -> str:
+    """Return the text that describes the given reason to rerun the job that it names.
+
+    The text is printed after the job's name and a colon.
+
+    Args:
+        reason: a reason to rerun a job:  CANCELLED, or a description of the job's
+            transient failure, such as a line of its log.
+
+    Returns:
+        The text, such as "cancelled" or "transient: Connection reset".
+    """
+    return "cancelled" if reason is CANCELLED else f"transient: {reason}"
+
+
+def failed_or_cancelled(cancelled: bool) -> str:
+    """Return the adjective that describes the jobs that a rerun reruns.
+
+    Args:
+        cancelled: True if the rerun reruns a cancelled job.
+
+    Returns:
+        "failed or cancelled" if cancelled is True, or "failed" if it is False.
+    """
+    return "failed or cancelled" if cancelled else "failed"
 
 
 def classify(files: list[str]) -> int:
@@ -521,8 +1634,23 @@ def classify(files: list[str]) -> int:
 ###
 
 
+class DeferredRerun(NamedTuple):
+    """A rerun that `--only-if-all-transient` makes only after every build is examined.
+
+    Attributes:
+        header: the line that names the rerun jobs' build, workflow, or workflow run,
+            such as "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+        rerun: a function of no arguments that makes the rerun and prints that it did,
+            or with --dry-run prints that it would, and that returns False if the rerun
+            request failed (after reporting the failure) and True otherwise.
+    """
+
+    header: str
+    rerun: Callable[[], bool]
+
+
 class Rerunner:
-    """Reruns the transiently failed jobs of CI builds.
+    """Reruns the transiently failed or cancelled jobs of CI builds.
 
     A Rerunner represents one invocation of this command:  the command-line options,
     the builds that the invocation has examined so far, and the exit status so far.
@@ -530,30 +1658,96 @@ class Rerunner:
     Attributes:
         dry_run: True if the reruns should be printed rather than made.
         max_attempts: the most times that a job can have been run before this reruns it.
-        status: the exit status so far:  1 if some build could not be examined or
-            rerun, and 0 otherwise.
+        only_if_all_transient: True if, for each pull request or URL, this should rerun
+            nothing unless it would rerun every failed or cancelled job that it examines
+            for it.
+        status: the exit status so far:  1 if some build that is not in progress could
+            not be examined or rerun, and 0 otherwise.
         reran: True if some job has been rerun.
+        real_failure: True if some job that has been examined did not fail
+            transiently, including one that ran longer than its time limit.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
+        header: the line that names the build, workflow, or workflow run that is being
+            examined, or "" before the first one.
+        deferred: the reruns that only_if_all_transient defers until every build of the
+            current pull request or URL is examined.
+        not_all_transient: why some job, build, or check that was examined since the
+            previous call to rerun_deferred is not to be rerun, such as "job a did not
+            fail transiently", or None if every failed or cancelled job is to be rerun.
+        examining_blocked: True while this examines the checks of a blocked pull
+            request, whose jobs are not to be rerun.
+        withheld: True if this did not rerun some job because its pull request is
+            blocked.
+        unexamined: True if some failed or cancelled check, build, or job could not be
+            examined or rerun, as when the check is from an unsupported CI service or the
+            log of a job cannot be read.
     """
 
-    def __init__(self, dry_run: bool, max_attempts: int) -> None:
+    def __init__(self, dry_run: bool, max_attempts: int, only_if_all_transient: bool) -> None:
         """Create a Rerunner."""
         self.dry_run = dry_run
         self.max_attempts = max_attempts
+        self.only_if_all_transient = only_if_all_transient
         self.status = 0
         self.reran = False
+        self.real_failure = False
         self.examined: set[tuple[Any, ...]] = set()
+        self.header = ""
+        self.deferred: list[DeferredRerun] = []
+        self.not_all_transient: str | None = None
+        self.examining_blocked = False
+        self.withheld = False
+        self.unexamined = False
 
-    def warn(self, message: str) -> None:
-        """Print the given warning and make the exit status a failure.
+    def begin(self, header: str) -> None:
+        """Print the given line, which names the build that is examined next.
+
+        Args:
+            header: a line that names a build, workflow, or workflow run, such as
+                "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+        """
+        print(header)
+        self.header = header
+
+    def not_rerun(self, reason: str) -> None:
+        """Record that some job, build, or check is not to be rerun, for the given reason.
+
+        Args:
+            reason: an explanation of why, such as "job a did not fail transiently".
+        """
+        if self.not_all_transient is None:
+            self.not_all_transient = reason
+
+    def report_real_failure(self, job: str, timed_out: bool = False) -> None:
+        """Print that the given job did not fail transiently, and record it.
+
+        Args:
+            job: the name of a job, such as "build".
+            timed_out: True if the job ran longer than its time limit.
+        """
+        print(f"  {job}: {'timed out, ' if timed_out else ''}not transient")
+        self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
+        self.real_failure = True
+
+    def warn(self, message: str, in_progress: bool = False) -> None:
+        """Print the given warning and, unless in_progress, make the exit status a failure.
+
+        This also calls not_rerun and sets unexamined, because the warning means that
+        some build or job could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
+            in_progress: True if the warning is about a build that is still in progress.
+                Such a warning is not a failure, because nothing of the build can be
+                rerun until it finishes, and a later invocation examines it again.
         """
         print(f"{PROGRAM}: {message}", file=sys.stderr)
-        self.status = 1
+        if not in_progress:
+            self.status = 1
+        self.unexamined = True
+        self.not_rerun("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
         """Record that the build with the given key is examined, unless it already was.
@@ -570,29 +1764,83 @@ class Rerunner:
         self.examined.add(key)
         return True
 
-    def rerun(self, what: str, rerunning: Callable[[], str | None]) -> None:
+    def rerun(
+        self,
+        what: str,
+        rerunning: Callable[[], str | None],
+        failed: Callable[[Exception], None],
+        then: Callable[[], None] | None = None,
+    ) -> None:
         """Rerun the given jobs and print that it did, or with --dry-run print that it would.
 
-        If rerunning raises an exception, this raises it too.
+        While examining_blocked is True, this reruns nothing and prints that it does not.
+        With --only-if-all-transient, this defers the rerun, or the printing, until
+        rerun_deferred is called.  If rerunning raises a request error (one of
+        request_util.REQUEST_ERRORS), this passes it to failed; if rerunning raises any
+        other exception, this, or rerun_deferred, raises it too.
 
         Args:
             what: a description of some jobs, such as "the failed jobs".
             rerunning: a function of no arguments that reruns the jobs, and that returns
                 the URL of the rerun jobs, or None if it does not know it.
+            failed: a function that reports a request error that rerunning raised.
+            then: a function of no arguments that is called after rerunning succeeds,
+                or None.
         """
-        if self.dry_run:
-            print(f"  Would rerun {what}.")
+        if self.examining_blocked:
+            print(f"  Not rerunning {what}:  the pull request is blocked.")
+            self.withheld = True
             return
-        url = rerunning()
-        self.reran = True
-        print(f"  Reran {what}: {url}" if url else f"  Reran {what}.")
+
+        def act() -> bool:
+            if self.dry_run:
+                print(f"  Would rerun {what}.")
+                return True
+            try:
+                url = rerunning()
+            except request_util.REQUEST_ERRORS as e:
+                failed(e)
+                return False
+            self.reran = True
+            print(f"  Reran {what}: {url}" if url else f"  Reran {what}.")
+            if then is not None:
+                then()
+            return True
+
+        if self.only_if_all_transient:
+            self.deferred.append(DeferredRerun(self.header, act))
+        else:
+            act()
+
+    def rerun_deferred(self) -> None:
+        """Make the reruns that rerun deferred, unless some job is not to be rerun.
+
+        A job is not to be rerun if not_rerun or warn was called since the previous
+        call to this.  If a rerun request fails, this makes no further reruns.  This
+        discards the deferred reruns and the reason that a job is not to be rerun, so
+        that the next call considers only the builds that are examined after this one.
+        """
+        deferred, self.deferred = self.deferred, []
+        reason, self.not_all_transient = self.not_all_transient, None
+        if not deferred:
+            return
+        if reason is not None:
+            print(f"Rerunning no job:  {reason}.")
+            return
+        for deferred_rerun in deferred:
+            print(deferred_rerun.header)
+            if not deferred_rerun.rerun():
+                print("Rerunning no other job:  a rerun request failed.")
+                break
+        # A warning during the reruns, as from azure_check_reran, calls not_rerun.
+        self.not_all_transient = None
 
     ###########################################################################
     ### Azure Pipelines
     ###
 
     def azure_rerun_failed(self, org: str, project: str, build: int) -> None:
-        """Rerun the failed jobs of the given Azure Pipelines build that failed transiently.
+        """Rerun the transiently failed or cancelled jobs of the given Azure Pipelines build.
 
         Args:
             org: an Azure DevOps organization.
@@ -608,61 +1856,112 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(f"cannot read Azure Pipelines build {build_url}: {request_util.failure(e)}")
             return
-        print(f"Azure Pipelines build {build_json['definition']['name']}: {build_url}")
-        if build_json["status"] != "completed":
-            print(
-                f"  Its status is {build_json['status']}.  Run {PROGRAM} again after it finishes."
-            )
-            return
-        if build_json["result"] != "failed":
+        build_name = build_json["definition"]["name"]
+        self.begin(f"Azure Pipelines build {build_name}: {build_url}")
+        # A build that is in progress is not rerun, because its jobs that have not
+        # completed might fail too, but its completed jobs are examined.
+        in_progress = build_json["status"] != "completed"
+        if in_progress:
+            print(f"  Its status is {build_json['status']}.  {RUN_AGAIN}")
+            self.not_rerun(f"Azure Pipelines build {build_name} is still in progress")
+        elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
+            if build_json["result"] not in AZURE_BUILD_NOT_FAILED:
+                self.not_rerun(
+                    f"Azure Pipelines build {build_name} has result {build_json['result']}"
+                )
             return
 
         try:
-            records = ci_build.azure_get(f"{api}/timeline?api-version=7.1")["records"]
+            # The timeline of a build that has not started is empty.
+            timeline = ci_build.azure_get(f"{api}/timeline?api-version=7.1") or {}
+            records = timeline.get("records") or []
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the timeline of Azure Pipelines build {build_url}:"
-                f" {request_util.failure(e)}"
+                f" {request_util.failure(e)}",
+                in_progress=in_progress,
             )
             return
 
-        # For each stage that has a failed job:  whether each of its failed jobs failed
-        # transiently, could not be read, or did not fail transiently.
+        # For each stage that has a failed or cancelled job:  whether each of its failed
+        # jobs failed transiently, could not be read, or did not fail transiently, and
+        # whether it has a cancelled job.
         stage_results: dict[str, set[str]] = {}
         stage_attempts: dict[str, int] = {}
+        # The stage and the record of each cancelled job to rerun.
+        cancelled_jobs: list[tuple[str, dict[str, Any]]] = []
         by_id = {r["id"]: r for r in records}
-        for job in (r for r in records if r["type"] == "Job" and r["result"] in AZURE_FAILED):
+        for job in (
+            r
+            for r in records
+            if r["type"] == "Job" and r["result"] in {*AZURE_FAILED, AZURE_CANCELLED}
+        ):
             stage = azure_stage(job, by_id)
             name = stage.get("identifier") or ""
             stage_attempts[name] = max(
                 stage_attempts.get(name, 0), stage.get("attempt") or job.get("attempt") or 1
             )
             log = azure_job_log(api, job, records)
-            reason = transient_reason(log.text)
+            reason: str | Cancelled | None
+            if (
+                job["result"] == AZURE_CANCELLED
+                and not JOB_TIMEOUT_RE.search(log.text)
+                and not azure_failed_tasks(job, records)
+            ):
+                # A cancelled job's log need not be readable.
+                reason = CANCELLED
+            else:
+                # A job that ran longer than its time limit, or that has a failed task, is
+                # examined like a failed one, because the hang or the task's failure is
+                # usually a problem with the code.
+                reason = transient_reason(log.text)
             if reason is not None:
-                print(f"  {job['name']}: transient: {reason}")
-                result = "transient"
+                print(f"  {job['name']}: {rerun_label(reason)}")
+                result = "cancelled" if reason is CANCELLED else "transient"
+                if job["result"] == AZURE_CANCELLED:
+                    cancelled_jobs.append((name, job))
             elif log.read:
-                print(f"  {job['name']}: not transient")
+                self.report_real_failure(job["name"])
                 result = "not transient"
             else:
-                self.warn(f"cannot read the log of Azure Pipelines job {job['name']} ({job['id']})")
+                self.warn(
+                    f"cannot read the log of Azure Pipelines job {job['name']} ({job['id']})",
+                    in_progress=in_progress,
+                )
                 result = "unreadable"
             stage_results.setdefault(name, set()).add(result)
-
-        if not any("transient" in results for results in stage_results.values()):
+        if not stage_results:
+            print("  It has no failed or cancelled job.")
+            if not in_progress and build_json["result"] == "failed":
+                self.not_rerun(f"Azure Pipelines build {build_name} failed but no job of it failed")
             return
-        if all(results == {"transient"} for results in stage_results.values()):
+        if in_progress:
+            return
+
+        # The results of the failed or cancelled jobs whose stage can be rerun.
+        rerunnable = {"transient", "cancelled"}
+        if any("not transient" in results for results in stage_results.values()):
+            rerunnable = {"transient"}
+            if any("cancelled" in results for results in stage_results.values()):
+                print("  Not rerunning the cancelled jobs:  some job did not fail transiently.")
+        if not any(results & rerunnable for results in stage_results.values()):
+            return
+        if all(results <= rerunnable for results in stage_results.values()):
             attempts = max(stage_attempts.values())
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning:  the build has already been run {attempts} times.")
+                self.not_rerun(
+                    f"Azure Pipelines build {build_name} has already been run {attempts} times"
+                )
                 return
-            url, body, what = f"{api}?retry=true&api-version=7.1", {}, "the failed jobs"
+            url, body = f"{api}?retry=true&api-version=7.1", {}
+            rerun_cancelled = cancelled_jobs
+            what = f"the {failed_or_cancelled(bool(rerun_cancelled))} jobs"
         else:
             stages = []
             for name, results in sorted(stage_results.items()):
-                if "transient" not in results:
+                if not results & rerunnable:
                     continue
                 if "not transient" in results:
                     print(
@@ -676,10 +1975,19 @@ class Rerunner:
                         " whose log could not be read, and Azure Pipelines reruns all the"
                         " failed jobs of a stage."
                     )
+                elif not results <= rerunnable:
+                    print(
+                        f"  Not rerunning stage {name or 'of the build'}:  it has a cancelled"
+                        " job, and Azure Pipelines reruns all the failed jobs of a stage."
+                    )
                 elif stage_attempts[name] >= self.max_attempts:
                     print(
                         f"  Not rerunning stage {name}:  it has already been run"
                         f" {stage_attempts[name]} times."
+                    )
+                    self.not_rerun(
+                        f"stage {name} of Azure Pipelines build {build_name} has already been"
+                        f" run {stage_attempts[name]} times"
                     )
                 else:
                     stages.append(name)
@@ -687,16 +1995,15 @@ class Rerunner:
                 return
             url = f"{api}/stages/{stages[0]}?api-version=7.1"
             body = {"state": "retry", "forceRetryAllJobs": False}
-            what = f"the failed jobs of stage {stages[0]}"
+            rerun_cancelled = [(name, job) for name, job in cancelled_jobs if name == stages[0]]
+            what = f"the {failed_or_cancelled(bool(rerun_cancelled))} jobs of stage {stages[0]}"
             if len(stages) > 1:
                 what += " (rerun the other stages after the build finishes)"
 
         def rerunning() -> None:
             ci_build.azure_request("PATCH", url, ci_build.azure_headers(), body)
 
-        try:
-            self.rerun(what, rerunning)
-        except request_util.REQUEST_ERRORS as e:
+        def failed(e: Exception) -> None:
             hint = (
                 "do the credentials have the Build (Read & execute) scope?"
                 if ci_build.azure_headers()
@@ -706,8 +2013,85 @@ class Rerunner:
                 f"cannot rerun Azure Pipelines build {build_url}: {request_util.failure(e)}; {hint}"
             )
 
+        def then() -> None:
+            if rerun_cancelled:
+                self.azure_check_reran(api, build_url, rerun_cancelled)
+
+        self.rerun(what, rerunning, failed, then)
+
+    def azure_check_reran(
+        self, api: str, build_url: str, jobs: list[tuple[str, dict[str, Any]]]
+    ) -> None:
+        """Warn about each of the given cancelled jobs that Azure Pipelines did not rerun.
+
+        Azure Pipelines does not document whether rerunning the failed jobs of a build,
+        or retrying a stage, reruns its cancelled jobs.  A job has been rerun if the
+        build's timeline has a job with a higher attempt number and either the same id,
+        or the same value of the record's "identifier" key, which, unlike the name, is
+        unique within the build.  If a job's record has no identifier, the same name in
+        the same stage is used instead.  (Jobs in different stages, or in the same stage,
+        can have the same name, such as "Job".)  The timeline is read several times,
+        because Azure Pipelines might start a rerun some time after the request.
+
+        Args:
+            api: the URL of a build in the Azure DevOps API.
+            build_url: the URL of the build on the web; used for diagnostics.
+            jobs: the cancelled jobs whose rerun was requested:  for each, the identifier
+                of its stage, such as "s1" (or "" if it has none), and its record in the
+                build's timeline before the rerun was requested, as for azure_stage.
+        """
+
+        def keys(stage: str, record: dict[str, Any]) -> list[tuple[str, ...]]:
+            """Return the keys that identify the given job record across attempts.
+
+            Args:
+                stage: the identifier of the job's stage, such as "s1".
+                record: a job's record in the build's timeline, as for azure_stage.
+
+            Returns:
+                The keys, each a tuple whose first element says what kind of key it is.
+            """
+            identifier = record.get("identifier")
+            return [
+                ("id", record["id"]),
+                ("identifier", identifier)
+                if identifier
+                else ("name", stage, record.get("name") or ""),
+            ]
+
+        for i in range(AZURE_RERUN_CHECKS):
+            if i:
+                time.sleep(AZURE_RERUN_CHECK_INTERVAL)
+            try:
+                records = ci_build.azure_get(f"{api}/timeline?api-version=7.1")["records"]
+            except request_util.REQUEST_ERRORS as e:
+                self.warn(
+                    "cannot tell whether Azure Pipelines reran the cancelled jobs of build"
+                    f" {build_url}: {request_util.failure(e)}"
+                )
+                return
+            by_id = {r["id"]: r for r in records}
+            # The highest attempt number of each job, by each of its keys.
+            attempts: dict[tuple[str, ...], int] = {}
+            for r in records:
+                if r["type"] == "Job":
+                    stage = azure_stage(r, by_id).get("identifier") or ""
+                    for key in keys(stage, r):
+                        attempts[key] = max(attempts.get(key, 0), r.get("attempt") or 1)
+            jobs = [
+                (stage, j)
+                for stage, j in jobs
+                if max(attempts.get(key, 0) for key in keys(stage, j)) <= (j.get("attempt") or 1)
+            ]
+            if not jobs:
+                return
+        self.warn(
+            f"Azure Pipelines has not yet rerun the cancelled jobs of build {build_url}:"
+            f" {', '.join(j['name'] for _, j in jobs)}; if it does not, rerun them by hand"
+        )
+
     def azure_rerun_failed_url(self, url: str) -> None:
-        """Rerun the transiently failed jobs of the Azure Pipelines build that url names.
+        """Rerun the transiently failed or cancelled jobs of the Azure build that url names.
 
         Args:
             url: a URL of an Azure Pipelines build, or of one of its jobs.
@@ -724,7 +2108,7 @@ class Rerunner:
     ###
 
     def circleci_rerun_failed(self, workflow: str, only_job: int | None = None) -> None:
-        """Rerun the transiently failed jobs of the given CircleCI workflow, or only the given one.
+        """Rerun the given CircleCI workflow's transiently failed or cancelled jobs, or only one.
 
         Args:
             workflow: a workflow's id, a UUID such as "ecc46ce8-..." in
@@ -744,7 +2128,7 @@ class Rerunner:
         pipeline = (
             f"https://app.circleci.com/pipelines/{wf['project_slug']}/{wf['pipeline_number']}"
         )
-        print(f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}")
+        self.begin(f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}")
 
         # The workflows of the pipeline that have the same name, oldest first.
         # Rerunning a workflow creates another one in the same pipeline.
@@ -768,22 +2152,31 @@ class Rerunner:
             return
         attempts = len(same_name)
 
-        if wf["status"] in {"success", "canceled", "unauthorized", "not_run"}:
+        if wf["status"] in {"success", "unauthorized", "not_run"}:
             print(f"  Its status is {wf['status']}.")
+            if wf["status"] == "unauthorized":
+                self.not_rerun(f"CircleCI workflow {wf['name']} is not authorized to run")
             return
-        if wf["status"] not in {"failed", "error"}:
-            print(f"  Its status is {wf['status']}.  Run {PROGRAM} again after it finishes.")
+        if wf["status"] == CIRCLECI_ON_HOLD:
+            print(f"  Its status is {wf['status']}; it requires action, such as approval.")
             return
+        # A workflow that is in progress is not rerun, because its jobs that have not
+        # completed might fail too, but its completed jobs are examined.
+        in_progress = wf["status"] not in {"failed", "error", CIRCLECI_CANCELLED}
+        if in_progress:
+            print(f"  Its status is {wf['status']}.  {RUN_AGAIN}")
+            self.not_rerun(f"CircleCI workflow {wf['name']} is still in progress")
 
         try:
             failed_jobs = [
                 j
                 for j in ci_build.circleci_items(f"/v2/workflow/{workflow}/job")
-                if j["status"] in CIRCLECI_FAILED
+                if j["status"] in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}
             ]
         except request_util.REQUEST_ERRORS as e:
             self.warn(
-                f"cannot read the jobs of CircleCI workflow {workflow}: {request_util.failure(e)}"
+                f"cannot read the jobs of CircleCI workflow {workflow}: {request_util.failure(e)}",
+                in_progress=in_progress,
             )
             return
         if only_job is not None:
@@ -791,11 +2184,23 @@ class Rerunner:
             if not failed_jobs:
                 print(f"  Job {only_job} is not a failed job of the workflow.")
                 return
+        if not failed_jobs:
+            print("  It has no failed or cancelled job.")
+            if not in_progress and wf["status"] != CIRCLECI_CANCELLED:
+                self.not_rerun(f"CircleCI workflow {wf['name']} failed but no job of it failed")
+            return
 
         rerun_ids = []
         all_transient = True
+        # The ids of the cancelled jobs to rerun.
+        cancelled_ids = set()
+        # The name of the first job that did not fail transiently, or None if there is none.
+        real_failure = None
         for job in failed_jobs:
-            if job["status"] == "infrastructure_fail":
+            if job["status"] == CIRCLECI_CANCELLED:
+                cancelled_ids.add(job["id"])
+                reason = CANCELLED
+            elif job["status"] == "infrastructure_fail":
                 reason = "CircleCI infrastructure failure"
             else:
                 try:
@@ -803,27 +2208,39 @@ class Rerunner:
                 except request_util.REQUEST_ERRORS as e:
                     self.warn(
                         f"cannot read the log of CircleCI job {job['name']}"
-                        f" ({job['job_number']}): {request_util.failure(e)}"
+                        f" ({job['job_number']}): {request_util.failure(e)}",
+                        in_progress=in_progress,
                     )
                     all_transient = False
                     continue
                 reason = transient_reason(log)
                 if reason is None:
-                    print(f"  {job['name']}: not transient")
+                    self.report_real_failure(job["name"])
                     all_transient = False
+                    real_failure = real_failure or job["name"]
                     continue
-            print(f"  {job['name']}: transient: {reason}")
+            print(f"  {job['name']}: {rerun_label(reason)}")
             rerun_ids.append(job["id"])
 
+        if in_progress:
+            return
+        if real_failure is not None and cancelled_ids:
+            print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
+            rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
         if not rerun_ids:
             return
         if attempts >= self.max_attempts:
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
+            self.not_rerun(f"CircleCI workflow {wf['name']} has already been run {attempts} times")
             return
         if all_transient and only_job is None:
-            body, what = {"from_failed": True}, "the failed jobs"
+            # Rerunning a workflow from its failed jobs also reruns its cancelled jobs and
+            # the jobs that did not run because of them, although CircleCI does not
+            # document that.
+            body = {"from_failed": True}
+            what = f"the {failed_or_cancelled(bool(cancelled_ids))} jobs"
         else:
-            body, what = {"jobs": rerun_ids}, "the transiently failed jobs"
+            body, what = {"jobs": rerun_ids}, "the transiently failed or cancelled jobs"
 
         def rerunning() -> str | None:
             result = request_util.request_object(
@@ -832,14 +2249,14 @@ class Rerunner:
             new_workflow = result.get("workflow_id")
             return f"{pipeline}/workflows/{new_workflow}" if new_workflow else None
 
-        try:
-            self.rerun(what, rerunning)
-        except request_util.REQUEST_ERRORS as e:
+        def failed(e: Exception) -> None:
             hint = "" if ci_build.circleci_token() else "; there is no CircleCI token"
             self.warn(f"cannot rerun CircleCI workflow {workflow}: {request_util.failure(e)}{hint}")
 
+        self.rerun(what, rerunning, failed)
+
     def circleci_rerun_failed_url(self, url: str, whole_workflow: bool = False) -> None:
-        """Rerun the transiently failed jobs that the given CircleCI URL names.
+        """Rerun the transiently failed or cancelled jobs that the given CircleCI URL names.
 
         Args:
             url: a URL of a CircleCI workflow, or of a job.
@@ -865,7 +2282,7 @@ class Rerunner:
     ###
 
     def gha_rerun_failed(self, repo: str, run: int, only_job: int | None = None) -> None:
-        """Rerun the transiently failed jobs of the given GitHub Actions run, or only the given one.
+        """Rerun the given GitHub Actions run's transiently failed or cancelled jobs, or only one.
 
         Args:
             repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -879,15 +2296,26 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(f"cannot read GitHub Actions workflow run {run}: {request_util.failure(e)}")
             return
-        print(
+        self.begin(
             f"GitHub Actions workflow run {run_json['name']}:"
             f" https://github.com/{repo}/actions/runs/{run}"
         )
-        if run_json["status"] != "completed":
-            print(f"  Its status is {run_json['status']}.  Run {PROGRAM} again after it finishes.")
+        if run_json["status"] in GITHUB_RUN_ACTION_REQUIRED:
+            print(f"  Its status is {run_json['status']}; it requires action, such as approval.")
             return
-        if run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
+        # A run that is in progress is not rerun, because its jobs that have not completed
+        # might fail too, but its completed jobs are examined.
+        in_progress = run_json["status"] != "completed"
+        if in_progress:
+            print(f"  Its status is {run_json['status']}.  {RUN_AGAIN}")
+            self.not_rerun(f"GitHub Actions workflow run {run_json['name']} is still in progress")
+        elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
+            if run_json["conclusion"] not in GITHUB_RUN_NOT_FAILED:
+                self.not_rerun(
+                    f"GitHub Actions workflow run {run_json['name']} has conclusion"
+                    f" {run_json['conclusion']}"
+                )
             return
 
         # The jobs of the latest attempt of the run, and the jobs of every attempt.
@@ -897,7 +2325,8 @@ class Rerunner:
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the jobs of GitHub Actions workflow run {run}:"
-                f" {request_util.failure(e)}"
+                f" {request_util.failure(e)}",
+                in_progress=in_progress,
             )
             return
         # The failure annotations of each job whose annotations have been read, or None
@@ -912,20 +2341,28 @@ class Rerunner:
                     annotations[job_id] = None
             return annotations[job_id]
 
-        # The annotation that shows that the run's concurrency group cancelled the run, as
-        # for gha_concurrency_cancellation.  It is computed only if some job needs it,
-        # because it reads the newer runs.
-        concurrency_cancellation = functools.cache(
-            lambda: self.gha_concurrency_cancellation(repo, run_json, latest_jobs, job_annotations)
+        # Why the cancelled jobs of the run are to be rerun, as for gha_cancellation.  It
+        # is computed only if some job needs it, because it can read the newer runs.
+        cancellation = functools.cache(
+            lambda: self.gha_cancellation(repo, run_json, latest_jobs, job_annotations)
         )
-        failed_jobs = [
+        run_failed_jobs = [
             j for j in latest_jobs if j["conclusion"] in {*GITHUB_FAILED, GITHUB_CANCELLED}
         ]
+        # The jobs to examine.
+        failed_jobs = run_failed_jobs
         if only_job is not None:
-            failed_jobs = [j for j in failed_jobs if j["id"] == only_job]
+            failed_jobs = [j for j in run_failed_jobs if j["id"] == only_job]
             if not failed_jobs:
                 print(f"  Job {only_job} is not a failed job of the latest attempt.")
                 return
+        if not failed_jobs:
+            print("  It has no failed or cancelled job.")
+            if run_json["conclusion"] == "failure":
+                self.not_rerun(
+                    f"GitHub Actions workflow run {run_json['name']} failed but no job of it failed"
+                )
+            return
 
         # How many times each job has been run.  Rerunning one job starts a new attempt
         # of the whole run, so the run's attempt count is not the job's.  Each attempt
@@ -936,99 +2373,313 @@ class Rerunner:
         for j in all_jobs:
             runs_of_job.setdefault(j["name"], set()).add(j.get("started_at") or str(j["id"]))
 
-        # When the run was cancelled, if it was:  the earliest time at which a cancelled
-        # job of the run completed, a timestamp such as "2026-11-24T23:36:11Z", or None if
-        # GitHub provides no such time.  A job that was running when the run was cancelled
-        # can complete much later.
-        cancel_time = min(
-            (
-                j["completed_at"]
-                for j in latest_jobs
-                if j["conclusion"] == GITHUB_CANCELLED and j.get("completed_at")
-            ),
-            default=None,
+        @functools.cache
+        def cancel_time() -> str | None:
+            """Return when the first job of the run was cancelled.
+
+            A job that ran longer than its time limit is not counted, because GitHub
+            cancels it for a reason that is unrelated to the run's other jobs.  A job
+            whose annotations cannot be read is counted.  A job that was running when it
+            was cancelled can complete much later.
+
+            Returns:
+                The earliest time at which such a job completed, a timestamp such as
+                "2026-11-24T23:36:11Z", or None if no job was cancelled or GitHub
+                provides no such time.
+            """
+            cancelled = sorted(
+                (
+                    j
+                    for j in latest_jobs
+                    if j["conclusion"] == GITHUB_CANCELLED and j.get("completed_at")
+                ),
+                key=operator.itemgetter("completed_at"),
+            )
+            return next(
+                (
+                    j["completed_at"]
+                    for j in cancelled
+                    if not any(JOB_TIMEOUT_RE.search(a) for a in job_annotations(j["id"]) or [])
+                ),
+                None,
+            )
+
+        def started_after_failures(job: dict[str, Any]) -> bool:
+            """Return True if the given job started after the other failed jobs of the run.
+
+            A job of a workflow run starts after the jobs that it needs complete.  Another
+            job that needs the same jobs can start at about the same time, so a failed job
+            that started no earlier than those jobs completed is not required to have
+            completed.
+
+            Args:
+                job: a job of the latest attempt of the run, as for gha_jobs.
+
+            Returns:
+                True if some other job of the latest attempt failed and completed no later
+                than the given job started, and every other failed job either did so too
+                or started no earlier than the last such job completed.
+            """
+            started = job.get("started_at")
+            if not started:
+                return False
+            others = [
+                j for j in latest_jobs if j["id"] != job["id"] and j["conclusion"] in GITHUB_FAILED
+            ]
+
+            def completed_before(j: dict[str, Any]) -> bool:
+                return bool(j.get("completed_at")) and j["completed_at"] <= started
+
+            # The time at which the last failed job that completed before the given job
+            # started completed, a timestamp such as "2026-11-24T23:36:11Z".
+            ready = max((j["completed_at"] for j in others if completed_before(j)), default=None)
+            return ready is not None and all(
+                completed_before(j) or (j.get("started_at") or "") >= ready for j in others
+            )
+
+        # The text that says why a job that started after a cancellation failed.
+        started_after_text = (
+            "started after the run was cancelled"
+            if run_json["conclusion"] == GITHUB_CANCELLED
+            else "started after a job was cancelled"
         )
 
         rerun_ids = []
         all_transient = True
+        # The ids of the jobs to rerun because they were cancelled, or because they
+        # started after a job was cancelled.
+        cancelled_ids = set()
+        # The name of the first job that did not fail transiently, or None if there is none.
+        real_failure = None
         # The first job to rerun that failed because the jobs that it needs were cancelled.
         needs_cancelled = None
-        for job in failed_jobs:
+        # The ids of the jobs to rerun that failed because the jobs that they need were
+        # cancelled.
+        started_after_ids = set()
+        # The name of the first job that failed only because other jobs of the run failed,
+        # or None if there is none.
+        needs_failed = None
+        # The name of the first failed or cancelled job of the run that has already been
+        # run the maximum number of times, or None if there is none.  Rerunning every
+        # failed job would rerun it, whether or not this command examines it.
+        at_limit = next(
+            (
+                j["name"]
+                for j in latest_jobs
+                if j["conclusion"] in {*GITHUB_FAILED, GITHUB_CANCELLED}
+                and len(runs_of_job.get(j["name"], ())) >= self.max_attempts
+            ),
+            None,
+        )
+        # The name of the first cancelled job whose annotations cannot be read, or None if
+        # there is none.  Rerunning every failed job would rerun it, although it might
+        # have run longer than its time limit.
+        unknown_timeout = None
+        # True if a cancelled job is not rerun because a newer run might replace the run.
+        superseded = False
+        # The jobs that remain to be examined.  If only_job is not None, the loop adds the
+        # run's other failed or cancelled jobs if it decides to rerun every failed job.
+        to_examine = collections.deque(failed_jobs)
+        while to_examine:
+            job = to_examine.popleft()
             log = gha_job_log(repo, job["id"], job_annotations(job["id"]))
-            reason = transient_reason(log.text)
+            reason: str | Cancelled | None = transient_reason(log.text)
             started_after = False
-            if reason is None and job["conclusion"] == GITHUB_CANCELLED:
-                if GHA_CONCURRENCY_CANCEL_RE.search(log.text):
-                    reason = concurrency_cancellation()
+            # A job that ran longer than its time limit is examined like a failed one,
+            # because the hang is usually a problem with the code.
+            # GitHub reports such a job as timed out, or as cancelled with an annotation
+            # that says that it reached its time limit.
+            timed_out = job["conclusion"] == "timed_out" or (
+                job["conclusion"] == GITHUB_CANCELLED and bool(JOB_TIMEOUT_RE.search(log.text))
+            )
+            if job["conclusion"] == GITHUB_CANCELLED and job_annotations(job["id"]) is None:
+                # Its annotations would show whether it ran longer than its time limit, even
+                # if its log shows a transient failure.
+                self.warn(
+                    f"cannot read the annotations of cancelled GitHub Actions job"
+                    f" {job['name']} ({job['id']})",
+                    in_progress=in_progress,
+                )
+                all_transient = False
+                unknown_timeout = unknown_timeout or job["name"]
+                continue
+            if reason is None and job["conclusion"] == GITHUB_CANCELLED and not timed_out:
+                reason = cancellation()
+                cancelled_ids.add(job["id"])
             elif (
                 reason is None
-                and cancel_time is not None
-                and (job.get("started_at") or "") >= cancel_time
+                and not timed_out
+                and (cancelled_at := cancel_time()) is not None
+                and (job.get("started_at") or "") >= cancelled_at
+                and (
+                    run_json["conclusion"] == GITHUB_CANCELLED
+                    or (log.read and gha_only_exit_status(log.text))
+                )
             ):
-                cancellation = concurrency_cancellation()
-                if cancellation is not None:
-                    reason = f"started after the run was cancelled: {cancellation}"
-                    started_after = True
+                # It is probably a job that runs even if the jobs that it needs do not
+                # succeed, and it failed because one of them was cancelled, not because of
+                # a problem with the code.  In a run that failed rather than being
+                # cancelled, a job is cancelled because another job failed, as with a
+                # matrix's fail-fast, or because it ran longer than its time limit.  In
+                # such a run, a job can also start after a cancellation for an unrelated
+                # reason, such as waiting for a runner, so a job is assumed to have
+                # failed because of the cancellation only if its log shows nothing but a
+                # step's exit status, as for a job that checks the results of the jobs
+                # that it needs.
+                why = cancellation()
+                if why is None:
+                    # It failed because of a cancellation that is not rerun, not because
+                    # of a problem with the code.
+                    print(f"  {job['name']}: {started_after_text}, not rerun")
+                    superseded = True
+                    continue
+                reason = started_after_text
+                if why is not CANCELLED:
+                    reason += f": {why}"
+                started_after = True
+                cancelled_ids.add(job["id"])
+            elif (
+                reason is None
+                and not timed_out
+                and job["conclusion"] in GITHUB_FAILED
+                and log.read
+                and gha_only_exit_status(log.text)
+                and started_after_failures(job)
+            ):
+                # It is probably a job that checks the results of the jobs that it needs,
+                # and it failed because one of them failed.  Rerunning every failed job
+                # reruns it, and so does rerunning a job that it needs, so it is rerun if
+                # the other failed jobs are, and it is not rerun on its own account.
+                print(f"  {job['name']}: failed only because other jobs failed")
+                attempts = len(runs_of_job.get(job["name"], ()))
+                if attempts >= self.max_attempts:
+                    # Rerunning every failed job would rerun it.
+                    print(
+                        f"  Not rerunning {job['name']}:  it has already been run {attempts} times."
+                    )
+                    self.not_rerun(f"job {job['name']} has already been run {attempts} times")
+                    all_transient = False
+                    continue
+                if needs_failed is None and needs_cancelled is None and only_job is not None:
+                    # Whether it is rerun depends on the other failed jobs, so they must
+                    # be examined too.
+                    to_examine.extend(j for j in run_failed_jobs if j["id"] != only_job)
+                needs_failed = needs_failed or job["name"]
+                continue
             if reason is None:
-                if job["conclusion"] == GITHUB_CANCELLED:
+                if job["conclusion"] == GITHUB_CANCELLED and not timed_out:
                     # A cancelled job has no failed steps, so the only part of its log
                     # is its failure annotations, and an empty log is not a problem.
-                    print(f"  {job['name']}: cancelled, not transient")
+                    print(f"  {job['name']}: cancelled, not rerun")
+                    superseded = True
                     continue
-                if log.read:
-                    print(f"  {job['name']}: not transient")
+                # The annotation that shows that a job timed out is a readable log.
+                if log.read or timed_out:
+                    self.report_real_failure(job["name"], timed_out)
+                    real_failure = real_failure or job["name"]
                 else:
                     self.warn(
                         f"cannot read the log of the failed steps of GitHub Actions job"
-                        f" {job['name']} ({job['id']})"
+                        f" {job['name']} ({job['id']})",
+                        in_progress=in_progress,
                     )
                 all_transient = False
                 continue
-            print(f"  {job['name']}: transient: {reason}")
+            print(f"  {job['name']}: {rerun_label(reason)}")
             attempts = len(runs_of_job.get(job["name"], ()))
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
+                self.not_rerun(f"job {job['name']} has already been run {attempts} times")
                 all_transient = False
                 continue
             rerun_ids.append(job["id"])
-            if started_after and needs_cancelled is None:
-                needs_cancelled = job["name"]
+            if started_after:
+                started_after_ids.add(job["id"])
+                if needs_cancelled is None and needs_failed is None and only_job is not None:
+                    # Rerunning it alone would not rerun the cancelled jobs that it needs,
+                    # so every failed job is rerun, and they must be examined too.
+                    to_examine.extend(j for j in run_failed_jobs if j["id"] != only_job)
+                needs_cancelled = needs_cancelled or job["name"]
 
+        if in_progress:
+            return
+        if rerun_ids and (
+            superseded or (run_json["conclusion"] == GITHUB_CANCELLED and cancellation() is None)
+        ):
+            # Rerunning every failed job would rerun the cancelled jobs, and rerunning
+            # another job of the run is pointless, because a newer run replaces it.  The
+            # loop does not determine whether one does if it examines no cancelled job
+            # (as for a URL that names one job) or if every cancelled job that it examines
+            # failed transiently or has unreadable annotations.
+            print(
+                "  Not rerunning any job:  a newer run replaces the run, or the newer runs"
+                " cannot be read."
+            )
+            return
+        if real_failure is not None and cancelled_ids & set(rerun_ids):
+            print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
+            rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
+            needs_cancelled = None
+        if needs_cancelled is not None and (at_limit or unknown_timeout) is not None:
+            why = (
+                f"{at_limit} has already been run the maximum number of times"
+                if at_limit is not None
+                else f"the annotations of {unknown_timeout} cannot be read"
+            )
+            print(
+                f"  Not rerunning job {needs_cancelled}:  only rerunning every failed job would"
+                f" rerun the cancelled jobs that it needs, and {why}."
+            )
+            rerun_ids = [i for i in rerun_ids if i not in started_after_ids]
+            needs_cancelled = None
+        if only_job is not None and needs_cancelled is None and needs_failed is None:
+            # The loop might have examined the other jobs, but only the selected job is to
+            # be rerun.
+            rerun_ids = [i for i in rerun_ids if i == only_job]
         if not rerun_ids:
             return
-        if all_transient and only_job is None:
-            args, what = ["--failed", str(run)], "the failed jobs"
+        # The jobs that `gh run rerun --failed` reruns:  every failed or cancelled job.
+        failed_jobs_text = failed_or_cancelled(
+            any(j["conclusion"] == GITHUB_CANCELLED for j in latest_jobs)
+        )
+        if all_transient and (only_job is None or needs_failed is not None):
+            args, what = ["--failed", str(run)], f"the {failed_jobs_text} jobs"
         elif needs_cancelled is not None:
             args = ["--failed", str(run)]
             what = (
-                f"the failed jobs (rerunning job {needs_cancelled} alone would not rerun"
-                " the cancelled jobs that it needs)"
+                f"the {failed_jobs_text} jobs (rerunning job {needs_cancelled} alone would"
+                " not rerun the cancelled jobs that it needs)"
             )
         else:
             args, what = ["--job", str(rerun_ids[0])], f"job {rerun_ids[0]}"
             if len(rerun_ids) > 1:
-                what += " (rerun the other transiently failed jobs after the workflow run finishes)"
+                what += (
+                    " (rerun the other transiently failed or cancelled jobs after the workflow"
+                    " run finishes)"
+                )
 
         def rerunning() -> None:
             request_util.run(["gh", "run", "rerun", "--repo", repo, *args])
 
-        try:
-            self.rerun(what, rerunning)
-        except request_util.REQUEST_ERRORS as e:
+        def failed(e: Exception) -> None:
             self.warn(f"cannot rerun GitHub Actions workflow run {run}: {request_util.failure(e)}")
 
-    def gha_concurrency_cancellation(
+        self.rerun(what, rerunning, failed)
+
+    def gha_cancellation(
         self,
         repo: str,
         run_json: dict[str, Any],
         jobs: list[dict[str, Any]],
         annotations_of: Callable[[int], list[str] | None],
-    ) -> str | None:
-        """Return the annotation that shows that the given run's concurrency group cancelled it.
+    ) -> str | Cancelled | None:
+        """Return why the cancelled jobs of the given run are to be rerun.
 
-        The cancellation is transient, and the annotation is returned, only if
-        gha_newer_run finds no newer run, so that the waiting request in whose favor the
-        run was cancelled never became a run.
+        They are not rerun if the run's concurrency group cancelled the run in favor of a
+        waiting request and gha_newer_run finds a newer run, so that the waiting request
+        became that run.  If the annotations of some cancelled job cannot be read, then
+        the concurrency group might have cancelled the run, so they are not rerun if
+        gha_newer_run finds a newer run.
 
         Args:
             repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -1040,40 +2691,53 @@ class Rerunner:
                 read.
 
         Returns:
-            The failure annotation of a cancelled job of the run, such as "Canceling
-            since a higher priority waiting request for CI-8598 exists", or None if the
-            concurrency group did not cancel the run, or gha_newer_run finds a newer run,
-            or the newer runs cannot be read.
+            The failure annotation of a cancelled job of the run that shows that the
+            run's concurrency group cancelled it, such as "Canceling since a higher
+            priority waiting request for CI-8598 exists", if gha_newer_run finds no
+            newer run; CANCELLED if no such annotation exists and gha_newer_run is not
+            needed or finds no newer run; or None if gha_newer_run is needed and finds a
+            newer run, or the newer runs cannot be read.
         """
         if run_json["conclusion"] != GITHUB_CANCELLED:
-            return None
-        cancelled = [j for j in jobs if j["conclusion"] == GITHUB_CANCELLED]
-        reason = next(
-            (
-                a
-                for j in cancelled
-                for a in annotations_of(j["id"]) or []
-                if GHA_CONCURRENCY_CANCEL_RE.search(a)
-            ),
-            None,
-        )
-        if reason is None:
-            return None
+            return CANCELLED
+        reason: str | None = None
+        # True if the annotations of some cancelled job that was examined cannot be read.
+        unreadable = False
+        # The annotations are read lazily, because one concurrency annotation suffices.
+        for job in jobs:
+            if job["conclusion"] != GITHUB_CANCELLED:
+                continue
+            annotations = annotations_of(job["id"])
+            if annotations is None:
+                unreadable = True
+                continue
+            reason = next((a for a in annotations if GHA_CONCURRENCY_CANCEL_RE.search(a)), None)
+            if reason is not None:
+                break
+        if reason is None and not unreadable:
+            return CANCELLED
         try:
             newer = gha_newer_run(repo, run_json)
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the newer runs for the branch of GitHub Actions workflow run"
-                f" {run_json['id']}: {request_util.failure(e)}"
+                f" {run_json['id']}: {request_util.failure(e)}",
+                in_progress=run_json["status"] != "completed",
             )
             return None
         if newer is not None:
-            print(f"  Its concurrency group cancelled it in favor of a newer run: {newer}")
+            if reason is None:
+                print(
+                    "  Its concurrency group might have cancelled it in favor of a newer run,"
+                    f" because the annotations of a cancelled job cannot be read: {newer}"
+                )
+            else:
+                print(f"  Its concurrency group cancelled it in favor of a newer run: {newer}")
             return None
-        return reason
+        return reason or CANCELLED
 
     def gha_rerun_failed_url(self, url: str, whole_run: bool = False) -> None:
-        """Rerun the transiently failed jobs that the given GitHub Actions URL names.
+        """Rerun the transiently failed or cancelled jobs that the given GitHub Actions URL names.
 
         Args:
             url: a URL of a GitHub Actions workflow run, or of a job.
@@ -1094,7 +2758,7 @@ class Rerunner:
     ###
 
     def url_rerun_failed(self, url: str, whole_workflow: bool = False) -> bool:
-        """Rerun the transiently failed jobs that the given CI URL names.
+        """Rerun the transiently failed or cancelled jobs that the given CI URL names.
 
         Args:
             url: a URL of a build, workflow, workflow run, or job.
@@ -1115,7 +2779,7 @@ class Rerunner:
         return True
 
     def pr_rerun_failed(self, pr: str | None = None) -> None:
-        """Rerun the transiently failed checks of the given pull request.
+        """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
 
         Args:
             pr: a pull request (a number, URL, or branch), or None for the pull request
@@ -1150,6 +2814,24 @@ class Rerunner:
         if not failed:
             print(f"No failed checks for pull request {description}.")
             return
+        if self.is_blocked(pr, description):
+            print(
+                f"Pull request {description} is blocked by an open prerequisite, so"
+                " cancel-blocked-ci cancels its CI jobs; rerunning none of them."
+            )
+            self.examining_blocked = True
+        try:
+            self.examine_checks(failed)
+        finally:
+            self.examining_blocked = False
+
+    def examine_checks(self, failed: list[dict[str, Any]]) -> None:
+        """Rerun the transiently failed or cancelled jobs of the given checks of a pull request.
+
+        Args:
+            failed: the failed or cancelled checks of a pull request, each as a dict parsed
+                from the JSON of `gh pr checks`, with keys such as "name" and "link".
+        """
         for check in failed:
             if check.get("state") == "ACTION_REQUIRED":
                 print(
@@ -1166,6 +2848,173 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
+                self.unexamined = True
+                self.not_rerun(f"check {check['name']} is from an unsupported CI service")
+
+    def is_blocked(self, pr: str | None, description: str) -> bool:
+        """Return True if the given pull request is blocked, as cancel-blocked-ci determines it.
+
+        If this cannot determine whether the pull request is blocked, it prints why on
+        standard error and returns False.
+
+        Args:
+            pr: a pull request (a number, URL, or branch), or None for the pull request
+                of the current branch.
+            description: how output names the pull request, such as "123" or "for the
+                current branch"; used for diagnostics.
+
+        Returns:
+            True if the pull request depends on another open pull request.
+        """
+        match = PR_URL_RE.fullmatch(pr) if pr else None
+        if match is None:
+            try:
+                view = request_util.run(
+                    ["gh", "pr", "view", *([pr] if pr else []), "--json", "url"]
+                )
+            except request_util.REQUEST_ERRORS as e:
+                print(
+                    f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
+                    f" {request_util.failure(e)}; treating it as not blocked",
+                    file=sys.stderr,
+                )
+                return False
+            url = json.loads(view).get("url")
+            match = PR_URL_RE.fullmatch(url) if isinstance(url, str) else None
+            if match is None:
+                print(
+                    f"{PROGRAM}: cannot tell whether pull request {description} is blocked:"
+                    f" `gh pr view` reported no pull request URL, but {url!r};"
+                    " treating it as not blocked",
+                    file=sys.stderr,
+                )
+                return False
+        blocked = blocked_pr_numbers(match["gh"].lower())
+        return blocked is not None and int(match["number"]) in blocked
+
+
+# Matches the URL of a GitHub pull request, such as "https://github.com/ORG/REPO/pull/123",
+# and captures its repository's GitHub slug, such as "ORG/REPO", as "gh" and its number,
+# such as "123", as "number".
+PR_URL_RE = re.compile(r"https://github\.com/(?P<gh>[^/]+/[^/]+)/pull/(?P<number>\d+)")
+
+
+def working_copies_directory() -> Path:
+    """Return the directory that holds the working copy directories.
+
+    Returns:
+        The current directory, if it is not in a git working tree; otherwise its closest
+        ancestor that is not in a git working tree.  For example, it is
+        "/home/me/research/types" for the current directory
+        "/home/me/research/types/daikon/src", and also for
+        "/home/me/research/types/daikon/.claude/worktrees/fix", a working tree that is
+        nested in the working tree "/home/me/research/types/daikon".
+    """
+    directory = Path.cwd()
+    while True:
+        toplevel = subprocess.run(
+            ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if toplevel.returncode != 0:
+            return directory
+        parent = Path(toplevel.stdout.strip()).parent
+        if parent == directory:  # The working tree is the file system's root.
+            return directory
+        directory = parent
+
+
+def exit_reason(error: SystemExit) -> str:
+    """Return why pr-status exited, without the name of this program.
+
+    Args:
+        error: the SystemExit that pr-status raised, whose code is a message such as
+            "rerun-failed-ci: pr-status.json: bad config", or an exit status.
+
+    Returns:
+        The message, with each line's leading "rerun-failed-ci: " removed and the lines
+        joined by "; ", such as "pr-status.json: bad config"; or, if the code is not a
+        message, a sentence such as "pr-status exited with status 1".
+    """
+    if not isinstance(error.code, str):
+        return f"pr-status exited with status {error.code or 0}"
+    return "; ".join(line.removeprefix(f"{PROGRAM}: ") for line in error.code.splitlines())
+
+
+@functools.cache
+def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
+    """Return the numbers of the blocked pull requests of repository gh.
+
+    A pull request is blocked if it depends on another open pull request, as pr-status
+    determines it from its config in the directory that working_copies_directory returns,
+    and as cancel-blocked-ci determines it.  Determining that reads the open pull requests
+    of repository gh and analyzes their branches; this reads no other repository, so it
+    does not find that a pull request is blocked because it lands with a pull request of
+    another repository that has an open prerequisite.  If the config does not describe
+    repository gh, no pull request of it is blocked, because cancel-blocked-ci cancels no
+    job of it.
+
+    This suppresses the messages that pr-status prints on standard error, unless it cannot
+    determine the blocked pull requests, as when the running Python is older than 3.11,
+    which pr-status requires; when pr_status.py cannot be imported; when the config is
+    invalid; or when pr-status cannot read the open pull requests.  Then it prints those
+    messages and why, and returns None.  The result is cached, so these messages appear at
+    most once for each repository.
+
+    Args:
+        gh: a repository's GitHub slug, in lowercase, such as "org/repo".
+
+    Returns:
+        The numbers of the blocked pull requests, such as {5, 7}, or None if they cannot be
+        determined.
+    """
+    messages = io.StringIO()
+
+    def unknown(reason: str) -> None:
+        """Print pr-status's messages and the given reason, which this program cannot overcome.
+
+        Args:
+            reason: why the blocked pull requests cannot be determined, such as
+                "pr-status.json: bad config".
+        """
+        sys.stderr.write(messages.getvalue())
+        print(
+            f"{PROGRAM}: cannot tell which pull requests of {gh} are blocked: {reason};"
+            " treating them as not blocked",
+            file=sys.stderr,
+        )
+
+    if sys.version_info < (3, 11):
+        unknown("pr-status requires Python 3.11 or later")
+        return None
+    try:
+        with contextlib.redirect_stderr(messages):
+            # pr-status requires a newer Python than this command, so import it only here.
+            # Import it before changing the directory, which can change what a relative
+            # directory in sys.path names.
+            import pr_status  # ruff: ignore[import-outside-top-level]
+
+        with contextlib.chdir(working_copies_directory()), contextlib.redirect_stderr(messages):
+            cfg = pr_status.load_config(PROGRAM)
+            names = [name for name in cfg["order"] if cfg["repos"][name]["gh"].lower() == gh]
+            if not names:
+                return frozenset()
+            models = pr_status.load_models({**cfg, "order": names}, pairwise=False)
+    except ImportError as e:
+        unknown(f"cannot import pr_status: {e}")
+        return None
+    except SystemExit as e:
+        unknown(exit_reason(e))
+        return None
+    except (OSError, subprocess.CalledProcessError) as e:
+        unknown(request_util.failure(e))
+        return None
+    if not models:  # load_models printed why.
+        unknown("pr-status cannot read or analyze its open pull requests")
+        return None
+    return frozenset(n for model in models for n in model.blocked())
 
 
 def is_no_pr_error(error: BaseException) -> bool:
@@ -1290,6 +3139,19 @@ def azure_stage(record: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> dic
     return record
 
 
+def azure_failed_tasks(job: dict[str, Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the records of the failed tasks of the given Azure Pipelines job.
+
+    Args:
+        job: a job's record in the timeline, as for azure_stage.
+        records: the timeline of the job's build, a list of records.
+
+    Returns:
+        The records of the job's tasks whose result is failed or abandoned.
+    """
+    return [r for r in records if r.get("parentId") == job["id"] and r["result"] in AZURE_FAILED]
+
+
 def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) -> JobLog:
     """Return the logs of the failed tasks of the given Azure Pipelines job, and its errors.
 
@@ -1305,9 +3167,7 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
     Returns:
         The logs and the errors.
     """
-    failed_tasks = [
-        r for r in records if r.get("parentId") == job["id"] and r["result"] in AZURE_FAILED
-    ]
+    failed_tasks = azure_failed_tasks(job, records)
     parts = []
     read = True
     for task in failed_tasks:
@@ -1382,9 +3242,13 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     """Return the log of the given GitHub Actions job's failed steps, and the given annotations.
 
     The errors in the result are the job's failure annotations.  Warning and notice
-    annotations are omitted, because a step that succeeded can produce them.  The log is
-    unreadable if `gh` fails or prints nothing, as it does for a job that has no failed
-    step or whose log it cannot find.
+    annotations are omitted, because a step that succeeded can produce them.  If `gh`
+    cannot find the log of each step, the log is that of the whole job, without the lines
+    of its "Complete job" step and, if the runner set up the job, its "Set up job" step.
+    The log is unreadable if `gh` fails or prints nothing, as it does for a job that has
+    no failed step or whose log it cannot find.  The log is readable if `gh` prints only
+    the lines of the "Set up job" and "Complete job" steps, though the log in the result
+    is then empty.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -1403,8 +3267,22 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     except request_util.REQUEST_ERRORS:
         log = ""
     # Each line starts with the job name and the step name, each followed by a tab.
-    parts = [line.split("\t", 2)[-1] for line in log.splitlines()]
+    fields = [line.split("\t", 2) for line in log.splitlines()]
+    parts = [line_fields[-1] for line_fields in fields]
     read = any(part.strip() for part in parts)
+    # When `gh` cannot find the log of each step, it prints the whole log of the job,
+    # labeling each line "UNKNOWN STEP".  That log includes the lines of the "Set up job"
+    # and "Complete job" steps, which show no failure if the runner set up the job.  This
+    # function does not trim the log of a step, because a step can print lines that look
+    # like the runner's, as when it prints a downloaded job log.
+    if fields and all(len(f) == 3 and f[1] == "UNKNOWN STEP" for f in fields):
+        set_up_end = next((i for i, part in enumerate(parts) if GHA_SET_UP_END_RE.match(part)), -1)
+        parts = parts[set_up_end + 1 :]
+        complete_start = next(
+            (i for i, part in enumerate(parts) if GHA_COMPLETE_JOB_START_RE.match(part)),
+            len(parts),
+        )
+        parts = parts[:complete_start]
     parts.extend(annotations or [])
     return JobLog("\n".join(parts), read)
 
@@ -1441,7 +3319,7 @@ def gha_newer_run(repo: str, run_json: dict[str, Any]) -> str | None:
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
         run_json: a workflow run of the repository, as for
-            Rerunner.gha_concurrency_cancellation.
+            Rerunner.gha_cancellation.
 
     Returns:
         The URL of the newer run, such as "https://github.com/ORG/REPO/actions/runs/124",
@@ -1514,10 +3392,25 @@ def main() -> int:
         "--max-attempts", type=positive_integer, default=3, help="the most runs of a job"
     )
     parser.add_argument(
+        "--only-if-all-transient",
+        action="store_true",
+        help="for each argument, rerun nothing unless every failed or cancelled job is to be rerun",
+    )
+    parser.add_argument(
         "--exit-3-if-reran", action="store_true", help="exit with status 3 if a job was rerun"
     )
     parser.add_argument(
-        "--classify", action="store_true", help="classify log files; contact no server"
+        "--exit-4-if-not-transient",
+        action="store_true",
+        help="exit with status 4 if some job did not fail transiently",
+    )
+    parser.add_argument(
+        "--exit-5-if-blocked",
+        action="store_true",
+        help="exit with status 5 if a job was not rerun because its pull request is blocked",
+    )
+    parser.add_argument(
+        "--classify", action="store_true", help="classify log files; contact no CI server"
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
     args = parser.parse_args()
@@ -1527,14 +3420,20 @@ def main() -> int:
 
     if shutil.which("gh") is None:
         sys.exit(f"{PROGRAM}: requires the gh command")
-    rerunner = Rerunner(args.dry_run, args.max_attempts)
+    rerunner = Rerunner(args.dry_run, args.max_attempts, args.only_if_all_transient)
     if not args.args:
         rerunner.pr_rerun_failed()
+        rerunner.rerun_deferred()
     for arg in args.args:
         if not rerunner.url_rerun_failed(arg):
             rerunner.pr_rerun_failed(arg)
+        rerunner.rerun_deferred()
     if args.exit_3_if_reran and rerunner.reran:
         return 3
+    if args.exit_4_if_not_transient and rerunner.real_failure:
+        return 4
+    if args.exit_5_if_blocked and rerunner.withheld and not rerunner.unexamined:
+        return 5
     return rerunner.status
 
 
