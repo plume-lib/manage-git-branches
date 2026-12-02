@@ -37,7 +37,8 @@ cleanup() {
   chmod 755 "${work}/dot-project/p-branch-unlistable" \
     "${work}/dot-project/p-branch-unenterable" \
     "${work}/dot-project/p-repo/r-branch-unenterable" \
-    "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub" 2> /dev/null
+    "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub" \
+    "${work}/dot-project/p-repo/build/r-branch-readonly/sub" 2> /dev/null
   rm -rf "${work}"
   if [ -n "${gradle_tmp_tree:-}" ]; then
     rm -rf "${gradle_tmp_tree}"
@@ -235,16 +236,28 @@ git -C "${work}/dot-project/p-repo" commit -q -m 'Track a file'
 mkdir -p "${work}/dot-project/p-repo/r-branch-empty"
 mkdir -p "${work}/dot-project/p-repo/r-branch-untracked"
 touch "${work}/dot-project/p-repo/r-branch-untracked/other"
-# One that the working tree ignores, and in which the user owns every file,
-# is not warned about, whether the working tree ignores it by name or ignores
-# a directory that holds it, as a Gradle build directory holds a copy of a
-# test's input files.
+# `git-orphaned-branches` prints no warning about one that the working tree
+# ignores and that holds nothing that a failed removal leaves behind, whether
+# the working tree ignores it by name or ignores a directory that holds it,
+# as a Gradle build directory holds a copy of a test's input files.  An empty
+# directory that the user cannot write is not such a thing, because `rm -rf`
+# removes it.
 printf 'r-branch-ignored/\nbuild/\n' > "${work}/dot-project/p-repo/.gitignore"
 mkdir -p "${work}/dot-project/p-repo/r-branch-ignored" \
   "${work}/dot-project/p-repo/build/resources/r-branch-copied"
 touch "${work}/dot-project/p-repo/r-branch-ignored/other" \
   "${work}/dot-project/p-repo/build/resources/r-branch-copied/other"
-# But one that holds a directory that the user cannot search is warned about,
+mkdir -p "${work}/dot-project/p-repo/build/resources/r-branch-copied/empty"
+chmod 555 "${work}/dot-project/p-repo/build/resources/r-branch-copied/empty"
+# But `git-orphaned-branches` warns about one that holds a non-empty directory
+# that the user cannot write, or a file that NFS keeps while a process has it
+# open, because a failed removal leaves these behind.
+mkdir -p "${work}/dot-project/p-repo/build/r-branch-readonly/sub" \
+  "${work}/dot-project/p-repo/build/r-branch-nfs"
+touch "${work}/dot-project/p-repo/build/r-branch-readonly/sub/other" \
+  "${work}/dot-project/p-repo/build/r-branch-nfs/.nfs000000000123abcd00000001"
+chmod 555 "${work}/dot-project/p-repo/build/r-branch-readonly/sub"
+# It also warns about one that holds a directory that the user cannot search,
 # because that directory can hold a file that another user owns.
 if [ "${unlistable}" -eq 1 ]; then
   mkdir -p "${work}/dot-project/p-repo/build/r-branch-unsearchable/sub"
@@ -406,9 +419,9 @@ if grep -q -F -- "git cannot use ${work}/dot-project/p-repo " "${work}/dot-proje
   cat "${work}/dot-project.stderr"
   status=1
 fi
-# Each `*-branch-*` directory in a working tree that tracks none of its files
-# is warned about, unless the working tree ignores it and the user owns every
-# file in it.
+# `git-orphaned-branches` warns about each `*-branch-*` directory in a working
+# tree that tracks none of its files, unless the working tree ignores it and
+# it holds nothing that a failed removal leaves behind.
 for d in r-branch-empty r-branch-untracked; do
   if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dot-project/p-repo/$d, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks" \
     "${work}/dot-project.stderr"; then
@@ -424,6 +437,16 @@ if [ "${unlistable}" -eq 1 ] \
   cat "${work}/dot-project.stderr"
   status=1
 fi
+for warning in \
+  "build/r-branch-readonly, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks and holds directories that you cannot write, such as ${work}/dot-project/p-repo/build/r-branch-readonly/sub" \
+  "build/r-branch-nfs, which is in the git working tree ${work}/dot-project/p-repo but holds no file that it tracks and holds files that NFS keeps while a process has them open, such as ${work}/dot-project/p-repo/build/r-branch-nfs/.nfs000000000123abcd00000001"; do
+  if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dot-project/p-repo/${warning}" \
+    "${work}/dot-project.stderr"; then
+    echo "FAIL: git-orphaned-branches did not warn about the ignored p-repo/${warning%%,*}, which holds what a failed removal leaves behind:"
+    cat "${work}/dot-project.stderr"
+    status=1
+  fi
+done
 for d in r-branch-ignored build/resources/r-branch-copied; do
   if grep -q -F -- "${work}/dot-project/p-repo/$d" "${work}/dot-project.stderr"; then
     echo "FAIL: git-orphaned-branches warned about the ignored p-repo/$d:"
@@ -513,12 +536,13 @@ fi
 
 # A repository of configuration files in a home directory often has a
 # `.gitignore` of `*`.  Its ignoring a `*-branch-*` directory says nothing
-# about whether the directory is a leftover, so the directory is warned about
-# if another user owns a file in it, as when a failed removal left that file
-# behind.  Only the superuser can give a file to another user, so a stub `id`
-# stands in for one, as in the section about files that another user owns
-# below.  A directory in which the user owns every file is no leftover of a
-# failed removal, so it is not warned about.
+# about whether the directory is a leftover, so `git-orphaned-branches` warns
+# about the directory if another user owns a file in it, as when a failed
+# removal left that file behind.  Only the superuser can give a file to
+# another user, so a stub `id` stands in for one, as in the section about
+# files that another user owns below.  A directory that holds nothing that a
+# failed removal leaves behind is no leftover of a failed removal, so
+# `git-orphaned-branches` prints no warning about it.
 git init -q -b main "${work}/dotfiles"
 printf '*\n' > "${work}/dotfiles/.gitignore"
 git -C "${work}/dotfiles" add -f .gitignore
@@ -579,9 +603,10 @@ fi
 # directory that the run starts in.
 #
 # The working trees in this section do not ignore `build/`, as a real one
-# would.  A directory that a working tree ignores, and in which the user
-# owns every file, is not warned about whatever its name, which would hide
-# which names `git-orphaned-branches` treats as named for a path.
+# would.  `git-orphaned-branches` prints no warning about a directory that a
+# working tree ignores and that holds nothing that a failed removal leaves
+# behind, whatever its name, so ignoring `build/` would hide which names
+# `git-orphaned-branches` treats as named for a path.
 git init -q -b main "${work}/gradle/w-branch-x"
 git -C "${work}/gradle/w-branch-x" commit -q --allow-empty -m 'Initial commit'
 gradle_flat="$(printf '%s' "${work}/gradle/w-branch-x" | tr / -)"
