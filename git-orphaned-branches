@@ -542,8 +542,8 @@ rest_pr_states() {
 # named `*-branch-*`, nor about one in a repository that has no working tree,
 # such as a bare repository, nor about one that the working tree ignores and
 # that holds nothing that a failed removal leaves behind (see below), such as
-# a copy of a test's input files in a Gradle `build/` directory.  Sets `status` to 1 if the directory's
-# absolute path cannot be determined.
+# a copy of a test's input files in a Gradle `build/` directory.  Sets
+# `status` to 1 if the directory's absolute path cannot be determined.
 #
 # Such a directory is usually what a failed removal of a branch directory left
 # behind.  For example, `rm -rf` removes every file that the user can delete,
@@ -594,14 +594,14 @@ rest_pr_states() {
 # but cannot enter the directory itself.
 #
 # The walk of `examine_directory` visits every directory below a directory
-# before any directory outside it, so ${covered_dir}, the absolute path of
-# the directory that this function last warned about or last chose not to
-# warn about, is the only one that can contain $1.  A directory within one
-# that this function warned about is part of its contents, which the user has
-# to inspect anyway, so the warning about it covers them.  A directory within
-# an ignored one that this function chose not to warn about holds nothing
-# that would earn a warning, because the ignored one holds it too.
-covered_dir=
+# before any directory outside it, so ${warned_dir}, the absolute path of the
+# directory that this function last warned about, is the only one that can
+# contain $1.  A directory within it is part of its contents, which the user
+# has to inspect anyway, so the warning about it covers them.  An ignored
+# directory that this function prints no warning about covers nothing,
+# because a directory within it can be in another working tree, such as a
+# linked worktree that git cannot use.
+warned_dir=
 wnwt_newline='
 '
 warn_if_not_in_working_tree() {
@@ -615,9 +615,9 @@ warn_if_not_in_working_tree() {
   fi
   wnwt_dir="${wnwt_parent%/}/${1##*/}"
   wnwt_ignored=
-  if [ -n "${covered_dir}" ]; then
+  if [ -n "${warned_dir}" ]; then
     case "${wnwt_dir}" in
-      "${covered_dir}" | "${covered_dir}"/*) return 0 ;;
+      "${warned_dir}" | "${warned_dir}"/*) return 0 ;;
     esac
   fi
 
@@ -645,7 +645,7 @@ warn_if_not_in_working_tree() {
             wnwt_ancestor="${wnwt_ancestor%\'}"
             ;;
         esac
-        covered_dir="${wnwt_ancestor}"
+        warned_dir="${wnwt_ancestor}"
         if [ "${wnwt_ancestor}" = "${wnwt_dir}" ]; then
           echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which git cannot use as a working tree although ${wnwt_dir}/.git exists; \`git -C ${wnwt_dir} status\` says why" >&2
         else
@@ -679,39 +679,48 @@ warn_if_not_in_working_tree() {
     fi
   fi
 
-  # Files that the user does not own are the likeliest reason that the
-  # directory is still here, so name one.  `-quit` stops `find` at the first
-  # example, before it enters that example if it is a directory.  `find`
-  # writes one pathname per line, so the example is truncated at a newline in
+  # Name an example of what a failed removal leaves behind, the likeliest
+  # reason that the directory is still here:  a file that another user owns,
+  # a directory that the user can read and search but cannot write (but not
+  # an empty one, which `rm -rf` removes), or a file that NFS keeps while a
+  # process has it open.  A directory that the user cannot read or search is
+  # no example, because `find` cannot look inside it; instead, `find` exits
+  # with a nonzero status, and this function warns anyway.
+  # `find` prefixes the example with a letter that says which of these it is,
+  # and `-quit` stops `find` at the first example, before it enters that
+  # example if it is a directory.  The example is truncated at a newline in
   # its pathname, which is harmless in a diagnostic.  `find` exits with a
   # nonzero status if it cannot search some directory in ${wnwt_dir} that it
   # reaches before it quits.
-  if wnwt_example="$(find "${wnwt_dir}" ! -user "$(id -u)" -print -quit 2> /dev/null)"; then
+  if wnwt_found="$(find "${wnwt_dir}" \( \
+    ! -user "$(id -u)" -exec printf 'f%s\n' {} \; \
+    -o -type d -perm -u+rx ! -perm -u+w ! -empty -exec printf 'w%s\n' {} \; \
+    -o -name '.nfs[0-9a-f]*' -exec printf 'n%s\n' {} \; \
+    \) -quit 2> /dev/null)"; then
     wnwt_searched=1
   else
     wnwt_searched=
   fi
+  if [ -n "${wnwt_ignored}" ] && [ -n "${wnwt_searched}" ] && [ -z "${wnwt_found}" ]; then
+    return 0
+  fi
+  warned_dir="${wnwt_dir}"
+  wnwt_example="${wnwt_found#?}"
   wnwt_example="${wnwt_example%%"${wnwt_newline}"*}"
-  wnwt_what='files that you do not own'
-  wnwt_self='another user owns'
-  if [ -n "${wnwt_ignored}" ] && [ -n "${wnwt_searched}" ] && [ -z "${wnwt_example}" ]; then
-    # Look for the rest of what a failed removal leaves behind.  `rm -rf`
-    # removes an empty directory that the user cannot write, so such a
-    # directory is no evidence.
-    wnwt_example="$(find "${wnwt_dir}" \( -type d ! -perm -u+w ! -empty -o -name '.nfs[0-9a-f]*' \) \
-      -print -quit 2> /dev/null)"
-    wnwt_example="${wnwt_example%%"${wnwt_newline}"*}"
-    if [ -z "${wnwt_example}" ]; then
-      covered_dir="${wnwt_dir}"
-      return 0
-    elif [ -d "${wnwt_example}" ]; then
+  case "${wnwt_found}" in
+    f*)
+      wnwt_what='files that you do not own'
+      wnwt_self='another user owns'
+      ;;
+    w*)
       wnwt_what='directories that you cannot write'
       wnwt_self='you cannot write'
-    else
+      ;;
+    *)
       wnwt_what='files that NFS keeps while a process has them open'
-    fi
-  fi
-  covered_dir="${wnwt_dir}"
+      wnwt_self='NFS keeps while a process has it open'
+      ;;
+  esac
   if [ "${wnwt_example}" = "${wnwt_dir}" ]; then
     echo "${SCRIPT_NAME}: warning: not listing ${wnwt_dir}, which ${wnwt_where} and which ${wnwt_self}" >&2
   elif [ -n "${wnwt_example}" ]; then

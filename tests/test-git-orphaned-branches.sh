@@ -577,6 +577,29 @@ if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dotfi
   status=1
 fi
 
+# `git-orphaned-branches` warns about a linked worktree whose main working
+# tree was moved, even within an ignored directory that holds nothing that a
+# failed removal leaves behind, because the linked worktree can hold work.
+git init -q -b main "${work}/dotfiles-main"
+git -C "${work}/dotfiles-main" commit -q --allow-empty -m 'Initial commit'
+mkdir -p "${work}/dotfiles/clones-branch-x"
+git -C "${work}/dotfiles-main" worktree add -q -b feat \
+  "${work}/dotfiles/clones-branch-x/wt-branch-y"
+mv "${work}/dotfiles-main" "${work}/dotfiles-main-moved"
+if ! output="$(cd "${work}/dotfiles" && "${GIT_ORPHANED_BRANCHES}" \
+  2> "${work}/dotfiles-worktree.stderr")"; then
+  fail "git-orphaned-branches exited with a failure status in a working tree that ignores everything, on a linked worktree that git cannot use"
+fi
+if [ -n "${output}" ]; then
+  fail "git-orphaned-branches printed [${output}] in a working tree that ignores everything, on a linked worktree that git cannot use, expected no output"
+fi
+if ! grep -q -x -F -- "git-orphaned-branches: warning: not listing ${work}/dotfiles/clones-branch-x/wt-branch-y, which git cannot use as a working tree although ${work}/dotfiles/clones-branch-x/wt-branch-y/.git exists; \`git -C ${work}/dotfiles/clones-branch-x/wt-branch-y status\` says why" \
+  "${work}/dotfiles-worktree.stderr"; then
+  echo "FAIL: git-orphaned-branches did not warn about the linked worktree wt-branch-y, which git cannot use, in the ignored clones-branch-x:"
+  cat "${work}/dotfiles-worktree.stderr"
+  status=1
+fi
+
 ###########################################################################
 ## Directories named for a path in a `*-branch-*` working tree.
 ###########################################################################
