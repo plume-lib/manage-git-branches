@@ -39,7 +39,9 @@ sanitize_git_env "${work}"
 # The fake `gh`.  `gh repo view` prints the base repository, which is
 # ${FAKE_GH_PARENT} or, if that is empty, the repository itself, and the
 # default branch, ${FAKE_GH_DEFAULT} or "main"; `gh api graphql` prints
-# ${FAKE_GH_PRS}, and
+# ${FAKE_GH_MENTIONS} for a query about pull requests' comments,
+# ${FAKE_GH_MERGED} for a query about the state of an issue or pull request,
+# and ${FAKE_GH_PRS} for any other query; and
 # any other `gh api` prints ${FAKE_GH_REST}, the lines that the real `gh`
 # would print after applying the `--jq` filter.  All fail if ${FAKE_GH_FAIL}
 # is non-empty.  Each call's arguments are appended to ${work}/gh.log.  The
@@ -52,7 +54,14 @@ printf '%s\n' "\$*" >> "${work}/gh.log"
 if [ -n "\${FAKE_GH_FAIL}" ]; then exit 1; fi
 case "\$1 \$2" in
   'repo view') printf '%s %s\n' "\${FAKE_GH_PARENT:-someone/proj}" "\${FAKE_GH_DEFAULT:-main}" ;;
-  'api graphql') if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}"; fi ;;
+  'api graphql')
+    case "\$*" in
+      *'comments('*) out="\${FAKE_GH_MENTIONS}" ;;
+      *issueOrPullRequest*) out="\${FAKE_GH_MERGED}" ;;
+      *) out="\${FAKE_GH_PRS}" ;;
+    esac
+    if [ -n "\${out}" ]; then printf '%s\n' "\${out}"; fi
+    ;;
   'api -X') if [ -n "\${FAKE_GH_REST}" ]; then printf '%s\n' "\${FAKE_GH_REST}"; fi ;;
   *) exit 1 ;;
 esac
@@ -159,6 +168,49 @@ case "${err}" in
   git-remove-branch-directory ${dir}") ;;
   *) fail "no removal commands for a directory that matches the remote branch: [${err}]" ;;
 esac
+
+# A pull request was closed, and a comment says that a merged pull request
+# supersedes it:  the warning says so and gives the commands.
+: > "${work}/gh.log"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+  FAKE_GH_MENTIONS='7 - 9' FAKE_GH_MERGED='9'
+case "${err}" in
+  *"(someone/proj #7 (closed)), but the branch still exists in the remote; #9, which supersedes #7, was merged; to delete the remote branch and then the directory, run the following (the second command refuses if the directory would then hold the only copy of some work):
+  git -C ${dir} push --force-with-lease=refs/heads/feature:${head} origin --delete refs/heads/feature
+  git-remove-branch-directory ${dir}") ;;
+  *) fail "no removal commands for a superseded pull request: [${err}]" ;;
+esac
+if ! grep -q -F -- 'p7: pullRequest(number: 7)' "${work}/gh.log" \
+  || ! grep -q -F -- 'p9: issueOrPullRequest(number: 9)' "${work}/gh.log"; then
+  fail "did not ask about #7's comments and #9's state: $(cat "${work}/gh.log")"
+fi
+
+# A mention that names the base repository, in any case, counts.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+  FAKE_GH_MENTIONS='7 SomeOne/Proj 9' FAKE_GH_MERGED='9'
+case "${err}" in
+  *"; #9, which supersedes #7, was merged; to delete the remote branch"*) ;;
+  *) fail "no removal commands for a pull request superseded by SomeOne/Proj#9: [${err}]" ;;
+esac
+
+# The superseding pull request has not been merged:  no commands.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+  FAKE_GH_MENTIONS='7 - 9' FAKE_GH_MERGED=''
+case "${err}" in
+  *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a pull request superseded by an unmerged one: [${err}]" ;;
+esac
+
+# A mention of a pull request of another repository does not count, and its
+# state is not asked about.
+: > "${work}/gh.log"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+  FAKE_GH_MENTIONS='7 other/proj 9' FAKE_GH_MERGED='9'
+case "${err}" in
+  *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a pull request superseded by other/proj#9: [${err}]" ;;
+esac
+if grep -q -F -- 'issueOrPullRequest' "${work}/gh.log"; then
+  fail "asked about the state of another repository's pull request: $(cat "${work}/gh.log")"
+fi
 
 # Usage: expect_no_commands DESCRIPTION
 # Scans, with a merged pull request, and fails if the warning gives removal
@@ -305,7 +357,7 @@ dir2="${work}/scan/proj-branch-feature2"
 git clone -q -b feature2 'https://github.com/someone/proj' "${dir2}"
 : > "${work}/gh.log"
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj'; prs b1 false 'MERGED 9 someone/proj')"
-if [ "$(grep -c '^api graphql' "${work}/gh.log")" -ne 1 ]; then
+if [ "$(grep '^api graphql' "${work}/gh.log" | grep -c -F 'headRefName')" -ne 1 ]; then
   fail "not one GraphQL query for two directories: $(cat "${work}/gh.log")"
 fi
 case "${err}" in
