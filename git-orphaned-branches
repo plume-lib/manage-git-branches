@@ -8,10 +8,15 @@
 # A directory whose branch still exists in the remote, but whose GitHub pull
 # requests are all closed or merged, is not listed; instead, a warning about
 # it is printed on standard error.  (This needs the `gh` command.)  If one of
-# the pull requests was merged, the directory has no uncommitted changes to
-# tracked files, and its HEAD is the commit that the remote branch names, the
-# warning also gives the commands that delete the remote branch and then
-# remove the directory.
+# the pull requests was merged, or was closed and superseded by a pull request
+# that was merged, and the directory has no uncommitted changes to tracked
+# files, and its HEAD is the commit that the remote branch names, the warning
+# also gives the commands that delete the remote branch and then remove the
+# directory.  Pull request #N supersedes a pull request if a line of the pull
+# request's description, or of one of its last 100 comments by its author or
+# by an owner, a member, or a collaborator of the repository, starts with
+# "Superseded by #N", as in "Superseded by #12, which makes the same change
+# based on main."  `superseded_pulls` in clone-functions.sh gives the details.
 # Also lists directories that hold nothing but leftovers, such as Eclipse
 # `.project` files and Python `.venv` directories, which is what a branch
 # directory leaves behind when its working tree is gone; `is-deleted-branch`
@@ -323,15 +328,20 @@ pr_candidates=''
 # merged.  Such a directory is very likely obsolete, but it is not reported:
 # the branch is still in the remote, so its removal is a decision for the
 # user, who may want to reopen the pull request or to delete the remote branch
-# first.  If one of the pull requests was merged, the warning gives the
-# commands that do both, when `removal_commands` prints them.  A pull request
-# that was closed without landing leaves its work in no other ref, so
-# `git-remove-branch-directory` would refuse to remove the directory after the
-# first command had deleted the remote branch.
+# first.  If one of the pull requests was merged, or was closed and a merged
+# pull request supersedes it, as `superseded_pulls` decides, the warning gives
+# the commands that do both, when `removal_commands` prints them.
+# `git-remove-branch-directory`, which the second command runs, asks the same
+# questions of GitHub after the first command has deleted the remote branch.
+# A pull request that was closed without landing, and that no merged pull
+# request supersedes, usually leaves its work in no other ref, so
+# `git-remove-branch-directory` would refuse to remove the directory then.
 #
 # One GraphQL query asks about up to 50 branches of one base repository, so
 # that a scan of many branch directories costs a few round trips rather than
-# one per directory.  GraphQL filters pull requests by the name of their head
+# one per directory.  Likewise, `superseded_pulls` asks, in two queries,
+# about the pull requests of all of those branches that no merged pull
+# request is from.  GraphQL filters pull requests by the name of their head
 # branch but not by their head repository, so the head repositories are
 # filtered here.  Only the REST API filters by the owner of the head
 # repository, and it answers about one branch at a time, so it is asked only
@@ -384,6 +394,13 @@ warn_about_closed_prs_in() {
       | ((.value.nodes[] | "\($k) \($more) \(.state) \(.number) \(.headRepository.nameWithOwner // "-")"),
          "\($k) \($more) END")' \
     < /dev/null 2> /dev/null)" || return 0
+  # Each line is "INDEX STATE NUMBER" for one pull request from the branch of
+  # the entry at INDEX, such as "3 CLOSED 7", for each entry whose pull
+  # requests are all closed or merged.
+  wacpi_closed=''
+  # The numbers of the pull requests of the entries none of whose pull
+  # requests was merged.
+  wacpi_unmerged=''
   wacpi_index=0
   wacpi_rest="${wacpi_entries}
 "
@@ -407,11 +424,41 @@ warn_about_closed_prs_in() {
     if printf '%s\n' "${wacpi_states}" | grep -q '^OPEN '; then
       continue
     fi
+    wacpi_closed="${wacpi_closed}$(printf '%s\n' "${wacpi_states}" | sed -e "s/^/$((wacpi_index - 1)) /")
+"
+    if ! printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
+      wacpi_unmerged="${wacpi_unmerged} $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')"
+    fi
+  done
+  [ -n "${wacpi_closed}" ] || return 0
+  # Each line is "CLOSED MERGED" for a pull request CLOSED of an entry that a
+  # merged pull request MERGED supersedes.
+  wacpi_superseded="$(superseded_pulls "${wacpi_base}" "${wacpi_unmerged}")"
+  wacpi_index=0
+  wacpi_rest="${wacpi_entries}
+"
+  while [ -n "${wacpi_rest}" ]; do
+    next_pr_candidate
+    wacpi_states="$(printf '%s' "${wacpi_closed}" | awk -v index_="${wacpi_index}" '$1 == index_ { print $2 " " $3 }')"
+    wacpi_index=$((wacpi_index + 1))
+    [ -n "${wacpi_states}" ] || continue
     wacpi_numbers="$(printf '%s\n' "${wacpi_states}" | sed -e 's/^\([A-Z]*\) \(.*\)/#\2 (\1)/' \
       | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')"
     wacpi_warning="${SCRIPT_NAME}: warning: not listing ${wacpi_dir}:  every pull request for branch ${wacpi_branch} of ${wacpi_head_repo} is closed or merged (${wacpi_base} ${wacpi_numbers% }), but the branch still exists in the remote"
-    wacpi_commands=''
+    wacpi_landed=''
     if printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
+      wacpi_landed=1
+    else
+      wacpi_superseding="$(printf '%s\n' "${wacpi_superseded}" \
+        | awk -v numbers=" $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')" \
+          'index(numbers, " " $1 " ") { print; exit }')"
+      if [ -n "${wacpi_superseding}" ]; then
+        wacpi_landed=1
+        wacpi_warning="${wacpi_warning}; #${wacpi_superseding#* }, which supersedes #${wacpi_superseding%% *}, was merged"
+      fi
+    fi
+    wacpi_commands=''
+    if [ -n "${wacpi_landed}" ]; then
       wacpi_commands="$(removal_commands "${wacpi_dir}" "${wacpi_remote}" \
         "${wacpi_branch}" "${wacpi_commit}" < /dev/null)"
     fi

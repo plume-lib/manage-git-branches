@@ -1,9 +1,10 @@
 #!/bin/sh
 
 # Tests that `git-remove-branch-directory` removes a linked worktree whose
-# commits GitHub holds in a landed pull request, even when the pull request
-# gained commits that the worktree's branch lacks, so that `git-outgoing`
-# cannot tell that the branch's changes have landed.
+# commits GitHub holds in a landed pull request, or in a closed pull request
+# that a landed one supersedes, even when the pull request gained commits
+# that the worktree's branch lacks, so that `git-outgoing` cannot tell that
+# the branch's changes have landed.
 #
 # Usage:
 #   tests/test-git-remove-branch-directory-landed-prs.sh
@@ -44,7 +45,8 @@ github="${work}/github.git"
 # The fake `gh`.  `gh repo view` prints the base repository, someone/proj,
 # and its default branch, main.  `gh api` for a repository's pull requests
 # prints ${FAKE_GH_PULLS}, the lines that the real `gh` would print after
-# applying the `--jq` filter.  `gh api` for a comparison of two commits
+# applying the `--jq` filter.  `gh api graphql` runs fake-gh-superseded.
+# `gh api` for a comparison of two commits
 # prints the comparison's status, which it computes in ${github}, and fails
 # if ${github} lacks either commit, as GitHub does.  All fail if
 # ${FAKE_GH_FAIL} is non-empty.  Each call's arguments are appended to
@@ -56,6 +58,7 @@ printf '%s\n' "\$*" >> "${work}/gh.log"
 if [ -n "\${FAKE_GH_FAIL}" ]; then exit 1; fi
 case "\$1 \$2" in
   'repo view') echo 'someone/proj main' ;;
+  'api graphql') exec "${TESTS_DIR}/fake-gh-superseded" "\$@" ;;
   'api -X')
     case "\$4" in
       */pulls) if [ -n "\${FAKE_GH_PULLS}" ]; then printf '%s\n' "\${FAKE_GH_PULLS}"; fi ;;
@@ -186,7 +189,7 @@ fi
 if [ -n "$(cd "${host}" && "${TESTS_DIR}/../git-outgoing" --only-branch=landed --omitted)" ]; then
   fail "the setup: git-outgoing omits landed, so the test does not test GitHub's answer"
 fi
-FAKE_GH_PULLS="${pr_head} someone/proj"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 export FAKE_GH_PULLS
 run_command 'a landed pull request with later commits' 0 "${work}/proj-branch-landed"
 check_removed 'a landed pull request with later commits' landed
@@ -198,7 +201,7 @@ fi
 # as `mdevc` finds them.
 pr_head="$(make_landed_worktree rmrf)"
 rm -rf "${work}/proj-branch-rmrf"
-FAKE_GH_PULLS="${pr_head} someone/proj"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 run_command 'a removed worktree of a landed pull request' 0 \
   --repository "${host}" "${work}/proj-branch-rmrf"
 check_removed 'a removed worktree of a landed pull request' rmrf
@@ -209,7 +212,7 @@ pr_head="$(make_landed_worktree noupstream --no-upstream)"
 if [ -n "$(git -C "${host}" for-each-ref --format='%(upstream)' refs/heads/noupstream)" ]; then
   fail "the setup: the branch noupstream has an upstream"
 fi
-FAKE_GH_PULLS="${pr_head} someone/proj"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 run_command 'a landed pull request from a branch without an upstream' 0 \
   "${work}/proj-branch-noupstream"
 check_removed 'a landed pull request from a branch without an upstream' noupstream
@@ -218,7 +221,7 @@ check_removed 'a landed pull request from a branch without an upstream' noupstre
 pr_head="$(make_landed_worktree unpushed)"
 echo "unpushed work" >> "${work}/proj-branch-unpushed/unpushed.txt"
 git -C "${work}/proj-branch-unpushed" commit -q -a -m "Unpushed work"
-FAKE_GH_PULLS="${pr_head} someone/proj"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 run_command 'an unpushed commit after a landed pull request' 1 \
   "${work}/proj-branch-unpushed"
 check_kept 'an unpushed commit after a landed pull request' unpushed
@@ -226,19 +229,75 @@ check_kept 'an unpushed commit after a landed pull request' unpushed
 # A pull request from a branch of the same name in another owner's repository
 # is someone else's.
 pr_head="$(make_landed_worktree elsewhere)"
-FAKE_GH_PULLS="${pr_head} other/proj"
+FAKE_GH_PULLS="${pr_head} 1 true other/proj"
 run_command "another repository's landed pull request" 1 \
   "${work}/proj-branch-elsewhere"
 check_kept "another repository's landed pull request" elsewhere
 
-# No landed pull request:  the real `gh` prints nothing for a pull request
-# that was closed without landing.
+# No pull request.
 FAKE_GH_PULLS=''
-run_command 'no landed pull request' 1 "${work}/proj-branch-elsewhere"
-check_kept 'no landed pull request' elsewhere
+run_command 'no pull request' 1 "${work}/proj-branch-elsewhere"
+check_kept 'no pull request' elsewhere
+
+if ! command -v jq > /dev/null 2>&1; then
+  echo "${SCRIPT_NAME}: skipping the tests of superseded pull requests, because jq is not installed"
+else
+  FAKE_GH_STATES='9 MERGED
+10 CLOSED'
+  export FAKE_GH_STATES
+  FAKE_GH_PULLS_JSON="$("${TESTS_DIR}/fake-gh-superseded" --pull-json 1 me 'Fix the bug.' \
+    me NONE 'Superseded by #9, which makes the same change based on main.')"
+  export FAKE_GH_PULLS_JSON
+
+  # A pull request that was closed without landing, but that a landed pull
+  # request supersedes, holds the branch's commits.
+  pr_head="$(make_landed_worktree superseded)"
+  FAKE_GH_PULLS="${pr_head} 1 false someone/proj"
+  : > "${work}/gh.log"
+  run_command 'a superseded pull request' 0 "${work}/proj-branch-superseded"
+  check_removed 'a superseded pull request' superseded
+  if ! grep -q -F 'p1: pullRequest(number: 1)' "${work}/gh.log" \
+    || ! grep -q -F 'p9: issueOrPullRequest(number: 9)' "${work}/gh.log"; then
+    fail "a superseded pull request: gh was not asked about #1 and #9: $(cat "${work}/gh.log")"
+  fi
+
+  # A landed pull request from the branch holds its commits, so GitHub is not
+  # asked about superseding pull requests.
+  pr_head="$(make_landed_worktree landedandclosed)"
+  FAKE_GH_PULLS="${pr_head} 1 true someone/proj
+${pr_head} 2 false someone/proj"
+  : > "${work}/gh.log"
+  run_command 'a landed and a closed pull request' 0 "${work}/proj-branch-landedandclosed"
+  check_removed 'a landed and a closed pull request' landedandclosed
+  if grep -q -F 'api graphql' "${work}/gh.log"; then
+    fail "a landed and a closed pull request: gh was asked about superseding pull requests: $(cat "${work}/gh.log")"
+  fi
+
+  # A pull request that was closed without landing, and that nothing
+  # supersedes, does not hold the branch's commits.
+  pr_head="$(make_landed_worktree closed)"
+  FAKE_GH_PULLS="${pr_head} 1 false someone/proj"
+  FAKE_GH_PULLS_JSON="$("${TESTS_DIR}/fake-gh-superseded" --pull-json 1 me 'Fix the bug.' \
+    me NONE 'This is not superseded by #9.')"
+  run_command 'a closed pull request' 1 "${work}/proj-branch-closed"
+  check_kept 'a closed pull request' closed
+
+  # Nor does a closed pull request that an unmerged pull request supersedes.
+  FAKE_GH_PULLS_JSON="$("${TESTS_DIR}/fake-gh-superseded" --pull-json 1 me 'Superseded by #10')"
+  run_command 'a pull request superseded by an unmerged one' 1 "${work}/proj-branch-closed"
+  check_kept 'a pull request superseded by an unmerged one' closed
+
+  # Nor does a superseded pull request whose last commit lacks the branch's
+  # last commit.
+  FAKE_GH_PULLS="$(git -C "${work}/seed" rev-parse main) 1 false someone/proj"
+  FAKE_GH_PULLS_JSON="$("${TESTS_DIR}/fake-gh-superseded" --pull-json 1 me 'Superseded by #9')"
+  run_command 'a superseded pull request without the commits' 1 "${work}/proj-branch-closed"
+  check_kept 'a superseded pull request without the commits' closed
+  unset FAKE_GH_STATES FAKE_GH_PULLS_JSON
+fi
 
 # When GitHub cannot be asked, nothing is known, so the commits count.
-FAKE_GH_PULLS="${pr_head} someone/proj"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 FAKE_GH_FAIL=1
 export FAKE_GH_FAIL
 run_command 'a failing gh' 1 "${work}/proj-branch-elsewhere"

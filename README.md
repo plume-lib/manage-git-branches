@@ -429,10 +429,17 @@ The commands are:
   A directory whose branch still exists in the remote, but whose GitHub pull
   requests are all closed or merged, is neither listed nor removed; a warning
   about it is printed instead.
-  If one of the pull requests was merged, the directory has no uncommitted
-  changes to tracked files, and its HEAD is the commit that the remote branch
-  names, the warning also gives the commands that delete the remote branch
-  and then remove the directory.
+  If one of the pull requests was merged, or was closed and a merged pull
+  request supersedes it, and the directory has no uncommitted changes to
+  tracked files, and its HEAD is the commit that the remote branch names,
+  the warning also gives the commands that delete the remote branch and then
+  remove the directory.  Pull request #N supersedes a pull request if a line
+  of the pull request's description, or of one of its last 100 comments
+  whose author is the pull request's author or an owner, a member, or a
+  collaborator of the repository, starts with "Superseded by #N" (or
+  "Superseded by" and a link to #N).
+  `git-remove-branch-directory` accepts such a directory's commits, as it
+  accepts those of a landed pull request, once the remote branch is deleted.
 
   Likewise, a warning is printed about a directory named `*-branch-*` that
   is in no git working tree and either holds more than leftovers, such as
