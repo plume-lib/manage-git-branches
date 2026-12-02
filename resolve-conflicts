@@ -169,7 +169,7 @@ run_git_push_to() {
 ## diagnostic.
 print_summary() {
   if [ -n "${summary}${failed_summary}" ]; then
-    echo "${SCRIPT_NAME}: the dependency chains and pulls that failed or that have changes to review:" >&2
+    echo "${SCRIPT_NAME}: the dependency chains and pulls that were skipped, that failed, or that have changes to review:" >&2
     printf '%s' "${summary}${failed_summary}" >&2
   fi
 }

@@ -192,7 +192,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'git-push-to --claude myrepo
   fail "several: the first directory was not pulled exactly once, before the chains: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that failed or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* myrepo-branch-main no such dir (failed)' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: 1 of 2 dependency chains failed')"
@@ -217,7 +217,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'no such directory: no such 
   fail "unpulled: the pull was not tried exactly once: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that failed or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* no such first myrepo-branch-feature (skipped)' \
   '* no such first myrepo-branch-main (skipped)' \
   '* no such first (failed)' \
@@ -242,7 +242,7 @@ if [ "${resolve_status}" -eq 0 ]; then
   fail "skipped: resolve-conflicts succeeded: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that failed or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* no such dir other dir (skipped)' \
   '* other dir myrepo-branch-feature (skipped)' \
   '* myrepo-branch-main no such dir (failed)' \
