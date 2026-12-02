@@ -284,10 +284,15 @@ case "${resolve_output}" in
   *"skipped the chain, because the build of myrepo-branch-feature already failed at its current commit, although no merge broke it: myrepo-branch-other myrepo-branch-feature"*) ;;
   *) fail "broken: the second chain was not skipped: ${resolve_output}" ;;
 esac
+# The summary lists the failed chain after the skipped one.  Its line that
+# starts with "in" names a temporary directory and a commit, so the comparison
+# omits that line.
 expected="$(printf '%s\n' \
   '* myrepo-branch-other myrepo-branch-feature (skipped)' \
+  '* myrepo-branch-main myrepo-branch-feature (failed)' \
+  '    failed to push myrepo-branch-main into myrepo-branch-feature, while building' \
   'resolve-conflicts: 1 of 2 dependency chains failed, and 1 were skipped')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 2)" != "${expected}" ]; then
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 5 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
 fi
 
