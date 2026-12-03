@@ -696,6 +696,16 @@ class ClassifyTest(unittest.TestCase):
                     " github.com"
                 ),
             ),
+            # GitHub closed git's SSH connection, as in a CircleCI job of
+            # typetools/checker-framework.
+            (
+                (
+                    "git-clone-related: destination ../jdk does not exist; will create it.\n"
+                    "Connection to github.com closed by remote host.\n"
+                    "fatal: Could not read from remote repository."
+                ),
+                "Connection to github.com closed by remote host.",
+            ),
             (
                 "\033[31mCaused by: java.net.SocketTimeoutException: Read timed out\033[0m\r",
                 "Caused by: java.net.SocketTimeoutException: Read timed out",
