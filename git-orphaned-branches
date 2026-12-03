@@ -9,14 +9,19 @@
 # requests are all closed or merged, is not listed; instead, a warning about
 # it is printed on standard error.  (This needs the `gh` command.)  If one of
 # the pull requests was merged, or was closed and superseded by a pull request
-# that was merged, and the directory has no uncommitted changes to tracked
-# files, and its HEAD is the commit that the remote branch names, the warning
-# also gives the commands that delete the remote branch and then remove the
-# directory.  Pull request #N supersedes a pull request if a line of the pull
-# request's description, or of one of its last 100 comments by its author or
-# by an owner, a member, or a collaborator of the repository, starts with
-# "Superseded by #N", as in "Superseded by #12, which makes the same change
-# based on main."  `superseded_pulls` in clone-functions.sh gives the details.
+# that was merged, directly or through pull requests that were closed too,
+# and the directory has no uncommitted changes to tracked files, and its HEAD
+# is the commit that the remote branch names, the warning also gives the
+# commands that delete the remote branch and then remove the directory.  Pull
+# request #N supersedes a pull request if a line of the pull request's
+# description, or of one of its last 100 comments by its author or by an
+# owner, a member, or a collaborator of the repository, starts with
+# "Superseded by #N", "Replaced by #N", or "Closing in favor of #N", as in
+# "Superseded by #12, which makes the same change based on main."  A line of
+# a pull request that was closed too, through which a merged pull request
+# supersedes the first one, counts only if the first pull request's author,
+# or an owner, a member, or a collaborator of the repository, wrote it.
+# `superseded_pulls` in clone-functions.sh gives the details.
 # Also lists directories that hold nothing but leftovers, such as Eclipse
 # `.project` files and Python `.venv` directories, which is what a branch
 # directory leaves behind when its working tree is gone; `is-deleted-branch`
@@ -339,19 +344,19 @@ pr_candidates=''
 #
 # One GraphQL query asks about up to 50 branches of one base repository, so
 # that a scan of many branch directories costs a few round trips rather than
-# one per directory.  Likewise, `superseded_pulls` asks, in two queries,
-# about the pull requests of all of those branches that no merged pull
-# request is from.  GraphQL filters pull requests by the name of their head
-# branch but not by their head repository, so the head repositories are
-# filtered here.  Only the REST API filters by the owner of the head
-# repository, and it answers about one branch at a time, so it is asked only
-# about a branch name that has more than the 100 pull requests that one
-# GraphQL answer holds, such as `patch-1`:  among those beyond the first 100
-# may be an open one of the user's.  Its answer, too, is filtered by head
-# repository, because one owner may have both the base repository and a fork
-# of it.  Every query names github.com, the host of every repository that
-# `note_pr_candidate` records, so that `gh` does not ask the host that
-# ${GH_HOST} may name instead.
+# one per directory.  Likewise, `superseded_pulls` asks, in two queries for
+# each step of a chain of superseding pull requests, about the pull requests
+# of all of those branches that no merged pull request is from.  GraphQL
+# filters pull requests by the name of their head branch but not by their
+# head repository, so the head repositories are filtered here.  Only the REST
+# API filters by the owner of the head repository, and it answers about one
+# branch at a time, so it is asked only about a branch name that has more
+# than the 100 pull requests that one GraphQL answer holds, such as
+# `patch-1`:  among those beyond the first 100 may be an open one of the
+# user's.  Its answer, too, is filtered by head repository, because one owner
+# may have both the base repository and a fork of it.  Every query names
+# github.com, the host of every repository that `note_pr_candidate` records,
+# so that `gh` does not ask the host that ${GH_HOST} may name instead.
 warn_about_closed_prs() {
   [ -n "${pr_candidates}" ] || return 0
   for wacp_base in $(printf '%s' "${pr_candidates}" | cut -f 1 | sort -u); do
@@ -431,8 +436,9 @@ warn_about_closed_prs_in() {
     fi
   done
   [ -n "${wacpi_closed}" ] || return 0
-  # Each line is "CLOSED MERGED" for a pull request CLOSED of an entry that a
-  # merged pull request MERGED supersedes.
+  # Each line is a chain "CLOSED ... MERGED" for a pull request CLOSED of an
+  # entry that a merged pull request MERGED supersedes, as `superseded_pulls`
+  # prints.
   wacpi_superseded="$(superseded_pulls "${wacpi_base}" "${wacpi_unmerged}")"
   wacpi_index=0
   wacpi_rest="${wacpi_entries}
@@ -454,7 +460,13 @@ warn_about_closed_prs_in() {
           'index(numbers, " " $1 " ") { print; exit }')"
       if [ -n "${wacpi_superseding}" ]; then
         wacpi_landed=1
-        wacpi_warning="${wacpi_warning}; #${wacpi_superseding#* }, which supersedes #${wacpi_superseding%% *}, was merged"
+        # Such as "#9, which supersedes #7, was merged" for "7 9", and "#8
+        # supersedes #7, and #9, which supersedes #8, was merged" for "7 8 9".
+        wacpi_warning="${wacpi_warning}; $(printf '%s\n' "${wacpi_superseding}" | awk '{
+            for (i = 2; i < NF; i++) { printf "#%s supersedes #%s, ", $i, $(i - 1) }
+            if (NF > 2) { printf "and " }
+            printf "#%s, which supersedes #%s, was merged", $(NF), $(NF - 1)
+          }')"
       fi
     fi
     wacpi_commands=''

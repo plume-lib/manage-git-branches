@@ -30,11 +30,11 @@
 #    because the agent would be asked to fix a failure that the chain's merge
 #    did not cause,
 #  * pull each chain's first directory with `git-push-to`, given that single
-#    directory, before the first chain that starts with it, and add the
-#    "--no-pull-first" option to every chain, so that all chains that start
-#    with a directory merge the same commit of it (see `git-push-to`, under
-#    "Several chains"); a chain is skipped if its first directory could not
-#    be pulled,
+#    directory, before the first chain that starts with it, unless an earlier
+#    chain pushed into it, and add the "--no-pull-first" option to every
+#    chain, so that all chains that start with a directory merge the same
+#    commit of it (see `git-push-to`, under "Several chains"); a chain is
+#    skipped if its first directory could not be pulled,
 #  * if every chain succeeded, start over, until no chain has conflicts.
 # It fails if a chain or a pull fails, or if chains with conflicts remain
 # after ${max_rounds} rounds.  It ends with a summary of the chains and pulls
@@ -217,9 +217,11 @@ while :; do
   # The directories of chains that failed, each followed by a newline, whose
   # build already failed at their current commit, although no merge broke it.
   broken_dirs="${newline}"
+  # The directories of this round's chains so far, each followed by a newline,
+  # that were pulled or that a chain pushed into.
+  updated_dirs="${newline}"
   # The first directories of this round's chains so far, each followed by a
-  # newline, that were pulled, and that could not be pulled.
-  pulled_dirs="${newline}"
+  # newline, that could not be pulled.
   unpulled_dirs="${newline}"
   IFS="${newline}"
   for chain in ${chains}; do
@@ -232,11 +234,11 @@ while :; do
         skip_reason='an earlier chain did not update its first directory'
         ;;
       *)
-        case "${pulled_dirs}${unpulled_dirs}" in
+        case "${updated_dirs}${unpulled_dirs}" in
           *"${newline}$1${newline}"*) ;;
           *)
             if run_git_push_to "$1"; then
-              pulled_dirs="${pulled_dirs}$1${newline}"
+              updated_dirs="${updated_dirs}$1${newline}"
               if [ -n "${push_lines}" ]; then
                 summary="${summary}* $1${newline}${push_lines}${newline}"
               fi
@@ -286,8 +288,12 @@ while :; do
           broken_dirs="${broken_dirs}${dir}${newline}"
         fi
       done
-    elif [ -n "${push_lines}" ]; then
-      summary="${summary}* $*${newline}${push_lines}${newline}"
+    else
+      if [ -n "${push_lines}" ]; then
+        summary="${summary}* $*${newline}${push_lines}${newline}"
+      fi
+      shift
+      for dir in "$@"; do updated_dirs="${updated_dirs}${dir}${newline}"; done
     fi
   done
   IFS="${saved_ifs}"

@@ -2767,7 +2767,7 @@ class PushCommandsTest(unittest.TestCase):
     def test_pull_each_first_directory_once(self):
         """Each first directory is pulled once, before its first chain; no chain pulls it."""
         chains = [
-            pr_status.PushChains([["up", "a", "b"], ["up", "c"], ["b", "d"]], [], True, [], []),
+            pr_status.PushChains([["up", "a", "b"], ["up", "c"], ["g", "d"]], [], True, [], []),
             pr_status.PushChains([["up2", "e"], ["up", "f"]], [], True, [], []),
         ]
         commands = pr_status.push_commands([self.model(), self.model()], chains, "/base")
@@ -2777,7 +2777,7 @@ class PushCommandsTest(unittest.TestCase):
                 "git-push-to up && \\",
                 "git-push-to --no-pull-first \\",
                 "git-push-to --no-pull-first \\",
-                "git-push-to b && \\",
+                "git-push-to g && \\",
                 "git-push-to --no-pull-first \\",
                 "git-push-to up2 && \\",
                 "git-push-to --no-pull-first \\",
@@ -2785,6 +2785,36 @@ class PushCommandsTest(unittest.TestCase):
             ],
         )
         self.assertEqual(commands.chain_count, 5)
+
+    def test_no_pull_of_pushed_directory(self):
+        """A first directory that an earlier chain pushed into is not pulled."""
+        chains = [
+            pr_status.PushChains(
+                [["up", "a", "b"], ["b", "c"], ["up", "d"], ["b", "e"]], [], True, [], []
+            ),
+        ]
+        commands = pr_status.push_commands([self.model()], chains, "/base")
+        self.assertEqual(
+            commands.lines,
+            [
+                "cd /base && \\",
+                "git-push-to up && \\",
+                "git-push-to --no-pull-first \\",
+                "  up \\",
+                "  a \\",
+                "  b && \\",
+                "git-push-to --no-pull-first \\",
+                "  b \\",
+                "  c && \\",
+                "git-push-to --no-pull-first \\",
+                "  up \\",
+                "  d && \\",
+                "git-push-to --no-pull-first \\",
+                "  b \\",
+                "  e && \\",
+                'echo "success"',
+            ],
+        )
 
     def test_dormant_note(self):
         """The notes list the omitted dormant PRs with conflicts, not as lacking a working copy."""
