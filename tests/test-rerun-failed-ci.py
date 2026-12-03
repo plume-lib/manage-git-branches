@@ -494,6 +494,9 @@ class FakeServer:
     ) -> None:
         """Serve GitHub Actions run 100, whose latest attempt has the given jobs.
 
+        This also serves the repository, whose default branch is main, and its successful
+        runs of the run's workflow on main, of which there are none.
+
         Args:
             status: the run's status.
             conclusion: the run's conclusion.
@@ -517,6 +520,10 @@ class FakeServer:
         page = [{"jobs": [{"id": i, "name": n, "conclusion": c} for i, n, c in jobs]}]
         self.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = page
         self.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = page
+        self.gh["repos/org/repo"] = {"default_branch": "main"}
+        self.gh["repos/org/repo/actions/workflows/7/runs?branch=main&status=success&per_page=5"] = {
+            "workflow_runs": []
+        }
 
     def gha_job(
         self, job: int, log: str | None, annotation: str = "Exit code 1.", level: str = "failure"
@@ -579,6 +586,13 @@ class RerunTestCase(unittest.TestCase):
             The output (standard output and standard error).
         """
         self.server.reruns.clear()
+        # Each run of the program starts with empty caches, as a new process does.
+        for cached in [
+            rerun_failed_ci.gha_default_branch,
+            rerun_failed_ci.gha_reference_runs,
+            rerun_failed_ci.gha_finished_run_jobs,
+        ]:
+            cached.cache_clear()
         output = io.StringIO()
         with (
             mock.patch.object(sys, "argv", ["rerun-failed-ci", *args]),
@@ -1963,6 +1977,18 @@ class RerunLabelTest(unittest.TestCase):
         self.assertEqual(rerun_failed_ci.rerun_label("cancelled"), "transient: cancelled")
 
 
+def gha_log(*lines: str) -> str:
+    """Return the whole log of a GitHub Actions job that has the given lines.
+
+    Args:
+        lines: the lines of the log, without timestamps.
+
+    Returns:
+        The log, in which each line starts with a timestamp, as GitHub Actions writes it.
+    """
+    return "".join(f"2026-12-03T13:36:28.4940402Z {line}\n" for line in lines)
+
+
 def timed_log(*durations: str) -> str:
     """Return the whole log of a GitHub Actions job whose builds took the given durations.
 
@@ -1974,10 +2000,8 @@ def timed_log(*durations: str) -> str:
     Returns:
         The log, in which each line starts with a timestamp, as GitHub Actions writes it.
     """
-    return "".join(
-        f"2026-12-03T13:36:28.4940402Z {line}\n"
-        for duration in durations
-        for line in ("+ ./gradlew build", "Compiling", duration)
+    return gha_log(
+        *(line for duration in durations for line in ("+ ./gradlew build", "Compiling", duration))
     )
 
 
@@ -2064,6 +2088,87 @@ class SlowRunnerTest(unittest.TestCase):
                 timed_log("BUILD SUCCESSFUL in 1m 23s", "[INFO] Total time:  0.170 s"),
                 "URL",
             )
+        )
+
+    def test_failed_build(self) -> None:
+        """A failed build, such as one that gradlew-retry retries, is not compared."""
+        maven_log = gha_log(
+            "+ mvn verify",
+            "[INFO] BUILD SUCCESS",
+            "[INFO] Total time:  01:25 min",
+            "+ mvn verify",
+            "[INFO] BUILD SUCCESS",
+            "[INFO] Total time:  03:40 min",
+        )
+        for log, reference_log in [
+            (
+                timed_log("BUILD SUCCESSFUL in 1m 25s", "BUILD SUCCESSFUL in 3m 40s"),
+                timed_log(
+                    "BUILD FAILED in 3s", "BUILD SUCCESSFUL in 1m 23s", "BUILD SUCCESSFUL in 3m 35s"
+                ),
+            ),
+            (
+                maven_log,
+                gha_log(
+                    "+ mvn verify",
+                    "[INFO] BUILD FAILURE",
+                    "[INFO] Total time:  3.000 s",
+                    "+ mvn verify",
+                    "[INFO] BUILD SUCCESS",
+                    "[INFO] Total time:  01:23 min",
+                    "+ mvn verify",
+                    "[INFO] BUILD SUCCESS",
+                    "[INFO] Total time:  03:35 min",
+                ),
+            ),
+        ]:
+            with self.subTest(reference_log=reference_log):
+                self.assertIsNone(rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"))
+                # A failed build of the timed-out job is not compared either.
+                self.assertIsNone(rerun_failed_ci.slow_runner_reason(reference_log, log, "URL"))
+
+    def test_same_command(self) -> None:
+        """A build is compared with the build of the same step and command."""
+        reference_log = gha_log(
+            "##[group]Run ./gradlew assemble",
+            "./gradlew assemble",
+            "##[endgroup]",
+            "BUILD SUCCESSFUL in 40s",
+            "##[group]Run ./checks.sh",
+            "./checks.sh",
+            "##[endgroup]",
+            "+ ./gradlew javadoc",
+            "BUILD SUCCESSFUL in 30s",
+            "+ ./gradlew test",
+            "BUILD SUCCESSFUL in 1m 40s",
+        )
+        # The change under test adds a step and a command, each of which runs a build that
+        # the reference job does not run, and the change slows neither of the other builds.
+        log = gha_log(
+            "##[group]Run ./gradlew spotlessCheck",
+            "./gradlew spotlessCheck",
+            "##[endgroup]",
+            "BUILD SUCCESSFUL in 5m",
+            "##[group]Run ./gradlew assemble",
+            "./gradlew assemble",
+            "##[endgroup]",
+            "BUILD SUCCESSFUL in 41s",
+            "##[group]Run ./checks.sh",
+            "./checks.sh",
+            "##[endgroup]",
+            "+ ./gradlew checkstyle",
+            "BUILD SUCCESSFUL in 1m 40s",
+            "+ ./gradlew javadoc",
+            "BUILD SUCCESSFUL in 31s",
+            "+ ./gradlew test",
+        )
+        self.assertIsNone(rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"))
+        # On a slow runner, each build that both jobs ran was slow.
+        log = log.replace("in 41s", "in 2m").replace("in 31s", "in 1m 30s")
+        self.assertEqual(
+            rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"),
+            "slow runner: BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL);"
+            " each of 2 builds took at least 3.0 times as long",
         )
 
 
@@ -3264,7 +3369,6 @@ Cleaning up orphan processes
         s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "cancelled")])
         s.gh_logs.pop(103)
         s.gha_job(103, None, GHA_TIMEOUT)
-        s.gh["repos/org/repo"] = {"default_branch": "main"}
         runs = "repos/org/repo/actions/workflows/7/runs?branch=main&status=success&per_page=5"
         s.gh[runs] = {"workflow_runs": [{"id": 90}, {"id": 80}]}
         # The latest successful run has no successful job c, so the reference job is the
@@ -3301,11 +3405,49 @@ Cleaning up orphan processes
         s.gh[runs] = {"workflow_runs": [{"id": 90}]}
         output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
         self.assertIn("c: timed out, not transient", output)
-        # Nor is it if a log cannot be read.
+        # If a log cannot be read, whether the job failed transiently is unknown.
         s.gh[runs] = {"workflow_runs": [{"id": 80}]}
         del s.gh["repos/org/repo/actions/jobs/103/logs"]
-        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
-        self.assertIn("c: timed out, not transient", output)
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN, status=1)
+        self.assertIn(
+            "cannot determine whether the runner of timed-out GitHub Actions job c (103) was"
+            " slow: gh: Not Found (HTTP 404)",
+            output,
+        )
+        self.assertNotIn("not transient", output)
+
+    def test_timed_out_slow_runners(self) -> None:
+        """The reference jobs of several timed-out jobs are found with one set of requests."""
+        s = self.server
+        s.gha_run(
+            "completed",
+            "failure",
+            [(101, "a", "failure"), (103, "c", "cancelled"), (104, "d", "cancelled")],
+        )
+        slow_log = timed_log("BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s")
+        for job in [103, 104]:
+            s.gh_logs.pop(job, None)
+            s.gha_job(job, None, GHA_TIMEOUT)
+            s.gh[f"repos/org/repo/actions/jobs/{job}/logs"] = slow_log
+        runs = "repos/org/repo/actions/workflows/7/runs?branch=main&status=success&per_page=5"
+        s.gh[runs] = {"workflow_runs": [{"id": 80}]}
+        jobs = "repos/org/repo/actions/runs/80/jobs?filter=latest&per_page=100"
+        s.gh[jobs] = [
+            {
+                "jobs": [
+                    {"id": 83, "name": "c", "conclusion": "success"},
+                    {"id": 84, "name": "d", "conclusion": "success"},
+                ]
+            }
+        ]
+        for job in [83, 84]:
+            s.gh[f"repos/org/repo/actions/jobs/{job}/logs"] = REFERENCE_LOG
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn("c: transient: slow runner", output)
+        self.assertIn("d: transient: slow runner", output)
+        for path in ["repos/org/repo", runs, jobs]:
+            with self.subTest(path=path):
+                self.assertEqual(s.gh_requests.count(path), 1)
 
     def test_concurrency_cancelled(self) -> None:
         """A run that its concurrency group cancelled is rerun, unless a newer run exists."""
