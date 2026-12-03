@@ -5,8 +5,9 @@ problem with the code.
 
 Usage:
   rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
-                  [--exit-3-if-reran] [--exit-4-if-not-transient]
-                  [--exit-5-if-blocked] [PR | BRANCH | URL]...
+                  [--stop-if-not-transient] [--exit-3-if-reran]
+                  [--exit-4-if-not-transient] [--exit-5-if-blocked]
+                  [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -194,6 +195,16 @@ made before the failure stand.  A caller can use
 this option when it will push a fix if any job needs one, because the push starts a new
 CI run, which makes a rerun of the other jobs a waste.
 
+With `--stop-if-not-transient`, which requires `--only-if-all-transient`, for each PR,
+BRANCH, or URL, this command examines no job after one that did not fail transiently,
+and it prints "Examining no more jobs:" and the name of that job.  The jobs that it does
+not examine would not be rerun anyway.  A caller that needs to know only whether some
+job needs a fix can use this option to get the answer sooner.
+
+This command reads the logs of the failed jobs of a build, workflow, or workflow run in
+parallel, and the GitHub Actions workflow runs of a pull request's failed checks too,
+making at most MAX_CONCURRENT_REQUESTS requests at once.
+
 The exit status is 1 if some build could not be examined or rerun, and 0 otherwise.  A
 build, workflow, or workflow run that is still in progress and could not be fully
 examined does not make the exit status 1, because a later invocation examines it again.
@@ -250,6 +261,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import contextlib
 import enum
 import functools
@@ -264,18 +276,22 @@ import time
 import urllib.error
 import urllib.parse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import ci_build
 import request_util
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Hashable
 
 PROGRAM = Path(sys.argv[0]).name
 # The advice for a build that is still in progress.  Even if some completed job of the
 # build did not fail transiently, running again can rerun the build's other jobs.
 RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
+
+# The most requests, such as `gh` commands, that this program makes at once.  GitHub's
+# secondary rate limit allows at most 100 concurrent requests.
+MAX_CONCURRENT_REQUESTS = 8
 
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
@@ -1801,6 +1817,80 @@ class DeferredRerun(NamedTuple):
     rerun: Callable[[], bool]
 
 
+# The result of a function that a Prefetcher calls.
+T = TypeVar("T")
+
+
+class Prefetcher:
+    """Calls functions in background threads, before their results are needed.
+
+    Each function is one that makes requests, such as gha_jobs, so that its threads spend
+    their time waiting for servers.  A prefetched result serves only the first call of
+    the same function with the same arguments, so that a later call makes its requests
+    again and sees any change, as after a rerun.
+
+    Attributes:
+        pool: the threads, or None before the first call of submit.
+        futures: a map from a function and its arguments to the future result of the
+            prefetch of that call, for each prefetch that no call of call has used.
+    """
+
+    def __init__(self) -> None:
+        """Create a Prefetcher that has started no thread."""
+        self.pool: concurrent.futures.ThreadPoolExecutor | None = None
+        self.futures: dict[
+            tuple[Callable[..., Any], tuple[Hashable, ...]], concurrent.futures.Future[Any]
+        ] = {}
+
+    def submit(self, function: Callable[..., T], *args: Any) -> concurrent.futures.Future[T]:
+        """Start calling the given function on args in a background thread.
+
+        Args:
+            function: a function, such as gha_jobs.
+            args: the arguments of function.
+
+        Returns:
+            The future result of the call.
+        """
+        if self.pool is None:
+            self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_REQUESTS)
+        return self.pool.submit(function, *args)
+
+    def prefetch(self, function: Callable[..., Any], *args: Hashable) -> None:
+        """Start calling the given function on args, unless a prefetch of the call is unused.
+
+        Args:
+            function: a function, such as gha_jobs.
+            args: the arguments of function.
+        """
+        key = (function, args)
+        if key not in self.futures:
+            self.futures[key] = self.submit(function, *args)
+
+    def call(self, function: Callable[..., T], *args: Hashable) -> T:
+        """Return the result of the given function on args.
+
+        The result is that of an unused prefetch of the call, if there is one; otherwise,
+        this calls function.  Either way, if function raises an exception, so does this.
+
+        Args:
+            function: a function, such as gha_jobs.
+            args: the arguments of function.
+
+        Returns:
+            The result of function.
+        """
+        future = self.futures.pop((function, args), None)
+        return function(*args) if future is None else future.result()
+
+    def close(self) -> None:
+        """Discard the unused prefetches, and wait until no thread is calling a function."""
+        self.futures.clear()
+        if self.pool is not None:
+            self.pool.shutdown(cancel_futures=True)
+            self.pool = None
+
+
 class Rerunner:
     """Reruns the transiently failed or cancelled jobs of CI builds.
 
@@ -1813,6 +1903,10 @@ class Rerunner:
         only_if_all_transient: True if, for each pull request or URL, this should rerun
             nothing unless it would rerun every failed or cancelled job that it examines
             for it.
+        stop_if_not_transient: True if, for each pull request or URL, this should
+            examine no job after one that did not fail transiently.  It is True only if
+            only_if_all_transient is, so that the jobs that this does not examine would
+            not be rerun anyway.
         status: the exit status so far:  1 if some build that is not in progress could
             not be examined or rerun, and 0 otherwise.
         reran: True if some job has been rerun.
@@ -1835,13 +1929,25 @@ class Rerunner:
         unexamined: True if some failed or cancelled check, build, or job could not be
             examined or rerun, as when the check is from an unsupported CI service or the
             log of a job cannot be read.
+        stopped: True if stop_if_not_transient is True and some job that was examined
+            since the previous call to rerun_deferred did not fail transiently, so that
+            this examines no more jobs until the next call to rerun_deferred.
+        prefetcher: the Prefetcher that reads the jobs and logs of builds before this
+            examines them.
     """
 
-    def __init__(self, dry_run: bool, max_attempts: int, only_if_all_transient: bool) -> None:
+    def __init__(
+        self,
+        dry_run: bool,
+        max_attempts: int,
+        only_if_all_transient: bool,
+        stop_if_not_transient: bool = False,
+    ) -> None:
         """Create a Rerunner."""
         self.dry_run = dry_run
         self.max_attempts = max_attempts
         self.only_if_all_transient = only_if_all_transient
+        self.stop_if_not_transient = stop_if_not_transient and only_if_all_transient
         self.status = 0
         self.reran = False
         self.real_failure = False
@@ -1852,6 +1958,8 @@ class Rerunner:
         self.examining_blocked = False
         self.withheld = False
         self.unexamined = False
+        self.stopped = False
+        self.prefetcher = Prefetcher()
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -1882,6 +1990,9 @@ class Rerunner:
         check failed: " and formatting, as in "  build: not transient; formatting check
         failed: The following files had format violations:".
 
+        With stop_if_not_transient, this also prints "Examining no more jobs:  JOB did not
+        fail transiently." and sets stopped.
+
         Args:
             job: the name of a job, such as "build".
             formatting: the line that shows that a formatting check of the job failed, as
@@ -1893,6 +2004,9 @@ class Rerunner:
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
+        if self.stop_if_not_transient:
+            print(f"Examining no more jobs:  {job} did not fail transiently.")
+            self.stopped = True
 
     def warn(self, message: str, in_progress: bool = False) -> None:
         """Print the given warning and, unless in_progress, make the exit status a failure.
@@ -1980,11 +2094,13 @@ class Rerunner:
 
         A job is not to be rerun if not_rerun or warn was called since the previous
         call to this.  If a rerun request fails, this makes no further reruns.  This
-        discards the deferred reruns and the reason that a job is not to be rerun, so
-        that the next call considers only the builds that are examined after this one.
+        discards the deferred reruns and the reason that a job is not to be rerun, and it
+        sets stopped to False, so that the next call considers only the builds that are
+        examined after this one.
         """
         deferred, self.deferred = self.deferred, []
         reason, self.not_all_transient = self.not_all_transient, None
+        self.stopped = False
         if not deferred:
             return
         if reason is not None:
@@ -2055,17 +2171,23 @@ class Rerunner:
         # The stage and the record of each cancelled job to rerun.
         cancelled_jobs: list[tuple[str, dict[str, Any]]] = []
         by_id = {r["id"]: r for r in records}
-        for job in (
+        failed_jobs = [
             r
             for r in records
             if r["type"] == "Job" and r["result"] in {*AZURE_FAILED, AZURE_CANCELLED}
-        ):
+        ]
+        # The future log of each job, read in parallel with the other jobs' logs.
+        logs = {
+            job["id"]: self.prefetcher.submit(azure_job_log, api, job, records)
+            for job in failed_jobs
+        }
+        for job in failed_jobs:
             stage = azure_stage(job, by_id)
             name = stage.get("identifier") or ""
             stage_attempts[name] = max(
                 stage_attempts.get(name, 0), stage.get("attempt") or job.get("attempt") or 1
             )
-            log = azure_job_log(api, job, records)
+            log = logs[job["id"]].result()
             reason: str | Cancelled | None
             # The line that shows that a formatting check of the job failed, or None.
             formatting: str | None = None
@@ -2088,6 +2210,8 @@ class Rerunner:
                     cancelled_jobs.append((name, job))
             elif log.read:
                 self.report_real_failure(job["name"], formatting)
+                if self.stopped:
+                    return
                 result = "not transient"
             else:
                 self.warn(
@@ -2361,6 +2485,10 @@ class Rerunner:
         cancelled_ids = set()
         # The name of the first job that did not fail transiently, or None if there is none.
         real_failure = None
+        # Read the logs in parallel.
+        for job in failed_jobs:
+            if job["status"] not in {CIRCLECI_CANCELLED, "infrastructure_fail"}:
+                self.prefetcher.prefetch(circleci_job_log, wf["project_slug"], job["job_number"])
         for job in failed_jobs:
             if job["status"] == CIRCLECI_CANCELLED:
                 cancelled_ids.add(job["id"])
@@ -2369,7 +2497,9 @@ class Rerunner:
                 reason = "CircleCI infrastructure failure"
             else:
                 try:
-                    log = circleci_job_log(wf["project_slug"], job["job_number"])
+                    log = self.prefetcher.call(
+                        circleci_job_log, wf["project_slug"], job["job_number"]
+                    )
                 except request_util.REQUEST_ERRORS as e:
                     self.warn(
                         f"cannot read the log of CircleCI job {job['name']}"
@@ -2381,6 +2511,8 @@ class Rerunner:
                 reason, formatting = examine_log(log)
                 if reason is None:
                     self.report_real_failure(job["name"], formatting)
+                    if self.stopped:
+                        return
                     all_transient = False
                     real_failure = real_failure or job["name"]
                     continue
@@ -2457,7 +2589,7 @@ class Rerunner:
                 ".../actions/runs/123/job/456", or None to examine every job.
         """
         try:
-            run_json = request_util.gh_api(f"repos/{repo}/actions/runs/{run}")
+            run_json = self.prefetcher.call(gha_run, repo, run)
         except request_util.REQUEST_ERRORS as e:
             self.warn(f"cannot read GitHub Actions workflow run {run}: {request_util.failure(e)}")
             return
@@ -2485,8 +2617,8 @@ class Rerunner:
 
         # The jobs of the latest attempt of the run, and the jobs of every attempt.
         try:
-            latest_jobs = gha_jobs(repo, run, "latest")
-            all_jobs = gha_jobs(repo, run, "all")
+            latest_jobs = self.prefetcher.call(gha_jobs, repo, run, "latest")
+            all_jobs = self.prefetcher.call(gha_jobs, repo, run, "all")
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the jobs of GitHub Actions workflow run {run}:"
@@ -2501,7 +2633,9 @@ class Rerunner:
         def job_annotations(job_id: int) -> list[str] | None:
             if job_id not in annotations:
                 try:
-                    annotations[job_id] = gha_failure_annotations(repo, job_id)
+                    annotations[job_id] = self.prefetcher.call(
+                        gha_failure_annotations, repo, job_id
+                    )
                 except request_util.REQUEST_ERRORS:
                     annotations[job_id] = None
             return annotations[job_id]
@@ -2521,6 +2655,11 @@ class Rerunner:
             if not failed_jobs:
                 print(f"  Job {only_job} is not a failed job of the latest attempt.")
                 return
+        # Read the annotations and logs of the jobs to examine in parallel.  The loop below
+        # reads them for each job that it examines.
+        for job in failed_jobs:
+            self.prefetcher.prefetch(gha_failure_annotations, repo, job["id"])
+            self.prefetcher.prefetch(gha_log_failed, repo, job["id"])
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if run_json["conclusion"] == "failure":
@@ -2647,7 +2786,9 @@ class Rerunner:
         to_examine = collections.deque(failed_jobs)
         while to_examine:
             job = to_examine.popleft()
-            log = gha_job_log(repo, job["id"], job_annotations(job["id"]))
+            log = gha_job_log(
+                self.prefetcher.call(gha_log_failed, repo, job["id"]), job_annotations(job["id"])
+            )
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
             started_after = False
@@ -2742,6 +2883,8 @@ class Rerunner:
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
                     self.report_real_failure(job["name"], examination.formatting, timed_out)
+                    if self.stopped:
+                        return
                     real_failure = real_failure or job["name"]
                 else:
                     self.warn(
@@ -2980,6 +3123,8 @@ class Rerunner:
         if not failed:
             print(f"No failed checks for pull request {description}.")
             return
+        # Read the GitHub Actions runs while is_blocked runs.
+        self.prefetch_checks(failed)
         if self.is_blocked(pr, description):
             print(
                 f"Pull request {description} is blocked by an open prerequisite, so"
@@ -2991,14 +3136,37 @@ class Rerunner:
         finally:
             self.examining_blocked = False
 
+    def prefetch_checks(self, failed: list[dict[str, Any]]) -> None:
+        """Start reading the GitHub Actions workflow runs of the given checks, and their jobs.
+
+        This reads each run that examine_checks would examine, in background threads, so
+        that examine_checks need not wait for the runs one at a time.
+
+        Args:
+            failed: the failed or cancelled checks of a pull request, as for examine_checks.
+        """
+        for check in failed:
+            if check.get("state") == "ACTION_REQUIRED":
+                continue
+            parsed = ci_build.GithubActionsRunUrlParts.from_url(check["link"])
+            if parsed is None or ("gha", parsed.repo, parsed.run) in self.examined:
+                continue
+            self.prefetcher.prefetch(gha_run, parsed.repo, parsed.run)
+            for which in ["latest", "all"]:
+                self.prefetcher.prefetch(gha_jobs, parsed.repo, parsed.run, which)
+
     def examine_checks(self, failed: list[dict[str, Any]]) -> None:
         """Rerun the transiently failed or cancelled jobs of the given checks of a pull request.
+
+        With stop_if_not_transient, this examines no more checks once stopped is True.
 
         Args:
             failed: the failed or cancelled checks of a pull request, each as a dict parsed
                 from the JSON of `gh pr checks`, with keys such as "name" and "link".
         """
         for check in failed:
+            if self.stopped:
+                return
             if check.get("state") == "ACTION_REQUIRED":
                 print(
                     f"{check['name']}: skipping a check that requires action, such as approval:"
@@ -3163,7 +3331,9 @@ def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
             import pr_status  # ruff: ignore[import-outside-top-level]
 
         with contextlib.chdir(working_copies_directory()), contextlib.redirect_stderr(messages):
-            cfg = pr_status.load_config(PROGRAM)
+            # Only the configuration of repository gh matters, so pr-status need not
+            # read the other repositories, which can take many seconds.
+            cfg = pr_status.load_config(PROGRAM, gh.split("/")[1])
             names = [name for name in cfg["order"] if cfg["repos"][name]["gh"].lower() == gh]
             if not names:
                 return frozenset()
@@ -3384,6 +3554,23 @@ def circleci_job_log(slug: str, job: int) -> str:
     return "\n".join(output)
 
 
+def gha_run(repo: str, run: int) -> dict[str, Any]:
+    """Return the given GitHub Actions workflow run.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run: the id of a workflow run of the repository, an integer such as 123 in
+            "https://github.com/ORG/REPO/actions/runs/123".
+
+    Returns:
+        The run, as a dict parsed from the GitHub API's JSON, with keys such as "name",
+        "status", and "conclusion".
+    """
+    return request_util.gh_api(f"repos/{repo}/actions/runs/{run}")
+
+
 def gha_jobs(repo: str, run: int, which: str) -> list[dict[str, Any]]:
     """Return the jobs of the given GitHub Actions workflow run.
 
@@ -3404,8 +3591,27 @@ def gha_jobs(repo: str, run: int, which: str) -> list[dict[str, Any]]:
     return [job for page in pages for job in page["jobs"]]
 
 
-def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
-    """Return the log of the given GitHub Actions job's failed steps, and the given annotations.
+def gha_log_failed(repo: str, job: int) -> str:
+    """Return the output of `gh run view --log-failed` for the given GitHub Actions job.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+
+    Returns:
+        The output, or "" if `gh` fails.
+    """
+    try:
+        return request_util.run(
+            ["gh", "run", "view", "--repo", repo, "--job", str(job), "--log-failed"]
+        )
+    except request_util.REQUEST_ERRORS:
+        return ""
+
+
+def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
+    """Return the log of a GitHub Actions job's failed steps, and the given annotations.
 
     The errors in the result are the job's failure annotations.  Warning and notice
     annotations are omitted, because a step that succeeded can produce them.  If `gh`
@@ -3417,21 +3623,14 @@ def gha_job_log(repo: str, job: int, annotations: list[str] | None) -> JobLog:
     is then empty.
 
     Args:
-        repo: a repository's GitHub slug, such as "ORG/REPO".
-        job: the id of a job of the repository, an integer such as 456 in
-            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+        log: the output of `gh run view --log-failed` for a job, as gha_log_failed
+            returns it.
         annotations: the job's failure annotations, as gha_failure_annotations returns
             them, or None if they cannot be read.
 
     Returns:
         The log and the failure annotations.
     """
-    try:
-        log = request_util.run(
-            ["gh", "run", "view", "--repo", repo, "--job", str(job), "--log-failed"]
-        )
-    except request_util.REQUEST_ERRORS:
-        log = ""
     # Each line starts with the job name and the step name, each followed by a tab.
     fields = [line.split("\t", 2) for line in log.splitlines()]
     parts = [line_fields[-1] for line_fields in fields]
@@ -3461,7 +3660,7 @@ def gha_failure_annotations(repo: str, job: int) -> list[str]:
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
-        job: the id of a job of the repository, as for gha_job_log.
+        job: the id of a job of the repository, as for gha_log_failed.
 
     Returns:
         The messages, such as "The runner has received a shutdown signal.".
@@ -3563,6 +3762,12 @@ def main() -> int:
         help="for each argument, rerun nothing unless every failed or cancelled job is to be rerun",
     )
     parser.add_argument(
+        "--stop-if-not-transient",
+        action="store_true",
+        help="with --only-if-all-transient, for each argument, examine no job after one that"
+        " did not fail transiently",
+    )
+    parser.add_argument(
         "--exit-3-if-reran", action="store_true", help="exit with status 3 if a job was rerun"
     )
     parser.add_argument(
@@ -3580,20 +3785,27 @@ def main() -> int:
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
     args = parser.parse_args()
+    if args.stop_if_not_transient and not args.only_if_all_transient:
+        parser.error("--stop-if-not-transient requires --only-if-all-transient")
 
     if args.classify:
         return classify(args.args)
 
     if shutil.which("gh") is None:
         sys.exit(f"{PROGRAM}: requires the gh command")
-    rerunner = Rerunner(args.dry_run, args.max_attempts, args.only_if_all_transient)
-    if not args.args:
-        rerunner.pr_rerun_failed()
-        rerunner.rerun_deferred()
-    for arg in args.args:
-        if not rerunner.url_rerun_failed(arg):
-            rerunner.pr_rerun_failed(arg)
-        rerunner.rerun_deferred()
+    rerunner = Rerunner(
+        args.dry_run, args.max_attempts, args.only_if_all_transient, args.stop_if_not_transient
+    )
+    try:
+        if not args.args:
+            rerunner.pr_rerun_failed()
+            rerunner.rerun_deferred()
+        for arg in args.args:
+            if not rerunner.url_rerun_failed(arg):
+                rerunner.pr_rerun_failed(arg)
+            rerunner.rerun_deferred()
+    finally:
+        rerunner.prefetcher.close()
     if args.exit_3_if_reran and rerunner.reran:
         return 3
     if args.exit_4_if_not_transient and rerunner.real_failure:

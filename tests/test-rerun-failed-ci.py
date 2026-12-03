@@ -646,6 +646,65 @@ class HeadTest(unittest.TestCase):
 
 
 ###########################################################################
+### Prefetcher
+###
+
+
+class PrefetcherTest(unittest.TestCase):
+    """Tests for Prefetcher."""
+
+    def setUp(self) -> None:
+        """Create a Prefetcher, and a function that records its calls."""
+        self.prefetcher = rerun_failed_ci.Prefetcher()
+        self.addCleanup(self.prefetcher.close)
+        self.calls: list[int] = []
+
+    def double(self, n: int) -> int:
+        """Record a call, and return twice n, or raise ValueError if n is negative.
+
+        Returns:
+            Twice n.
+        """
+        self.calls.append(n)
+        if n < 0:
+            raise ValueError(n)
+        return 2 * n
+
+    def test_prefetch(self) -> None:
+        """A prefetched result serves the first call, and only the first."""
+        p = self.prefetcher
+        p.prefetch(self.double, 1)
+        p.prefetch(self.double, 1)
+        self.assertEqual(p.call(self.double, 1), 2)
+        self.assertEqual(self.calls, [1])
+        self.assertEqual(p.call(self.double, 1), 2)
+        self.assertEqual(self.calls, [1, 1])
+        # A call that was not prefetched calls the function.
+        self.assertEqual(p.call(self.double, 3), 6)
+        self.assertEqual(self.calls, [1, 1, 3])
+
+    def test_exception(self) -> None:
+        """A prefetched call that raises an exception makes call raise it."""
+        self.prefetcher.prefetch(self.double, -1)
+        with self.assertRaises(ValueError):
+            self.prefetcher.call(self.double, -1)
+        self.assertEqual(self.calls, [-1])
+
+    def test_concurrent(self) -> None:
+        """Prefetched calls run at the same time."""
+        # Each call waits until every call has started.
+        barrier = threading.Barrier(3, timeout=10)
+
+        def wait(n: int) -> int:
+            barrier.wait()
+            return n
+
+        for n in range(3):
+            self.prefetcher.prefetch(wait, n)
+        self.assertEqual([self.prefetcher.call(wait, n) for n in range(3)], [0, 1, 2])
+
+
+###########################################################################
 ### --classify
 ###
 
@@ -3896,6 +3955,43 @@ class OnlyIfAllTransientTest(RerunTestCase):
         self.assertIn(
             f"{self.NOT_ALL}Azure Pipelines build pipeline has already been run 3 times.", output
         )
+
+    def test_stop_if_not_transient(self) -> None:
+        """With --stop-if-not-transient, no job is examined after one that is not transient."""
+        s = self.server
+        args = ["--only-if-all-transient", "--stop-if-not-transient", "--exit-4-if-not-transient"]
+        stop = "Examining no more jobs:  "
+        # A job that failed transiently does not stop the examination.
+        output = self.assert_reruns([self.AZURE_RETRY, self.GHA_RERUN], *args, "5")
+        self.assertNotIn(stop, output)
+        # The Azure Pipelines job did not fail transiently, so the GitHub Actions workflow
+        # run is not examined.
+        s.azure_timeline(500, ("s1", 1, "p", "failed", "Test failed"))
+        output = self.assert_reruns([], *args, "5", status=4)
+        self.assertIn(f"p: not transient\n{stop}p did not fail transiently.\n", output)
+        self.assertNotIn("GitHub Actions", output)
+        # Job a of the GitHub Actions workflow run did not fail transiently, so job c is
+        # not examined, and the Azure Pipelines build is not rerun.
+        s.azure_timeline(500, ("s1", 1, "p", "failed", "Connection reset"))
+        s.gha_job(101, "Test failed")
+        output = self.assert_reruns([], *args, "5", status=4)
+        self.assertIn("p: transient", output)
+        self.assertIn(f"a: not transient\n{stop}a did not fail transiently.\n", output)
+        self.assertNotIn("c: transient", output)
+        self.assertIn(f"{self.NOT_ALL}job a did not fail transiently.", output)
+        # Without the option, job c is examined.
+        output = self.assert_reruns([], *args[::2], "5", status=4)
+        self.assertIn("c: transient", output)
+        # The examination of the next argument starts again.
+        azure = "https://dev.azure.com/org/proj/_build/results?buildId=500"
+        output = self.assert_reruns(
+            [self.AZURE_RETRY], *args, "https://github.com/org/repo/actions/runs/100", azure,
+            status=4,
+        )  # fmt: skip
+        self.assertIn("p: transient", output)
+        # The option requires --only-if-all-transient.
+        with self.assertRaises(SystemExit):
+            self.rerun("--stop-if-not-transient", "5")
 
     def test_unsupported_service(self) -> None:
         """If some failed check is from an unsupported CI service, no job is rerun."""
