@@ -7,9 +7,9 @@
 # `common-functions.sh` sources this file.  A script uses these functions by
 # sourcing that file, which says what the script must set first.
 
-## The file, in the git directory of a working tree, in which `pull_resolving`
-## records ${pull_fetched} for `recorded_pull_fetched`.
-pull_fetched_record=manage-git-branches-pull-fetched
+## The file, in the git directory of a working tree, in which
+## `record_built_head` records a commit for `recorded_built_head`.
+built_head_record=manage-git-branches-built-head
 
 ## Usage: pull_resolving RESOLVER DIRECTORY [--no-rebase]
 ## Runs `git -C DIRECTORY pull -q [--no-rebase]`, which pulls the branch
@@ -31,8 +31,8 @@ pull_fetched_record=manage-git-branches-pull-fetched
 ## as when `branch.BRANCH.remote` is a URL.  Sets ${pull_fetched} to the empty
 ## string instead if the branches of the upstream branch's repository need
 ## not have been built (see `is_built_remote`), or if the pull did not record
-## the head in FETCH_HEAD.  Records ${pull_fetched} for
-## `recorded_pull_fetched`.
+## the head in FETCH_HEAD.  Records ${pull_fetched} with
+## `record_built_head`.
 ## Before it pulls, runs `refuse_merge_in_progress`, which aborts a merge
 ## already in progress in DIRECTORY if it is redundant and nobody has worked
 ## on it, and which refuses any other.
@@ -101,11 +101,7 @@ pull_resolving() {
     && is_built_remote "${pull_dir}" "${pull_remote}"; then
     pull_fetched="$(git -C "${pull_dir}" rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" || true
   fi
-  # For `recorded_pull_fetched`.  A failure to record leaves the record of an
-  # earlier pull, whose commit was also built where it was pushed.
-  if pull_record="$(git -C "${pull_dir}" rev-parse --path-format=absolute --git-path "${pull_fetched_record}")"; then
-    printf '%s\n' "${pull_fetched}" 2> /dev/null > "${pull_record}" || true
-  fi
+  record_built_head "${pull_dir}" "${pull_fetched}"
   if [ "${pull_merging}" -eq 0 ]; then
     return 0
   fi
@@ -473,16 +469,32 @@ refuse_merge_in_progress() {
   return 0
 }
 
-## Usage: recorded_pull_fetched DIRECTORY
-## Prints the commit that the latest `pull_resolving` in DIRECTORY set
-## ${pull_fetched} to, as a full hash such as
-## "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".  That commit's history was
-## built where it was pushed.  Prints nothing if that pull set ${pull_fetched}
-## to the empty string, or if no `pull_resolving` has recorded a commit in
-## DIRECTORY.  Unlike FETCH_HEAD, which a later fetch overwrites, the record
-## changes only when `pull_resolving` pulls DIRECTORY again.
-recorded_pull_fetched() {
-  if recorded_file="$(git -C "$1" rev-parse --path-format=absolute --git-path "${pull_fetched_record}" 2> /dev/null)" \
+## Usage: record_built_head DIRECTORY COMMIT
+## Records COMMIT, a full hash such as
+## "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b" or the empty string, in the git
+## directory of the working tree that contains DIRECTORY, for
+## `recorded_built_head`, replacing the commit that it recorded before.  A
+## failure to record leaves the earlier record, which `recorded_built_head`
+## then prints.
+record_built_head() {
+  if built_head_file="$(git -C "$1" rev-parse --path-format=absolute --git-path "${built_head_record}")"; then
+    printf '%s\n' "$2" 2> /dev/null > "${built_head_file}" || true
+  fi
+}
+
+## Usage: recorded_built_head DIRECTORY
+## Prints the commit that the latest `record_built_head` in DIRECTORY
+## recorded, as a full hash such as
+## "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".  `pull_resolving` records the
+## head that it fetched, and `merge_build_push` records the head that it
+## pushed; either commit's history was built where it was pushed.  Prints
+## nothing if that call recorded the empty string, as `pull_resolving` does
+## when the upstream repository's branches need not have been built, or if no
+## call has recorded a commit in DIRECTORY.  Unlike FETCH_HEAD, which a later
+## fetch overwrites, the record changes only when `record_built_head` runs in
+## DIRECTORY again.
+recorded_built_head() {
+  if recorded_file="$(git -C "$1" rev-parse --path-format=absolute --git-path "${built_head_record}" 2> /dev/null)" \
     && [ -f "${recorded_file}" ] \
     && IFS= read -r recorded_hash < "${recorded_file}" \
     && [ -n "${recorded_hash}" ]; then

@@ -130,7 +130,8 @@ The commands are:
   which has several merge bases.  `git-push-to` itself,
   `resolve-conflicts`, and the commands that `pr-status` prints pull each
   first directory before the first chain that starts with it, and run every
-  chain with `--no-pull-first`.
+  chain with `--no-pull-first`.  None of them pulls a directory that an
+  earlier chain pushed into.
 
   Suppose that a branch merged an earlier version of a pull request, whose
   branch then changed again before the pull request was squash-merged.
@@ -309,9 +310,10 @@ The commands are:
   its section "Dependency chains with conflicts",
   with `--claude` (or `--codex`), which asks an AI agent for help, and with
   `--no-pull-first`.  Before the first chain that starts with a directory,
-  it pulls that directory, with `git-push-to` given that single directory.
-  It ends with a summary of the chains and pulls that were skipped, that
-  failed, or that have changes by the agent or by a hook to review, each
+  it pulls that directory, with `git-push-to` given that single directory,
+  unless an earlier chain pushed into it.  It ends with a summary of the
+  chains and pulls that were skipped, that failed, or that have changes by
+  the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
   failed.  The ones that failed come last, just above the count of failed
   chains.

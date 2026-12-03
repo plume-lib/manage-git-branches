@@ -4123,9 +4123,10 @@ def push_commands(models: list[Model], all_chains: list[PushChains], base: str) 
     """Return the shell commands that run the given `git-push-to` chains.
 
     Before the first chain that starts with a directory, such as a working copy of the
-    upstream default branch, a command pulls that directory, and every chain gets the option
-    `--no-pull-first`, so that every chain that starts with the directory merges the same
-    commit of it.  The commands stop at the first command that fails.
+    upstream default branch, a command pulls that directory, unless an earlier chain pushed
+    into it, and every chain gets the option `--no-pull-first`, so that every chain that
+    starts with the directory merges the same commit of it.  The commands stop at the first
+    command that fails.
 
     Args:
         models: a list of the models of the repositories, one per repository
@@ -4138,15 +4139,15 @@ def push_commands(models: list[Model], all_chains: list[PushChains], base: str) 
     lines = [f"cd {base} && \\"]
     notes = []
     chain_count = 0
-    # The first directories of the chains so far, which earlier commands pulled.
-    first_dirs = set()
+    # The directories that earlier commands pulled or pushed into, which need no pull.
+    updated_dirs = set()
     for m, (chains, missing, has_upstream, _, dormant) in zip(models, all_chains, strict=True):
         r = m.repo
         chain_count += len(chains)
         for chain in chains:
-            if chain[0] not in first_dirs:
-                first_dirs.add(chain[0])
+            if chain[0] not in updated_dirs:
                 lines.append(f"git-push-to {chain[0]} && \\")
+            updated_dirs.update(chain)
             lines += [
                 "git-push-to --no-pull-first \\",
                 *(f"  {d} \\" for d in chain[:-1]),
@@ -4252,7 +4253,8 @@ def gen_updating_branches(models: list[Model], commands: PushCommands) -> list[s
         f"A chain may consist of {upstream} and a single PR that has no prerequisite or dependent.",
         (
             "Before the first chain that starts with a directory, a command pulls that"
-            " directory, and every chain passes `--no-pull-first`, so that every chain that"
+            " directory, unless an earlier chain pushed into it, and every chain passes"
+            " `--no-pull-first`, so that every chain that"
             " starts with the directory merges the same commit of it.  To run a chain alone,"
             " omit `--no-pull-first`."
         ),
