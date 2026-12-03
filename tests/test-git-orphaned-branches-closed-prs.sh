@@ -182,7 +182,13 @@ Superseded by: pull request https://github.com/someone/proj/pull/9
 Superseded by [#9](https://github.com/someone/proj/pull/9).
 Superseded by <http://www.github.com/someone/proj/pull/9/files>
   Superseded by https://github.com/SomeOne/Proj/issues/9
-Superseded by SomeOne/Proj#9'
+Superseded by SomeOne/Proj#9
+Replaced by #9, which makes the same change on top of #4 alone.
+Closing in favor of #9, which fixes the same problem.
+Closed in favour of #9
+I am closing this pull request in favor of #9, which fixes the bug everywhere.
+I'"'"'m closing this in favor of #9.
+**Closing this PR in favor of #9.**'
 
 # The texts that do not say that #9 supersedes the pull request.
 other_texts='This is not superseded by #9; #9 only fixes the documentation.
@@ -191,7 +197,10 @@ other_texts='This is not superseded by #9; #9 only fixes the documentation.
 Superseded by other/proj#9
 Superseded by https://github.com/other/proj/pull/9
 Superseded by [this pull request](https://github.com/someone/proj/pull/9)
-Superseded by #99999999999'
+Superseded by #99999999999
+#5 was replaced by #9.
+We are closing in favor of #9.
+Closing because #9 replaced this pull request.'
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "${SCRIPT_NAME}: skipping the tests of superseded pull requests, because jq is not installed"
@@ -268,6 +277,61 @@ EOF
   case "${err}" in
     *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a pull request superseded by an unmerged one: [${err}]" ;;
   esac
+
+  # A merged pull request supersedes a pull request through pull requests
+  # that were closed without being merged:  the warning names each of them.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Replaced by #10') | jq -s -c add)" \
+    FAKE_GH_STATES='9 CLOSED
+10 MERGED'
+  case "${err}" in
+    *"(someone/proj #7 (closed)), but the branch still exists in the remote; #9 supersedes #7, and #10, which supersedes #9, was merged; to delete the remote branch and then the directory, run the following (the second command refuses if the directory would then hold the only copy of some work):
+  git -C ${dir} push --force-with-lease=refs/heads/feature:${head} origin --delete refs/heads/feature
+  git-remove-branch-directory ${dir}") ;;
+    *) fail "no removal commands for a pull request superseded through a closed one: [${err}]" ;;
+  esac
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Superseded by #10'
+      pull_json 10 me 'Closing in favor of #11') | jq -s -c add)" \
+    FAKE_GH_STATES='9 CLOSED
+10 CLOSED
+11 MERGED'
+  case "${err}" in
+    *"; #9 supersedes #7, #10 supersedes #9, and #11, which supersedes #10, was merged; to delete the remote branch"*) ;;
+    *) fail "no removal commands for a pull request superseded through two closed ones: [${err}]" ;;
+  esac
+
+  # The warning names a shortest chain:  #9 supersedes #7 directly, too.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #8
+Superseded by #9'; pull_json 8 me 'Superseded by #9') | jq -s -c add)" \
+    FAKE_GH_STATES='8 CLOSED
+9 MERGED'
+  case "${err}" in
+    *"; #9, which supersedes #7, was merged; to delete the remote branch"*) ;;
+    *) fail "not the shortest chain from #7 to #9: [${err}]" ;;
+  esac
+
+  # A chain that ends at an open pull request, or that returns to a pull
+  # request on it, gives no commands.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Superseded by #10') | jq -s -c add)" \
+    FAKE_GH_STATES='9 CLOSED
+10 OPEN'
+  case "${err}" in
+    *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a pull request superseded through a closed one by an open one: [${err}]" ;;
+  esac
+  : > "${work}/gh.log"
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Superseded by #7') | jq -s -c add)" \
+    FAKE_GH_STATES='7 CLOSED
+9 CLOSED'
+  case "${err}" in
+    *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for pull requests that supersede each other: [${err}]" ;;
+  esac
+  if [ "$(grep -c -F 'comments(' "${work}/gh.log")" -ne 2 ]; then
+    fail "did not ask about the texts of #7 and then of #9 alone: $(cat "${work}/gh.log")"
+  fi
 
   # Neither does an issue supersede a pull request.
   scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
