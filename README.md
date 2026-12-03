@@ -130,7 +130,8 @@ The commands are:
   which has several merge bases.  `git-push-to` itself,
   `resolve-conflicts`, and the commands that `pr-status` prints pull each
   first directory before the first chain that starts with it, and run every
-  chain with `--no-pull-first`.
+  chain with `--no-pull-first`.  The commands that `pr-status` prints do not
+  pull a directory that an earlier chain pushed into.
 
   Suppose that a branch merged an earlier version of a pull request, whose
   branch then changed again before the pull request was squash-merged.

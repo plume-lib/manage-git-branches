@@ -131,7 +131,8 @@
 # the pull fails, it skips the chains that start with that directory.
 # `resolve-conflicts`, and the commands that `pr-status` prints, do the same,
 # with a separate run of this script for each pull and for each chain; the
-# commands that `pr-status` prints stop at the first failure.
+# commands that `pr-status` prints stop at the first failure, and they do not
+# pull a directory that an earlier chain pushed into.
 #
 # Without the pull, this script still stops if a merge is in progress in the
 # first directory, or if it has unmerged files, as `git pull` would.  But it
