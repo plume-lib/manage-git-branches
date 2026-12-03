@@ -171,17 +171,18 @@ When this command does not rerun a job that failed transiently because the job h
 already been run the maximum number of times, it also examines the logs of the job's
 earlier runs, and it prints why each run of the job failed.  Then it prints one of three
 conclusions:
- * If this command learned the outcome of at least two runs and each of them failed
-   transiently in the same way, then the failure probably recurs on every run and is not
-   transient.  The runs fail in the same way if one pattern of TRANSIENT_PATTERNS matches
-   every line that shows one of their transient failures or, for lines that no pattern
-   matches (such as a line about a missing artifact), if the lines are the same except
-   for their digits.  This command then asks an AI agent that reads its output to
-   suggest a change to this command that recognizes the failure as not transient, so
-   that this command reports such a failure at once instead of rerunning the job.
- * If this command learned the outcome of at least two runs and they did not all fail in
-   the same way, then the job is probably flaky.
- * Otherwise, this command learned the outcome of too few runs to tell.
+ * If this command counts at least two runs and each of them failed transiently in the
+   same way, then the failure probably recurs on every run and is not transient.  This
+   command counts each run whose outcome it learned, except a run whose runner failed
+   (as when the runner was lost or CircleCI reports an infrastructure failure), because
+   such a run says nothing about the job's code.  The runs fail in the same way if the
+   lines that show their transient failures are the same except for their digits.  This
+   command then asks an AI agent that reads its output to suggest a change to this
+   command that recognizes the failure as not transient, so that this command reports
+   such a failure at once instead of rerunning the job.
+ * If this command counts at least two runs and they did not all fail in the same way,
+   then the job is probably flaky.
+ * Otherwise, this command counts too few runs to tell.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
@@ -296,15 +297,28 @@ RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
 
-# Regular expressions, each of which matches a line of a log that shows a transient
-# failure.  They are matched without regard to case.
-TRANSIENT_PATTERNS = [
-    *request_util.TRANSIENT_NETWORK_PATTERNS,
+# Regular expressions, each of which matches a line of a log that shows that the job's
+# runner failed:  the runner was lost, stopped responding, or never picked up the job.
+# Such a failure is transient, and it says nothing about the job's code, even if it
+# recurs.  They are matched without regard to case.
+RUNNER_FAILURE_PATTERNS = [
     # A runner that was lost or stopped responding.
     r"We stopped hearing from agent",
     r"agent did not renew the lock",
     r"runner has received a shutdown signal",
     r"lost communication with the server",
+    # A GitHub-hosted runner that never picked up the job.  A job that waited for a runner
+    # until it timed out ("while awaiting a runner") is not transient, because the usual
+    # cause is a `runs-on` label that matches no runner or a self-hosted runner that is
+    # offline.
+    r"job was not acquired by Runner of type hosted",
+]
+
+# Regular expressions, each of which matches a line of a log that shows a transient
+# failure.  They are matched without regard to case.
+TRANSIENT_PATTERNS = [
+    *request_util.TRANSIENT_NETWORK_PATTERNS,
+    *RUNNER_FAILURE_PATTERNS,
     # A Java virtual machine that crashed with a segmentation fault, as the JVM reports it
     # in a line such as "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00, pid=10859, tid=...".
     # A rerun often avoids such a crash.  The pattern does not check where the crash
@@ -328,11 +342,6 @@ TRANSIENT_PATTERNS = [
         r"Could not transfer artifact .* \(https://repo1?\.maven(\.apache)?\.org/maven2/?\):"
         r" (HTTP Status|status code): 403\b"
     ),
-    # A GitHub-hosted runner that never picked up the job.  A job that waited for a runner
-    # until it timed out ("while awaiting a runner") is not transient, because the usual
-    # cause is a `runs-on` label that matches no runner or a self-hosted runner that is
-    # offline.
-    r"job was not acquired by Runner of type hosted",
     # The line in which `set-ci-org-and-branch` of plume-lib/plume-scripts reports that a
     # GitHub API request that it needed failed transiently, as in "set-ci-org-and-branch:
     # the request may succeed if it is made again later."  It follows the line in which
@@ -754,6 +763,14 @@ AZURE_RERUN_CHECK_INTERVAL = 5
 CIRCLECI_CANCELLED = "canceled"
 # The reason to rerun a CircleCI job whose status is "infrastructure_fail".
 CIRCLECI_INFRASTRUCTURE_FAILURE = "CircleCI infrastructure failure"
+# Matches a line that shows that a job's runner failed:  a line that a pattern of
+# RUNNER_FAILURE_PATTERNS matches, or CIRCLECI_INFRASTRUCTURE_FAILURE.
+RUNNER_FAILURE_RE = re.compile(
+    "|".join(
+        f"(?:{p})" for p in [*RUNNER_FAILURE_PATTERNS, re.escape(CIRCLECI_INFRASTRUCTURE_FAILURE)]
+    ),
+    re.IGNORECASE,
+)
 # The status of a CircleCI workflow that waits for approval.
 CIRCLECI_ON_HOLD = "on_hold"
 # The conclusions of a failed GitHub Actions job.
@@ -1832,42 +1849,42 @@ class JobRun(NamedTuple):
         return cls(outcome, None, examined=False)
 
 
-def recurrence_keys(line: str) -> frozenset[str]:
-    """Return the texts that identify the kinds of transient failure that `line` shows.
+def recurrence_key(line: str) -> str:
+    """Return the text that identifies the transient failure that `line` shows.
 
     Runs of a job failed in the same way if the lines that show their transient failures
-    have a key in common.  A line can match several patterns, as "HTTP/1.1 503 Service
-    Unavailable" does, so it can have several keys.
+    have the same key.  The key does not depend on which pattern of TRANSIENT_PATTERNS
+    matches the line, because many patterns match failures that differ, such as a
+    connection that a server refused and a connection that another server reset.
 
     Args:
         line: a line that shows a transient failure, as transient_reason returns it,
             such as "Connection to github.com closed by remote host.".  transient_reason
-            truncates the line to 200 characters, so a pattern that matches only past
-            them does not match it; then lines that show the same failure have the same
-            key only if their first 200 characters are the same except for their digits.
+            truncates the line to 200 characters, so lines that differ only past them
+            have the same key.
 
     Returns:
-        Each pattern of TRANSIENT_PATTERNS that matches `line`, such as "Connection
-        (reset|refused)", or if none does (as for a line that missing_artifacts_reason
-        constructs), `line` with each run of digits replaced by "N".
+        `line` with each run of digits replaced by "N", such as "Connection to github.com
+        closed by remote host." for that line, or "Read timed out after N ms" for "Read
+        timed out after 30000 ms".
     """
-    return frozenset(
-        [p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)]
-        or [re.sub(r"\d+", "N", line)]
-    )
+    return re.sub(r"\d+", "N", line)
 
 
 def recurrence_diagnosis(job: str, runs: list[JobRun]) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
-    The lines give the outcome of each run, and then a conclusion.  If the outcome of at
-    least two runs is known and each of them failed transiently in the same way (as
-    recurrence_keys determines it), then the conclusion is that the failure probably
-    recurs on every run and is not transient, and the last line asks an AI agent that
-    reads the lines to suggest a change to this command that recognizes the failure as
-    not transient.  If the outcome of at least two runs is known and they did not all
-    fail in the same way, then the conclusion is that the job is probably flaky.
-    Otherwise, the conclusion is that the outcome of too few runs is known to tell.
+    The lines give the outcome of each run, and then a conclusion.  The conclusion
+    counts each run whose outcome is known, except a run whose runner failed (as
+    RUNNER_FAILURE_RE matches the line that shows its transient failure), because such a
+    run says nothing about the job's code.  If this procedure counts at least two runs
+    and each of them failed transiently in the same way (as recurrence_key determines
+    it), then the conclusion is that the failure probably recurs on every run and is not
+    transient, and the last line asks an AI agent that reads the lines to suggest a
+    change to this command that recognizes the failure as not transient.  If this
+    procedure counts at least two runs and they did not all fail in the same way, then
+    the conclusion is that the job is probably flaky.  Otherwise, the conclusion is that
+    too few runs count to tell.
 
     Args:
         runs: the runs of a job, oldest first, of which the last is the latest.
@@ -1877,28 +1894,30 @@ def recurrence_diagnosis(job: str, runs: list[JobRun]) -> list[str]:
         The lines, each indented by two spaces or more, such as "  Runs of build:".
     """
     lines = [f"  Runs of {job}:"]
-    lines += [f"    run {i}: {run.outcome}" for i, run in enumerate(runs, start=1)]
-    examined = [run for run in runs if run.examined]
-    if len(examined) < 2:
+    counted = []
+    for i, run in enumerate(runs, start=1):
+        runner_failed = run.transient is not None and RUNNER_FAILURE_RE.search(run.transient)
+        suffix = " (not counted, because the runner failed)" if runner_failed else ""
+        lines.append(f"    run {i}: {run.outcome}{suffix}")
+        if run.examined and not runner_failed:
+            counted.append(run)
+    if len(counted) < 2:
         lines.append(
-            f"  This command learned the outcome of too few runs of {job} to tell whether"
-            " its failure recurs."
+            f"  This command counted too few runs of {job} to tell whether its failure recurs."
         )
         return lines
-    # The keys that every examined run's transient failure has.
-    common = frozenset.intersection(
-        *(recurrence_keys(run.transient) if run.transient else frozenset() for run in examined)
-    )
-    if not common:
+    keys = {run.transient and recurrence_key(run.transient) for run in counted}
+    if len(keys) > 1 or None in keys:
         lines.append(
             f"  The runs of {job} did not all fail in the same way, so {job} is probably flaky."
         )
         return lines
-    pattern = next((p for p in TRANSIENT_PATTERNS if p in common), None)
+    line = counted[-1].transient or ""
+    pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
     matched = f', which the pattern "{pattern}" matches' if pattern else ""
     lines += [
         (
-            f"  Each of the {len(examined)} examined runs of {job} failed in the same"
+            f"  Each of the {len(counted)} counted runs of {job} failed in the same"
             f" way{matched}, so the failure probably recurs on every run and is not transient."
         ),
         (
@@ -3640,7 +3659,8 @@ def circleci_diagnose_recurrence(
 ) -> None:
     """Print whether the failure of each job of `jobs` recurs.
 
-    The earlier runs of a job are the jobs with the same name in the earlier workflows.
+    The earlier runs of a job are the jobs with the same name in the earlier workflows,
+    except a job whose job number is that of the job or of a job in an earlier workflow.
 
     Args:
         slug: a project slug, such as "gh/ORG/REPO".
@@ -3680,12 +3700,20 @@ def circleci_diagnose_recurrence(
     # None if the jobs cannot be read.
     earlier_jobs = [jobs_by_name(w) for w in earlier_workflows]
     for job, reason in jobs:
-        runs = [
-            earlier_run(by_name.get(job["name"]))
-            if by_name is not None
-            else JobRun.unexamined("jobs of its workflow cannot be read")
-            for by_name in earlier_jobs
-        ]
+        # The job numbers of the runs of the job.  A workflow lists a job that its rerun
+        # did not rerun, with the job number of its run in an earlier workflow.
+        seen = {job.get("job_number")}
+        runs = []
+        for by_name in earlier_jobs:
+            if by_name is None:
+                runs.append(JobRun.unexamined("jobs of its workflow cannot be read"))
+                continue
+            earlier = by_name.get(job["name"])
+            number = earlier.get("job_number") if earlier is not None else None
+            if number is not None and number in seen:
+                continue
+            seen.add(number)
+            runs.append(earlier_run(earlier))
         runs.append(JobRun.transiently_failed(reason))
         print("\n".join(recurrence_diagnosis(job["name"], runs)))
 
