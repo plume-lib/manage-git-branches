@@ -3640,6 +3640,42 @@ class BlockedTest(RerunTestCase):
         )
         self.assertIn("a: not transient", output)
 
+    def test_blocked_not_determined(self) -> None:
+        """Whether a pull request is blocked is not determined if no job would be rerun."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
+        s.gha_job(101, "Test failed")
+        s.gha_job(102, "Read timed out")
+        s.pr_checks["6"][0]["bucket"] = "fail"
+        blocked_pr_numbers = rerun_failed_ci.blocked_pr_numbers
+        assert isinstance(blocked_pr_numbers, mock.Mock)
+        # With --only-if-all-transient, job b would not be rerun, because job a did not
+        # fail transiently.
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "--exit-5-if-blocked",
+            "6", status=4,
+        )  # fmt: skip
+        self.assertNotIn("blocked", output)
+        blocked_pr_numbers.assert_not_called()
+        # Without it, job b would be rerun, so the pull request is found to be blocked.
+        output = self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        self.assertIn("Not rerunning job 102:  the pull request is blocked.", output)
+        blocked_pr_numbers.assert_called_once()
+        # With --only-if-all-transient, if every job is to be rerun, none is.
+        s.gha_job(101, "Read timed out")
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5
+        )
+        self.assertIn(
+            "Pull request 6 is blocked by an open prerequisite, so cancel-blocked-ci cancels"
+            " its CI jobs; rerunning none of them.\n"
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "  Not rerunning the failed jobs:  the pull request is blocked.\n",
+            output,
+        )
+
     def test_blocked_unsupported_service(self) -> None:
         """A blocked pull request with a check from an unsupported CI service is not status 5."""
         s = self.server

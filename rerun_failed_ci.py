@@ -152,7 +152,9 @@ it does not find that a pull request is blocked because it lands with a pull req
 another repository that has an open prerequisite.  This command
 still examines and reports the failed and cancelled jobs of a blocked pull request, so
 that a caller can learn that some job did not fail transiently and needs a fix (see
-`--exit-4-if-not-transient`).  If `pr-status` cannot determine the blocked pull
+`--exit-4-if-not-transient`).  This command determines whether a pull request is
+blocked only when it would otherwise rerun some job of it, because determining that can
+take many seconds.  If `pr-status` cannot determine the blocked pull
 requests, as when the running Python is older than 3.11 or the config is invalid, this
 command says so and treats the pull request as not blocked.  A URL of a build, workflow,
 or job names no pull request, so this command does not ask whether one is blocked.
@@ -1808,12 +1810,14 @@ class DeferredRerun(NamedTuple):
     Attributes:
         header: the line that names the rerun jobs' build, workflow, or workflow run,
             such as "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+        what: a description of the rerun jobs, such as "the failed jobs".
         rerun: a function of no arguments that makes the rerun and prints that it did,
             or with --dry-run prints that it would, and that returns False if the rerun
             request failed (after reporting the failure) and True otherwise.
     """
 
     header: str
+    what: str
     rerun: Callable[[], bool]
 
 
@@ -1922,8 +1926,12 @@ class Rerunner:
         not_all_transient: why some job, build, or check that was examined since the
             previous call to rerun_deferred is not to be rerun, such as "job a did not
             fail transiently", or None if every failed or cancelled job is to be rerun.
-        examining_blocked: True while this examines the checks of a blocked pull
-            request, whose jobs are not to be rerun.
+        pr_blocked: a function of no arguments that returns True if the pull request
+            whose checks are being examined is blocked, so that its jobs are not to be
+            rerun, and that prints so the first time; or None if no pull request's checks
+            are being examined.  It is called only when some job would otherwise be
+            rerun, because determining whether a pull request is blocked can take many
+            seconds, and the function caches its result.
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
@@ -1955,7 +1963,7 @@ class Rerunner:
         self.header = ""
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
-        self.examining_blocked = False
+        self.pr_blocked: Callable[[], bool] | None = None
         self.withheld = False
         self.unexamined = False
         self.stopped = False
@@ -2050,11 +2058,12 @@ class Rerunner:
     ) -> None:
         """Rerun the given jobs and print that it did, or with --dry-run print that it would.
 
-        While examining_blocked is True, this reruns nothing and prints that it does not.
-        With --only-if-all-transient, this defers the rerun, or the printing, until
-        rerun_deferred is called.  If rerunning raises a request error (one of
-        request_util.REQUEST_ERRORS), this passes it to failed; if rerunning raises any
-        other exception, this, or rerun_deferred, raises it too.
+        If pr_blocked says that the pull request is blocked, this reruns nothing and prints
+        that it does not.  With --only-if-all-transient, this instead defers the rerun, or
+        the printing, until rerun_deferred is called, which does the same.  If rerunning
+        raises a request error (one of request_util.REQUEST_ERRORS), this passes it to
+        failed; if rerunning raises any other exception, this, or rerun_deferred, raises it
+        too.
 
         Args:
             what: a description of some jobs, such as "the failed jobs".
@@ -2064,10 +2073,6 @@ class Rerunner:
             then: a function of no arguments that is called after rerunning succeeds,
                 or None.
         """
-        if self.examining_blocked:
-            print(f"  Not rerunning {what}:  the pull request is blocked.")
-            self.withheld = True
-            return
 
         def act() -> bool:
             if self.dry_run:
@@ -2085,9 +2090,26 @@ class Rerunner:
             return True
 
         if self.only_if_all_transient:
-            self.deferred.append(DeferredRerun(self.header, act))
-        else:
+            self.deferred.append(DeferredRerun(self.header, what, act))
+        elif not self.withhold(what):
             act()
+
+    def withhold(self, what: str) -> bool:
+        """Return True if the given jobs are not to be rerun because the pull request is blocked.
+
+        If they are not, this prints that it does not rerun them, and it sets withheld.
+
+        Args:
+            what: a description of some jobs, such as "the failed jobs".
+
+        Returns:
+            True if pr_blocked says that the pull request is blocked.
+        """
+        if self.pr_blocked is None or not self.pr_blocked():
+            return False
+        print(f"  Not rerunning {what}:  the pull request is blocked.")
+        self.withheld = True
+        return True
 
     def rerun_deferred(self) -> None:
         """Make the reruns that rerun deferred, unless some job is not to be rerun.
@@ -2095,16 +2117,24 @@ class Rerunner:
         A job is not to be rerun if not_rerun or warn was called since the previous
         call to this.  If a rerun request fails, this makes no further reruns.  This
         discards the deferred reruns and the reason that a job is not to be rerun, and it
-        sets stopped to False, so that the next call considers only the builds that are
-        examined after this one.
+        sets stopped to False and pr_blocked to None, so that the next call considers only
+        the builds that are examined after this one.  If pr_blocked says that the pull
+        request is blocked, this makes no rerun, and prints so for each deferred rerun.
         """
         deferred, self.deferred = self.deferred, []
         reason, self.not_all_transient = self.not_all_transient, None
         self.stopped = False
+        pr_blocked, self.pr_blocked = self.pr_blocked, None
         if not deferred:
             return
         if reason is not None:
             print(f"Rerunning no job:  {reason}.")
+            return
+        if pr_blocked is not None and pr_blocked():
+            for deferred_rerun in deferred:
+                print(deferred_rerun.header)
+                print(f"  Not rerunning {deferred_rerun.what}:  the pull request is blocked.")
+            self.withheld = True
             return
         for deferred_rerun in deferred:
             print(deferred_rerun.header)
@@ -3123,18 +3153,20 @@ class Rerunner:
         if not failed:
             print(f"No failed checks for pull request {description}.")
             return
-        # Read the GitHub Actions runs while is_blocked runs.
         self.prefetch_checks(failed)
-        if self.is_blocked(pr, description):
+
+        @functools.cache
+        def pr_blocked() -> bool:
+            if not self.is_blocked(pr, description):
+                return False
             print(
                 f"Pull request {description} is blocked by an open prerequisite, so"
                 " cancel-blocked-ci cancels its CI jobs; rerunning none of them."
             )
-            self.examining_blocked = True
-        try:
-            self.examine_checks(failed)
-        finally:
-            self.examining_blocked = False
+            return True
+
+        self.pr_blocked = pr_blocked
+        self.examine_checks(failed)
 
     def prefetch_checks(self, failed: list[dict[str, Any]]) -> None:
         """Start reading the GitHub Actions workflow runs of the given checks, and their jobs.
