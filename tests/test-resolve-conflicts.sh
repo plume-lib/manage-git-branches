@@ -355,6 +355,10 @@ fi
 if printf '%s\n' "${resolve_output}" | grep -q 'git-push-to --claude myrepo-branch-feature$'; then
   fail "pushed: the directory that the first chain pushed into was pulled: ${resolve_output}"
 fi
+case "${resolve_output}" in
+  *"git-push-to --claude --no-pull-first myrepo-branch-feature myrepo-branch-other"*) ;;
+  *) fail "pushed: the second chain did not run with --no-pull-first: ${resolve_output}" ;;
+esac
 feature_head="$(git -C "${case_dir}/myrepo-branch-feature" rev-parse HEAD)"
 if ! git -C "${case_dir}/myrepo.git" merge-base --is-ancestor "${feature_head}" refs/heads/other; then
   fail "pushed: the second chain did not merge what the first chain pushed"

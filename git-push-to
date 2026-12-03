@@ -127,12 +127,12 @@
 #
 # This script does so for the chains of slugs:  before the first chain that
 # starts with a directory, it pulls that directory, as it does given that
-# single directory, and it runs every chain as with "--no-pull-first".  If
-# the pull fails, it skips the chains that start with that directory.
-# `resolve-conflicts`, and the commands that `pr-status` prints, do the same,
-# with a separate run of this script for each pull and for each chain, except
-# that they do not pull a directory that an earlier chain pushed into; the
-# commands that `pr-status` prints stop at the first failure.
+# single directory, unless an earlier chain pushed into it, and it runs every
+# chain as with "--no-pull-first".  If the pull fails, it skips the chains
+# that start with that directory.  `resolve-conflicts`, and the commands that
+# `pr-status` prints, do the same, with a separate run of this script for each
+# pull and for each chain; the commands that `pr-status` prints stop at the
+# first failure.
 #
 # Without the pull, this script still stops if a merge is in progress in the
 # first directory, or if it has unmerged files, as `git pull` would.  But it
@@ -141,7 +141,8 @@
 # of the first directory fetched (see "Asking an AI agent"), it uses the head
 # that the latest pull of that directory by this script or by
 # `git-pull-upstream` fetched, or, if one of them pushed from that directory
-# since then, the head that it pushed.  A pull or push by any other command,
+# since then to a repository whose branches were built where they were
+# pushed, the head that it pushed.  A pull or push by any other command,
 # such as `git pull`, `git push`, `git-new-branch`, or `git-checkout-branch`,
 # does not count.
 
@@ -805,8 +806,9 @@ git_push_to() {
       return 1
     fi
     # The head that the latest pull of FROM_DIR by `pull_resolving` fetched,
-    # or that the latest push from FROM_DIR by `merge_build_push` pushed,
-    # whichever came later.
+    # or that the latest push from FROM_DIR by `merge_build_push` pushed to a
+    # repository whose branches were built where they were pushed, whichever
+    # came later.
     from_fetched="$(recorded_built_head "${from_absolute}")"
   fi
   push_step="checking ${to}"
@@ -878,11 +880,11 @@ git_push_to() {
   #
   # The histories of the remote branches that FROM_DIR's branch pushes to and
   # pulls from, and of the heads that the pulls of FROM_DIR and TO_DIR
-  # fetched (or, if FROM_DIR was not pulled, that its latest pull fetched or
-  # its latest push pushed, whichever came later), were built where they were
-  # pushed, so a failed build of TO_DIR does not ask the agent about their
-  # merges.  FROM_DIR's own
-  # merges, such as the one that the pull just made, are not among them.
+  # fetched, were built where they were pushed, so a failed build of TO_DIR
+  # does not ask the agent about their merges.  FROM_DIR's own merges, such
+  # as the one that the pull just made, are not among them.  If FROM_DIR was
+  # not pulled, ${from_fetched} is the head that `recorded_built_head`
+  # printed, as described where it is set.
   # Note: pwd=to_absolute
   if ! merge_build_push "${merge_head}" "branch '${from_branch}' of ." \
     "${from_branch} of ${from_absolute}" "${nocompile}" "${noformat}" "${llm_agent}" \
@@ -1573,9 +1575,11 @@ slugs="$*"
 
 status=0
 num_chains=0
+# The directories of the chains so far, each followed by a newline, that were
+# pulled or that a chain pushed into; see "Several chains".
+updated_dirs="${newline}"
 # The first directories of the chains so far, each followed by a newline,
-# that were pulled, and that could not be pulled; see "Several chains".
-pulled_dirs="${newline}"
+# that could not be pulled.
 unpulled_dirs="${newline}"
 IFS="${newline}"
 for key in ${keys}; do
@@ -1607,15 +1611,16 @@ for key in ${keys}; do
   fi
   num_chains=$((num_chains + 1))
   # Pull each first directory once, before the first chain that starts with
-  # it, and run each chain without pulling it; see "Several chains".
+  # it, unless an earlier chain pushed into it, and run each chain without
+  # pulling it; see "Several chains".
   chain_first="${chain%%"${newline}"*}"
   if [ "${no_pull_first}" -eq 0 ]; then
-    case "${pulled_dirs}${unpulled_dirs}" in
+    case "${updated_dirs}${unpulled_dirs}" in
       *"${newline}${chain_first}${newline}"*) ;;
       *)
         # A subshell, as for the chain below.
         if (push_chain "${chain_first}"); then
-          pulled_dirs="${pulled_dirs}${chain_first}${newline}"
+          updated_dirs="${updated_dirs}${chain_first}${newline}"
         else
           unpulled_dirs="${unpulled_dirs}${chain_first}${newline}"
         fi
@@ -1644,6 +1649,9 @@ for key in ${keys}; do
     push_chain "$@"
   ); then
     status=1
+  else
+    # Every directory of the chain but the first.
+    updated_dirs="${updated_dirs}${chain#*"${newline}"}"
   fi
   IFS="${newline}"
 done

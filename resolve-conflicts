@@ -218,9 +218,10 @@ while :; do
   # build already failed at their current commit, although no merge broke it.
   broken_dirs="${newline}"
   # The directories of this round's chains so far, each followed by a newline,
-  # that were pulled or that a chain pushed into, and the first directories
-  # that could not be pulled.
+  # that were pulled or that a chain pushed into.
   updated_dirs="${newline}"
+  # The first directories of this round's chains so far, each followed by a
+  # newline, that could not be pulled.
   unpulled_dirs="${newline}"
   IFS="${newline}"
   for chain in ${chains}; do
