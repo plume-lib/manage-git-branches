@@ -56,12 +56,18 @@ such as `#Retry on Connection reset` is examined, as are the commands that a she
 echoes under `set -o verbose`.  Two kinds of tool output also start with `#` and are
 examined:  the diagnostics that follow a failed test (`not ok`) in TAP output, as from
 Bats or Perl's `prove`, and the first lines of a Java virtual machine's fatal error
-report, which name the signal that crashed the JVM.  A GitHub API response that a script
-of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a warning that
-the response yields no answer is ignored.  So are the line before the warning that names
-the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the lines that the
-script prints after that line, such as advice to authenticate and the messages of
-`wget`; those lines are ignored even if no warning about the response follows them.
+report, which name the signal that crashed the JVM.  This command ignores a line that
+holds only a Java class name, such as `java.net.SocketTimeoutException` in a test's
+listing of the classes of the JDK, if the line before it or the line after it also holds
+only a Java class name.  Java prints only the class name of a thrown exception that has
+no message, but the lines around it, such as the name of the failed test and the
+exception's stack trace, are not class names.  A GitHub API response that a
+script of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a
+warning that the response yields no answer is ignored.  So are the line before the
+warning that names the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the
+lines that the script prints after that line, such as advice to authenticate and the
+messages of `wget`; those lines are ignored even if no warning about the response
+follows them.
 After such a warning, the script usually finds the answer elsewhere and continues, so a
 message in the response, such as "API rate limit exceeded", did not cause a failure.
 The ignored lines are examined if the script then reports that it cannot determine the
@@ -370,6 +376,10 @@ GIT_DISCONNECT_RE = re.compile(r"remote end hung up unexpectedly|early EOF", re.
 # Matches one of git's error messages, as in "fatal: early EOF" or "send-pack: unexpected
 # disconnect while reading sideband packet".
 GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
+
+# Matches a line that holds only a fully qualified Java class name, such as
+# "java.net.SocketTimeoutException", and whitespace.
+JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\s*")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -1526,7 +1536,7 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
 
 
 def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
-    """Return True if the given line reports a refusal of git's request that recurs.
+    """Return True if lines[i] reports a refusal of git's request that recurs.
 
     That is the case for a line in which git reports that GitHub refused its request with
     status 403, if it immediately follows a line that GIT_REMOTE_MESSAGE_RE matches, in
@@ -1558,6 +1568,30 @@ def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
     return False
 
 
+def is_class_name_listing(lines: list[str], i: int) -> bool:
+    """Return True if lines[i] names a Java class in a listing of classes.
+
+    That is the case if JAVA_CLASS_NAME_LINE_RE matches lines[i] and the line before it or
+    the line after it, as for a line that holds only "java.net.SocketTimeoutException" in
+    a test's listing of the classes of the JDK.  Java prints only the class name of a
+    thrown exception that has no message, but on a line that no other class name abuts:
+    the line before it names the failed test or the thread, and the line after it is a
+    line of the exception's stack trace, a blank line, or a message of the build tool.
+
+    Args:
+        lines: a list of lines of a log, as examined_lines returns them.
+        i: the index of a line in lines.
+
+    Returns:
+        True if lines[i] and an adjacent line each hold only a Java class name.
+    """
+
+    def is_class_name_line(j: int) -> bool:
+        return 0 <= j < len(lines) and bool(JAVA_CLASS_NAME_LINE_RE.fullmatch(lines[j]))
+
+    return is_class_name_line(i) and (is_class_name_line(i - 1) or is_class_name_line(i + 1))
+
+
 def transient_reason(lines: list[str]) -> str | None:
     """Return the line that shows that the failure in a log is transient.
 
@@ -1565,9 +1599,10 @@ def transient_reason(lines: list[str]) -> str | None:
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
-    is_recurring_git_refusal returns False for it.  If no line shows a transient failure,
-    the result is as for slow_typechecking_reason or, if that is None, as for
-    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
+    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    shows a transient failure, the result is as for slow_typechecking_reason or, if that
+    is None, as for missing_artifacts_reason or, if that is None, as for
+    maven_missing_artifacts_reason.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -1584,7 +1619,11 @@ def transient_reason(lines: list[str]) -> str | None:
     )
     last_run = lines[last_retry + 1 :]
     for i, line in enumerate(last_run):
-        if TRANSIENT_RE.search(line) and not is_recurring_git_refusal(last_run, i):
+        if (
+            TRANSIENT_RE.search(line)
+            and not is_recurring_git_refusal(last_run, i)
+            and not is_class_name_listing(last_run, i)
+        ):
             return line.lstrip()[:200]
     return (
         slow_typechecking_reason(last_run)
