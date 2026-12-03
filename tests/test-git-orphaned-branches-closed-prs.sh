@@ -182,7 +182,13 @@ Superseded by: pull request https://github.com/someone/proj/pull/9
 Superseded by [#9](https://github.com/someone/proj/pull/9).
 Superseded by <http://www.github.com/someone/proj/pull/9/files>
   Superseded by https://github.com/SomeOne/Proj/issues/9
-Superseded by SomeOne/Proj#9'
+Superseded by SomeOne/Proj#9
+Replaced by #9, which makes the same change on top of #4 alone.
+Closing in favor of #9, which fixes the same problem.
+Closed in favour of #9
+I am closing this pull request in favor of #9, which fixes the bug everywhere.
+I'"'"'m closing this in favor of #9.
+**Closing this PR in favor of #9.**'
 
 # The texts that do not say that #9 supersedes the pull request.
 other_texts='This is not superseded by #9; #9 only fixes the documentation.
@@ -191,7 +197,12 @@ other_texts='This is not superseded by #9; #9 only fixes the documentation.
 Superseded by other/proj#9
 Superseded by https://github.com/other/proj/pull/9
 Superseded by [this pull request](https://github.com/someone/proj/pull/9)
-Superseded by #99999999999'
+Superseded by #99999999999
+#5 was replaced by #9.
+We are closing in favor of #9.
+Closing because #9 replaced this pull request.
+replaced by #9 in the parser.
+closed in favor of #9 last year.'
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "${SCRIPT_NAME}: skipping the tests of superseded pull requests, because jq is not installed"
@@ -268,6 +279,126 @@ EOF
   case "${err}" in
     *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a pull request superseded by an unmerged one: [${err}]" ;;
   esac
+
+  # A merged pull request supersedes a pull request through pull requests
+  # that were closed without being merged:  the warning names each of them.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Replaced by #10') | jq -s -c add)" \
+    FAKE_GH_STATES='9 CLOSED
+10 MERGED'
+  case "${err}" in
+    *"(someone/proj #7 (closed)), but the branch still exists in the remote; #9 supersedes #7, and #10, which supersedes #9, was merged; to delete the remote branch and then the directory, run the following (the second command refuses if the directory would then hold the only copy of some work):
+  git -C ${dir} push --force-with-lease=refs/heads/feature:${head} origin --delete refs/heads/feature
+  git-remove-branch-directory ${dir}") ;;
+    *) fail "no removal commands for a pull request superseded through a closed one: [${err}]" ;;
+  esac
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Superseded by #10'
+      pull_json 10 me 'Closing in favor of #11') | jq -s -c add)" \
+    FAKE_GH_STATES='9 CLOSED
+10 CLOSED
+11 MERGED'
+  case "${err}" in
+    *"; #9 supersedes #7, #10 supersedes #9, and #11, which supersedes #10, was merged; to delete the remote branch"*) ;;
+    *) fail "no removal commands for a pull request superseded through two closed ones: [${err}]" ;;
+  esac
+
+  # The warning names a shortest chain:  #9 supersedes #7 directly, too.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #8
+Superseded by #9'; pull_json 8 me 'Superseded by #9') | jq -s -c add)" \
+    FAKE_GH_STATES='8 CLOSED
+9 MERGED'
+  case "${err}" in
+    *"; #9, which supersedes #7, was merged; to delete the remote branch"*) ;;
+    *) fail "not the shortest chain from #7 to #9: [${err}]" ;;
+  esac
+
+  # Once a chain from #7 ends at a merged pull request, no longer chain from #7
+  # is sought, so #8's texts are not asked about, and the warning names #12,
+  # not #9.
+  : > "${work}/gh.log"
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #8
+Superseded by #12'; pull_json 8 me 'Superseded by #9') | jq -s -c add)" \
+    FAKE_GH_STATES='8 CLOSED
+9 MERGED
+12 MERGED'
+  case "${err}" in
+    *"; #12, which supersedes #7, was merged; to delete the remote branch"*) ;;
+    *) fail "not the direct chain from #7 to #12: [${err}]" ;;
+  esac
+  if [ "$(grep -c -F 'comments(' "${work}/gh.log")" -ne 1 ]; then
+    fail "asked about texts after #7 was found superseded: $(cat "${work}/gh.log")"
+  fi
+
+  # A text of a later pull request of the chain counts only if #7's author or
+  # a member of the repository wrote it.
+  # Usage: expect_chain_through_8 DESCRIPTION PULL-JSON-ARGUMENT...
+  # Scans, with #7 superseded by #8 and #8 described by the PULL-JSON-ARGUMENTs
+  # as `pull_json` takes them, and fails unless the warning says that #9
+  # supersedes #7 through #8; DESCRIPTION describes #8; used for diagnostics.
+  expect_chain_through_8() {
+    ectt8_description="$1"
+    shift
+    scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+      FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Fix the bug.' me NONE 'Superseded by #8'
+        pull_json 8 "$@") | jq -s -c add)" \
+      FAKE_GH_STATES='8 CLOSED
+9 MERGED'
+    case "${err}" in
+      *"; #8 supersedes #7, and #9, which supersedes #8, was merged; to delete the remote branch"*) ;;
+      *) fail "no removal commands for ${ectt8_description}: [${err}]" ;;
+    esac
+  }
+  expect_chain_through_8 "#7's author's #8 replaced by #9" me 'Replaced by #9'
+  expect_chain_through_8 "a member's #8 replaced by #9" maintainer:MEMBER 'Replaced by #9'
+  expect_chain_through_8 "a stranger's #8 that #7's author says #9 supersedes" \
+    stranger 'Fix it.' me NONE 'Superseded by #9'
+  expect_chain_through_8 "a stranger's #8 that a member says #9 supersedes" \
+    stranger 'Fix it.' maintainer COLLABORATOR 'Superseded by #9'
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Fix the bug.' me NONE 'Superseded by #8'
+      pull_json 8 stranger 'Replaced by #9' stranger NONE 'Superseded by #9') | jq -s -c add)" \
+    FAKE_GH_STATES='8 CLOSED
+9 MERGED'
+  case "${err}" in
+    *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a stranger's #8 that the stranger says #9 supersedes: [${err}]" ;;
+  esac
+
+  # GitHub does not answer about the texts of #20, so the query about #8 and
+  # #20 fails, but the chain through #8 still counts.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #8
+Superseded by #20'; pull_json 8 me 'Superseded by #9') | jq -s -c add)" \
+    FAKE_GH_STATES='8 CLOSED
+9 MERGED
+20 CLOSED'
+  case "${err}" in
+    *"; #8 supersedes #7, and #9, which supersedes #8, was merged; to delete the remote branch"*) ;;
+    *) fail "no removal commands when GitHub does not answer about #20: [${err}]" ;;
+  esac
+
+  # A chain that ends at an open pull request, or that returns to a pull
+  # request on it, gives no commands.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Superseded by #10') | jq -s -c add)" \
+    FAKE_GH_STATES='9 CLOSED
+10 OPEN'
+  case "${err}" in
+    *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for a pull request superseded through a closed one by an open one: [${err}]" ;;
+  esac
+  : > "${work}/gh.log"
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Superseded by #9'; pull_json 9 me 'Superseded by #7') | jq -s -c add)" \
+    FAKE_GH_STATES='7 CLOSED
+9 CLOSED'
+  case "${err}" in
+    *"supersedes"* | *"to delete the remote branch"*) fail "removal commands for pull requests that supersede each other: [${err}]" ;;
+  esac
+  if [ "$(grep -c -F 'comments(' "${work}/gh.log")" -ne 2 ]; then
+    fail "did not ask about the texts of #7 and then of #9 alone: $(cat "${work}/gh.log")"
+  fi
 
   # Neither does an issue supersede a pull request.
   scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')" \

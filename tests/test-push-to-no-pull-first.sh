@@ -3,7 +3,8 @@
 # Tests that `git-push-to --no-pull-first` merges the commit that the first
 # directory already has, without pulling it, that given a single directory it
 # only pulls it (and rejects "--no-pull-first"), and that a run of several
-# chains of slugs that start with the same directory pulls it only once.
+# chains of slugs that start with the same directory pulls it only once, and
+# not at all if an earlier chain pushed into it.
 #
 # Usage:
 #   tests/test-push-to-no-pull-first.sh
@@ -224,6 +225,26 @@ if [ "${pulls}" -ne 1 ]; then
 fi
 if [ "$(grep -c "skipped the chain that starts with ${MAIN}" "${WORK_DIR}/stderr")" -ne 2 ]; then
   fail "git-push-to on slugs did not skip both chains: $(cat "${WORK_DIR}/stderr")"
+fi
+
+## In a run of chains of slugs, a first directory that an earlier chain
+## pushed into is not pulled again.  Only the ORG "you" has a branch "part3",
+## so the slugs give the chain for ORG "me" that pushes into
+## proj-fork-you-branch-part1, and then the chain for ORG "you" that starts
+## with proj-fork-you-branch-part1.
+git -C "${WORK_DIR}/seed" push -q "${YOU_REMOTE}" main:refs/heads/part3
+make_clone "${YOU_REMOTE}" part3 proj-fork-you-branch-part3
+: > "${GIT_COMMAND_LOG}"
+if ! (cd "${WORK_DIR}" && PATH="${WORK_DIR}/test-bin:${PATH}" \
+  "${COMMANDS_DIR}/git-push-to" part1 you:part1 part3); then
+  fail "git-push-to failed on slugs whose first chain pushes into a later first directory"
+fi
+pulls="$(grep -c -e "-C [[:graph:]]*/proj-fork-you-branch-part1 .* pull " "${GIT_COMMAND_LOG}" || true)"
+if [ "${pulls}" -ne 1 ]; then
+  fail "chains of slugs pulled proj-fork-you-branch-part1 ${pulls} times, not once"
+fi
+if ! has_commit proj-fork-you-branch-part3 "$(git -C "${WORK_DIR}/proj-fork-me-branch-part1" rev-parse HEAD)"; then
+  fail "the chains of slugs did not merge proj-fork-me-branch-part1 into proj-fork-you-branch-part3"
 fi
 
 echo "${SCRIPT_NAME}: OK"

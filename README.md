@@ -130,7 +130,8 @@ The commands are:
   which has several merge bases.  `git-push-to` itself,
   `resolve-conflicts`, and the commands that `pr-status` prints pull each
   first directory before the first chain that starts with it, and run every
-  chain with `--no-pull-first`.
+  chain with `--no-pull-first`.  None of them pulls a directory that an
+  earlier chain pushed into.
 
   Suppose that a branch merged an earlier version of a pull request, whose
   branch then changed again before the pull request was squash-merged.
@@ -309,9 +310,10 @@ The commands are:
   its section "Dependency chains with conflicts",
   with `--claude` (or `--codex`), which asks an AI agent for help, and with
   `--no-pull-first`.  Before the first chain that starts with a directory,
-  it pulls that directory, with `git-push-to` given that single directory.
-  It ends with a summary of the chains and pulls that were skipped, that
-  failed, or that have changes by the agent or by a hook to review, each
+  it pulls that directory, with `git-push-to` given that single directory,
+  unless an earlier chain pushed into it.  It ends with a summary of the
+  chains and pulls that were skipped, that failed, or that have changes by
+  the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
   failed.  The ones that failed come last, just above the count of failed
   chains.
@@ -432,14 +434,20 @@ The commands are:
   requests are all closed or merged, is neither listed nor removed; a warning
   about it is printed instead.
   If one of the pull requests was merged, or was closed and a merged pull
-  request supersedes it, and the directory has no uncommitted changes to
-  tracked files, and its HEAD is the commit that the remote branch names,
-  the warning also gives the commands that delete the remote branch and then
-  remove the directory.  Pull request #N supersedes a pull request if a line
+  request supersedes it (directly or through pull requests that were closed
+  too), and the directory has no uncommitted changes to tracked files, and
+  its HEAD is the commit that the remote branch names, the warning also
+  gives the commands that delete the remote branch and then remove the
+  directory.  Pull request #N supersedes a pull request if a line
   of the pull request's description, or of one of its last 100 comments
   whose author is the pull request's author or an owner, a member, or a
-  collaborator of the repository, starts with "Superseded by #N" (or
-  "Superseded by" and a link to #N).
+  collaborator of the repository, starts with "Superseded by #N",
+  "Replaced by #N", or "Closing in favor of #N" (or one of those phrases and
+  a link to #N).
+  A line of a pull request that was closed too, through which a merged pull
+  request supersedes the first one, counts only if the first pull request's
+  author, or an owner, a member, or a collaborator of the repository, wrote
+  it.
   `git-remove-branch-directory` accepts such a directory's commits, as it
   accepts those of a landed pull request, once the remote branch is deleted.
 

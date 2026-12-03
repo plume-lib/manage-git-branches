@@ -1120,6 +1120,9 @@ refuse_uncommitted_changes() {
 ## removes HEAD from that record (see `forget_build_failure`).
 ## After a successful build, removes the entries of AGENT-TODO.md that no
 ## longer apply, such as one about a failed build (see `prune_agent_todo`).
+## After a successful push to a repository whose branches were built where
+## they were pushed (see `is_built_remote`), records the pushed commit with
+## `record_built_head`.
 ## Returns 1, after printing a diagnostic, on failure.  Sets
 ## ${merge_build_push_step} to the step that it reached:  "merging",
 ## "building", "reformatting", or "pushing".
@@ -1338,6 +1341,15 @@ merge_build_push() {
   if ! git push --quiet; then
     echo "${SCRIPT_NAME}: problem pushing from $(pwd)" >&2
     return 1
+  fi
+  # No remote-tracking branch records the push if the remote is a URL, as
+  # `branch.BRANCH.remote` can be.
+  if merge_push_branch="$(git symbolic-ref --quiet HEAD)" \
+    && merge_push_remote="$(git for-each-ref --format='%(push:remotename)' "${merge_push_branch}")" \
+    && [ -n "${merge_push_remote}" ] \
+    && is_built_remote "$(pwd)" "${merge_push_remote}" \
+    && merge_pushed_head="$(git rev-parse --verify HEAD)"; then
+    record_built_head "$(pwd)" "${merge_pushed_head}"
   fi
 }
 

@@ -1922,6 +1922,14 @@ class ClassifyTest(unittest.TestCase):
             self.assertTrue(rerun_failed_ci.serves_file(OPTIONS_POM))
         self.assertEqual(responses, [])
 
+    def test_formatting(self) -> None:
+        """A log of a failed formatting check is not transient, and the output says why."""
+        violations = "The following files had format violations:"
+        self.assertEqual(
+            self.classify(f"Connection reset by peer\n{violations}"),
+            (1, f"not transient; formatting check failed: {violations}"),
+        )
+
     def test_standard_input(self) -> None:
         """--classify reads standard input when no file is given."""
         result = subprocess.run(
@@ -2460,6 +2468,86 @@ class CircleciTest(RerunTestCase):
         s.circleci_jobs(3, [(33, "running")])
         output = self.assert_reruns([], "--exit-4-if-not-transient", url)
         self.assertIn("It has no failed or cancelled job.", output)
+
+    def test_formatting(self) -> None:
+        """A job whose formatting check failed is reported as such."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(4)}"
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed"), (42, "failed")])
+        s.circleci_job(
+            41, "> Task :spotlessJavaCheck FAILED\n  The following files had format violations:"
+        )
+        s.circleci_job(42, "Test failed")
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "job41: not transient; formatting check failed: The following files had format"
+            " violations:",
+            output,
+        )
+        self.assertIn("job42: not transient\n", output)
+
+
+class ExamineLogTest(unittest.TestCase):
+    """Tests for examine_log."""
+
+    def test_formatting_failure(self) -> None:
+        """A formatter's message is found, but not in an echoed script or other output."""
+        for log, expected in [
+            (
+                "  The following files had format violations:\n      src/A.java",
+                "The following files had format violations:",
+            ),
+            ("Would reformat: src/a.py\n1 file would be reformatted", "Would reformat: src/a.py"),
+            (
+                "3 files would be reformatted, 2 files already formatted",
+                "3 files would be reformatted, 2 files already formatted",
+            ),
+            (
+                "[warn] Code style issues found in 2 files. Run Prettier with --write to fix.",
+                "[warn] Code style issues found in 2 files. Run Prettier with --write to fix.",
+            ),
+            (
+                "a.c:3:5: error: code should be clang-formatted [-Wclang-format-violations]",
+                "a.c:3:5: error: code should be clang-formatted [-Wclang-format-violations]",
+            ),
+            (
+                (
+                    "ruff format.......Failed\n- hook id: ruff-format\n"
+                    "- files were modified by this hook\n\n1 file reformatted"
+                ),
+                "hook ruff-format modified files",
+            ),
+            # A hook that is not a formatter.
+            (
+                (
+                    "ruff..............Failed\n- hook id: ruff\n- exit code: 1\n"
+                    "- files were modified by this hook\nFound 1 error (1 fixed)."
+                ),
+                None,
+            ),
+            ("- files were modified by this hook", None),
+            ("Test failed", None),
+            (
+                (
+                    "##[group]Run ./gradlew spotlessCheck || echo 'had format violations'\n"
+                    "##[endgroup]\nTest failed"
+                ),
+                None,
+            ),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).formatting, expected)
+
+    def test_formatting_not_transient(self) -> None:
+        """A log of a failed formatting check shows no transient failure."""
+        examination = rerun_failed_ci.examine_log(
+            "Connection reset by peer\nThe following files had format violations:"
+        )
+        self.assertEqual(
+            examination,
+            rerun_failed_ci.LogExamination(None, "The following files had format violations:"),
+        )
 
 
 ###########################################################################
