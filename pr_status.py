@@ -4584,7 +4584,7 @@ def has_own_pr(gh: str, clones: dict[str, GitEntry]) -> bool:
     )
 
 
-def default_config(base: str) -> dict[str, Any]:
+def default_config(base: str, repo_name: str | None = None) -> dict[str, Any]:
     """Construct the config to use when there is no config file.
 
     The config describes each GitHub repository that at least 2 of the git clones in base
@@ -4598,12 +4598,20 @@ def default_config(base: str) -> dict[str, Any]:
     The config has no notes or decisions, and its only document is pr-status.md.
     (Its "Unblocked PRs" sections serve in place of an unblocked document.)
 
+    Args:
+        base: a directory that holds working copy directories, such as "/home/me/src".
+        repo_name: a repository name, such as "daikon", or None.  If it is not None, the
+            config describes the repository of the clones named repo_name if the config
+            without repo_name describes it, and no other repository.  Constructing such
+            a config makes no request about the clones of another repository.
+
     Returns:
         The default config, with each default that pr_status_config.with_defaults sets.
 
     Raises:
-        ConfigError: if the config would describe no repository, as when base contains no
-            clone of a GitHub repository that the `gh` CLI can view.
+        ConfigError: if base contains no clone of a GitHub repository, or if repo_name
+            is None and the config would describe no repository, as when the `gh` CLI
+            can view no repository that base contains a clone of.
     """
     # The clones of repositories on GitHub.
     clones = {d: info for d, info in git_entries(base).items() if info.owner}
@@ -4612,6 +4620,8 @@ def default_config(base: str) -> dict[str, Any]:
         raise ConfigError(msg)
     counts = Counter(info.repo_name for info in clones.values()).most_common()
     names = [name for name, count in counts if count >= 2] or [counts[0][0]]
+    if repo_name is not None:
+        names = [name for name in names if name == repo_name.lower()]
     fields = ["--json", "nameWithOwner,parent,defaultBranchRef"]
     repos: dict[str, dict[str, Any]] = {}
     for name in names:
@@ -4653,18 +4663,19 @@ def default_config(base: str) -> dict[str, Any]:
             )
             continue
         repos[gh.split("/")[1]] = {"gh": gh, "clone": clone}
-    if not repos:
+    if repos:
+        print(
+            "pr-status: reporting on " + and_list(r["gh"] for r in repos.values()),
+            file=sys.stderr,
+        )
+    elif repo_name is None:
         # A message on standard error says why each repository was skipped.
         msg = f"no {pr_status_config.CONFIG} and no GitHub repository to report on"
         raise ConfigError(msg)
-    print(
-        "pr-status: reporting on " + and_list(r["gh"] for r in repos.values()),
-        file=sys.stderr,
-    )
     return pr_status_config.with_defaults({"repos": repos})
 
 
-def load_config(program: str) -> dict[str, Any]:
+def load_config(program: str, repo_name: str | None = None) -> dict[str, Any]:
     """Return the config for the current directory, which holds the working copy directories.
 
     Exit with an error message if the current directory is in a git working copy, if the
@@ -4674,6 +4685,8 @@ def load_config(program: str) -> dict[str, Any]:
 
     Args:
         program: the name of the running program; used for diagnostics.
+        repo_name: a repository name, such as "daikon", or None, which default_config
+            uses as it documents.  A config file is read in full whatever repo_name is.
 
     Returns:
         The config, as pr_status_config.read_config_file returns it, with a clone for each
@@ -4692,7 +4705,7 @@ def load_config(program: str) -> dict[str, Any]:
     cfg = pr_status_config.read_config_file(program)
     if cfg is None:
         try:
-            return default_config(base)
+            return default_config(base, repo_name)
         except ConfigError as error:
             sys.exit(f"{program}: {error}")
     problems = []
