@@ -70,10 +70,12 @@ case "${query}" in
   *issueOrPullRequest*)
     json="$(for number in ${numbers}; do
       state="$(printf '%s\n' "${FAKE_GH_STATES}" | awk -v n="${number}" '$1 == n { print $2; exit }')"
+      # The "(" before each pattern lets bash 3.2, which is /bin/sh on
+      # macOS, parse a case statement inside a command substitution.
       case "${state}" in
-        '') printf '{"p%s": null}\n' "${number}" ;;
-        ISSUE) printf '{"p%s": {}}\n' "${number}" ;;
-        *) printf '{"p%s": {"number": %s, "state": "%s"}}\n' "${number}" "${number}" "${state}" ;;
+        ('') printf '{"p%s": null}\n' "${number}" ;;
+        (ISSUE) printf '{"p%s": {}}\n' "${number}" ;;
+        (*) printf '{"p%s": {"number": %s, "state": "%s"}}\n' "${number}" "${number}" "${state}" ;;
       esac
     done)"
     if printf '%s\n' "${json}" | grep -q ': null}$'; then
