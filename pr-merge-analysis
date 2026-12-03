@@ -5,7 +5,7 @@
 #    changes, and
 #  * which pairs of PRs conflict with each other.
 #
-# Usage: pr-merge-analysis [--no-pairwise] [--default-branch BRANCH] [--prune] REPO_DIR OWNER/REPO [PR_NUMBER...]
+# Usage: pr-merge-analysis [--no-pairwise] [--default-branch BRANCH] [--prune] [--jobs N] REPO_DIR OWNER/REPO [PR_NUMBER...]
 #   REPO_DIR is a local clone, into which the PR heads are fetched
 #   (as refs/remotes/pr/N) along with master (as refs/remotes/csm/master).
 #   The PR numbers, such as 123, are those of open PRs; if none is given, gh
@@ -15,6 +15,9 @@
 #   the repository's default branch).  It is fetched as refs/remotes/csm/master.
 #   --prune states that the given PR numbers are all the open PRs, so that the
 #   cache and the refs/remotes/pr/N refs can be pruned (see below).
+#   --jobs is the number of merges that run at once (default: the number of
+#   processors that this process can use, but at most 8, because each merge can
+#   use much memory in a large repository).
 #
 # Results are cached in .pr-merge-analysis-cache.tsv in the current directory
 # (or in $PR_MERGE_ANALYSIS_CACHE, if set), keyed by OWNER/REPO and commit SHAs,
@@ -35,8 +38,9 @@
 #     among B_SHA's own commits, as own_commits_excluded sets it, and
 #     A_EXCLUDED is the same for A_SHA)
 #
-# The merges that the cache lacks run in parallel, as many at once as there
-# are processors.  The objects that the merges write go to a temporary object
+# The merges that the cache lacks run in parallel (see --jobs), and the report
+# prints each merge's result as soon as that merge and the ones before it
+# finish.  The objects that the merges write go to a temporary object
 # directory, not to REPO_DIR's, so that they do not accumulate there.
 #
 # Requires Git 2.38 or later, gh, and Bash 4.4 or later as the first "bash" on
@@ -104,12 +108,14 @@ die() {
   exit 1
 }
 usage() {
-  echo "usage: $0 [--no-pairwise] [--default-branch BRANCH] [--prune] REPO_DIR OWNER/REPO [PR_NUMBER...]" >&2
+  echo "usage: $0 [--no-pairwise] [--default-branch BRANCH] [--prune] [--jobs N] REPO_DIR OWNER/REPO [PR_NUMBER...]" >&2
   exit 2
 }
 PAIRWISE=yes
 DEFAULT_BRANCH=
 PRUNE=no
+# The number of merges that prefetch_merges runs at once.
+JOBS=
 while true; do
   case "$1" in
     --no-pairwise)
@@ -124,6 +130,12 @@ while true; do
     --prune)
       PRUNE=yes
       shift
+      ;;
+    --jobs)
+      [ $# -ge 2 ] || usage
+      [[ $2 =~ ^[1-9][0-9]*$ ]] || die "--jobs needs a positive integer, not: $2"
+      JOBS=$2
+      shift 2
       ;;
     *) break ;;
   esac
@@ -161,7 +173,8 @@ MERGES_DIR=$(mktemp -d) || exit 1
 TMP_OBJECTS=
 # The pruned cache, before it replaces the cache.
 NEW_CACHE=
-trap 'rm -rf "$MERGE_TREE_ERR" "$OWN_FILES_DIR" "$MERGES_DIR" ${TMP_OBJECTS:+"$TMP_OBJECTS"} ${NEW_CACHE:+"$NEW_CACHE"}' EXIT
+trap '[ -z "$PREFETCH_PID" ] || stop_prefetch
+  rm -rf "$MERGE_TREE_ERR" "$OWN_FILES_DIR" "$MERGES_DIR" ${TMP_OBJECTS:+"$TMP_OBJECTS"} ${NEW_CACHE:+"$NEW_CACHE"}' EXIT
 
 if [ $# -gt 2 ]; then
   # Validating the numbers also keeps the unquoted uses of $P from
@@ -314,8 +327,13 @@ describe_commit() {
 # side's version.
 merge_tree() {
   local out status prefetched="$MERGES_DIR/$1-$2"
-  if [ -e "$prefetched.status" ]; then
-    # prefetch_merges ran the merge.
+  if [ -n "${PREFETCHED["$1 $2"]+set}" ]; then
+    # prefetch_merges runs the merge.  Wait until it finishes.
+    unset "PREFETCHED[$1 $2]"
+    while [ ! -e "$prefetched.status" ]; do
+      read -r -u "$PREFETCH_FD" _ \
+        || die "cannot run git merge-tree in parallel: no result for $1 and $2"
+    done
     out=$(< "$prefetched.out")
     status=$(< "$prefetched.status")
     mv "$prefetched.err" "$MERGE_TREE_ERR"
@@ -333,8 +351,10 @@ merge_tree() {
   # either way, standard output starts with the tree's object ID, and for a
   # conflict, the next lines are the conflicting files, up to an empty line.
   # Any other result, including exit status 1 with other output, as for an
-  # argument that is not a commit, is an error.
-  if [ "$status" -gt 1 ] || ! [[ ${out%%$'\n'*} =~ $OID_RE ]]; then
+  # argument that is not a commit, is an error, and so is a status that is not
+  # a number, as when prefetch_merges could not write it in full.
+  if ! [[ $status =~ ^[0-9]+$ ]] || [ "$status" -gt 1 ] \
+    || ! [[ ${out%%$'\n'*} =~ $OID_RE ]]; then
     local name1 name2
     describe_commit "$1"
     name1=$RESULT
@@ -374,50 +394,98 @@ merge_result() {
   RESULT=${CACHED[$key]}
 }
 
-# The number of merges that prefetch_merges runs at once.
-JOBS=$(getconf _NPROCESSORS_ONLN 2> /dev/null) && [[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=1
+if [ -z "$JOBS" ]; then
+  # nproc, unlike getconf, counts only the processors that this process can
+  # use, but macOS lacks it.
+  JOBS=$(nproc 2> /dev/null || getconf _NPROCESSORS_ONLN 2> /dev/null) \
+    && [[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=1
+  [ "$JOBS" -le 8 ] || JOBS=8
+fi
 
-# Runs, in parallel, the merges of the pairs of commits $1 and $2, $3 and $4,
-# and so on, that the cache lacks, so that merge_tree need not run them one at
-# a time.  For each such pair X and Y, it writes the standard output, the
-# standard error, and the exit status of "git merge-tree" to files
-# "$MERGES_DIR/X-Y.out", ".err", and ".status", which merge_tree reads and
-# removes.
+# PREFETCHED maps "X Y" to 1 if prefetch_merges has started to merge commits X
+# and Y and merge_tree has not yet read the result.  PREFETCH_FD is a file
+# descriptor from which merge_tree reads a line each time such a merge
+# finishes, and PREFETCH_PID is the process ID of the xargs that runs the
+# merges, or empty if none has started.
+declare -A PREFETCHED
+PREFETCH_FD=
+PREFETCH_PID=
+
+# Stops the merges that prefetch_merges started and that are still running, so
+# that they do not write to $MERGES_DIR after the EXIT trap removes it.
+stop_prefetch() {
+  local ppid
+  # If merge_tree has read every result, then xargs has nothing left to do,
+  # and $PREFETCH_PID can name another process by now.  Likewise if xargs is
+  # no longer a child of this shell.
+  [ ${#PREFETCHED[@]} -gt 0 ] || return 0
+  ppid=$(ps -o ppid= -p "$PREFETCH_PID" 2> /dev/null)
+  [ "${ppid// /}" = $$ ] || return 0
+  # Stopping xargs first keeps it from starting a merge between the kills.
+  kill -STOP "$PREFETCH_PID" 2> /dev/null
+  pkill -TERM -P "$PREFETCH_PID" 2> /dev/null
+  kill -TERM "$PREFETCH_PID" 2> /dev/null
+  kill -CONT "$PREFETCH_PID" 2> /dev/null
+}
+
+# Starts to run, in parallel and in the background, the merges of the pairs of
+# commits $1 and $2, $3 and $4, and so on, that the cache lacks, so that
+# merge_tree need not run them one at a time.  For each such pair X and Y, it
+# writes the standard output, the standard error, and the exit status of "git
+# merge-tree" to files "$MERGES_DIR/X-Y.out", ".err", and ".status", which
+# merge_tree reads and removes.  Each merge starts in the order of the pairs,
+# so that merge_tree, called on them in that order, waits little.
 prefetch_merges() {
   local x y key
   local -a pairs=()
-  local -A seen=()
   while [ $# -ge 2 ]; do
     x=$1
     y=$2
     shift 2
     # The cache key, as merge_result makes it.
     if [[ $x > $y ]]; then key="merge $y $x"; else key="merge $x $y"; fi
-    [ -z "${CACHED[$key]+set}" ] && [ -z "${seen[$key]+set}" ] || continue
-    seen[$key]=1
+    [ -z "${CACHED[$key]+set}" ] && [ -z "${PREFETCHED["$x $y"]+set}" ] \
+      && [ -z "${PREFETCHED["$y $x"]+set}" ] || continue
+    PREFETCHED["$x $y"]=1
     pairs+=("$x" "$y")
   done
   [ ${#pairs[@]} -gt 0 ] || return 0
-  # See merge_tree for the options.  The script that bash runs gets
+  if [ -n "$PREFETCH_FD" ]; then
+    # Wait for the merges of the previous call, whose results merge_tree can
+    # still need, and whose xargs can still be reading $MERGES_DIR/pairs.
+    while read -r -u "$PREFETCH_FD" _; do :; done
+    exec {PREFETCH_FD}<&-
+  fi
+  printf '%s %s\n' "${pairs[@]}" > "$MERGES_DIR/pairs" || die "cannot write $MERGES_DIR/pairs"
+  # The process substitution prints its process ID, which xargs keeps, and then
+  # xargs prints "X Y" after each merge.  Each such line is shorter than
+  # PIPE_BUF, so that lines that the merges print at once do not interleave.
+  # The script that bash runs writes the status to a temporary file and renames
+  # it, so that merge_tree never reads a status that is not written in full.
+  # See merge_tree for the options of "git merge-tree".  The script gets
   # $MERGES_DIR as $0, $REPO_DIR as $1, and the commits as $2 and $3.
   # shellcheck disable=SC2016 # bash, not this shell, expands the script.
-  printf '%s %s\n' "${pairs[@]}" | xargs -P "$JOBS" -n 2 bash -c '
-    git -C "$1" -c core.quotePath=true merge-tree --write-tree --name-only "$2" "$3" \
-      > "$0/$2-$3.out" 2> "$0/$2-$3.err"
-    echo $? > "$0/$2-$3.status"' "$MERGES_DIR" "$REPO_DIR" \
-    || die "cannot run git merge-tree in parallel"
+  exec {PREFETCH_FD}< <(
+    echo "$BASHPID"
+    exec xargs -P "$JOBS" -n 2 bash -c '
+      git -C "$1" -c core.quotePath=true merge-tree --write-tree --name-only "$2" "$3" \
+        > "$0/$2-$3.out" 2> "$0/$2-$3.err"
+      echo $? > "$0/$2-$3.status-tmp" && mv "$0/$2-$3.status-tmp" "$0/$2-$3.status"
+      echo "$2 $3"' "$MERGES_DIR" "$REPO_DIR" < "$MERGES_DIR/pairs"
+  ) || die "cannot run git merge-tree in parallel"
+  read -r -u "$PREFETCH_FD" PREFETCH_PID || die "cannot run git merge-tree in parallel"
 }
 
 # PARENTS maps each commit that the head of a PR reaches and master does not
 # to its parents, separated by spaces, as "git rev-list --parents" prints them.
-# GRAPH_LOADED is "yes" once load_graph has set PARENTS.
+# GRAPH_LOADED: True if load_graph has set PARENTS ("yes" or "no").
 declare -A PARENTS
 GRAPH_LOADED=no
 
 # Sets PARENTS, unless it is already set.
 load_graph() {
   [ $GRAPH_LOADED = no ] || return 0
-  local out c parents
+  local out c parents n
   local -a heads=()
   for n in $P; do heads+=("${SHA[$n]}"); done
   out=$("${G[@]}" rev-list --parents "${heads[@]}" "^$MSHA") \
@@ -428,33 +496,44 @@ load_graph() {
   GRAPH_LOADED=yes
 }
 
-# REACHED maps a commit to the commits that it reaches and master does not, as
-# in " SHA1 SHA2", and IN_REACHED maps "C1 C2" to 1 if commit C1 reaches commit
-# C2 and master does not.  OWN_NON_MERGE maps a commit to those of them that
-# are not merges, in the same form.
-declare -A REACHED IN_REACHED OWN_NON_MERGE
+# The most commits that reach records for one commit.  A walk of more commits
+# would cost more time and memory, in Bash, than asking git, as commits_result
+# then does.  A typical PR reaches a few commits that master does not, but a PR
+# that targets a release branch can reach thousands.
+REACH_LIMIT=1000
 
-# Sets REACHED, IN_REACHED, and OWN_NON_MERGE for commit $1, which is master or
-# the head of a PR, unless they are already set.  A commit that master does not
-# reach is reached only through such commits, so the search follows PARENTS.
+# REACH_SIZE maps each commit that reach has examined to "small" if the commit
+# reaches at most REACH_LIMIT commits that master does not, and otherwise to
+# "large".  For a small commit C1, IN_REACHED maps "C1 C2" to 1 if C1 reaches
+# commit C2 and master does not, and OWN_NON_MERGE maps C1 to those of the
+# commits that it reaches that are not merges, as in " SHA1 SHA2".
+declare -A REACH_SIZE IN_REACHED OWN_NON_MERGE
+
+# Sets REACH_SIZE for commit $1, which is master or the head of a PR, and, if
+# $1 is small, IN_REACHED and OWN_NON_MERGE, unless REACH_SIZE is already set.
+# A commit that master does not reach is reached only through such commits, so
+# the search follows PARENTS.
 reach() {
-  [ -z "${REACHED[$1]+set}" ] || return 0
+  [ -z "${REACH_SIZE[$1]+set}" ] || return 0
   load_graph
-  local c p list='' own=
+  local c p own=
   local -a stack=("$1")
   local -A seen=()
   while [ ${#stack[@]} -gt 0 ]; do
     c=${stack[-1]}
     unset 'stack[-1]'
     [ -n "${PARENTS[$c]+set}" ] && [ -z "${seen[$c]+set}" ] || continue
+    if [ ${#seen[@]} -ge $REACH_LIMIT ]; then
+      REACH_SIZE[$1]=large
+      return 0
+    fi
     seen[$c]=1
-    IN_REACHED["$1 $c"]=1
-    list+=" $c"
     # A merge has more than one parent.
     [[ ${PARENTS[$c]} = *" "* ]] || own+=" $c"
     for p in ${PARENTS[$c]}; do stack+=("$p"); done
   done
-  REACHED[$1]=$list
+  for c in "${!seen[@]}"; do IN_REACHED["$1 $c"]=1; done
+  REACH_SIZE[$1]=small
   OWN_NON_MERGE[$1]=$own
 }
 
@@ -463,19 +542,32 @@ reach() {
 commits_result() {
   local key="contains $MSHA $1 $2"
   if [ -z "${CACHED[$key]+set}" ]; then
-    local ok=no c
-    # The non-merge commits of $2 that are not in master, and whether $1
-    # reaches each of them.  A failure is an error, not an answer to cache.
+    local ok=no c own missing
+    # The non-merge commits of $2 that are not in master (only one of them,
+    # if $2 is large), and whether $1 reaches each of them.  A failure is an
+    # error, not an answer to cache.
     reach "$2"
-    if [ -n "${OWN_NON_MERGE[$2]}" ]; then
+    if [ "${REACH_SIZE[$2]}" = small ]; then
+      own=${OWN_NON_MERGE[$2]}
+    else
+      own=$("${G[@]}" rev-list --no-merges -n1 "$2" "^$MSHA") \
+        || die "git rev-list $2 ^$MSHA failed"
+    fi
+    if [ -n "$own" ]; then
       reach "$1"
-      ok=yes
-      for c in ${OWN_NON_MERGE[$2]}; do
-        [ -n "${IN_REACHED["$1 $c"]+set}" ] || {
-          ok=no
-          break
-        }
-      done
+      if [ "${REACH_SIZE[$2]}" = small ] && [ "${REACH_SIZE[$1]}" = small ]; then
+        ok=yes
+        for c in $own; do
+          [ -n "${IN_REACHED["$1 $c"]+set}" ] || {
+            ok=no
+            break
+          }
+        done
+      else
+        missing=$("${G[@]}" rev-list --no-merges -n1 "$2" "^$MSHA" "^$1") \
+          || die "git rev-list $2 ^$MSHA ^$1 failed"
+        [ -n "$missing" ] || ok=yes
+      fi
     fi
     CACHED[$key]=$ok
     printf '%s\tcontains\t%s\t%s\t%s\t%s\n' "$REPO" "$MSHA" "$1" "$2" "$ok" >> "$CACHE"
