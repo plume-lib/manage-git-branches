@@ -1,4 +1,9 @@
 line-length = 100
+# The oldest Python that a program of this package runs under:  rerun-failed-ci calls
+# python_version.require((3, 9)).  Without it, ruff assumes a newer Python and reports a
+# check of sys.version_info, such as rerun_failed_ci.py's check for pr-status, as
+# outdated.
+target-version = "py39"
 output-format = "concise"
 
 [lint]
