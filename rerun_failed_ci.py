@@ -2123,7 +2123,7 @@ class Rerunner:
         self.real_failure = True
 
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
-        """Print whether the failure of a job that has been run the maximum times recurs.
+        """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
         Args:
             job: the name of a job, such as "build".
@@ -3723,7 +3723,7 @@ def azure_earlier_runs(
     timelines: dict[str, list[dict[str, Any]] | None],
     latest_only: bool,
 ) -> list[JobRun]:
-    """Return the earlier runs of the given Azure Pipelines job, oldest first.
+    """Return the earlier runs of `job`, oldest first.
 
     The earlier runs of a job are the attempts that the "previousAttempts" key of its
     record in the build's timeline names.  Each attempt names a timeline of the build
@@ -3799,7 +3799,7 @@ def circleci_job_log(slug: str, job: int) -> str:
 
 
 def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
-    """Return the jobs of the given CircleCI workflow, by name.
+    """Return the jobs of `workflow`, by name.
 
     Args:
         workflow: a workflow, as a dict parsed from the CircleCI API's JSON, with keys
@@ -3819,7 +3819,7 @@ def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
 def circleci_earlier_runs(
     slug: str, earlier_jobs: list[dict[str, dict[str, Any]] | None], job: dict[str, Any]
 ) -> list[JobRun]:
-    """Return the earlier runs of the given CircleCI job, oldest first.
+    """Return the earlier runs of `job`, oldest first.
 
     The earlier runs of a job are the jobs with the same name in the earlier workflows,
     except a job whose job number is that of the job or of a job in an earlier workflow.
