@@ -35,6 +35,10 @@
 #     among B_SHA's own commits, as own_commits_excluded sets it, and
 #     A_EXCLUDED is the same for A_SHA)
 #
+# The merges that the cache lacks run in parallel, as many at once as there
+# are processors.  The objects that the merges write go to a temporary object
+# directory, not to REPO_DIR's, so that they do not accumulate there.
+#
 # Requires Git 2.38 or later, gh, and Bash 4.4 or later as the first "bash" on
 # the PATH.  On macOS, /bin/bash is Bash 3.2, so put a newer Bash, such as
 # Homebrew's, earlier on the PATH.
@@ -150,9 +154,14 @@ MERGE_TREE_ERR=$(mktemp) || exit 1
 # A directory that holds, for each PR head, the names of the files that the PR
 # changes, as own_files writes them, and the output of diff_names.
 OWN_FILES_DIR=$(mktemp -d) || exit 1
+# A directory that holds the results of the merges that prefetch_merges runs.
+MERGES_DIR=$(mktemp -d) || exit 1
+# The object directory to which this script writes objects (see below), or
+# empty before it is made.
+TMP_OBJECTS=
 # The pruned cache, before it replaces the cache.
 NEW_CACHE=
-trap 'rm -rf "$MERGE_TREE_ERR" "$OWN_FILES_DIR" ${NEW_CACHE:+"$NEW_CACHE"}' EXIT
+trap 'rm -rf "$MERGE_TREE_ERR" "$OWN_FILES_DIR" "$MERGES_DIR" ${TMP_OBJECTS:+"$TMP_OBJECTS"} ${NEW_CACHE:+"$NEW_CACHE"}' EXIT
 
 if [ $# -gt 2 ]; then
   # Validating the numbers also keeps the unquoted uses of $P from
@@ -186,17 +195,27 @@ GIT_TERMINAL_PROMPT=0 "${G[@]}" -c credential.helper= -c 'credential.helper=!gh 
   fetch -q "https://github.com/$REPO.git" "${REFSPECS[@]}" || exit 1
 MSHA=$("${G[@]}" rev-parse refs/remotes/csm/master) || exit 1
 
+# "git merge-tree --write-tree" and "git commit-tree" write objects that no ref
+# names.  In the clone's object directory, such objects would stay loose until
+# "git gc" prunes them two weeks later, and thousands of them would make each
+# automatic "git maintenance" run, as after every fetch, repack the clone.  So
+# this script writes them to a temporary object directory, which it removes
+# when it exits, and reads the clone's objects as alternates.  Git reads an
+# alternate that starts with a double quote as a C-style quoted string.
+objects=$("${G[@]}" rev-parse --path-format=absolute --git-path objects) || exit 1
+TMP_OBJECTS=$(mktemp -d) || exit 1
+alternate=${objects//\\/\\\\}
+alternate=\"${alternate//\"/\\\"}\"
+export GIT_OBJECT_DIRECTORY="$TMP_OBJECTS"
+export GIT_ALTERNATE_OBJECT_DIRECTORIES="$alternate${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}"
+
 # Matches a commit's object ID, which is a SHA-1 or SHA-256 hash in hexadecimal.
 OID_RE='^[0-9a-f]{40}([0-9a-f]{24})?$'
-# Matches "-" or a comma-separated list of object IDs, as in the B_EXCLUDED and
-# A_EXCLUDED fields of a "net-changes" cache line.
-EXCLUDED_RE='^(-|[0-9a-f]{40}([0-9a-f]{24})?(,[0-9a-f]{40}([0-9a-f]{24})?)*)$'
-# OWN maps a commit to one of its non-merge commits that is not in master, or to
-# the empty string if it has none.  EXCLUDED maps a commit to the value that
-# own_commits_excluded sets RESULT to.  MERGE_BASE maps two commits, as in "SHA1
-# SHA2", to the value that merge_base sets RESULT to.  OWN_COUNT maps a commit
-# to the number of its own commits (see own_commits_excluded).
-declare -A SHA CACHED CURRENT OWN EXCLUDED MERGE_BASE OWN_COUNT
+# EXCLUDED maps a commit to the value that own_commits_excluded sets RESULT to.
+# MERGE_BASE maps two commits, as in "SHA1 SHA2", to the value that merge_base
+# sets RESULT to.  OWN_COUNT maps a commit to the number of its own commits (see
+# own_commits_excluded).
+declare -A SHA CACHED CURRENT EXCLUDED MERGE_BASE OWN_COUNT
 CURRENT[$MSHA]=1
 REFS=()
 for n in $P; do REFS+=("refs/remotes/pr/$n"); done
@@ -224,26 +243,46 @@ cache_lines() {
   { cat "$CACHE" && echo x; } | awk -F '\t' -v repo="$REPO" -v same="$1" \
     'NR > 1 && (prev_repo == repo) == same { print prev } { prev = $0; prev_repo = $1 }'
 }
-own_lines=$(cache_lines 1) || die "cannot read the cache: $CACHE"
-# Read only the well-formed lines.
-while IFS=$'\t' read -r _ kind k1 k2 k3 rest; do
-  if [ "$kind" = merge ] && [[ $k1 =~ $OID_RE && $k2 =~ $OID_RE ]] \
-    && [[ $k3 = clean || $k3 = conflict ]]; then
-    CACHED["merge $k1 $k2"]="$k3	$rest"
-  elif [ "$kind" = contains ] && [[ $k1 =~ $OID_RE && $k2 =~ $OID_RE && $k3 =~ $OID_RE ]] \
-    && [[ $rest = yes || $rest = no ]]; then
-    CACHED["contains $k1 $k2 $k3"]="$rest"
-  elif [ "$kind" = net-changes ] && [[ $k1 =~ $OID_RE && $k2 =~ $OID_RE && $k3 =~ $OID_RE ]]; then
-    b_excluded=${rest%%	*}
-    rest=${rest#*	}
-    a_excluded=${rest%%	*}
-    rest=${rest#*	}
-    if [[ $b_excluded =~ $EXCLUDED_RE && $a_excluded =~ $EXCLUDED_RE ]] \
-      && [[ $rest = yes || $rest = no ]]; then
-      CACHED["net-changes $k1 $k2 $k3 $b_excluded $a_excluded"]=$rest
-    fi
-  fi
-done <<< "$own_lines"
+# Read only the well-formed lines.  awk checks them and prints, for each, its
+# key and its value on 2 lines, because a "read" loop in Bash takes many
+# seconds for the tens of thousands of lines of a repository with hundreds of
+# open PRs.  A value holds no newline:  conflicting files are quoted as git
+# quotes unusual file names.
+cache_entries=$(cache_lines 1 | awk -F '\t' '
+  # True if s is an object ID, as OID_RE matches.  (Some awks lack the
+  # interval expressions that OID_RE uses.)
+  function is_oid(s) { return (length(s) == 40 || length(s) == 64) && s ~ /^[0-9a-f]+$/ }
+  # True if s is "-" or a comma-separated list of object IDs, as in the
+  # B_EXCLUDED and A_EXCLUDED fields of a "net-changes" cache line.
+  function is_excluded(s,    n, i, parts) {
+    if (s == "-") return 1
+    n = split(s, parts, ",")
+    for (i = 1; i <= n; i++) if (!is_oid(parts[i])) return 0
+    return n > 0
+  }
+  $2 == "merge" && NF >= 5 && is_oid($3) && is_oid($4) && ($5 == "clean" || $5 == "conflict") {
+    # The value is the status, a tab, and the rest of the line.
+    value = $5 "\t"
+    for (i = 6; i <= NF; i++) value = value (i > 6 ? "\t" : "") $i
+    print "merge " $3 " " $4
+    print value
+  }
+  $2 == "contains" && NF == 6 && is_oid($3) && is_oid($4) && is_oid($5) && ($6 == "yes" || $6 == "no") {
+    print "contains " $3 " " $4 " " $5
+    print $6
+  }
+  $2 == "net-changes" && NF == 8 && is_oid($3) && is_oid($4) && is_oid($5) \
+    && is_excluded($6) && is_excluded($7) && ($8 == "yes" || $8 == "no") {
+    print "net-changes " $3 " " $4 " " $5 " " $6 " " $7
+    print $8
+  }') || die "cannot read the cache: $CACHE"
+if [ -n "$cache_entries" ]; then
+  mapfile -t cache_entries <<< "$cache_entries"
+  for ((i = 0; i < ${#cache_entries[@]}; i += 2)); do
+    CACHED[${cache_entries[i]}]=${cache_entries[i + 1]}
+  done
+fi
+unset cache_entries
 
 # These functions set RESULT rather than printing it, because a command
 # substitution per call would fork a subshell for each of thousands of pairs.
@@ -274,20 +313,28 @@ describe_commit() {
 # conflict markers, or, for a binary file or a modify/delete conflict, one
 # side's version.
 merge_tree() {
-  local out status
-  # Standard error is kept apart, so that a warning, such as one about
-  # merge.renameLimit, does not precede the tree's object ID or appear among
-  # the files.
-  # core.quotePath=true, so that the quoting does not depend on the user's
-  # configuration.
-  out=$("${G[@]}" -c core.quotePath=true merge-tree --write-tree --name-only "$1" "$2" 2> "$MERGE_TREE_ERR")
-  status=$?
+  local out status prefetched="$MERGES_DIR/$1-$2"
+  if [ -e "$prefetched.status" ]; then
+    # prefetch_merges ran the merge.
+    out=$(< "$prefetched.out")
+    status=$(< "$prefetched.status")
+    mv "$prefetched.err" "$MERGE_TREE_ERR"
+    rm -f "$prefetched.out" "$prefetched.status"
+  else
+    # Standard error is kept apart, so that a warning, such as one about
+    # merge.renameLimit, does not precede the tree's object ID or appear among
+    # the files.
+    # core.quotePath=true, so that the quoting does not depend on the user's
+    # configuration.
+    out=$("${G[@]}" -c core.quotePath=true merge-tree --write-tree --name-only "$1" "$2" 2> "$MERGE_TREE_ERR")
+    status=$?
+  fi
   # A clean merge yields exit status 0, and a conflict yields exit status 1;
   # either way, standard output starts with the tree's object ID, and for a
   # conflict, the next lines are the conflicting files, up to an empty line.
   # Any other result, including exit status 1 with other output, as for an
   # argument that is not a commit, is an error.
-  if [ $status -gt 1 ] || ! [[ ${out%%$'\n'*} =~ $OID_RE ]]; then
+  if [ "$status" -gt 1 ] || ! [[ ${out%%$'\n'*} =~ $OID_RE ]]; then
     local name1 name2
     describe_commit "$1"
     name1=$RESULT
@@ -299,7 +346,7 @@ merge_tree() {
     exit 1
   fi
   RESULT=${out%%$'\n'*}
-  if [ $status -eq 0 ]; then
+  if [ "$status" -eq 0 ]; then
     MERGE_STATUS=clean
     MERGE_FILES=
   else
@@ -327,23 +374,108 @@ merge_result() {
   RESULT=${CACHED[$key]}
 }
 
+# The number of merges that prefetch_merges runs at once.
+JOBS=$(getconf _NPROCESSORS_ONLN 2> /dev/null) && [[ $JOBS =~ ^[1-9][0-9]*$ ]] || JOBS=1
+
+# Runs, in parallel, the merges of the pairs of commits $1 and $2, $3 and $4,
+# and so on, that the cache lacks, so that merge_tree need not run them one at
+# a time.  For each such pair X and Y, it writes the standard output, the
+# standard error, and the exit status of "git merge-tree" to files
+# "$MERGES_DIR/X-Y.out", ".err", and ".status", which merge_tree reads and
+# removes.
+prefetch_merges() {
+  local x y key
+  local -a pairs=()
+  local -A seen=()
+  while [ $# -ge 2 ]; do
+    x=$1
+    y=$2
+    shift 2
+    # The cache key, as merge_result makes it.
+    if [[ $x > $y ]]; then key="merge $y $x"; else key="merge $x $y"; fi
+    [ -z "${CACHED[$key]+set}" ] && [ -z "${seen[$key]+set}" ] || continue
+    seen[$key]=1
+    pairs+=("$x" "$y")
+  done
+  [ ${#pairs[@]} -gt 0 ] || return 0
+  # See merge_tree for the options.  The script that bash runs gets
+  # $MERGES_DIR as $0, $REPO_DIR as $1, and the commits as $2 and $3.
+  # shellcheck disable=SC2016 # bash, not this shell, expands the script.
+  printf '%s %s\n' "${pairs[@]}" | xargs -P "$JOBS" -n 2 bash -c '
+    git -C "$1" -c core.quotePath=true merge-tree --write-tree --name-only "$2" "$3" \
+      > "$0/$2-$3.out" 2> "$0/$2-$3.err"
+    echo $? > "$0/$2-$3.status"' "$MERGES_DIR" "$REPO_DIR" \
+    || die "cannot run git merge-tree in parallel"
+}
+
+# PARENTS maps each commit that the head of a PR reaches and master does not
+# to its parents, separated by spaces, as "git rev-list --parents" prints them.
+# GRAPH_LOADED is "yes" once load_graph has set PARENTS.
+declare -A PARENTS
+GRAPH_LOADED=no
+
+# Sets PARENTS, unless it is already set.
+load_graph() {
+  [ $GRAPH_LOADED = no ] || return 0
+  local out c parents
+  local -a heads=()
+  for n in $P; do heads+=("${SHA[$n]}"); done
+  out=$("${G[@]}" rev-list --parents "${heads[@]}" "^$MSHA") \
+    || die "git rev-list --parents ^$MSHA failed for the heads of the PRs"
+  if [ -n "$out" ]; then
+    while read -r c parents; do PARENTS[$c]=$parents; done <<< "$out"
+  fi
+  GRAPH_LOADED=yes
+}
+
+# REACHED maps a commit to the commits that it reaches and master does not, as
+# in " SHA1 SHA2", and IN_REACHED maps "C1 C2" to 1 if commit C1 reaches commit
+# C2 and master does not.  OWN_NON_MERGE maps a commit to those of them that
+# are not merges, in the same form.
+declare -A REACHED IN_REACHED OWN_NON_MERGE
+
+# Sets REACHED, IN_REACHED, and OWN_NON_MERGE for commit $1, which is master or
+# the head of a PR, unless they are already set.  A commit that master does not
+# reach is reached only through such commits, so the search follows PARENTS.
+reach() {
+  [ -z "${REACHED[$1]+set}" ] || return 0
+  load_graph
+  local c p list='' own=
+  local -a stack=("$1")
+  local -A seen=()
+  while [ ${#stack[@]} -gt 0 ]; do
+    c=${stack[-1]}
+    unset 'stack[-1]'
+    [ -n "${PARENTS[$c]+set}" ] && [ -z "${seen[$c]+set}" ] || continue
+    seen[$c]=1
+    IN_REACHED["$1 $c"]=1
+    list+=" $c"
+    # A merge has more than one parent.
+    [[ ${PARENTS[$c]} = *" "* ]] || own+=" $c"
+    for p in ${PARENTS[$c]}; do stack+=("$p"); done
+  done
+  REACHED[$1]=$list
+  OWN_NON_MERGE[$1]=$own
+}
+
 # Sets RESULT to "yes" if commit $1 contains every non-merge commit of $2 that
 # is not in master (and there is at least one such commit), otherwise to "no".
 commits_result() {
   local key="contains $MSHA $1 $2"
   if [ -z "${CACHED[$key]+set}" ]; then
-    local ok=no missing
-    # The non-merge commits of $2 that are not in master, which depend only on
-    # $2, and those of them that are not in $1.  A failure is an error, not an
-    # answer to cache.
-    if [ -z "${OWN[$2]+set}" ]; then
-      OWN[$2]=$("${G[@]}" rev-list --no-merges -n1 "$2" "^$MSHA") \
-        || die "git rev-list $2 ^$MSHA failed"
-    fi
-    if [ -n "${OWN[$2]}" ]; then
-      missing=$("${G[@]}" rev-list --no-merges -n1 "$2" "^$MSHA" "^$1") \
-        || die "git rev-list $2 ^$MSHA ^$1 failed"
-      [ -n "$missing" ] || ok=yes
+    local ok=no c
+    # The non-merge commits of $2 that are not in master, and whether $1
+    # reaches each of them.  A failure is an error, not an answer to cache.
+    reach "$2"
+    if [ -n "${OWN_NON_MERGE[$2]}" ]; then
+      reach "$1"
+      ok=yes
+      for c in ${OWN_NON_MERGE[$2]}; do
+        [ -n "${IN_REACHED["$1 $c"]+set}" ] || {
+          ok=no
+          break
+        }
+      done
     fi
     CACHED[$key]=$ok
     printf '%s\tcontains\t%s\t%s\t%s\t%s\n' "$REPO" "$MSHA" "$1" "$2" "$ok" >> "$CACHE"
@@ -548,6 +680,9 @@ contains_result() {
   [ "$RESULT" = no ] || changes_result "$1" "$2"
 }
 
+pairs=()
+for n in $P; do pairs+=("$MSHA" "${SHA[$n]}"); done
+prefetch_merges "${pairs[@]}"
 echo "## master conflicts"
 for n in $P; do
   merge_result "$MSHA" "${SHA[$n]}"
@@ -560,6 +695,11 @@ for a in $P; do for b in $P; do
   [ "$RESULT" = yes ] && echo "$a contains $b"
 done; done
 if [ $PAIRWISE = yes ]; then
+  pairs=()
+  for a in $P; do for b in $P; do
+    [ "$a" -lt "$b" ] && pairs+=("${SHA[$a]}" "${SHA[$b]}")
+  done; done
+  prefetch_merges "${pairs[@]}"
   echo "## pairwise conflicts"
   for a in $P; do for b in $P; do
     [ "$a" -lt "$b" ] || continue

@@ -199,6 +199,27 @@ fi
 grep -v '^other/repo	' "${cache}" > "${cache}.edited"
 mv "${cache}.edited" "${cache}"
 
+## A run that merges writes no object to the clone:  the merges' objects,
+## which no ref names, go to a temporary object directory.  The clone is a
+## fresh one that already has the refs that the run fetches, so that the run
+## fetches nothing and no earlier run has written the merges' objects.
+saved_clone="${clone}"
+clone="${WORK_DIR}/objects clone"
+git clone -q "${STUB_REMOTE}" "${clone}"
+git -C "${clone}" fetch -q "${STUB_REMOTE}" '+refs/heads/main:refs/remotes/csm/master' \
+  '+refs/pull/*/head:refs/remotes/pr/*'
+: > "${cache}"
+objects_before="$(git -C "${clone}" count-objects)"
+analyze '' --prune
+if [ "${analysis_status}" -ne 0 ] || [ "${analysis_output}" != "${expected}" ]; then
+  fail "objects: wrong report: ${analysis_output}"
+fi
+objects_after="$(git -C "${clone}" count-objects)"
+if [ "${objects_after}" != "${objects_before}" ]; then
+  fail "objects: the run wrote objects to the clone: before [${objects_before}], after [${objects_after}]"
+fi
+clone="${saved_clone}"
+
 ## A PR number that is given twice is reported once.
 prs='4 4 3 1 2'
 analyze '' --prune
