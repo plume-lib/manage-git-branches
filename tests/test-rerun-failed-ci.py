@@ -700,6 +700,14 @@ class ClassifyTest(unittest.TestCase):
                 "\033[31mCaused by: java.net.SocketTimeoutException: Read timed out\033[0m\r",
                 "Caused by: java.net.SocketTimeoutException: Read timed out",
             ),
+            # An exception that has no message, whose stack trace follows its class name.
+            (
+                (
+                    "java.net.SocketTimeoutException\n"
+                    "\tat java.base/java.net.Socket.connect(Socket.java:633)"
+                ),
+                "java.net.SocketTimeoutException",
+            ),
             ("We stopped hearing from agent Azure Pipelines 3.", None),
             ("The runner has received a shutdown signal.", None),
             # A JVM crash, in a test's output that Gradle indents.
@@ -1008,6 +1016,15 @@ class ClassifyTest(unittest.TestCase):
         """A log that does not show a transient failure yields nothing."""
         for log in [
             "Execution failed for task ':spotlessJavaCheck'.\nBUILD FAILED in 28s",
+            # A test's listing of the classes of the JDK names exceptions that no code threw.
+            (
+                "    Contents of remainingJdkStubFiles:\n"
+                "      java.net.SocketPermission\n"
+                "      java.net.SocketTimeoutException\n"
+                "      java.net.UnknownHostException\n"
+                "      java.net.URI\n"
+                "BUILD FAILED in 7m 52s"
+            ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
             # A repository other than Maven Central refused to serve an artifact.

@@ -56,12 +56,16 @@ such as `#Retry on Connection reset` is examined, as are the commands that a she
 echoes under `set -o verbose`.  Two kinds of tool output also start with `#` and are
 examined:  the diagnostics that follow a failed test (`not ok`) in TAP output, as from
 Bats or Perl's `prove`, and the first lines of a Java virtual machine's fatal error
-report, which name the signal that crashed the JVM.  A GitHub API response that a script
-of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a warning that
-the response yields no answer is ignored.  So are the line before the warning that names
-the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the lines that the
-script prints after that line, such as advice to authenticate and the messages of
-`wget`; those lines are ignored even if no warning about the response follows them.
+report, which name the signal that crashed the JVM.  A line that holds only a Java class
+name, such as `java.net.SocketTimeoutException` in a test's listing of the classes of
+the JDK, is ignored, unless a line of a stack trace follows it, because Java prints only
+the class name of a thrown exception that has no message.  A GitHub API response that a
+script of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a
+warning that the response yields no answer is ignored.  So are the line before the
+warning that names the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the
+lines that the script prints after that line, such as advice to authenticate and the
+messages of `wget`; those lines are ignored even if no warning about the response
+follows them.
 After such a warning, the script usually finds the answer elsewhere and continues, so a
 message in the response, such as "API rate limit exceeded", did not cause a failure.
 The ignored lines are examined if the script then reports that it cannot determine the
@@ -327,6 +331,13 @@ GIT_DISCONNECT_RE = re.compile(r"remote end hung up unexpectedly|early EOF", re.
 # Matches one of git's error messages, as in "fatal: early EOF" or "send-pack: unexpected
 # disconnect while reading sideband packet".
 GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
+
+# Matches a line that holds only a fully qualified Java class name, such as
+# "java.net.SocketTimeoutException", and whitespace.
+JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\s*")
+# Matches a line of a Java stack trace, such as "\tat
+# java.base/java.net.Socket.connect(Socket.java:633)".
+JAVA_STACK_FRAME_RE = re.compile(r"\s*at [\w$./<>]+\(")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -1515,6 +1526,27 @@ def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
     return False
 
 
+def is_class_name_listing(lines: list[str], i: int) -> bool:
+    """Return True if the given line names a Java class without reporting an exception.
+
+    That is the case for a line that JAVA_CLASS_NAME_LINE_RE matches, such as a line that
+    holds only "java.net.SocketTimeoutException" in a test's listing of the classes of the
+    JDK, unless the next line is a line of a stack trace.  Java prints only the class name
+    of a thrown exception that has no message, on the line that precedes the exception's
+    stack trace.
+
+    Args:
+        lines: a list of lines of a log, as examined_lines returns them.
+        i: the index of a line in lines.
+
+    Returns:
+        True if the line names a Java class and does not begin a stack trace.
+    """
+    return bool(JAVA_CLASS_NAME_LINE_RE.fullmatch(lines[i])) and not (
+        i + 1 < len(lines) and JAVA_STACK_FRAME_RE.match(lines[i + 1])
+    )
+
+
 def transient_reason(log: str) -> str | None:
     """Return the line that shows that the failure in the given log is transient.
 
@@ -1522,9 +1554,10 @@ def transient_reason(log: str) -> str | None:
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
-    is_recurring_git_refusal returns False for it.  If no line shows a transient failure,
-    the result is as for slow_typechecking_reason or, if that is None, as for
-    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
+    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    shows a transient failure, the result is as for slow_typechecking_reason or, if that
+    is None, as for missing_artifacts_reason or, if that is None, as for
+    maven_missing_artifacts_reason.
     The lines that `examined_lines` omits are ignored.
 
     Args:
@@ -1542,7 +1575,11 @@ def transient_reason(log: str) -> str | None:
     )
     last_run = lines[last_retry + 1 :]
     for i, line in enumerate(last_run):
-        if TRANSIENT_RE.search(line) and not is_recurring_git_refusal(last_run, i):
+        if (
+            TRANSIENT_RE.search(line)
+            and not is_recurring_git_refusal(last_run, i)
+            and not is_class_name_listing(last_run, i)
+        ):
             return line.lstrip()[:200]
     return (
         slow_typechecking_reason(last_run)
