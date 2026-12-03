@@ -341,4 +341,23 @@ if git -C "${case_dir}/myrepo.git" merge-base --is-ancestor "${advance_head}" re
   fail "pinned: the second chain merged a commit of main that the first chain did not"
 fi
 
+## A chain whose first directory an earlier chain pushed into does not pull
+## that directory first.
+setup_case pushed
+git -C "${case_dir}/seed" push -q origin main:refs/heads/other
+git clone -q -b other "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-other"
+git -C "${case_dir}/myrepo-branch-other" config pull.rebase false
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature\nmyrepo-branch-feature\tmyrepo-branch-other')"
+resolve_conflicts
+if [ "${resolve_status}" -ne 0 ]; then
+  fail "pushed: resolve-conflicts failed: ${resolve_output}"
+fi
+if printf '%s\n' "${resolve_output}" | grep -q 'git-push-to --claude myrepo-branch-feature$'; then
+  fail "pushed: the directory that the first chain pushed into was pulled: ${resolve_output}"
+fi
+feature_head="$(git -C "${case_dir}/myrepo-branch-feature" rev-parse HEAD)"
+if ! git -C "${case_dir}/myrepo.git" merge-base --is-ancestor "${feature_head}" refs/heads/other; then
+  fail "pushed: the second chain did not merge what the first chain pushed"
+fi
+
 echo "${SCRIPT_NAME}: all tests passed"
