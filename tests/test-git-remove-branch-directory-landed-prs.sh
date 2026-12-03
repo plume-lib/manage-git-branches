@@ -261,6 +261,17 @@ else
     fail "a superseded pull request: gh was not asked about #1 and #9: $(cat "${work}/gh.log")"
   fi
 
+  # So does one that a landed pull request supersedes through a pull request
+  # that was closed without landing.
+  pr_head="$(make_landed_worktree chain)"
+  FAKE_GH_PULLS="${pr_head} 1 false someone/proj"
+  FAKE_GH_PULLS_JSON="$( ("${TESTS_DIR}/fake-gh-superseded" --pull-json 1 me 'Superseded by #10'
+    "${TESTS_DIR}/fake-gh-superseded" --pull-json 10 me 'Closing in favor of #9.') | jq -s -c add)"
+  run_command 'a pull request superseded through a closed one' 0 "${work}/proj-branch-chain"
+  check_removed 'a pull request superseded through a closed one' chain
+  FAKE_GH_PULLS_JSON="$("${TESTS_DIR}/fake-gh-superseded" --pull-json 1 me 'Fix the bug.' \
+    me NONE 'Superseded by #9, which makes the same change based on main.')"
+
   # A landed pull request from the branch holds its commits, so GitHub is not
   # asked about superseding pull requests.
   pr_head="$(make_landed_worktree landedandclosed)"

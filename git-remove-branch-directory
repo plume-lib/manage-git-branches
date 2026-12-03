@@ -86,10 +86,14 @@
 #    supersedes it, as one that redoes the work on a fresh branch does:  a
 #    line of the closed pull request's description, or of one of its last
 #    100 comments by its author or by an owner, a member, or a collaborator
-#    of the repository, starts with "Superseded by #N", where #N is the
-#    landed pull request.  `superseded_pulls` in clone-functions.sh gives
-#    the details.  Asking GitHub needs the `gh` command; without it, or if
-#    GitHub cannot be reached, such commits count.
+#    of the repository, starts with "Superseded by #N", "Replaced by #N", or
+#    "Closing in favor of #N", where #N is the landed pull request or a pull
+#    request that was closed without landing and that a landed pull request
+#    supersedes in turn.  A line of such an intermediate pull request
+#    counts only if the closed pull request's author, or an owner, a member,
+#    or a collaborator of the repository, wrote it.  `superseded_pulls` in
+#    clone-functions.sh gives the details.  Asking GitHub needs the `gh`
+#    command; without it, or if GitHub cannot be reached, such commits count.
 #    For a clone or a bare repository, a commit also counts as held if GitHub
 #    holds it as a pull request's last commit or its history, when the
 #    commit is in the history of a local copy of that pull request's last

@@ -24,13 +24,19 @@
 # description is BODY, and that has one comment for each COMMENT-AUTHOR,
 # ASSOCIATION, and COMMENT-BODY:  the comment's author's login, the author's
 # association with the repository, such as "NONE" or "MEMBER", and the
-# comment's text.  `jq -s add` combines several such objects.
+# comment's text.  AUTHOR can end with ":" and an association, such as
+# "maintainer:MEMBER"; the default is "NONE".  `jq -s add` combines several
+# such objects.
 
 if [ "$1" = --pull-json ]; then
   shift
   pull_json_comments='[]'
   pull_json_number="$1"
-  pull_json_author="$2"
+  pull_json_author="${2%%:*}"
+  case "$2" in
+    *:*) pull_json_association="${2#*:}" ;;
+    *) pull_json_association=NONE ;;
+  esac
   pull_json_body="$3"
   shift 3
   while [ "$#" -ge 3 ]; do
@@ -40,8 +46,9 @@ if [ "$1" = --pull-json ]; then
     shift 3
   done
   jq -n -c --arg number "${pull_json_number}" --arg author "${pull_json_author}" \
+    --arg association "${pull_json_association}" \
     --arg body "${pull_json_body}" --argjson comments "${pull_json_comments}" \
-    '{($number): {number: ($number | tonumber), author: {login: $author}, body: $body, comments: {nodes: $comments}}}'
+    '{($number): {number: ($number | tonumber), author: {login: $author}, authorAssociation: $association, body: $body, comments: {nodes: $comments}}}'
   exit
 fi
 
