@@ -217,7 +217,8 @@ class FakeServer:
         urls: a map from a URL, without its query string except for a CircleCI page
             token, to the response body (which is converted to JSON unless it is a
             string).
-        gh: a map from the path of a `gh api` request to its response.
+        gh: a map from the path of a `gh api` request to its response (which is
+            converted to JSON unless it is a string, such as a job's whole log).
         gh_logs: a map from a GitHub Actions job id to the `--log-failed` output.
         pr_checks: a map from a pull request to its checks.  The key "" is the pull
             request that `gh` finds for the current branch; if it is absent, `gh` finds
@@ -308,7 +309,8 @@ class FakeServer:
             self.gh_requests.append(path)
             if path not in self.gh:
                 raise subprocess.CalledProcessError(1, cmd, "", "gh: Not Found (HTTP 404)")
-            return json.dumps(self.gh[path])
+            response = self.gh[path]
+            return response if isinstance(response, str) else json.dumps(response)
         if cmd[:3] == ["gh", "run", "view"]:
             job = int(cmd[cmd.index("--job") + 1])
             if job not in self.gh_logs:
@@ -1953,6 +1955,110 @@ class RerunLabelTest(unittest.TestCase):
         self.assertEqual(rerun_failed_ci.rerun_label("cancelled"), "transient: cancelled")
 
 
+def timed_log(*durations: str) -> str:
+    """Return the whole log of a GitHub Actions job whose builds took the given durations.
+
+    Args:
+        durations: for each build, the line that reports how long it took, such as
+            "BUILD SUCCESSFUL in 1m 23s" (Gradle) or "[INFO] Total time:  32.037 s"
+            (Maven).
+
+    Returns:
+        The log, in which each line starts with a timestamp, as GitHub Actions writes it.
+    """
+    return "".join(
+        f"2026-12-03T13:36:28.4940402Z {line}\n"
+        for duration in durations
+        for line in ("+ ./gradlew build", "Compiling", duration)
+    )
+
+
+# The log of a successful GitHub Actions job that ran Gradle and then Maven three times.
+REFERENCE_LOG = timed_log(
+    "BUILD SUCCESSFUL in 1m 23s",
+    "[INFO] Total time:  2.179 s",
+    "[INFO] Total time:  03:35 min",
+    "[INFO] Total time:  0.170 s",
+)
+
+
+class SlowRunnerTest(unittest.TestCase):
+    """Tests for timed_command and slow_runner_reason."""
+
+    def test_timed_command(self) -> None:
+        """The durations that Gradle and Maven report are parsed."""
+        for line, tool, seconds in [
+            ("BUILD SUCCESSFUL in 1m 23s", "Gradle", 83),
+            ("BUILD FAILED in 1h 2m 3s", "Gradle", 3723),
+            ("BUILD SUCCESSFUL in 950ms", "Gradle", 0.95),
+            ("  BUILD SUCCESSFUL in 40s  ", "Gradle", 40),
+            ("[INFO] Total time:  32.037 s", "Maven", 32.037),
+            ("[INFO] Total time:  19:18 min", "Maven", 1158),
+            ("[INFO] Total time:  01:02 h", "Maven", 3720),
+        ]:
+            with self.subTest(line=line):
+                command = rerun_failed_ci.timed_command(line)
+                assert command is not None
+                self.assertEqual(command.tool, tool)
+                self.assertAlmostEqual(command.seconds, seconds)
+                self.assertEqual(command.line, line.strip())
+        for line in [
+            "BUILD SUCCESSFUL",
+            "echo BUILD SUCCESSFUL in 1m 23s",
+            "Total time:  32.037 s",
+            "[INFO] Total time:  32.037 s, which is long",
+        ]:
+            with self.subTest(line=line):
+                self.assertIsNone(rerun_failed_ci.timed_command(line))
+
+    def test_slow(self) -> None:
+        """A runner is slow if each completed build took much longer than in the reference."""
+        log = timed_log("BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s")
+        self.assertEqual(
+            rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"),
+            "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in"
+            " URL); each of 2 builds took at least 4.4 times as long",
+        )
+        # A build that took less than a second in the reference job is not compared.
+        log += timed_log("[INFO] Total time:  19:18 min", "[INFO] Total time:  0.180 s")
+        self.assertEqual(
+            rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"),
+            "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in"
+            " URL); each of 3 builds took at least 4.4 times as long",
+        )
+
+    def test_not_slow(self) -> None:
+        """A runner is not slow if some build took about as long as in the reference."""
+        for log in [
+            # The first build took about as long; only the second, which the change under
+            # test can slow, took longer.
+            timed_log("BUILD SUCCESSFUL in 1m 30s", "[INFO] Total time:  9.636 s"),
+            timed_log(
+                "BUILD SUCCESSFUL in 8m 45s",
+                "[INFO] Total time:  9.636 s",
+                "[INFO] Total time:  05:00 min",
+            ),
+            # Only one build completed.
+            timed_log("BUILD SUCCESSFUL in 8m 45s"),
+            # The jobs ran different tools, so they ran different commands.
+            timed_log("[INFO] Total time:  08:45 min", "[INFO] Total time:  9.636 s"),
+            # The job completed no build.
+            "",
+        ]:
+            with self.subTest(log=log):
+                self.assertIsNone(rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"))
+        self.assertIsNone(rerun_failed_ci.slow_runner_reason(REFERENCE_LOG, REFERENCE_LOG, "URL"))
+        # A build that took less than a second in the reference job is not compared, so
+        # only one build is.
+        self.assertIsNone(
+            rerun_failed_ci.slow_runner_reason(
+                timed_log("BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s"),
+                timed_log("BUILD SUCCESSFUL in 1m 23s", "[INFO] Total time:  0.170 s"),
+                "URL",
+            )
+        )
+
+
 ###########################################################################
 ### Azure Pipelines
 ###
@@ -3063,6 +3169,55 @@ Cleaning up orphan processes
         s.gha_job(102, None, "The operation was canceled.")
         output = self.assert_reruns([], self.RUN)
         self.assertIn("Not rerunning the cancelled jobs:  c did not fail transiently.", output)
+
+    def test_timed_out_slow_runner(self) -> None:
+        """A job that ran longer than its time limit on a slow runner failed transiently."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "cancelled")])
+        s.gh_logs.pop(103)
+        s.gha_job(103, None, GHA_TIMEOUT)
+        s.gh["repos/org/repo"] = {"default_branch": "main"}
+        runs = "repos/org/repo/actions/workflows/7/runs?branch=main&status=success&per_page=5"
+        s.gh[runs] = {"workflow_runs": [{"id": 90}, {"id": 80}]}
+        # The latest successful run has no successful job c, so the reference job is the
+        # one of the run before it.
+        s.gh["repos/org/repo/actions/runs/90/jobs?filter=latest&per_page=100"] = [
+            {"jobs": [{"id": 91, "name": "a", "conclusion": "success"}]},
+            {"jobs": [{"id": 93, "name": "c", "conclusion": "skipped"}]},
+        ]
+        s.gh["repos/org/repo/actions/runs/80/jobs?filter=latest&per_page=100"] = [
+            {"jobs": [{"id": 83, "name": "c", "conclusion": "success"}]}
+        ]
+        s.gh["repos/org/repo/actions/jobs/83/logs"] = REFERENCE_LOG
+        s.gh["repos/org/repo/actions/jobs/103/logs"] = timed_log(
+            "BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s"
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+        self.assertIn(
+            "c: transient: slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in"
+            " 1m 23s in https://github.com/org/repo/actions/runs/80/job/83); each of 2 builds"
+            " took at least 4.4 times as long",
+            output,
+        )
+        # A runner that ran the first build about as fast as the reference job's runner
+        # was not slow.
+        s.gh["repos/org/repo/actions/jobs/103/logs"] = timed_log(
+            "BUILD SUCCESSFUL in 1m 30s", "[INFO] Total time:  9.636 s"
+        )
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("c: timed out, not transient", output)
+        # Without a reference job, the runner is not known to be slow.
+        s.gh["repos/org/repo/actions/jobs/103/logs"] = timed_log(
+            "BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s"
+        )
+        s.gh[runs] = {"workflow_runs": [{"id": 90}]}
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("c: timed out, not transient", output)
+        # Nor is it if a log cannot be read.
+        s.gh[runs] = {"workflow_runs": [{"id": 80}]}
+        del s.gh["repos/org/repo/actions/jobs/103/logs"]
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
+        self.assertIn("c: timed out, not transient", output)
 
     def test_concurrency_cancelled(self) -> None:
         """A run that its concurrency group cancelled is rerun, unless a newer run exists."""
