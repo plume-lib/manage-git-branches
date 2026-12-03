@@ -1181,7 +1181,7 @@ if [ "$(remote_branch_refs "${WORK_DIR}/ibr/clone")" != refs/remotes/bare/main ]
   fail "remote_branch_refs: a bare repository's branch does not count as built: $(remote_branch_refs "${WORK_DIR}/ibr/clone")"
 fi
 
-## Tests of recorded_pull_fetched.  It prints the head that the latest
+## Tests of recorded_built_head.  It prints the head that the latest
 ## `pull_resolving` fetched, even when `branch.main.remote` is a URL, which
 ## gives no remote-tracking branch, and even after a later fetch of another
 ## repository; it prints nothing when the upstream repository's branches need
@@ -1189,25 +1189,44 @@ fi
 built_remote_cache=''
 git clone -q "${WORK_DIR}/ibr/bare.git" "${WORK_DIR}/ufh"
 git -C "${WORK_DIR}/ufh" config branch.main.remote "${WORK_DIR}/ibr/bare.git/"
-if [ -n "$(recorded_pull_fetched "${WORK_DIR}/ufh")" ]; then
-  fail "recorded_pull_fetched printed a commit before any pull"
+if [ -n "$(recorded_built_head "${WORK_DIR}/ufh")" ]; then
+  fail "recorded_built_head printed a commit before any pull"
 fi
 if ! pull_resolving '' "${WORK_DIR}/ufh"; then
   fail "pull_resolving failed in ${WORK_DIR}/ufh"
 fi
 ufh_expected="$(git -C "${WORK_DIR}/ibr/bare.git" rev-parse main)"
 git -C "${WORK_DIR}/ufh" fetch -q "${WORK_DIR}/ibr/working" main
-ufh_actual="$(recorded_pull_fetched "${WORK_DIR}/ufh")"
+ufh_actual="$(recorded_built_head "${WORK_DIR}/ufh")"
 if [ "${ufh_actual}" != "${ufh_expected}" ]; then
-  fail "recorded_pull_fetched printed [${ufh_actual}], not ${ufh_expected}"
+  fail "recorded_built_head printed [${ufh_actual}], not ${ufh_expected}"
 fi
 git -C "${WORK_DIR}/ufh" config branch.main.remote "${WORK_DIR}/ibr/working"
 if ! pull_resolving '' "${WORK_DIR}/ufh" > /dev/null 2>&1; then
   fail "pull_resolving from a working clone failed in ${WORK_DIR}/ufh"
 fi
-ufh_actual="$(recorded_pull_fetched "${WORK_DIR}/ufh")"
+ufh_actual="$(recorded_built_head "${WORK_DIR}/ufh")"
 if [ -n "${ufh_actual}" ]; then
-  fail "recorded_pull_fetched for a working clone printed [${ufh_actual}]"
+  fail "recorded_built_head for a working clone printed [${ufh_actual}]"
+fi
+## After `merge_build_push` pushes to a bare repository whose URL is
+## `branch.main.remote`, which gives no remote-tracking branch,
+## `recorded_built_head` prints the commit that it pushed.
+git -C "${WORK_DIR}/ufh" config branch.main.remote "${WORK_DIR}/ibr/bare.git/"
+git -C "${WORK_DIR}/ufh" switch -q -c ufh-side
+git -C "${WORK_DIR}/ufh" commit -q --allow-empty -m side
+git -C "${WORK_DIR}/ufh" switch -q main
+if ! (cd -- "${WORK_DIR}/ufh" \
+  && merge_build_push "$(git rev-parse ufh-side)" "branch 'ufh-side' of ." ufh-side 1 1) > /dev/null 2>&1; then
+  fail "merge_build_push failed in ${WORK_DIR}/ufh"
+fi
+ufh_expected="$(git -C "${WORK_DIR}/ibr/bare.git" rev-parse main)"
+if [ "${ufh_expected}" != "$(git -C "${WORK_DIR}/ufh" rev-parse HEAD)" ]; then
+  fail "merge_build_push did not push HEAD of ${WORK_DIR}/ufh"
+fi
+ufh_actual="$(recorded_built_head "${WORK_DIR}/ufh")"
+if [ "${ufh_actual}" != "${ufh_expected}" ]; then
+  fail "recorded_built_head after a push printed [${ufh_actual}], not ${ufh_expected}"
 fi
 
 ## Tests of refuse_merge_in_progress.  It refuses unmerged files that a

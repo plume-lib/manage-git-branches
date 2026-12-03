@@ -4253,7 +4253,8 @@ def gen_updating_branches(models: list[Model], commands: PushCommands) -> list[s
         f"A chain may consist of {upstream} and a single PR that has no prerequisite or dependent.",
         (
             "Before the first chain that starts with a directory, a command pulls that"
-            " directory, and every chain passes `--no-pull-first`, so that every chain that"
+            " directory, unless an earlier chain pushed into it, and every chain passes"
+            " `--no-pull-first`, so that every chain that"
             " starts with the directory merges the same commit of it.  To run a chain alone,"
             " omit `--no-pull-first`."
         ),

@@ -140,8 +140,10 @@
 # has worked on, as described under "Conflicts".  As the head that the pull
 # of the first directory fetched (see "Asking an AI agent"), it uses the head
 # that the latest pull of that directory by this script or by
-# `git-pull-upstream` fetched.  A pull by any other command, such as
-# `git pull`, `git-new-branch`, or `git-checkout-branch`, does not count.
+# `git-pull-upstream` fetched, or, if one of them pushed from that directory
+# since then, the head that it pushed.  A pull or push by any other command,
+# such as `git pull`, `git push`, `git-new-branch`, or `git-checkout-branch`,
+# does not count.
 
 # Rebasing
 #
@@ -802,8 +804,10 @@ git_push_to() {
     if ! refuse_merge_in_progress "${from_absolute}" "It was in progress when \`${SCRIPT_NAME}\` was about to merge from it."; then
       return 1
     fi
-    # The head that the latest pull of FROM_DIR by `pull_resolving` fetched.
-    from_fetched="$(recorded_pull_fetched "${from_absolute}")"
+    # The head that the latest pull of FROM_DIR by `pull_resolving` fetched,
+    # or that the latest push from FROM_DIR by `merge_build_push` pushed,
+    # whichever came later.
+    from_fetched="$(recorded_built_head "${from_absolute}")"
   fi
   push_step="checking ${to}"
 
@@ -874,9 +878,10 @@ git_push_to() {
   #
   # The histories of the remote branches that FROM_DIR's branch pushes to and
   # pulls from, and of the heads that the pulls of FROM_DIR and TO_DIR
-  # fetched (or, if FROM_DIR was not pulled, that its latest pull fetched),
-  # were built where they were pushed, so a failed
-  # build of TO_DIR does not ask the agent about their merges.  FROM_DIR's own
+  # fetched (or, if FROM_DIR was not pulled, that its latest pull fetched or
+  # its latest push pushed, whichever came later), were built where they were
+  # pushed, so a failed build of TO_DIR does not ask the agent about their
+  # merges.  FROM_DIR's own
   # merges, such as the one that the pull just made, are not among them.
   # Note: pwd=to_absolute
   if ! merge_build_push "${merge_head}" "branch '${from_branch}' of ." \
