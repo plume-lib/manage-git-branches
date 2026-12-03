@@ -706,6 +706,14 @@ class ClassifyTest(unittest.TestCase):
                 ),
                 "Connection to github.com closed by remote host.",
             ),
+            # GitHub closed git's SSH connection, and OpenSSH named the server's address.
+            (
+                (
+                    "Connection closed by 140.82.112.3 port 22\n"
+                    "fatal: Could not read from remote repository."
+                ),
+                "Connection closed by 140.82.112.3 port 22",
+            ),
             (
                 "\033[31mCaused by: java.net.SocketTimeoutException: Read timed out\033[0m\r",
                 "Caused by: java.net.SocketTimeoutException: Read timed out",
