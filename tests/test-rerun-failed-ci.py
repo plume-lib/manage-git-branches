@@ -2355,6 +2355,61 @@ class CircleciTest(RerunTestCase):
         output = self.assert_reruns([], "--exit-4-if-not-transient", url)
         self.assertIn("It has no failed or cancelled job.", output)
 
+    def test_formatting(self) -> None:
+        """A job whose formatting check failed is reported as such."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(4)}"
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed"), (42, "failed")])
+        s.circleci_job(
+            41, "> Task :spotlessJavaCheck FAILED\n  The following files had format violations:"
+        )
+        s.circleci_job(42, "Test failed")
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "job41: not transient; formatting check failed: The following files had format"
+            " violations:",
+            output,
+        )
+        self.assertIn("job42: not transient\n", output)
+
+
+class FormattingFailureTest(unittest.TestCase):
+    """Tests for formatting_failure."""
+
+    def test_formatting_failure(self) -> None:
+        """A formatter's message is found, but not in an echoed script or other output."""
+        for log, expected in [
+            (
+                "  The following files had format violations:\n      src/A.java",
+                "The following files had format violations:",
+            ),
+            ("Would reformat: src/a.py\n1 file would be reformatted", "Would reformat: src/a.py"),
+            (
+                "3 files would be reformatted, 2 files already formatted",
+                "3 files would be reformatted, 2 files already formatted",
+            ),
+            (
+                "[warn] Code style issues found in 2 files. Run Prettier with --write to fix.",
+                "[warn] Code style issues found in 2 files. Run Prettier with --write to fix.",
+            ),
+            (
+                "a.c:3:5: error: code should be clang-formatted [-Wclang-format-violations]",
+                "a.c:3:5: error: code should be clang-formatted [-Wclang-format-violations]",
+            ),
+            ("- files were modified by this hook", "- files were modified by this hook"),
+            ("Test failed", None),
+            (
+                (
+                    "##[group]Run ./gradlew spotlessCheck || echo 'had format violations'\n"
+                    "##[endgroup]\nTest failed"
+                ),
+                None,
+            ),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.formatting_failure(log), expected)
+
 
 ###########################################################################
 ### GitHub Actions

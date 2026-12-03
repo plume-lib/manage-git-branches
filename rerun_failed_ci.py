@@ -205,6 +205,13 @@ given and this command reran some job, the exit status is 3.  A caller can use t
 option to tell that some job needs a fix, even if other checks of the pull request are
 still running.
 
+If the log of a job that did not fail transiently contains a message that
+FORMATTING_PATTERNS below lists, such as Spotless's "The following files had format
+violations:", then the job's line ends with "; formatting check failed: " and that
+message, as in "  build: not transient; formatting check failed: The following files had
+format violations:".  A caller can use it to tell that reformatting the code fixes some
+failure.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -308,6 +315,26 @@ TRANSIENT_PATTERNS = [
 ]
 # Matches a line of a log that shows a transient failure.
 TRANSIENT_RE = re.compile("|".join(f"(?:{p})" for p in TRANSIENT_PATTERNS), re.IGNORECASE)
+
+# Each matches a message that a formatter prints when a CI job that checks the formatting
+# of the code finds code that the formatter would change.
+FORMATTING_PATTERNS = [
+    # Spotless, under Gradle or Maven, as in "The following files had format violations:".
+    r"\bhad format violations\b",
+    # Ruff and Black, as in "Would reformat: src/a.py" and "would reformat src/a.py".
+    r"\bwould reformat\b",
+    r"\b\d+ files? would be reformatted\b",
+    # Prettier, as in "[warn] Code style issues found in 2 files. Run Prettier with
+    # --write to fix."
+    r"\bCode style issues found\b",
+    # clang-format with `--dry-run -Werror`, as in "a.c:3:5: error: code should be
+    # clang-formatted [-Wclang-format-violations]".
+    r"\[-Wclang-format-violations\]",
+    # pre-commit and prek, when a hook such as a formatter changes files, as in "- files
+    # were modified by this hook".
+    r"\bfiles were modified by this hook\b",
+]
+FORMATTING_RE = re.compile("|".join(f"(?:{p})" for p in FORMATTING_PATTERNS), re.IGNORECASE)
 
 # Matches a line in which git shows a message from the server, such as the server's
 # explanation of why it refused a request:  "remote: Permission to ORG/REPO.git denied to
@@ -1551,6 +1578,25 @@ def transient_reason(log: str) -> str | None:
     )
 
 
+def formatting_failure(log: str) -> str | None:
+    """Return the line that shows that the given log is of a failed formatting check.
+
+    Only the lines that `examined_lines` returns are examined, so a script that mentions
+    such a message, as one that the CI service echoes before running it, is ignored.
+
+    Args:
+        log: a log of the failed steps of a CI job.
+
+    Returns:
+        The first examined line of the log that FORMATTING_RE matches, without leading
+        whitespace and truncated to 200 characters, or None if no examined line matches.
+    """
+    for line in examined_lines(log):
+        if FORMATTING_RE.search(line):
+            return line.lstrip()[:200]
+    return None
+
+
 def gha_only_exit_status(log: str) -> bool:
     """Return True if the given log shows no failure other than a step's exit status.
 
@@ -1720,14 +1766,22 @@ class Rerunner:
         if self.not_all_transient is None:
             self.not_all_transient = reason
 
-    def report_real_failure(self, job: str, timed_out: bool = False) -> None:
+    def report_real_failure(self, job: str, log: str, timed_out: bool = False) -> None:
         """Print that the given job did not fail transiently, and record it.
+
+        The printed line is "  JOB: not transient", or "  JOB: timed out, not transient" if
+        timed_out.  If formatting_failure returns a line for the log, the printed line
+        ends with "; formatting check failed: " and that line, as in "  build: not
+        transient; formatting check failed: The following files had format violations:".
 
         Args:
             job: the name of a job, such as "build".
+            log: the log of the job's failed steps.
             timed_out: True if the job ran longer than its time limit.
         """
-        print(f"  {job}: {'timed out, ' if timed_out else ''}not transient")
+        formatting = formatting_failure(log)
+        suffix = f"; formatting check failed: {formatting}" if formatting else ""
+        print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
 
@@ -1922,7 +1976,7 @@ class Rerunner:
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
             elif log.read:
-                self.report_real_failure(job["name"])
+                self.report_real_failure(job["name"], log.text)
                 result = "not transient"
             else:
                 self.warn(
@@ -2215,7 +2269,7 @@ class Rerunner:
                     continue
                 reason = transient_reason(log)
                 if reason is None:
-                    self.report_real_failure(job["name"])
+                    self.report_real_failure(job["name"], log)
                     all_transient = False
                     real_failure = real_failure or job["name"]
                     continue
@@ -2575,7 +2629,7 @@ class Rerunner:
                     continue
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
-                    self.report_real_failure(job["name"], timed_out)
+                    self.report_real_failure(job["name"], log.text, timed_out)
                     real_failure = real_failure or job["name"]
                 else:
                     self.warn(
