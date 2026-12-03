@@ -171,17 +171,18 @@ When this command does not rerun a job that failed transiently because the job h
 already been run the maximum number of times, it also examines the logs of the job's
 earlier runs, and it prints why each run of the job failed.  Then it prints one of three
 conclusions:
- * If at least two runs could be examined and each of them failed transiently in the
-   same way, then the failure probably recurs on every run and is not transient.  Two
-   runs fail in the same way if the lines that show their transient failures match the
-   same pattern of TRANSIENT_PATTERNS or, for lines that no pattern matches (such as a
-   line about a missing artifact), if the lines are the same except for their digits.
-   This command then asks an AI agent that reads its output to suggest a change to this
+ * If this command counts at least two runs and each of them failed transiently in the
+   same way, then the failure probably recurs on every run and is not transient.  This
+   command counts each run whose outcome it learned, except a run whose runner failed
+   (as when the runner was lost or CircleCI reports an infrastructure failure), because
+   such a run says nothing about the job's code.  The runs fail in the same way if the
+   lines that show their transient failures are the same except for their digits.  This
+   command then asks an AI agent that reads its output to suggest a change to this
    command that recognizes the failure as not transient, so that this command reports
    such a failure at once instead of rerunning the job.
- * If at least two runs could be examined and they failed in different ways, then the
-   job is probably flaky.
- * Otherwise, too few runs could be examined to tell.
+ * If this command counts at least two runs and they did not all fail in the same way,
+   then the job is probably flaky.
+ * Otherwise, this command counts too few runs to tell.
 
 This command also does not rerun a job that failed transiently, and that has been run
 at least twice but fewer than the maximum number of times, if the job's previous run
@@ -303,15 +304,28 @@ RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
 
-# Regular expressions, each of which matches a line of a log that shows a transient
-# failure.  They are matched without regard to case.
-TRANSIENT_PATTERNS = [
-    *request_util.TRANSIENT_NETWORK_PATTERNS,
+# Regular expressions, each of which matches a line of a log that shows that the job's
+# runner failed:  the runner was lost, stopped responding, or never picked up the job.
+# Such a failure is transient, and it says nothing about the job's code, even if it
+# recurs.  They are matched without regard to case.
+RUNNER_FAILURE_PATTERNS = [
     # A runner that was lost or stopped responding.
     r"We stopped hearing from agent",
     r"agent did not renew the lock",
     r"runner has received a shutdown signal",
     r"lost communication with the server",
+    # A GitHub-hosted runner that never picked up the job.  A job that waited for a runner
+    # until it timed out ("while awaiting a runner") is not transient, because the usual
+    # cause is a `runs-on` label that matches no runner or a self-hosted runner that is
+    # offline.
+    r"job was not acquired by Runner of type hosted",
+]
+
+# Regular expressions, each of which matches a line of a log that shows a transient
+# failure.  They are matched without regard to case.
+TRANSIENT_PATTERNS = [
+    *request_util.TRANSIENT_NETWORK_PATTERNS,
+    *RUNNER_FAILURE_PATTERNS,
     # A Java virtual machine that crashed with a segmentation fault, as the JVM reports it
     # in a line such as "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00, pid=10859, tid=...".
     # A rerun often avoids such a crash.  The pattern does not check where the crash
@@ -335,11 +349,6 @@ TRANSIENT_PATTERNS = [
         r"Could not transfer artifact .* \(https://repo1?\.maven(\.apache)?\.org/maven2/?\):"
         r" (HTTP Status|status code): 403\b"
     ),
-    # A GitHub-hosted runner that never picked up the job.  A job that waited for a runner
-    # until it timed out ("while awaiting a runner") is not transient, because the usual
-    # cause is a `runs-on` label that matches no runner or a self-hosted runner that is
-    # offline.
-    r"job was not acquired by Runner of type hosted",
     # The line in which `set-ci-org-and-branch` of plume-lib/plume-scripts reports that a
     # GitHub API request that it needed failed transiently, as in "set-ci-org-and-branch:
     # the request may succeed if it is made again later."  It follows the line in which
@@ -761,6 +770,14 @@ AZURE_RERUN_CHECK_INTERVAL = 5
 CIRCLECI_CANCELLED = "canceled"
 # The reason to rerun a CircleCI job whose status is "infrastructure_fail".
 CIRCLECI_INFRASTRUCTURE_FAILURE = "CircleCI infrastructure failure"
+# Matches a line that shows that a job's runner failed:  a line that a pattern of
+# RUNNER_FAILURE_PATTERNS matches, or CIRCLECI_INFRASTRUCTURE_FAILURE.
+RUNNER_FAILURE_RE = re.compile(
+    "|".join(
+        f"(?:{p})" for p in [*RUNNER_FAILURE_PATTERNS, re.escape(CIRCLECI_INFRASTRUCTURE_FAILURE)]
+    ),
+    re.IGNORECASE,
+)
 # The status of a CircleCI workflow that waits for approval.
 CIRCLECI_ON_HOLD = "on_hold"
 # The conclusions of a failed GitHub Actions job.
@@ -1782,8 +1799,9 @@ class JobRun(NamedTuple):
         transient: the line that shows that the run failed transiently, as
             transient_reason returns it, or None if the run did not fail transiently or
             its log cannot be read.
-        examined: True if the run's outcome is known:  its log could be read, or it
-            did not fail.
+        examined: True if the run's outcome is known:  the run did not fail, this
+            command read its log, or its failure needs no log to be transient, as for a
+            CircleCI job whose status is "infrastructure_fail".
     """
 
     outcome: str
@@ -1827,7 +1845,7 @@ class JobRun(NamedTuple):
 
     @classmethod
     def unexamined(cls, outcome: str) -> JobRun:
-        """Return a run of a job whose outcome is unknown.
+        """Return the run whose outcome is unknown for the reason that `outcome` gives.
 
         Args:
             outcome: why the outcome is unknown, such as "log cannot be read".
@@ -1839,40 +1857,69 @@ class JobRun(NamedTuple):
 
 
 def recurrence_key(line: str) -> str:
-    """Return the text that identifies the kind of transient failure that `line` shows.
+    """Return the text that identifies the transient failure that `line` shows.
 
-    Two runs of a job failed in the same way if the lines that show their transient
-    failures have the same key.
+    Runs of a job failed in the same way if the lines that show their transient failures
+    have the same key.  The key does not depend on which pattern of TRANSIENT_PATTERNS
+    matches the line, because many patterns match failures that differ, such as a
+    connection that a server refused and a connection that another server reset.
 
     Args:
         line: a line that shows a transient failure, as transient_reason returns it,
-            such as "Connection to github.com closed by remote host.".
+            such as "Connection to github.com closed by remote host.".  transient_reason
+            truncates the line to 200 characters, so lines that differ only past them
+            have the same key.
 
     Returns:
-        The first pattern of TRANSIENT_PATTERNS that matches `line`, such as "Connection
-        (reset|refused)", or if none does (as for a line that missing_artifacts_reason
-        constructs), `line` with each run of digits replaced by "N".
+        `line` with each run of digits replaced by "N", such as "Connection to github.com
+        closed by remote host." for that line, or "Read timed out after N ms" for "Read
+        timed out after 30000 ms".
     """
-    return next(
-        (p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)),
-        re.sub(r"\d+", "N", line),
-    )
+    return re.sub(r"\d+", "N", line)
 
 
-def same_failure(runs: list[JobRun]) -> str | None:
-    """Return the kind of transient failure of every examined run of `runs`, if they share it.
+def runner_failed(run: JobRun) -> bool:
+    """Return True if the runner of `run` failed.
+
+    Args:
+        run: a run of a job.
+
+    Returns:
+        True if RUNNER_FAILURE_RE matches the line that shows the transient failure of
+        `run`, such as "We stopped hearing from agent Azure Pipelines 3.".
+    """
+    return run.transient is not None and RUNNER_FAILURE_RE.search(run.transient) is not None
+
+
+def counted_runs(runs: list[JobRun]) -> list[JobRun]:
+    """Return the runs of `runs` that show whether the failure of their job recurs.
+
+    They are the runs whose outcome is known, except a run whose runner failed (as
+    runner_failed determines it), because such a run says nothing about the job's code.
 
     Args:
         runs: some runs of a job.
 
     Returns:
-        The recurrence_key of the line that shows the transient failure of each examined
-        run, if at least two runs were examined and each of them failed transiently with
-        the same key; otherwise None.
+        The runs, in the order of `runs`.
     """
-    examined = [run for run in runs if run.examined]
-    keys = {run.transient and recurrence_key(run.transient) for run in examined}
-    if len(examined) < 2 or len(keys) != 1:
+    return [run for run in runs if run.examined and not runner_failed(run)]
+
+
+def same_failure(runs: list[JobRun]) -> str | None:
+    """Return the kind of transient failure of every counted run of `runs`, if they share it.
+
+    Args:
+        runs: some runs of a job.
+
+    Returns:
+        The recurrence_key of the line that shows the transient failure of each run that
+        counted_runs returns, if it returns at least two runs and each of them failed
+        transiently with the same key; otherwise None.
+    """
+    counted = counted_runs(runs)
+    keys = {run.transient and recurrence_key(run.transient) for run in counted}
+    if len(counted) < 2 or len(keys) != 1:
         return None
     return next(iter(keys))
 
@@ -1880,12 +1927,13 @@ def same_failure(runs: list[JobRun]) -> str | None:
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
-    The lines give the outcome of each run, and then a conclusion.  If at least two
-    runs were examined and each of them failed transiently in the same way (as
-    same_failure determines it), then the conclusion is that the failure probably
-    recurs on every run and is not transient.  If at least two runs were examined and
-    they failed in different ways, then the conclusion is that the job is probably
-    flaky.  Otherwise, the conclusion is that too few runs were examined to tell.
+    The lines give the outcome of each run, and then a conclusion.  The conclusion
+    counts the runs that counted_runs returns.  If this procedure counts at least two
+    runs and each of them failed transiently in the same way (as same_failure determines
+    it), then the conclusion is that the failure probably recurs on every run and is not
+    transient.  If this procedure counts at least two runs and they did not all fail in
+    the same way, then the conclusion is that the job is probably flaky.  Otherwise, the
+    conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -1901,19 +1949,22 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         The lines, each indented by two spaces or more, such as "  Runs of build:".
     """
     lines = [f"  Runs of {job}:"]
-    lines += [f"    run {i}: {run.outcome}" for i, run in enumerate(runs, start=first)]
-    examined = [run for run in runs if run.examined]
-    key = same_failure(runs)
-    if key is None:
+    for i, run in enumerate(runs, start=first):
+        suffix = " (not counted, because the runner failed)" if runner_failed(run) else ""
+        lines.append(f"    run {i}: {run.outcome}{suffix}")
+    counted = counted_runs(runs)
+    if same_failure(runs) is None:
         lines.append(
-            f"  The runs of {job} failed in different ways, so {job} is probably flaky."
-            if len(examined) >= 2
-            else f"  Too few runs of {job} could be examined to tell whether its failure recurs."
+            f"  The runs of {job} did not all fail in the same way, so {job} is probably flaky."
+            if len(counted) >= 2
+            else f"  This command counted too few runs of {job} to tell whether its failure recurs."
         )
         return lines
-    matched = f', which the pattern "{key}" matches' if key in TRANSIENT_PATTERNS else ""
+    line = counted[-1].transient or ""
+    pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
+    matched = f', which the pattern "{pattern}" matches' if pattern else ""
     lines.append(
-        f"  Each of the {len(examined)} examined runs of {job} failed in the same"
+        f"  Each of the {len(counted)} counted runs of {job} failed in the same"
         f" way{matched}, so the failure probably recurs on every run and is not transient."
     )
     if suggest:
@@ -2273,6 +2324,25 @@ class Rerunner:
         # For each stage, the record of each job of it that failed transiently, and the
         # line that shows it.
         transient_jobs: dict[str, list[tuple[dict[str, Any], str]]] = {}
+        # The timelines of the build's earlier attempts, as for azure_earlier_runs.
+        timelines: dict[str, list[dict[str, Any]] | None] = {}
+
+        def report_recurrence(jobs: list[tuple[dict[str, Any], str]]) -> None:
+            """Print whether the failure of each job of `jobs` recurs.
+
+            This prints nothing for a job that has no earlier run.
+
+            Args:
+                jobs: the record of each job of the build that failed transiently, and
+                    the line that shows that it did, as transient_reason returns it.
+            """
+            for job, reason in jobs:
+                earlier = azure_earlier_runs(api, job, timelines, latest_only=False)
+                if earlier:
+                    self.report_recurrence(
+                        job["name"], [*earlier, JobRun.transiently_failed(reason)]
+                    )
+
         by_id = {r["id"]: r for r in records}
         for job in (
             r
@@ -2303,7 +2373,10 @@ class Rerunner:
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
                 and self.recurs(
-                    job["name"], azure_earlier_runs(api, job, latest_only=True), reason, attempts
+                    job["name"],
+                    azure_earlier_runs(api, job, timelines, latest_only=True),
+                    reason,
+                    attempts,
                 )
             ):
                 result = "not transient"
@@ -2347,11 +2420,7 @@ class Rerunner:
                 self.not_rerun(
                     f"Azure Pipelines build {build_name} has already been run {attempts} times"
                 )
-                for job, reason in (j for jobs in transient_jobs.values() for j in jobs):
-                    earlier = azure_earlier_runs(api, job, latest_only=False)
-                    self.report_recurrence(
-                        job["name"], [*earlier, JobRun.transiently_failed(reason)]
-                    )
+                report_recurrence([job for jobs in transient_jobs.values() for job in jobs])
                 return
             url, body = f"{api}?retry=true&api-version=7.1", {}
             rerun_cancelled = cancelled_jobs
@@ -2387,11 +2456,7 @@ class Rerunner:
                         f"stage {name} of Azure Pipelines build {build_name} has already been"
                         f" run {stage_attempts[name]} times"
                     )
-                    for job, reason in transient_jobs.get(name, []):
-                        earlier = azure_earlier_runs(api, job, latest_only=False)
-                        self.report_recurrence(
-                            job["name"], [*earlier, JobRun.transiently_failed(reason)]
-                        )
+                    report_recurrence(transient_jobs.get(name, []))
                 else:
                     stages.append(name)
             if not stages:
@@ -2632,7 +2697,7 @@ class Rerunner:
                 and 2 <= attempts < self.max_attempts
                 and self.recurs(
                     job["name"],
-                    circleci_earlier_runs(wf["project_slug"], earlier_jobs()[-1:], job["name"]),
+                    circleci_earlier_runs(wf["project_slug"], earlier_jobs()[-1:], job),
                     reason,
                     attempts,
                 )
@@ -2656,7 +2721,7 @@ class Rerunner:
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
             self.not_rerun(f"CircleCI workflow {wf['name']} has already been run {attempts} times")
             for job, reason in transient_jobs:
-                earlier = circleci_earlier_runs(wf["project_slug"], earlier_jobs(), job["name"])
+                earlier = circleci_earlier_runs(wf["project_slug"], earlier_jobs(), job)
                 self.report_recurrence(job["name"], [*earlier, JobRun.transiently_failed(reason)])
             return
         if all_transient and only_job is None:
@@ -3635,7 +3700,29 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
     return JobLog("\n".join(parts), read)
 
 
-def azure_earlier_runs(api: str, job: dict[str, Any], latest_only: bool) -> list[JobRun]:
+def azure_earlier_timeline(api: str, timeline_id: str) -> list[dict[str, Any]] | None:
+    """Return the records of the timeline `timeline_id` of the build `api`.
+
+    Args:
+        api: the URL of a build in the Azure DevOps API.
+        timeline_id: the id of a timeline of the build, a UUID such as
+            "0c8b8a2e-4f6e-4b8e-9d3a-6f1e2a3b4c5d", which the "timelineId" key of an
+            entry of a record's "previousAttempts" gives.
+
+    Returns:
+        The records, each a dict parsed from the Azure DevOps API's JSON, with keys such
+        as "id", "name", and "result", or None if the timeline has none.
+    """
+    timeline = ci_build.azure_get(f"{api}/timeline/{timeline_id}?api-version=7.1") or {}
+    return timeline.get("records") or None
+
+
+def azure_earlier_runs(
+    api: str,
+    job: dict[str, Any],
+    timelines: dict[str, list[dict[str, Any]] | None],
+    latest_only: bool,
+) -> list[JobRun]:
     """Return the earlier runs of the given Azure Pipelines job, oldest first.
 
     The earlier runs of a job are the attempts that the "previousAttempts" key of its
@@ -3645,22 +3732,30 @@ def azure_earlier_runs(api: str, job: dict[str, Any], latest_only: bool) -> list
     Args:
         api: the URL of a build in the Azure DevOps API.
         job: the record of a job of the build, as for azure_stage.
+        timelines: a map from the id of each timeline of the build that this procedure
+            has read to its records, as azure_earlier_timeline returns them.  This
+            procedure adds each timeline that it reads, so that a later call for another
+            job of the build does not read the timeline again.  The timeline of an
+            earlier attempt does not change.
         latest_only: True if only the latest of the earlier runs is to be returned.
 
     Returns:
         The earlier runs.
     """
 
-    @functools.cache
-    def timeline(timeline_id: str) -> list[dict[str, Any]]:
-        return ci_build.azure_get(f"{api}/timeline/{timeline_id}?api-version=7.1")["records"]
-
     def earlier_run(attempt: dict[str, Any]) -> JobRun:
-        try:
-            records = timeline(attempt["timelineId"])
-        except request_util.REQUEST_ERRORS:
-            return JobRun.unexamined("timeline cannot be read")
-        record = next((r for r in records if r["id"] == attempt.get("recordId")), None)
+        timeline_id = attempt.get("timelineId")
+        if not timeline_id:
+            return JobRun.unexamined("timeline not named")
+        if timeline_id not in timelines:
+            try:
+                timelines[timeline_id] = azure_earlier_timeline(api, timeline_id)
+            except request_util.REQUEST_ERRORS:
+                return JobRun.unexamined("timeline cannot be read")
+        records = timelines[timeline_id]
+        if records is None:
+            return JobRun.unexamined("timeline has no records")
+        record = next((r for r in records if r.get("id") == attempt.get("recordId")), None)
         if record is None:
             return JobRun.unexamined("record not found in its timeline")
         if record.get("result") in AZURE_FAILED:
@@ -3722,18 +3817,20 @@ def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
 
 
 def circleci_earlier_runs(
-    slug: str, earlier_jobs: list[dict[str, dict[str, Any]] | None], name: str
+    slug: str, earlier_jobs: list[dict[str, dict[str, Any]] | None], job: dict[str, Any]
 ) -> list[JobRun]:
-    """Return the earlier runs of the CircleCI job named `name`, oldest first.
+    """Return the earlier runs of the given CircleCI job, oldest first.
 
-    The earlier runs of a job are the jobs with the same name in the earlier workflows.
+    The earlier runs of a job are the jobs with the same name in the earlier workflows,
+    except a job whose job number is that of the job or of a job in an earlier workflow.
 
     Args:
         slug: a project slug, such as "gh/ORG/REPO".
         earlier_jobs: the jobs of each workflow of a pipeline of the project that
             precedes the job's workflow and has its name, oldest first, as
             circleci_jobs_by_name returns them.
-        name: the name of a job, such as "build".
+        job: a job of a workflow of the project, as a dict parsed from the CircleCI
+            API's JSON, with keys such as "name" and "job_number".
 
     Returns:
         The earlier runs.
@@ -3755,12 +3852,21 @@ def circleci_earlier_runs(
             return JobRun("succeeded", None, examined=True)
         return JobRun.unexamined(f"status {status}")
 
-    return [
-        earlier_run(by_name.get(name))
-        if by_name is not None
-        else JobRun.unexamined("jobs of its workflow cannot be read")
-        for by_name in earlier_jobs
-    ]
+    # The job numbers of the runs of the job.  A workflow lists a job that its rerun did
+    # not rerun, with the job number of its run in an earlier workflow.
+    seen = {job.get("job_number")}
+    runs = []
+    for by_name in earlier_jobs:
+        if by_name is None:
+            runs.append(JobRun.unexamined("jobs of its workflow cannot be read"))
+            continue
+        earlier = by_name.get(job["name"])
+        number = earlier.get("job_number") if earlier is not None else None
+        if number is not None and number in seen:
+            continue
+        seen.add(number)
+        runs.append(earlier_run(earlier))
+    return runs
 
 
 def gha_jobs(repo: str, run: int, which: str) -> list[dict[str, Any]]:
@@ -3842,11 +3948,13 @@ def gha_job_log(
 def gha_earlier_runs(
     repo: str, job: dict[str, Any], all_jobs: list[dict[str, Any]], latest_only: bool
 ) -> list[JobRun]:
-    """Return the earlier runs of the given GitHub Actions job, oldest first.
+    """Return the earlier runs of `job`, oldest first.
 
-    The runs of a job are distinguished by their start times, as in gha_rerun_failed.  For
-    each earlier run, the job of the earliest attempt that has the run's start time is
-    examined.
+    This procedure distinguishes the runs of a job by their start times, as
+    gha_rerun_failed does.  For each earlier run, it examines the job of the earliest
+    attempt that has the run's start time.  It does not learn the outcome of a cancelled
+    run whose log shows no transient failure and that did not run longer than its time
+    limit, such as a run that a newer push cancelled.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -3886,9 +3994,16 @@ def gha_earlier_runs(
             annotations: list[str] | None = gha_failure_annotations(repo, j["id"])
         except request_util.REQUEST_ERRORS:
             annotations = None
-        run = JobRun.from_log(gha_job_log(repo, j["id"], annotations, j.get("run_attempt")))
-        if conclusion == GITHUB_CANCELLED and run.transient is None:
-            return JobRun("cancelled", None, examined=True)
+        log = gha_job_log(repo, j["id"], annotations, j.get("run_attempt"))
+        run = JobRun.from_log(log)
+        # Like gha_rerun_failed, this procedure examines a run that ran longer than its
+        # time limit like a failed one.
+        if (
+            conclusion == GITHUB_CANCELLED
+            and run.transient is None
+            and not JOB_TIMEOUT_RE.search(log.text)
+        ):
+            return JobRun.unexamined("cancelled")
         return run
 
     ordered = sorted(earlier.values(), key=lambda j: ((j.get("run_attempt") or 1), run_key(j)))
