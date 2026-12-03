@@ -114,6 +114,10 @@ TRANSIENT_NETWORK_PATTERNS = [
     # statuses 408 and 429 match another pattern.
     r"RPC failed(?!; HTTP 4)",
     r"remote end hung up unexpectedly",
+    # An SSH connection that the server closed, as in "Connection to github.com closed by
+    # remote host.", "Connection closed by remote host", or "Connection closed by
+    # 140.82.112.3 port 22".
+    r"Connection (to \S+ )?closed by (remote host|\S+ port \d+)",
     r"gnutls_handshake\(\) failed",
     r"SSL_ERROR_SYSCALL",
 ]
