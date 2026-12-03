@@ -17,7 +17,10 @@
 # description, or of one of its last 100 comments by its author or by an
 # owner, a member, or a collaborator of the repository, starts with
 # "Superseded by #N", "Replaced by #N", or "Closing in favor of #N", as in
-# "Superseded by #12, which makes the same change based on main."
+# "Superseded by #12, which makes the same change based on main."  A line of
+# a pull request that was closed too, through which a merged pull request
+# supersedes the first one, counts only if the first pull request's author,
+# or an owner, a member, or a collaborator of the repository, wrote it.
 # `superseded_pulls` in clone-functions.sh gives the details.
 # Also lists directories that hold nothing but leftovers, such as Eclipse
 # `.project` files and Python `.venv` directories, which is what a branch
@@ -343,17 +346,17 @@ pr_candidates=''
 # that a scan of many branch directories costs a few round trips rather than
 # one per directory.  Likewise, `superseded_pulls` asks, in two queries for
 # each step of a chain of superseding pull requests, about the pull requests
-# of all of those branches that no merged pull request is from.  GraphQL filters pull requests by the name of their head
-# branch but not by their head repository, so the head repositories are
-# filtered here.  Only the REST API filters by the owner of the head
-# repository, and it answers about one branch at a time, so it is asked only
-# about a branch name that has more than the 100 pull requests that one
-# GraphQL answer holds, such as `patch-1`:  among those beyond the first 100
-# may be an open one of the user's.  Its answer, too, is filtered by head
-# repository, because one owner may have both the base repository and a fork
-# of it.  Every query names github.com, the host of every repository that
-# `note_pr_candidate` records, so that `gh` does not ask the host that
-# ${GH_HOST} may name instead.
+# of all of those branches that no merged pull request is from.  GraphQL
+# filters pull requests by the name of their head branch but not by their
+# head repository, so the head repositories are filtered here.  Only the REST
+# API filters by the owner of the head repository, and it answers about one
+# branch at a time, so it is asked only about a branch name that has more
+# than the 100 pull requests that one GraphQL answer holds, such as
+# `patch-1`:  among those beyond the first 100 may be an open one of the
+# user's.  Its answer, too, is filtered by head repository, because one owner
+# may have both the base repository and a fork of it.  Every query names
+# github.com, the host of every repository that `note_pr_candidate` records,
+# so that `gh` does not ask the host that ${GH_HOST} may name instead.
 warn_about_closed_prs() {
   [ -n "${pr_candidates}" ] || return 0
   for wacp_base in $(printf '%s' "${pr_candidates}" | cut -f 1 | sort -u); do

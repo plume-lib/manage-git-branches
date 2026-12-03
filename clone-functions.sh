@@ -1052,12 +1052,12 @@ branch_pulls() {
 ## was closed without being merged, and that #9 supersedes #8 and was merged.
 ## BASE is a GitHub repository's slug, such as "ORG/REPO", and the numbers on
 ## a line are numbers of pull requests of BASE.  NUMBERS holds pull request
-## numbers, such as "7", separated by whitespace.  For each CLOSED and
-## MERGED, only a shortest chain is printed, and no chain is longer than 10
-## steps.  The lines are sorted by CLOSED and then by MERGED.  Prints nothing
-## if GitHub cannot be asked about the pull requests of NUMBERS, and omits a
-## chain through a pull request whose state, description, or comments GitHub
-## does not give.
+## numbers, such as "7", separated by whitespace.  For each CLOSED, only its
+## shortest chains are printed, one for each MERGED, and no chain is longer
+## than 10 steps.  The lines are sorted by CLOSED and then by MERGED.  Prints
+## nothing if GitHub cannot be asked about the pull requests of NUMBERS, and
+## omits a chain through a pull request whose state, description, or comments
+## GitHub does not give.
 ##
 ## Pull request 9 supersedes pull request 7 if a line of 7's description, or
 ## of one of 7's last 100 comments, starts with one of these phrases, in any
@@ -1071,28 +1071,41 @@ branch_pulls() {
 ##    can start with "I am" or "I'm", and it can say "this", "this PR", or
 ##    "this pull request" after "closing", as in "I am closing this pull
 ##    request in favor of #9".
-## The comment counts only if its author is 7's author or someone whom GitHub
-## calls an owner, a member, or a collaborator of BASE.  A reference is "#9",
-## "ORG/REPO#9", or a URL such as "https://github.com/ORG/REPO/pull/9", where
-## ORG/REPO is BASE, in any case; the URL can start with "http:" or name
-## "www.github.com", and it can say "issues" instead of "pull", as GitHub
-## accepts.  The reference can follow "[" or "<", as in the Markdown link
-## "[#9](URL)" or the autolink "<URL>", and "PR" or "pull request", as in
-## "Superseded by PR #9."  The line can start with spaces and with Markdown
-## emphasis, as in "**Superseded by #9**".  A text that says "superseded by"
-## elsewhere in a line, as in "This is not superseded by #9" or "#5 was
-## superseded by #9", does not count, nor does a quotation, as in "> Superseded
-## by #9", nor a reference to a pull request in some other words, as in
-## "Superseded by [this PR](https://github.com/ORG/REPO/pull/9)".
+## The first letter of the last two phrases must be a capital, as in
+## "Replaced", "Closing", or "I'm", because a line of a hard-wrapped paragraph
+## often starts with such words in another sense, as in "replaced by #9 in the
+## parser."  A reference is "#9", "ORG/REPO#9", or a URL such as
+## "https://github.com/ORG/REPO/pull/9", where ORG/REPO is BASE, in any case;
+## the URL can start with "http:" or name "www.github.com", and it can say
+## "issues" instead of "pull", as GitHub accepts.  The reference can follow
+## "[" or "<", as in the Markdown link "[#9](URL)" or the autolink "<URL>",
+## and "PR" or "pull request", as in "Superseded by PR #9."  The line can
+## start with spaces and with Markdown emphasis, as in "**Superseded by
+## #9**".  A text that says "superseded by" elsewhere in a line, as in "This
+## is not superseded by #9" or "#5 was superseded by #9", does not count, nor
+## does a quotation, as in "> Superseded by #9", nor a reference to a pull
+## request in some other words, as in "Superseded by [this
+## PR](https://github.com/ORG/REPO/pull/9)".
+##
+## A text counts only if its writer is the author of CLOSED, the first pull
+## request of the chain, or someone whom GitHub calls an owner, a member, or a
+## collaborator of BASE.  The author of a pull request writes its
+## description, so CLOSED's own description always counts, but the
+## description of a later pull request of the chain counts only if its author
+## is one of those people.  Otherwise, a stranger whose pull request a trusted
+## text names could make CLOSED seem to have landed, by closing that pull
+## request with a text that names some merged pull request.
 ##
 ## Each step of the chains asks GitHub two queries:  one about the texts of
 ## the pull requests at the ends of the chains so far, and one about the
 ## states of all the pull requests that those texts refer to.
 superseded_pulls() {
-  # Each line is a chain "CLOSED ... LAST" of pull requests, each of which
-  # supersedes the one before it, and all of which were closed without being
-  # merged.  The step asks which pull requests supersede LAST.
-  superseded_pulls_chains="$(printf '%s' "$2" | tr -s '[:space:]' '\n' | awk 'NF' | sort -u -n)"
+  # Each line is "AUTHOR CLOSED ... LAST" for a chain "CLOSED ... LAST" of
+  # pull requests, each of which supersedes the one before it, and all of
+  # which were closed without being merged.  AUTHOR is the login of CLOSED's
+  # author, as `superseding_pulls` prints it, or "=" before the first step,
+  # which learns it.  A step asks which pull requests supersede LAST.
+  superseded_pulls_chains="$(printf '%s' "$2" | tr -s '[:space:]' '\n' | awk 'NF { print "= " $0 }' | sort -u -k 2,2n)"
   # Each line is "NUMBER STATE" for a number that a step asked GitHub about,
   # where STATE is a pull request's state, such as "MERGED", or "-" if
   # NUMBER's state is unknown, as for an issue.  A number can have two lines,
@@ -1103,11 +1116,55 @@ superseded_pulls() {
   superseded_pulls_steps=0
   while [ -n "${superseded_pulls_chains}" ] && [ "${superseded_pulls_steps}" -lt 10 ]; do
     superseded_pulls_steps=$((superseded_pulls_steps + 1))
-    superseded_pulls_pairs="$(superseding_pulls "$1" \
-      "$(printf '%s\n' "${superseded_pulls_chains}" | awk '{ print $(NF) }' | sort -u -n)")" \
-      || break
-    [ -n "${superseded_pulls_pairs}" ] || break
-    superseded_pulls_unknown="$(printf '%s\n' "${superseded_pulls_pairs}" | cut -d ' ' -f 2 | sort -u -n \
+    superseded_pulls_ends="$(printf '%s\n' "${superseded_pulls_chains}" | awk '{ print $(NF) }' | sort -u -n)"
+    if ! superseded_pulls_pairs="$(superseding_pulls "$1" "${superseded_pulls_ends}")"; then
+      # Ask about each pull request separately, so that one that GitHub does
+      # not answer about, as when its texts make the answer too slow, ends
+      # only the chains that end at it.
+      superseded_pulls_pairs=''
+      for superseded_pulls_number in ${superseded_pulls_ends}; do
+        if superseded_pulls_one="$(superseding_pulls "$1" "${superseded_pulls_number}")"; then
+          superseded_pulls_pairs="${superseded_pulls_pairs}
+${superseded_pulls_one}"
+        fi
+      done
+    fi
+    # Each line is "AUTHOR CLOSED ... LAST NEXT" for a chain and a pull
+    # request NEXT that supersedes LAST, according to a text that someone whom
+    # CLOSED trusts wrote, and that is not on the chain yet.
+    superseded_pulls_candidates="$( {
+      printf '%s\n' "${superseded_pulls_pairs}" | sed -e 's/^/P /'
+      printf '%s\n' "${superseded_pulls_chains}" | sed -e 's/^/X /'
+    } | awk '
+      $1 == "P" && NF == 5 {
+        k = ++count[$2]
+        next_pull[$2, k] = $3
+        author[$2] = $4
+        writer[$2, k] = $5
+        next
+      }
+      $1 == "X" {
+        last = $(NF)
+        start = $2
+        if (start == "=") { start = author[last] }
+        chain = $3
+        for (i = 4; i <= NF; i++) { chain = chain " " $i }
+        for (k = 1; k <= count[last]; k++) {
+          w = writer[last, k]
+          if (w == "=") {
+            # The description of the first pull request of the chain always
+            # counts, even if GitHub does not say who wrote it.
+            if (NF == 3) { w = "-" } else { w = author[last] }
+          }
+          if (w != "-" && (w == "?" || w != start)) { continue }
+          t = next_pull[last, k]
+          if (index(" " chain " ", " " t " ")) { continue }
+          line = start " " chain " " t
+          if (!seen[line]++) { print line }
+        }
+      }')"
+    [ -n "${superseded_pulls_candidates}" ] || break
+    superseded_pulls_unknown="$(printf '%s\n' "${superseded_pulls_candidates}" | awk '{ print $(NF) }' | sort -u -n \
       | awk -v known=" $(printf '%s\n' "${superseded_pulls_states}" | cut -d ' ' -f 1 | tr '\n' ' ')" \
         '!index(known, " " $0 " ")')"
     if [ -n "${superseded_pulls_unknown}" ]; then
@@ -1124,82 +1181,94 @@ ${superseded_pulls_one}"
 ${superseded_pulls_answer}
 $(printf '%s\n' "${superseded_pulls_unknown}" | sed -e 's/$/ -/')"
     fi
-    # Each line is "M CHAIN" for a chain that ends at a merged pull request,
-    # or "C CHAIN" for one that ends at a pull request that was closed without
-    # being merged.  A chain does not hold a pull request twice.
+    # Each line is "M CLOSED ... MERGED" for a chain that ends at a merged
+    # pull request, or "C AUTHOR CLOSED ... LAST" for one that ends at a pull
+    # request that was closed without being merged.  A chain whose CLOSED a
+    # merged pull request supersedes, through this chain or another, goes no
+    # further, since a longer chain would not be printed.
     superseded_pulls_extended="$( {
-      printf '%s\n' "${superseded_pulls_pairs}" | sed -e 's/^/P /'
       printf '%s\n' "${superseded_pulls_states}" | sed -e 's/^/S /'
-      printf '%s\n' "${superseded_pulls_chains}" | sed -e 's/^/X /'
+      printf '%s\n' "${superseded_pulls_candidates}" | sed -e 's/^/X /'
     } | awk '
-      $1 == "P" && NF == 3 { successors[$2] = successors[$2] " " $3; next }
       $1 == "S" && NF == 3 { if (!($2 in state)) { state[$2] = $3 }; next }
       $1 == "X" {
-        chain = $2
-        for (i = 3; i <= NF; i++) { chain = chain " " $i }
-        k = split(successors[$(NF)], targets, " ")
-        for (j = 1; j <= k; j++) {
-          t = targets[j]
-          if (index(" " chain " ", " " t " ")) { continue }
-          if (state[t] == "MERGED") { print "M " chain " " t }
-          else if (state[t] == "CLOSED") { print "C " chain " " t }
+        s = state[$(NF)]
+        if (s == "MERGED") {
+          landed[$3] = 1
+          line = $3
+          for (i = 4; i <= NF; i++) { line = line " " $i }
+          print "M " line
+        } else if (s == "CLOSED") {
+          closed[++n] = $0
+        }
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          split(closed[i], fields, " ")
+          if (!(fields[3] in landed)) { print "C " substr(closed[i], 3) }
         }
       }')"
     superseded_pulls_result="${superseded_pulls_result}
 $(printf '%s\n' "${superseded_pulls_extended}" | sed -n -e 's/^M //p')"
     superseded_pulls_chains="$(printf '%s\n' "${superseded_pulls_extended}" | sed -n -e 's/^C //p')"
   done
-  # A step finds longer chains than the steps before it, so the first chain
-  # for a CLOSED and a MERGED is a shortest one.
+  # All the chains for a CLOSED come from one step, so they are equally long.
   printf '%s\n' "${superseded_pulls_result}" \
     | awk 'NF && !seen[$1 " " $(NF)]++ { print $1 " " $(NF) " " $0 }' \
     | sort -k 1,1n -k 2,2n | cut -d ' ' -f 3-
 }
 
 ## Usage: superseding_pulls BASE NUMBERS
-## A helper for `superseded_pulls`:  prints a line "SUPERSEDED SUPERSEDING",
-## such as "7 9", for each pull request SUPERSEDED among NUMBERS and each
-## number SUPERSEDING that a line of SUPERSEDED's description or of one of its
-## comments refers to as superseding it, as `superseded_pulls` describes.
-## SUPERSEDING can be the number of an issue of BASE, or of a pull request of
-## BASE in any state, because the line does not say which.  BASE is a GitHub
-## repository's slug, such as "ORG/REPO", and NUMBERS holds numbers of pull
-## requests of BASE, separated by whitespace.  The lines are sorted, without
-## duplicates.  Fails if GitHub cannot be asked about the pull requests of
-## NUMBERS.
+## A helper for `superseded_pulls`:  prints a line "SUPERSEDED SUPERSEDING
+## AUTHOR WRITER", such as "7 9 octocat =", for each pull request SUPERSEDED
+## among NUMBERS and each line of SUPERSEDED's description or of one of its
+## comments that refers to a number SUPERSEDING as superseding it, as
+## `superseded_pulls` describes.  SUPERSEDING can be the number of an issue of
+## BASE, or of a pull request of BASE in any state, because the line does not
+## say which.  AUTHOR is the login of SUPERSEDED's author, such as "octocat",
+## or "?" if GitHub does not give one, as for a deleted account.  WRITER says
+## who wrote the line:  "-" for someone whom GitHub calls an owner, a member,
+## or a collaborator of BASE; otherwise "=" for SUPERSEDED's description, or
+## the login of the comment's author, or "?" if GitHub does not give one.
+## BASE is a GitHub repository's slug, such as "ORG/REPO", and NUMBERS holds
+## numbers of pull requests of BASE, separated by whitespace.  The lines are
+## sorted, without duplicates.  Fails if GitHub cannot be asked about the pull
+## requests of NUMBERS.
 superseding_pulls() {
   superseding_pulls_fields=''
   for superseding_pulls_number in $2; do
-    superseding_pulls_fields="${superseding_pulls_fields} p${superseding_pulls_number}: pullRequest(number: ${superseding_pulls_number}) { number author { login } body comments(last: 100) { nodes { author { login } authorAssociation body } } }"
+    superseding_pulls_fields="${superseding_pulls_fields} p${superseding_pulls_number}: pullRequest(number: ${superseding_pulls_number}) { number author { login } authorAssociation body comments(last: 100) { nodes { author { login } authorAssociation body } } }"
   done
   [ -n "${superseding_pulls_fields}" ] || return 0
-  # Each line is "SUPERSEDED REPOSITORY SUPERSEDING" for one reference, where
-  # REPOSITORY is "-" for a reference such as "#9" that names no repository.
+  # Each line is "SUPERSEDED REPOSITORY SUPERSEDING AUTHOR WRITER" for one
+  # reference, where REPOSITORY is "-" for a reference such as "#9" that names
+  # no repository.
   # shellcheck disable=SC2016 # GraphQL and jq variables, not shell ones.
   superseding_pulls_mentions="$(with_timeout "${github_query_seconds}" gh api graphql \
     -f query="query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) {${superseding_pulls_fields} } }" \
     -f "owner=${1%%/*}" -f "name=${1#*/}" --hostname github.com \
-    --jq '.data.repository[] | .number as $n | (.author.login // "") as $author
-      | ((.body // ""),
+    --jq 'def trusted: .authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR");
+      .data.repository[] | .number as $n | (.author.login // "?") as $author
+      | ([(if trusted then "-" else "=" end), (.body // "")],
          (.comments.nodes[]
-          | select((.authorAssociation | IN("OWNER", "MEMBER", "COLLABORATOR"))
-              or ($author != "" and .author.login == $author))
-          | .body // ""))
-      | scan("(?im)^[ \\t]*[*_]*(?:superseded[ \\t]+by|replaced[ \\t]+by|(?:i(?:[ \\t]+a|'"'"')m[ \\t]+)?clos(?:ed|ing)(?:[ \\t]+this(?:[ \\t]+(?:pr|pull[ \\t]+request))?)?[ \\t]+in[ \\t]+favou?r[ \\t]+of):?[ \\t]+[\\[<]?(?:(?:pr|pull[ \\t]+request)[ \\t]+)?(?:#|https?://(?:www\\.)?github\\.com/([\\w.-]+/[\\w.-]+)/(?:pull|issues)/|([\\w.-]+/[\\w.-]+)#)([0-9]+)")
-      | "\($n) \(.[0] // .[1] // "-") \(.[2])"' \
+          | [(if trusted then "-" else (.author.login // "?") end), (.body // "")]))
+      | .[0] as $writer
+      | .[1]
+      | scan("(?im)^[ \\t]*[*_]*(?:superseded[ \\t]+by|(?-i:R)eplaced[ \\t]+by|(?:(?-i:I)(?:[ \\t]+a|'"'"')m[ \\t]+c|(?-i:C))los(?:ed|ing)(?:[ \\t]+this(?:[ \\t]+(?:pr|pull[ \\t]+request))?)?[ \\t]+in[ \\t]+favou?r[ \\t]+of):?[ \\t]+[\\[<]?(?:(?:pr|pull[ \\t]+request)[ \\t]+)?(?:#|https?://(?:www\\.)?github\\.com/([\\w.-]+/[\\w.-]+)/(?:pull|issues)/|([\\w.-]+/[\\w.-]+)#)([0-9]+)")
+      | "\($n) \(.[0] // .[1] // "-") \(.[2]) \($author) \($writer)"' \
     < /dev/null 2> /dev/null)" || return 1
   # A reference to another pull request of BASE.  Removing leading zeros
   # writes SUPERSEDING as GraphQL does.  A number above 2147483647 is no
   # GraphQL Int, so no pull request has it, and a query that named it would
   # fail.
   printf '%s\n' "${superseding_pulls_mentions}" \
-    | awk -v base="$1" 'NF == 3 && ($2 == "-" || tolower($2) == tolower(base)) {
+    | awk -v base="$1" 'NF == 5 && ($2 == "-" || tolower($2) == tolower(base)) {
         n = $3
         sub(/^0+/, "", n)
         if (n != "" && n != $1 && (length(n) < 10 || (length(n) == 10 && n "" <= "2147483647"))) {
-          print $1 " " n
+          print $1 " " n " " $4 " " $5
         }
-      }' | sort -u -k 1,1n -k 2,2n
+      }' | sort -u -k 1,1n -k 2,2n -k 3,3 -k 4,4
 }
 
 ## Usage: pull_states BASE NUMBERS
@@ -1219,7 +1288,7 @@ pull_states() {
     # an issue does not make the whole query fail.
     pull_states_fields="${pull_states_fields} p${pull_states_number}: issueOrPullRequest(number: ${pull_states_number}) { ... on PullRequest { number state } }"
   done
-  # shellcheck disable=SC2016 # GraphQL and jq variables, not shell ones.
+  # shellcheck disable=SC2016 # GraphQL variables, not shell ones.
   with_timeout "${github_query_seconds}" gh api graphql \
     -f query="query(\$owner: String!, \$name: String!) { repository(owner: \$owner, name: \$name) {${pull_states_fields} } }" \
     -f "owner=${1%%/*}" -f "name=${1#*/}" --hostname github.com \

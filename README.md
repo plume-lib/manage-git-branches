@@ -442,6 +442,10 @@ The commands are:
   collaborator of the repository, starts with "Superseded by #N",
   "Replaced by #N", or "Closing in favor of #N" (or one of those phrases and
   a link to #N).
+  A line of a pull request that was closed too, through which a merged pull
+  request supersedes the first one, counts only if the first pull request's
+  author, or an owner, a member, or a collaborator of the repository, wrote
+  it.
   `git-remove-branch-directory` accepts such a directory's commits, as it
   accepts those of a landed pull request, once the remote branch is deleted.
 
