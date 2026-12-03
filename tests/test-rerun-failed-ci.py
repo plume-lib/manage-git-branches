@@ -3676,6 +3676,24 @@ class BlockedTest(RerunTestCase):
             output,
         )
 
+    def test_blocked_not_transient_cancelled(self) -> None:
+        """A blocked pull request with a cancelled job and a job that needs a fix is blocked."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "failure", [(101, "a", "cancelled"), (102, "b", "failure")])
+        s.gha_job(102, "Test failed")
+        s.pr_checks["6"].append(
+            {"name": "b", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/102"}
+        )  # fmt: skip
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "--exit-5-if-blocked",
+            "6", status=4,
+        )  # fmt: skip
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        self.assertIn("b: not transient", output)
+        # No job was withheld only because the pull request is blocked.
+        self.assert_reruns([], "--only-if-all-transient", "--exit-5-if-blocked", "6")
+
     def test_blocked_unsupported_service(self) -> None:
         """A blocked pull request with a check from an unsupported CI service is not status 5."""
         s = self.server

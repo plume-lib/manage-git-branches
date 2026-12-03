@@ -153,8 +153,12 @@ another repository that has an open prerequisite.  This command
 still examines and reports the failed and cancelled jobs of a blocked pull request, so
 that a caller can learn that some job did not fail transiently and needs a fix (see
 `--exit-4-if-not-transient`).  This command determines whether a pull request is
-blocked only when it would otherwise rerun some job of it, because determining that can
-take many seconds.  If `pr-status` cannot determine the blocked pull
+blocked only when it would otherwise rerun some job of it, or when some job of it is not
+to be rerun for another reason, such as a job that did not fail transiently, and some
+check of it was cancelled, because determining that can take many seconds.  In the
+latter case, a caller that fixes the failed jobs can learn from the output that the pull
+request is blocked, so that it does not try to fix or rerun the cancelled jobs.  If
+`pr-status` cannot determine the blocked pull
 requests, as when the running Python is older than 3.11 or the config is invalid, this
 command says so and treats the pull request as not blocked.  A URL of a build, workflow,
 or job names no pull request, so this command does not ask whether one is blocked.
@@ -240,9 +244,13 @@ With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
 failed or cancelled check, as when the check is from an unsupported CI service or the
-log of one of its jobs cannot be read.  A caller can use it to tell that the pull
-request's failed and cancelled jobs are not to be fixed or rerun until its prerequisites
-land.
+log of one of its jobs cannot be read.  With `--only-if-all-transient`, this command
+withholds a job because its pull request is blocked only if it would otherwise rerun
+every failed or cancelled job that it examines for the pull request, so any reason that
+that option lists for rerunning no job, such as a job that did not fail transiently,
+prevents status 5, even without `--exit-4-if-not-transient`.  A caller can use it to
+tell that the pull request's failed and cancelled jobs are not to be fixed or rerun
+until its prerequisites land.
 
 With `--classify`, this command reruns nothing and contacts no server other than the
 public repositories, such as Maven Central, where Gradle or Maven searched for an
@@ -1930,8 +1938,9 @@ class Rerunner:
             whose checks are being examined is blocked, so that its jobs are not to be
             rerun, and that prints so the first time; or None if no pull request's checks
             are being examined.  It is called only when some job would otherwise be
-            rerun, because determining whether a pull request is blocked can take many
-            seconds, and the function caches its result.
+            rerun, or when some job is not to be rerun for another reason and some check
+            of the pull request was cancelled, because determining whether a pull
+            request is blocked can take many seconds.  The function caches its result.
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
@@ -2095,9 +2104,10 @@ class Rerunner:
             act()
 
     def withhold(self, what: str) -> bool:
-        """Return True if the given jobs are not to be rerun because the pull request is blocked.
+        """Return True if `what` is not to be rerun because the pull request is blocked.
 
-        If they are not, this prints that it does not rerun them, and it sets withheld.
+        If the pull request is blocked, this prints that it does not rerun `what`, and it
+        sets withheld.
 
         Args:
             what: a description of some jobs, such as "the failed jobs".
@@ -3167,6 +3177,13 @@ class Rerunner:
 
         self.pr_blocked = pr_blocked
         self.examine_checks(failed)
+        # A caller that fixes the failed jobs needs to know whether the pull request is
+        # blocked, so that it does not try to fix or rerun a job that cancel-blocked-ci
+        # cancelled.
+        if self.not_all_transient is not None and any(
+            check["bucket"] == "cancel" for check in failed
+        ):
+            pr_blocked()
 
     def prefetch_checks(self, failed: list[dict[str, Any]]) -> None:
         """Start reading the GitHub Actions workflow runs of the given checks, and their jobs.
