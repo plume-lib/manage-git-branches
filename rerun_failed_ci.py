@@ -56,10 +56,12 @@ such as `#Retry on Connection reset` is examined, as are the commands that a she
 echoes under `set -o verbose`.  Two kinds of tool output also start with `#` and are
 examined:  the diagnostics that follow a failed test (`not ok`) in TAP output, as from
 Bats or Perl's `prove`, and the first lines of a Java virtual machine's fatal error
-report, which name the signal that crashed the JVM.  A line that holds only a Java class
-name, such as `java.net.SocketTimeoutException` in a test's listing of the classes of
-the JDK, is ignored, unless a line of a stack trace follows it, because Java prints only
-the class name of a thrown exception that has no message.  A GitHub API response that a
+report, which name the signal that crashed the JVM.  This command ignores a line that
+holds only a Java class name, such as `java.net.SocketTimeoutException` in a test's
+listing of the classes of the JDK, if the line before it or the line after it also holds
+only a Java class name.  Java prints only the class name of a thrown exception that has
+no message, but the lines around it, such as the name of the failed test and the
+exception's stack trace, are not class names.  A GitHub API response that a
 script of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a
 warning that the response yields no answer is ignored.  So are the line before the
 warning that names the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the
@@ -335,9 +337,6 @@ GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
 # Matches a line that holds only a fully qualified Java class name, such as
 # "java.net.SocketTimeoutException", and whitespace.
 JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\s*")
-# Matches a line of a Java stack trace, such as "\tat
-# java.base/java.net.Socket.connect(Socket.java:633)".
-JAVA_STACK_FRAME_RE = re.compile(r"\s*at [\w$./<>]+\(")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -1494,7 +1493,7 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
 
 
 def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
-    """Return True if the given line reports a refusal of git's request that recurs.
+    """Return True if lines[i] reports a refusal of git's request that recurs.
 
     That is the case for a line in which git reports that GitHub refused its request with
     status 403, if it immediately follows a line that GIT_REMOTE_MESSAGE_RE matches, in
@@ -1527,24 +1526,27 @@ def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
 
 
 def is_class_name_listing(lines: list[str], i: int) -> bool:
-    """Return True if the given line names a Java class without reporting an exception.
+    """Return True if lines[i] names a Java class in a listing of classes.
 
-    That is the case for a line that JAVA_CLASS_NAME_LINE_RE matches, such as a line that
-    holds only "java.net.SocketTimeoutException" in a test's listing of the classes of the
-    JDK, unless the next line is a line of a stack trace.  Java prints only the class name
-    of a thrown exception that has no message, on the line that precedes the exception's
-    stack trace.
+    That is the case if JAVA_CLASS_NAME_LINE_RE matches lines[i] and the line before it or
+    the line after it, as for a line that holds only "java.net.SocketTimeoutException" in
+    a test's listing of the classes of the JDK.  Java prints only the class name of a
+    thrown exception that has no message, but on a line that no other class name abuts:
+    the line before it names the failed test or the thread, and the line after it is a
+    line of the exception's stack trace, a blank line, or a message of the build tool.
 
     Args:
         lines: a list of lines of a log, as examined_lines returns them.
         i: the index of a line in lines.
 
     Returns:
-        True if the line names a Java class and does not begin a stack trace.
+        True if lines[i] and an adjacent line each hold only a Java class name.
     """
-    return bool(JAVA_CLASS_NAME_LINE_RE.fullmatch(lines[i])) and not (
-        i + 1 < len(lines) and JAVA_STACK_FRAME_RE.match(lines[i + 1])
-    )
+
+    def is_class_name_line(j: int) -> bool:
+        return 0 <= j < len(lines) and bool(JAVA_CLASS_NAME_LINE_RE.fullmatch(lines[j]))
+
+    return is_class_name_line(i) and (is_class_name_line(i - 1) or is_class_name_line(i + 1))
 
 
 def transient_reason(log: str) -> str | None:

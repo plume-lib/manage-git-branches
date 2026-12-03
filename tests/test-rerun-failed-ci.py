@@ -708,6 +708,26 @@ class ClassifyTest(unittest.TestCase):
                 ),
                 "java.net.SocketTimeoutException",
             ),
+            # An exception that has no message, in a stack trace whose module has a version.
+            (
+                "java.net.SocketTimeoutException\n\tat com.foo@1.0/com.foo.Bar.baz(Bar.java:10)",
+                "java.net.SocketTimeoutException",
+            ),
+            # An exception that has no message, in a stack trace of a Kotlin method.
+            (
+                "java.net.SocketTimeoutException\n\tat Foo.`connects to server`(Foo.kt:5)",
+                "java.net.SocketTimeoutException",
+            ),
+            # An exception that has no message, which Gradle reports without a stack trace.
+            (
+                (
+                    "    FooTest > bar FAILED\n"
+                    "        java.net.UnknownHostException\n"
+                    "\n"
+                    "BUILD FAILED in 7m 52s"
+                ),
+                "java.net.UnknownHostException",
+            ),
             ("We stopped hearing from agent Azure Pipelines 3.", None),
             ("The runner has received a shutdown signal.", None),
             # A JVM crash, in a test's output that Gradle indents.
