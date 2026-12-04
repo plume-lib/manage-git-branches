@@ -173,7 +173,7 @@ MERGES_DIR=$(mktemp -d) || exit 1
 TMP_OBJECTS=
 # The pruned cache, before it replaces the cache.
 NEW_CACHE=
-trap '[ -z "$PREFETCH_PID" ] || stop_prefetch
+trap '[ -z "$PREFETCH_FD" ] || stop_prefetch
   rm -rf "$MERGE_TREE_ERR" "$OWN_FILES_DIR" "$MERGES_DIR" ${TMP_OBJECTS:+"$TMP_OBJECTS"} ${NEW_CACHE:+"$NEW_CACHE"}' EXIT
 
 if [ $# -gt 2 ]; then
@@ -411,21 +411,28 @@ declare -A PREFETCHED
 PREFETCH_FD=
 PREFETCH_PID=
 
-# Stops the merges that prefetch_merges started and that are still running, so
-# that they do not write to $MERGES_DIR after the EXIT trap removes it.
+# Stops the merges that prefetch_merges started and that are still running, and
+# waits until they have stopped, so that they do not write to $MERGES_DIR or
+# $TMP_OBJECTS after the EXIT trap removes them.
 stop_prefetch() {
   local ppid
   # If merge_tree has read every result, then xargs has nothing left to do,
   # and $PREFETCH_PID can name another process by now.  Likewise if xargs is
   # no longer a child of this shell.
-  [ ${#PREFETCHED[@]} -gt 0 ] || return 0
-  ppid=$(ps -o ppid= -p "$PREFETCH_PID" 2> /dev/null)
-  [ "${ppid// /}" = $$ ] || return 0
-  # Stopping xargs first keeps it from starting a merge between the kills.
-  kill -STOP "$PREFETCH_PID" 2> /dev/null
-  pkill -TERM -P "$PREFETCH_PID" 2> /dev/null
-  kill -TERM "$PREFETCH_PID" 2> /dev/null
-  kill -CONT "$PREFETCH_PID" 2> /dev/null
+  if [ -n "$PREFETCH_PID" ] && [ ${#PREFETCHED[@]} -gt 0 ]; then
+    ppid=$(ps -o ppid= -p "$PREFETCH_PID" 2> /dev/null)
+    if [ "${ppid// /}" = $$ ]; then
+      # Stopping xargs first keeps it from starting a merge between the kills.
+      kill -STOP "$PREFETCH_PID" 2> /dev/null
+      pkill -TERM -P "$PREFETCH_PID" 2> /dev/null
+      kill -TERM "$PREFETCH_PID" 2> /dev/null
+      kill -CONT "$PREFETCH_PID" 2> /dev/null
+    fi
+  fi
+  # xargs and each script that it runs hold the pipe open, and such a script
+  # exits only after its git does, so the end of the pipe means that every
+  # merge has stopped.
+  while read -r -u "$PREFETCH_FD" _; do :; done
 }
 
 # Starts to run, in parallel and in the background, the merges of the pairs of
@@ -464,77 +471,98 @@ prefetch_merges() {
   # it, so that merge_tree never reads a status that is not written in full.
   # See merge_tree for the options of "git merge-tree".  The script gets
   # $MERGES_DIR as $0, $REPO_DIR as $1, and the commits as $2 and $3.
+  # The script runs git in the background, so that, when stop_prefetch or a
+  # Ctrl-C interrupts the script, the script can stop git and wait until git
+  # exits; otherwise git would keep running after the script exits.
   # shellcheck disable=SC2016 # bash, not this shell, expands the script.
   exec {PREFETCH_FD}< <(
     echo "$BASHPID"
     exec xargs -P "$JOBS" -n 2 bash -c '
+      trap '\''kill $! 2> /dev/null; wait $!; exit 143'\'' INT TERM
       git -C "$1" -c core.quotePath=true merge-tree --write-tree --name-only "$2" "$3" \
-        > "$0/$2-$3.out" 2> "$0/$2-$3.err"
+        > "$0/$2-$3.out" 2> "$0/$2-$3.err" &
+      wait $!
       echo $? > "$0/$2-$3.status-tmp" && mv "$0/$2-$3.status-tmp" "$0/$2-$3.status"
       echo "$2 $3"' "$MERGES_DIR" "$REPO_DIR" < "$MERGES_DIR/pairs"
   ) || die "cannot run git merge-tree in parallel"
   read -r -u "$PREFETCH_FD" PREFETCH_PID || die "cannot run git merge-tree in parallel"
 }
 
-# PARENTS maps each commit that the head of a PR reaches and master does not
-# to its parents, separated by spaces, as "git rev-list --parents" prints them.
-# GRAPH_LOADED: True if load_graph has set PARENTS ("yes" or "no").
-declare -A PARENTS
-GRAPH_LOADED=no
-
-# Sets PARENTS, unless it is already set.
-load_graph() {
-  [ $GRAPH_LOADED = no ] || return 0
-  local out c parents n
-  local -a heads=()
-  for n in $P; do heads+=("${SHA[$n]}"); done
-  out=$("${G[@]}" rev-list --parents "${heads[@]}" "^$MSHA") \
-    || die "git rev-list --parents ^$MSHA failed for the heads of the PRs"
-  if [ -n "$out" ]; then
-    while read -r c parents; do PARENTS[$c]=$parents; done <<< "$out"
-  fi
-  GRAPH_LOADED=yes
-}
-
-# The most commits that reach records for one commit.  A walk of more commits
+# The most commits that reach records for one commit.  Recording more commits
 # would cost more time and memory, in Bash, than asking git, as commits_result
 # then does.  A typical PR reaches a few commits that master does not, but a PR
 # that targets a release branch can reach thousands.
 REACH_LIMIT=1000
 
-# REACH_SIZE maps each commit that reach has examined to "small" if the commit
-# reaches at most REACH_LIMIT commits that master does not, and otherwise to
-# "large".  For a small commit C1, IN_REACHED maps "C1 C2" to 1 if C1 reaches
-# commit C2 and master does not, and OWN_NON_MERGE maps C1 to those of the
-# commits that it reaches that are not merges, as in " SHA1 SHA2".
+# REACH_SIZE maps the head of each PR to "small" if the head reaches at most
+# REACH_LIMIT commits that master does not, and otherwise to "large".  For a
+# small head C1, IN_REACHED maps "C1 C2" to 1 if C1 reaches commit C2 and
+# master does not.  OWN_NON_MERGE maps a small head to those of the commits
+# that it reaches that are not merges, as in " SHA1 SHA2", and maps a large
+# head, once commits_result has asked git, to one such commit, or to the empty
+# string if there is none.
 declare -A REACH_SIZE IN_REACHED OWN_NON_MERGE
 
-# Sets REACH_SIZE for commit $1, which is master or the head of a PR, and, if
-# $1 is small, IN_REACHED and OWN_NON_MERGE, unless REACH_SIZE is already set.
-# A commit that master does not reach is reached only through such commits, so
-# the search follows PARENTS.
+# Sets REACH_SIZE for every PR head, and IN_REACHED and OWN_NON_MERGE for every
+# small one, unless REACH_SIZE is already set.  $1 is the head of a PR.
 reach() {
   [ -z "${REACH_SIZE[$1]+set}" ] || return 0
-  load_graph
-  local c p own=
-  local -a stack=("$1")
-  local -A seen=()
-  while [ ${#stack[@]} -gt 0 ]; do
-    c=${stack[-1]}
-    unset 'stack[-1]'
-    [ -n "${PARENTS[$c]+set}" ] && [ -z "${seen[$c]+set}" ] || continue
-    if [ ${#seen[@]} -ge $REACH_LIMIT ]; then
-      REACH_SIZE[$1]=large
-      return 0
-    fi
-    seen[$c]=1
-    # A merge has more than one parent.
-    [[ ${PARENTS[$c]} = *" "* ]] || own+=" $c"
-    for p in ${PARENTS[$c]}; do stack+=("$p"); done
+  local out heads='' n i
+  local -a lines
+  for n in $P; do heads+=" ${SHA[$n]}"; done
+  # git lists each commit that the heads reach and master does not, followed
+  # by its parents.  A commit that master does not reach is reached only
+  # through such commits, so awk searches from each head through them.  For
+  # each head H, awk prints either the line "H large", or the line "H small",
+  # then the line "H OWN", where OWN is OWN_NON_MERGE's value for H, and then a
+  # line "H C" for each commit C that H reaches.  Because a "read" loop in Bash
+  # is slow, awk, not Bash, reads all of git's output, and Bash reads at most
+  # REACH_LIMIT + 2 lines per head.
+  # shellcheck disable=SC2086 # Each head is an object ID, so splitting is safe.
+  out=$("${G[@]}" rev-list --parents $heads "^$MSHA" | awk -v heads="$heads" -v limit=$REACH_LIMIT '
+    { parents[$1] = substr($0, length($1) + 2) }
+    END {
+      nheads = split(heads, head, " ")
+      for (i = 1; i <= nheads; i++) {
+        h = head[i]
+        if (h in done) continue
+        done[h] = 1
+        split("", seen)
+        count = 0
+        own = ""
+        large = 0
+        sp = 1
+        stack[1] = h
+        while (sp > 0) {
+          c = stack[sp--]
+          if (!(c in parents) || (c in seen)) continue
+          if (count >= limit) { large = 1; break }
+          seen[c] = 1
+          reached[++count] = c
+          # A merge has more than one parent.
+          np = split(parents[c], ps, " ")
+          if (np <= 1) own = own " " c
+          for (j = 1; j <= np; j++) stack[++sp] = ps[j]
+        }
+        if (large) { print h " large"; continue }
+        print h " small"
+        print h " " own
+        for (j = 1; j <= count; j++) print h " " reached[j]
+      }
+    }') || die "git rev-list --parents ^$MSHA failed for the heads of the PRs"
+  mapfile -t lines <<< "$out"
+  for ((i = 0; i < ${#lines[@]}; i++)); do
+    case ${lines[i]#* } in
+      large) REACH_SIZE[${lines[i]%% *}]=large ;;
+      small)
+        REACH_SIZE[${lines[i]%% *}]=small
+        i=$((i + 1))
+        OWN_NON_MERGE[${lines[i]%% *}]=${lines[i]#* }
+        ;;
+      *) IN_REACHED[${lines[i]}]=1 ;;
+    esac
   done
-  for c in "${!seen[@]}"; do IN_REACHED["$1 $c"]=1; done
-  REACH_SIZE[$1]=small
-  OWN_NON_MERGE[$1]=$own
+  [ -n "${REACH_SIZE[$1]+set}" ] || die "cannot determine which commits $1 reaches"
 }
 
 # Sets RESULT to "yes" if commit $1 contains every non-merge commit of $2 that
@@ -547,12 +575,12 @@ commits_result() {
     # if $2 is large), and whether $1 reaches each of them.  A failure is an
     # error, not an answer to cache.
     reach "$2"
-    if [ "${REACH_SIZE[$2]}" = small ]; then
-      own=${OWN_NON_MERGE[$2]}
-    else
+    if [ -z "${OWN_NON_MERGE[$2]+set}" ]; then
       own=$("${G[@]}" rev-list --no-merges -n1 "$2" "^$MSHA") \
         || die "git rev-list $2 ^$MSHA failed"
+      OWN_NON_MERGE[$2]=$own
     fi
+    own=${OWN_NON_MERGE[$2]}
     if [ -n "$own" ]; then
       reach "$1"
       if [ "${REACH_SIZE[$2]}" = small ] && [ "${REACH_SIZE[$1]}" = small ]; then

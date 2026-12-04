@@ -288,7 +288,8 @@ The commands are:
   person chose.  It drops, with a warning, each highlighted PR that is no
   longer open.
 * [`pr-merge-analysis`](pr-merge-analysis)
-  `[--no-pairwise] [--default-branch BRANCH] [--prune] REPO_DIR OWNER/REPO [PR_NUMBER...]`:
+  `[--no-pairwise] [--default-branch BRANCH] [--prune] [--jobs N] REPO_DIR
+  OWNER/REPO [PR_NUMBER...]`:
   For the given open pull requests of the GitHub repository OWNER/REPO (by
   default, all of them), reports which ones conflict with the default
   branch, which ones contain every non-merge commit of another and the
@@ -300,7 +301,10 @@ The commands are:
   all of them), it removes the cached results for commits that are no longer
   the head of an open pull request, and it deletes from `REPO_DIR` the refs of
   the pull requests that are not open.  `--default-branch BRANCH` compares
-  against BRANCH rather than the repository's default branch.
+  against BRANCH rather than the repository's default branch.  `--jobs N`
+  runs at most N merges at once (default: the number of processors that it
+  can use, but at most 8, because each merge can use much memory in a large
+  repository).
   `pr-status` runs it.
 * [`resolve-conflicts`](resolve-conflicts)
   `[--nocompile] [--noformat] [--claude | --codex] [-C DIR]`:

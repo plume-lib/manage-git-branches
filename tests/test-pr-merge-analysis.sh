@@ -238,6 +238,29 @@ case "${analysis_output}" in
   *) fail "not a number: wrong diagnostic: ${analysis_output}" ;;
 esac
 
+## --jobs 1 runs one merge at a time, and --jobs 3 runs several at once.
+## Either way, the report is the same.  An empty cache makes each run merge.
+prs='1 2 3 4'
+for jobs in 1 3; do
+  : > "${cache}"
+  analyze '' --jobs "${jobs}" --prune
+  if [ "${analysis_status}" -ne 0 ] || [ "${analysis_output}" != "${expected}" ]; then
+    fail "--jobs ${jobs}: wrong report: ${analysis_output}"
+  fi
+done
+
+## --jobs needs a positive integer.
+for jobs in 0 x; do
+  analyze '' --jobs "${jobs}" --prune
+  if [ "${analysis_status}" -eq 0 ]; then
+    fail "--jobs ${jobs}: pr-merge-analysis succeeded: ${analysis_output}"
+  fi
+  case "${analysis_output}" in
+    *"--jobs needs a positive integer, not: ${jobs}"*) ;;
+    *) fail "--jobs ${jobs}: wrong diagnostic: ${analysis_output}" ;;
+  esac
+done
+
 ## A run on only some PRs, without --prune, keeps the other PRs' cache lines.
 sha2="$(git -C "${STUB_REMOTE}" rev-parse refs/pull/2/head)"
 prs='1'
@@ -996,6 +1019,57 @@ case "${output}" in
   *) fail "shallow: wrong diagnostic: ${output}" ;;
 esac
 
+## A PR that reaches more than 1000 commits that main does not, which is
+## pr-merge-analysis's REACH_LIMIT, is large:  for it, pr-merge-analysis asks
+## git which commits it contains, rather than record the commits that it
+## reaches.
+##  * 61 is main plus 1001 commits, the last of which adds large1.txt.  It
+##    is large.
+##  * 62 is 61 plus a commit that adds large2.txt.  So 62 contains 61, and
+##    both are large.
+##  * 63 is main plus a commit that adds small1.txt.  It is small.
+##  * 64 is 63 plus 1001 commits, the last of which adds small2.txt.  So 64,
+##    which is large, contains 63, which is small.
+## Usage: long_pr N BASE FILE
+## Pushes, as PR N, 1001 commits on top of commit BASE, the last of which adds
+## FILE.  The commits have BASE's date:  an earlier date would make "git
+## rev-list" stop its walk too soon, as for clock skew.
+long_pr() {
+  long_pr_date="$(git -C "${seed}" log -1 --format=%ct "$2")"
+  {
+    i=1
+    while [ "${i}" -le 1001 ]; do
+      echo "commit refs/heads/long-pr"
+      echo "committer Test <test@example.com> ${long_pr_date} +0000"
+      echo "data 8"
+      printf 'PR %4d\n' "${i}"
+      if [ "${i}" -eq 1 ]; then echo "from $2"; fi
+      if [ "${i}" -eq 1001 ]; then printf 'M 100644 inline %s\ndata 5\nlong\n' "$3"; fi
+      echo
+      i=$((i + 1))
+    done
+  } | git -C "${seed}" fast-import --quiet
+  git -C "${seed}" push -q "${STUB_REMOTE}" "refs/heads/long-pr:refs/pull/$1/head"
+  git -C "${seed}" update-ref -d refs/heads/long-pr
+}
+main_sha="$(git -C "${seed}" rev-parse main)"
+long_pr 61 "${main_sha}" large1.txt
+commit_pr 62 "$(git -C "${STUB_REMOTE}" rev-parse refs/pull/61/head)" large2.txt large2
+commit_pr 63 "${main_sha}" small1.txt small1
+long_pr 64 "$(git -C "${STUB_REMOTE}" rev-parse refs/pull/63/head)" small2.txt
+git -C "${seed}" checkout -q main
+prs='61 62 63 64'
+: > "${cache}"
+analyze '' --prune
+expected_large="## master conflicts
+## containment (A contains all non-merge commits of B, and B's changes)
+62 contains 61
+64 contains 63
+## pairwise conflicts"
+if [ "${analysis_status}" -ne 0 ] || [ "${analysis_output}" != "${expected_large}" ]; then
+  fail "large PRs: expected [${expected_large}], got [${analysis_output}]"
+fi
+
 ## No run leaves a temporary file behind.
 leftovers="$(find "${run_dir}" -name '.pr-merge-analysis-cache.tsv.*')"
 if [ -n "${leftovers}" ]; then
@@ -1006,13 +1080,15 @@ fi
 ## "timeout" exists, it stops a run that loops rather than reporting the error.
 timeout_command=''
 if command -v timeout > /dev/null 2>&1; then timeout_command='timeout 10'; fi
-# shellcheck disable=SC2086 # ${timeout_command} is zero or two words.
-if output="$(${timeout_command} "${ANALYSIS}" --default-branch 2>&1)"; then
-  fail "missing value: pr-merge-analysis succeeded"
-fi
-case "${output}" in
-  usage:*) ;;
-  *) fail "missing value: wrong diagnostic: ${output}" ;;
-esac
+for option in --default-branch --jobs; do
+  # shellcheck disable=SC2086 # ${timeout_command} is zero or two words.
+  if output="$(${timeout_command} "${ANALYSIS}" "${option}" 2>&1)"; then
+    fail "missing value: pr-merge-analysis ${option} succeeded"
+  fi
+  case "${output}" in
+    usage:*) ;;
+    *) fail "missing value: ${option}: wrong diagnostic: ${output}" ;;
+  esac
+done
 
 echo "${SCRIPT_NAME}: all tests passed"
