@@ -542,6 +542,8 @@ The commands are:
   it did not rerun some failed or cancelled job because its pull request is
   blocked, and it examined every failed or cancelled check; it cannot examine
   a check from an unsupported CI service or a job whose log it cannot read.
+  With `--only-if-all-transient`, any reason to rerun no job, such as a job
+  that did not fail transiently, prevents status 5.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or
