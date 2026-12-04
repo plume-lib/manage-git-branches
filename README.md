@@ -516,6 +516,9 @@ The commands are:
   current branch).  In a clone of a fork, the pull request for a branch can
   be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
+  A job whose last two runs failed transiently in the same way, such as with
+  the same kind of network error, did not fail transiently, because such a
+  failure probably recurs on every run.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some

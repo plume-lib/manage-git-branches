@@ -2301,7 +2301,7 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
         ]
         self.assertEqual(
-            rerun_failed_ci.recurrence_diagnosis("build", runs),
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True),
             [
                 "  Runs of build:",
                 "    run 1: transient: Connection reset by peer",
@@ -2333,7 +2333,7 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             ]
             self.assertIn(
                 "failed in the same way",
-                rerun_failed_ci.recurrence_diagnosis("build", runs)[-2],
+                rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True)[-2],
             )
 
     def test_same_pattern_different_lines(self) -> None:
@@ -2343,7 +2343,7 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
         ]
         self.assertEqual(
-            rerun_failed_ci.recurrence_diagnosis("build", runs)[-1],
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True)[-1],
             "  The runs of build did not all fail in the same way, so build is probably flaky.",
         )
 
@@ -2357,6 +2357,8 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
                     rerun_failed_ci.JobRun.transiently_failed(lost),
                     rerun_failed_ci.JobRun.transiently_failed(lost),
                 ],
+                first=1,
+                suggest=True,
             ),
             [
                 "  Runs of build:",
@@ -2374,6 +2376,8 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
                 ),
                 rerun_failed_ci.JobRun.transiently_failed("Read timed out"),
             ],
+            first=1,
+            suggest=True,
         )
         self.assertIn("  Each of the 2 counted runs of build failed in the same way", lines[-2])
 
@@ -2385,7 +2389,10 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             rerun_failed_ci.JobRun("succeeded", None, examined=True),
         ]:
             lines = rerun_failed_ci.recurrence_diagnosis(
-                "build", [earlier, rerun_failed_ci.JobRun.transiently_failed("Connection reset")]
+                "build",
+                [earlier, rerun_failed_ci.JobRun.transiently_failed("Connection reset")],
+                first=1,
+                suggest=True,
             )
             self.assertEqual(
                 lines[-1],
@@ -2400,10 +2407,32 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
                 rerun_failed_ci.JobRun.unexamined("log cannot be read"),
                 rerun_failed_ci.JobRun.transiently_failed("Connection reset"),
             ],
+            first=1,
+            suggest=True,
         )
         self.assertEqual(
             lines[-1],
             "  This command counted too few runs of build to tell whether its failure recurs.",
+        )
+
+    def test_no_suggestion(self) -> None:
+        """Without suggest, the lines do not ask for a change; they number runs from first."""
+        runs = [
+            rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
+            rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
+        ]
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=2, suggest=False),
+            [
+                "  Runs of build:",
+                "    run 2: transient: Connection reset by peer",
+                "    run 3: transient: Connection reset by peer",
+                (
+                    "  Each of the 2 counted runs of build failed in the same way, which the"
+                    ' pattern "Connection (reset|refused)" matches, so the failure probably'
+                    " recurs on every run and is not transient."
+                ),
+            ],
         )
 
 
@@ -2467,6 +2496,55 @@ class AzureTest(RerunTestCase):
             "rerun the other stages",
         ]:
             self.assertIn(message, output)
+
+    def azure_two_attempts(self, earlier_log: str) -> None:
+        """Serve build 500, whose job a failed in its second attempt and in its first.
+
+        Args:
+            earlier_log: the log of the only task of job a in its first attempt.
+        """
+        self.server.azure_timeline(500, ("s1", 2, "a", "failed", "Connection reset by peer"))
+        job = next(
+            r for r in self.server.urls[f"{AZURE}/500/timeline"]["records"] if r["id"] == "a"
+        )
+        job["previousAttempts"] = [{"attempt": 1, "timelineId": "t1", "recordId": "a1"}]
+        self.server.urls[f"{AZURE}/500/timeline/t1"] = {
+            "records": [
+                {"id": "a1", "type": "Job", "name": "a", "result": "failed"},
+                {
+                    "id": "task-a1",
+                    "parentId": "a1",
+                    "type": "Task",
+                    "result": "failed",
+                    "log": {"id": 51},
+                },
+            ]
+        }
+        self.server.urls[f"{AZURE}/500/logs/51"] = earlier_log
+
+    def test_recurring(self) -> None:
+        """A job whose last two attempts failed in the same way did not fail transiently."""
+        self.azure_two_attempts("Connection reset by peer")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", self.BUILD, status=4)
+        self.assertIn(
+            "  a: not transient; its last two runs failed in the same way\n"
+            "  Runs of a:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: transient: Connection reset by peer\n",
+            output,
+        )
+        self.assertNotIn("AI agent", output)
+
+    def test_not_recurring(self) -> None:
+        """A job whose last two attempts failed in different ways is rerun."""
+        for earlier_log in [
+            "Read timed out",
+            "connect: Connection refused",
+            "We stopped hearing from agent Azure Pipelines 3.",
+        ]:
+            with self.subTest(earlier_log=earlier_log):
+                self.azure_two_attempts(earlier_log)
+                self.assert_reruns([self.RETRY], self.BUILD)
 
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier attempts, if they failed the same way."""
@@ -2829,6 +2907,44 @@ class CircleciTest(RerunTestCase):
         s.circleci_jobs(3, [(31, "success"), (33, "not_run")])
         output = self.assert_reruns([], url)
         self.assertIn("It has no failed or cancelled job.", output)
+
+    def circleci_two_workflows(self, earlier_log: str) -> None:
+        """Serve workflow 2, whose job test failed, and workflow 1, which it reran.
+
+        Args:
+            earlier_log: the log of job test in workflow 1.
+        """
+        s = self.server
+        s.circleci_workflow(2, "failed", [(1, "2026-01-01"), (2, "2026-01-02")])
+        for workflow, job, log in [(1, 11, earlier_log), (2, 21, "Connection reset by peer")]:
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(workflow)}/job"] = {
+                "items": [
+                    {"job_number": job, "id": f"id{job}", "status": "failed", "name": "test"}
+                ],
+                "next_page_token": None,
+            }
+            s.circleci_job(job, log)
+
+    def test_recurring(self) -> None:
+        """A job whose last two runs failed in the same way did not fail transiently."""
+        self.circleci_two_workflows("Connection reset by peer")
+        url = f"https://app.circleci.com/workflow/{uuid(2)}"
+        output = self.assert_reruns([], "--exit-4-if-not-transient", url, status=4)
+        self.assertIn(
+            "  test: not transient; its last two runs failed in the same way\n"
+            "  Runs of test:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: transient: Connection reset by peer\n",
+            output,
+        )
+
+    def test_not_recurring(self) -> None:
+        """A job whose last two runs failed in different ways is rerun."""
+        self.circleci_two_workflows("Test failed")
+        self.assert_reruns(
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(2)}/rerun {{"from_failed": true}}'],
+            f"https://app.circleci.com/workflow/{uuid(2)}",
+        )
 
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier runs, if they failed the same way."""
@@ -4032,6 +4148,46 @@ Cleaning up orphan processes
         ]
         output = self.assert_reruns(["gh run rerun --repo org/repo --job 103"], self.RUN)
         self.assertIn("Not rerunning a:  it has already been run 3 times.", output)
+
+    def gha_two_runs(self, earlier_log: str) -> None:
+        """Serve run 100, whose job a failed in its second attempt and in its first.
+
+        Args:
+            earlier_log: the log of job a in the first attempt.
+        """
+
+        def job(job_id: int, started: str, attempt: int) -> dict[str, Any]:
+            return {
+                "id": job_id,
+                "name": "a",
+                "conclusion": "failure",
+                "started_at": started,
+                "run_attempt": attempt,
+            }
+
+        self.server.gha_run("completed", "failure", [(101, "a", "failure")])
+        self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
+            {"jobs": [job(1, "T1", 1), job(101, "T2", 2)]},
+        ]
+        self.server.gha_job(1, earlier_log)
+        self.server.gha_job(101, "Connection reset by peer")
+
+    def test_recurring(self) -> None:
+        """A job whose last two runs failed in the same way did not fail transiently."""
+        self.gha_two_runs("Connection reset by peer")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", self.RUN, status=4)
+        self.assertIn(
+            "  a: not transient; its last two runs failed in the same way\n"
+            "  Runs of a:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: transient: Connection reset by peer\n",
+            output,
+        )
+
+    def test_not_recurring(self) -> None:
+        """A job whose last two runs failed in different ways is rerun."""
+        self.gha_two_runs("Test failed")
+        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
 
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier runs, if they failed the same way."""
