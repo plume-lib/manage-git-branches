@@ -75,7 +75,20 @@ The ignored lines are examined if the script then reports that it cannot determi
 branch or that it uses the organization of the clone's origin instead, because then the
 response can have caused the failure.  An Azure Pipelines job that was abandoned, such
 as one whose agent stopped responding, is examined like a failed one.  A CircleCI job
-whose status is `infrastructure_fail` is transient.
+whose status is `infrastructure_fail` is transient.  A GitHub Actions job that ran
+longer than its time limit failed transiently if its runner was slow:  if each Gradle
+or Maven build that the job completed took at least 2.5 times as long as the same build
+in the same job of a recent successful run of the workflow on the repository's default
+branch.  The same build is the one that the same step and the same shell command (as
+`set -x` prints it) ran; a build that failed, as one that `gradlew-retry` retries, is
+not compared.  At least two builds that took a second or more in the successful job must
+be compared.  A change that slows one build, as by slowing a tool that the build runs,
+does not slow the other builds, such as the build of the tool itself, so it does not
+make the runner seem slow.  A change that slows every build does make the runner seem
+slow, so this command reruns a hang in such a change.  Examples are a change that
+misses a build cache that the successful job hit and a change to the options of the
+Java virtual machine of every build, such as `org.gradle.jvmargs`.  A change that slows
+every build by a factor of 2.5 is rare and is usually a problem in its own right.
 
 A cancelled job is rerun like a job that failed transiently, whoever cancelled it:  a
 user, the CI service (as when a GitHub Actions runner shuts down), or the failure of
@@ -88,19 +101,22 @@ reason, such as waiting for a runner, so such a job is rerun only if its log sho
 failure other than a step's exit status.  There are three exceptions.
 First, a job that Azure Pipelines or GitHub Actions cancelled because it ran longer than
 its time limit is examined like a failed job, because the hang is usually a problem with
-the code; so is a cancelled Azure Pipelines job that has a failed task.  Second, the
-jobs above are not rerun if another examined job of their build, workflow, or workflow
-run did not fail transiently, because the code needs a change anyway.  (A job whose log
-cannot be read is not known to have failed transiently or not.)  Third, a GitHub Actions
-workflow run that its concurrency group cancelled in favor of a waiting request, as an
-annotation of a job such as "Canceling since a higher priority waiting request for
-CI-8598 exists" shows, is rerun only if the repository has no newer workflow run for the
-same branch, so that the waiting request never became a run and the branch was left
-with no CI result.  (A run of another workflow for the same commit is not considered
-newer.)  The same holds for a cancelled workflow run if the annotations of one of its
-cancelled jobs cannot be read, because its concurrency group might have cancelled it.  A
-GitHub Actions job whose annotations cannot be read is not rerun itself, because they
-would show whether it ran longer than its time limit.
+the code, unless it is a GitHub Actions job whose runner was slow, as described above;
+so is a cancelled Azure Pipelines job that has a failed task.  Second, the jobs above
+are not rerun if another examined job of their build, workflow, or workflow run did not
+fail transiently, because the code needs a change anyway.  (A job whose log cannot be
+read is not known to have failed transiently or not, nor is a GitHub Actions job that
+ran longer than its time limit if this command cannot read the logs and runs that show
+whether its runner was slow.)  Third, a GitHub Actions workflow run that its concurrency
+group cancelled in favor of a waiting request, as an annotation of a job such as
+"Canceling since a higher priority waiting request for CI-8598 exists" shows, is rerun
+only if the repository has no newer workflow run for the same branch, so that the
+waiting request never became a run and the branch was left with no CI result.  (A run of
+another workflow for the same commit is not considered newer.)  The same holds for a
+cancelled workflow run if the annotations of one of its cancelled jobs cannot be read,
+because its concurrency group might have cancelled it.  A GitHub Actions job whose
+annotations cannot be read is not rerun itself, because they would show whether it ran
+longer than its time limit.
 
 A failed GitHub Actions job that failed only because other jobs of its workflow run
 failed, such as a job that runs `if: always()` and fails if a job that it needs did not
@@ -199,7 +215,8 @@ argument.  It first examines every build, workflow, and workflow run of the argu
 and then it makes the reruns, each under the build's name.  It reruns nothing for the
 argument, and it prints "Rerunning no job:" and the reason, if one of the following
 holds:
- * some job did not fail transiently, including one that ran longer than its time limit,
+ * some job did not fail transiently, including one that ran longer than its time limit
+   on a runner that was not slow,
  * some build, workflow, or workflow run failed but no job of it failed, as when its
    configuration is invalid or it is not authorized to run,
  * some build, workflow, or workflow run has an unexpected result, such as an Azure
@@ -238,12 +255,12 @@ until some time after the rerun.
 
 With `--exit-4-if-not-transient`, the exit status is instead 4 if some job that this
 command examined did not fail transiently, including one that ran longer than its time
-limit and one of a build, workflow, or workflow run that is still in progress, even if
-some other build could not be examined or rerun.  Such a job is one for which this
-command prints a line such as "  build: not transient".  If `--exit-3-if-reran` is also
-given and this command reran some job, the exit status is 3.  A caller can use this
-option to tell that some job needs a fix, even if other checks of the pull request are
-still running.
+limit on a runner that was not slow and one of a build, workflow, or workflow run that
+is still in progress, even if some other build could not be examined or rerun.  Such a
+job is one for which this command prints a line such as "  build: not transient".  If
+`--exit-3-if-reran` is also given and this command reran some job, the exit status is 3.
+A caller can use this option to tell that some job needs a fix, even if other checks of
+the pull request are still running.
 
 If the log of a failed job contains a line that shows that a formatting check failed,
 such as Spotless's "The following files had format violations:", then the job did not
@@ -441,6 +458,38 @@ JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\
 # Framework's message formats:  under `-Anomsgtext`, nothing follows the key, and under
 # `-Adetailedmsgtext`, fields separated by " $$ " follow it.
 SLOW_TYPECHECKING_RE = re.compile(r"[\[:]slow\.typechecking\]")
+# Matches the line with which Gradle reports how long a build took, such as "BUILD
+# SUCCESSFUL in 1m 23s", "BUILD FAILED in 1h 2m 3s", or "BUILD SUCCESSFUL in 950ms".  The
+# group is the duration.
+GRADLE_DURATION_RE = re.compile(r"^BUILD (?:SUCCESSFUL|FAILED) in ((?:\d+(?:ms|h|m|s) ?)+)$")
+# Matches one component of a duration that GRADLE_DURATION_RE matches, such as "1m".  The
+# groups are the number and the unit.
+GRADLE_DURATION_PART_RE = re.compile(r"(\d+)(ms|h|m|s)")
+# Matches the line with which Maven reports how long a build took, such as "[INFO] Total
+# time:  32.037 s", "[INFO] Total time:  19:18 min" (minutes and seconds), or "[INFO]
+# Total time:  01:02 h" (hours and minutes).  The groups are the number of seconds or the
+# number before the colon; the number after the colon, if any; and the unit.
+MAVEN_DURATION_RE = re.compile(r"^\[INFO\] Total time:\s+(\d+(?:\.\d+)?)(?::(\d+))? (s|min|h)$")
+# Matches the line with which Maven reports whether a build succeeded, "[INFO] BUILD
+# SUCCESS" or "[INFO] BUILD FAILURE", a few lines before the line that MAVEN_DURATION_RE
+# matches.  The group is "SUCCESS" or "FAILURE".
+MAVEN_RESULT_RE = re.compile(r"^\[INFO\] BUILD (SUCCESS|FAILURE)$")
+# A timed-out GitHub Actions job failed transiently if its runner was slow, as shown by
+# each command that both it and a reference job (the same job, in an earlier successful
+# workflow run on the default branch) completed taking at least this many times as long
+# as in the reference job.  Two runners of the same kind seldom differ by half as much,
+# and a change seldom slows every command so much.
+SLOW_RUNNER_FACTOR = 2.5
+# The fewest commands that a timed-out job must share with the reference job for
+# slow_runner_reason to find its runner slow.  A single command can be slow because of the
+# change under test.
+SLOW_RUNNER_MIN_COMMANDS = 2
+# A command that took less than this many seconds in the reference job is not compared,
+# because the time of so short a command varies too much from one run to the next.
+SLOW_RUNNER_MIN_SECONDS = 1.0
+# How many of the latest successful workflow runs on the default branch
+# gha_slow_runner_reason searches for a reference job.
+SLOW_RUNNER_REFERENCE_RUNS = 5
 # Matches the line in which javac reports that it failed because it issued a warning and
 # the -Werror command-line option was given, as in "error: warnings found and -Werror
 # specified" or, from Maven, "[ERROR] warnings found and -Werror specified".
@@ -698,11 +747,18 @@ JVM_FATAL_ERROR_RE = re.compile(
 # that names the signal, such as "# JRE version: OpenJDK Runtime Environment (8.0_482-b08)"
 # or, from older JVMs, "# Java VM: Java HotSpot(TM) Server VM (1.6.0-b105 mixed mode)".
 JVM_FATAL_ERROR_VERSION_RE = re.compile(r"\s*#\s*(JRE version|Java VM):")
+# Matches the line with which GitHub Actions starts a step and the script that it echoes
+# before running the step, such as "##[group]Run ./gradlew build", which gives the first
+# line of the step's script, or "##[group]Run actions/checkout@v4".
+GHA_STEP_START_RE = re.compile(r"##\[group\]Run ")
+# Matches the line with which GitHub Actions ends the script that it echoes before running
+# a step.
+GHA_SCRIPT_END_RE = re.compile(r"##\[endgroup\]")
 # For Azure Pipelines and for GitHub Actions, regular expressions that match the start
 # and the end of the script that the CI service echoes before running a step.
 ECHOED_SCRIPTS = [
     (re.compile(r"Script contents:"), re.compile(r".*Starting Command Output")),
-    (re.compile(r"##\[group\]Run "), re.compile(r"##\[endgroup\]")),
+    (GHA_STEP_START_RE, GHA_SCRIPT_END_RE),
 ]
 
 # The scripts of plume-lib/plume-scripts, such as `set-ci-org-and-branch` and `ci-info`,
@@ -1409,6 +1465,162 @@ def slow_typechecking_reason(lines: list[str]) -> str | None:
     return result if found_werror else None
 
 
+class TimedCommand(NamedTuple):
+    """A Gradle or Maven build whose duration a log reports.
+
+    Attributes:
+        tool: "Gradle" or "Maven".
+        seconds: how long the build took.
+        line: the line of the log that reports the duration, such as "BUILD SUCCESSFUL in
+            1m 23s", without leading or trailing whitespace.
+    """
+
+    tool: str
+    seconds: float
+    line: str
+
+
+def timed_command(line: str) -> TimedCommand | None:
+    """Return the Gradle or Maven build whose duration the given line reports.
+
+    Args:
+        line: a line of a log, as `normalize-log` prints it.
+
+    Returns:
+        The build, or None if the line matches neither GRADLE_DURATION_RE nor
+        MAVEN_DURATION_RE.
+    """
+    line = line.strip()
+    gradle = GRADLE_DURATION_RE.match(line)
+    if gradle:
+        unit_seconds = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+        seconds = sum(
+            int(n) * unit_seconds[unit] for n, unit in GRADLE_DURATION_PART_RE.findall(gradle[1])
+        )
+        return TimedCommand("Gradle", seconds, line)
+    maven = MAVEN_DURATION_RE.match(line)
+    if maven:
+        first, second, unit = maven.groups()
+        if unit == "s":
+            seconds = float(first)
+        elif unit == "min":
+            seconds = int(first) * 60 + int(second or 0)
+        else:
+            seconds = int(first) * 3600 + int(second or 0) * 60
+        return TimedCommand("Maven", seconds, line)
+    return None
+
+
+class CommandKey(NamedTuple):
+    """The identity of a Gradle or Maven build in a log of a GitHub Actions job.
+
+    The same build in another log of the same job, such as the log of an earlier run, has
+    the same key.
+
+    Attributes:
+        step: the line that starts the step that ran the build, such as "##[group]Run
+            ./gradlew build", or None if no such line precedes the build.
+        command: the last shell trace line, as `set -x` prints it, of the step before the
+            build, such as "+ ./gradlew build", or None if the step has none.
+        tool: "Gradle" or "Maven".
+        occurrence: how many earlier successful builds in the log have the same step,
+            command, and tool, such as 0 for the first one.
+    """
+
+    step: str | None
+    command: str | None
+    tool: str
+    occurrence: int
+
+
+def timed_commands(log: str) -> dict[CommandKey, TimedCommand]:
+    """Return the successful Gradle and Maven builds that `log` reports the durations of.
+
+    A failed build, such as one that `gradlew-retry` retries, is omitted.
+
+    Args:
+        log: the whole log of a GitHub Actions job.
+
+    Returns:
+        A map from the key of each build to the build, as timed_command returns it, in the
+        order of the log.
+    """
+    result: dict[CommandKey, TimedCommand] = {}
+    occurrences: collections.Counter[tuple[str | None, str | None, str]] = collections.Counter()
+    step = None
+    command = None
+    in_script = False
+    maven_failed = False
+    for line in normalize_log(log).splitlines():
+        if in_script:
+            in_script = not GHA_SCRIPT_END_RE.match(line)
+            continue
+        if GHA_STEP_START_RE.match(line):
+            step, command, in_script = line.strip(), None, True
+            continue
+        if TRACE_LINE_RE.match(line):
+            command = line.strip()
+            continue
+        if maven_result := MAVEN_RESULT_RE.match(line.strip()):
+            maven_failed = maven_result[1] == "FAILURE"
+            continue
+        build = timed_command(line)
+        if build is None:
+            continue
+        failed = maven_failed if build.tool == "Maven" else build.line.startswith("BUILD FAILED")
+        if failed:
+            continue
+        identity = (step, command, build.tool)
+        result[CommandKey(*identity, occurrences[identity])] = build
+        occurrences[identity] += 1
+    return result
+
+
+def slow_runner_reason(log: str, reference_log: str, reference_url: str) -> str | None:
+    """Return why `log`, the log of a timed-out job, shows that the job's runner was slow.
+
+    The runner was slow if the job's commands took much longer than the same commands in
+    `reference_log`, the log of a successful run of the same job.  A command is a
+    successful Gradle or Maven build that reports how long it took, and the same command
+    in the other log is the one with the same key, as timed_commands determines them.  The
+    timed-out job's last command never completed, so it reports no duration.  The runner
+    was slow if at least SLOW_RUNNER_MIN_COMMANDS commands of the timed-out job have the
+    same command in the reference job that took at least SLOW_RUNNER_MIN_SECONDS there,
+    and each of those commands took at least SLOW_RUNNER_FACTOR times as long in the
+    timed-out job.  A change that makes one command slow, such as a change that slows the
+    type-checking of one project, does not slow the other commands, such as the build of
+    the tool itself, so it does not make the runner seem slow.  A change that slows every
+    command, such as a change that misses a build cache that the reference job hit, does.
+
+    Args:
+        log: the whole log of a job that ran longer than its time limit.
+        reference_log: the whole log of a successful run of the same job.
+        reference_url: the URL of the successful job; used for diagnostics.
+
+    Returns:
+        The first compared command of each log and the least factor by which the compared
+        commands slowed, such as "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD
+        SUCCESSFUL in 1m 23s in URL); each of 9 builds took at least 3.3 times as long",
+        or None if the log does not show that the runner was slow.
+    """
+    reference = timed_commands(reference_log)
+    pairs = [
+        (command, reference[key])
+        for key, command in timed_commands(log).items()
+        if key in reference and reference[key].seconds >= SLOW_RUNNER_MIN_SECONDS
+    ]
+    if len(pairs) < SLOW_RUNNER_MIN_COMMANDS:
+        return None
+    factor = min(command.seconds / ref.seconds for command, ref in pairs)
+    if factor < SLOW_RUNNER_FACTOR:
+        return None
+    command, ref = pairs[0]
+    return (
+        f"slow runner: {command.line} (versus {ref.line} in {reference_url});"
+        f" each of {len(pairs)} builds took at least {factor:.1f} times as long"
+    )
+
+
 def maven_artifact_url(artifact: str, repository: str) -> str | None:
     """Return the URL of the given artifact's file in the given Maven repository.
 
@@ -2104,7 +2316,8 @@ class Rerunner:
             not be examined or rerun, and 0 otherwise.
         reran: True if some job has been rerun.
         real_failure: True if some job that has been examined did not fail
-            transiently, including one that ran longer than its time limit.
+            transiently, including one that ran longer than its time limit on a runner
+            that was not slow.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
@@ -3030,7 +3243,8 @@ class Rerunner:
             reason: str | Cancelled | None = examination.transient
             started_after = False
             # A job that ran longer than its time limit is examined like a failed one,
-            # because the hang is usually a problem with the code.
+            # because the hang is usually a problem with the code.  It failed transiently,
+            # though, if its runner was slow.
             # GitHub reports such a job as timed out, or as cancelled with an annotation
             # that says that it reached its time limit.
             timed_out = job["conclusion"] == "timed_out" or (
@@ -3047,6 +3261,18 @@ class Rerunner:
                 all_transient = False
                 unknown_timeout = unknown_timeout or job["name"]
                 continue
+            if reason is None and timed_out:
+                try:
+                    reason = gha_slow_runner_reason(repo, run_json, job)
+                except request_util.REQUEST_ERRORS as e:
+                    # Whether the job failed transiently depends on what could not be read.
+                    self.warn(
+                        f"cannot determine whether the runner of timed-out GitHub Actions"
+                        f" job {job['name']} ({job['id']}) was slow: {request_util.failure(e)}",
+                        in_progress=in_progress,
+                    )
+                    all_transient = False
+                    continue
             if reason is None and job["conclusion"] == GITHUB_CANCELLED and not timed_out:
                 reason = cancellation()
                 cancelled_ids.add(job["id"])
@@ -4124,6 +4350,104 @@ def gha_failure_annotations(repo: str, job: int) -> list[str]:
         f"repos/{repo}/check-runs/{job}/annotations?per_page=100", paginate=True
     )
     return [a["message"] for page in pages for a in page if a.get("annotation_level") == "failure"]
+
+
+@functools.cache
+def gha_default_branch(repo: str) -> str:
+    """Return the default branch of `repo`.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+
+    Returns:
+        The default branch, such as "main".
+    """
+    return request_util.gh_api(f"repos/{repo}")["default_branch"]
+
+
+@functools.cache
+def gha_reference_runs(repo: str, workflow: int) -> tuple[int, ...]:
+    """Return the ids of the latest successful runs of `workflow` on the default branch.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        workflow: the id of a workflow of the repository, an integer such as 7, as the
+            "workflow_id" of a workflow run gives it.
+
+    Returns:
+        The ids of at most SLOW_RUNNER_REFERENCE_RUNS runs, latest first, each an integer
+        such as 123 in "https://github.com/ORG/REPO/actions/runs/123".
+    """
+    query = urllib.parse.urlencode(
+        {
+            "branch": gha_default_branch(repo),
+            "status": "success",
+            "per_page": SLOW_RUNNER_REFERENCE_RUNS,
+        }
+    )
+    runs = request_util.gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?{query}")
+    return tuple(r["id"] for r in runs["workflow_runs"])
+
+
+@functools.cache
+def gha_finished_run_jobs(repo: str, run: int) -> list[dict[str, Any]]:
+    """Return the jobs of the latest attempt of `run`, a workflow run that has finished.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run: the id of a workflow run of the repository, as for gha_jobs.
+
+    Returns:
+        The jobs, as for gha_jobs.  The caller must not modify the list, because this
+        returns the same list each time for the same arguments.
+    """
+    return gha_jobs(repo, run, "latest")
+
+
+def gha_slow_runner_reason(repo: str, run_json: dict[str, Any], job: dict[str, Any]) -> str | None:
+    """Return why `job`, a timed-out GitHub Actions job, shows that its runner was slow.
+
+    The result is as for slow_runner_reason, which compares the whole log of `job` with
+    the whole log of a reference job:  the job of the same name that succeeded in the
+    latest of the SLOW_RUNNER_REFERENCE_RUNS latest successful runs of the same workflow
+    on the repository's default branch that has such a job.  If `gh` fails, this raises
+    one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
+        job: a job of the run that ran longer than its time limit, as for gha_jobs.
+
+    Returns:
+        The reason, or None if the logs do not show that the runner was slow or if no
+        reference job exists.
+    """
+    reference = next(
+        (
+            (run, j)
+            for run in gha_reference_runs(repo, run_json["workflow_id"])
+            for j in gha_finished_run_jobs(repo, run)
+            if j["name"] == job["name"] and j["conclusion"] == "success"
+        ),
+        None,
+    )
+    if reference is None:
+        return None
+    reference_run, reference_job = reference
+    log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job['id']}/logs"])
+    reference_log = request_util.run(
+        ["gh", "api", f"repos/{repo}/actions/jobs/{reference_job['id']}/logs"]
+    )
+    reference_url = (
+        f"https://github.com/{repo}/actions/runs/{reference_run}/job/{reference_job['id']}"
+    )
+    return slow_runner_reason(log, reference_log, reference_url)
 
 
 def gha_newer_run(repo: str, run_json: dict[str, Any]) -> str | None:
