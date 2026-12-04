@@ -508,8 +508,9 @@ The commands are:
   CircleCI, and GitHub Actions.
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`rerun-failed-ci`](rerun-failed-ci)
-  `[--dry-run] [--max-attempts N] [--only-if-all-transient] [--exit-3-if-reran]
-  [--exit-4-if-not-transient] [--exit-5-if-blocked] [PR | BRANCH | URL]...`:
+  `[--dry-run] [--max-attempts N] [--only-if-all-transient]
+  [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
+  [--exit-5-if-blocked] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -521,6 +522,9 @@ The commands are:
   build of it is still in progress.  A cancelled job that a newer run
   replaces does not prevent the other reruns, nor does a check that
   requires action, such as approval.
+  With `--stop-if-not-transient` (which requires `--only-if-all-transient`),
+  it examines no job of a PR, BRANCH, or URL after one that did not fail
+  transiently.
   It reruns no job of a build that is still in progress, but it examines
   the build's completed failed and cancelled jobs.
   It reruns no job of a blocked pull request, one that depends on another
@@ -535,6 +539,8 @@ The commands are:
   it did not rerun some failed or cancelled job because its pull request is
   blocked, and it examined every failed or cancelled check; it cannot examine
   a check from an unsupported CI service or a job whose log it cannot read.
+  With `--only-if-all-transient`, any reason to rerun no job, such as a job
+  that did not fail transiently, prevents status 5.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or

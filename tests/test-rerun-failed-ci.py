@@ -234,6 +234,8 @@ class FakeServer:
             "https://github.com/org/repo/pull/5".
         reruns: the rerun requests, as strings.
         gh_requests: the paths of the `gh api` requests, in order.
+        gh_log_requests: the `gh run view` commands, in order, each as its arguments
+            joined by spaces, such as "gh run view --repo org/repo --job 1 --log-failed".
         azure_reruns_cancelled: True if a request to rerun an Azure Pipelines build's
             failed jobs, or to retry one of its stages, reruns its cancelled jobs too.
             Such a request reruns each failed job of the build, by increasing its
@@ -253,6 +255,7 @@ class FakeServer:
         self.blocked: set[str] = set()
         self.reruns: list[str] = []
         self.gh_requests: list[str] = []
+        self.gh_log_requests: list[str] = []
         self.azure_reruns_cancelled = True
 
     def http(
@@ -312,6 +315,7 @@ class FakeServer:
             response = self.gh[path]
             return response if isinstance(response, str) else json.dumps(response)
         if cmd[:3] == ["gh", "run", "view"]:
+            self.gh_log_requests.append(" ".join(cmd))
             job = int(cmd[cmd.index("--job") + 1])
             if job not in self.gh_logs:
                 raise subprocess.CalledProcessError(1, cmd, "", "log not found")
@@ -662,6 +666,65 @@ class HeadTest(unittest.TestCase):
 
 
 ###########################################################################
+### Prefetcher
+###
+
+
+class PrefetcherTest(unittest.TestCase):
+    """Tests for Prefetcher."""
+
+    def setUp(self) -> None:
+        """Create a Prefetcher, and a function that records its calls."""
+        self.prefetcher = rerun_failed_ci.Prefetcher()
+        self.addCleanup(self.prefetcher.close)
+        self.calls: list[int] = []
+
+    def double(self, n: int) -> int:
+        """Record a call, and return twice n, or raise ValueError if n is negative.
+
+        Returns:
+            Twice n.
+        """
+        self.calls.append(n)
+        if n < 0:
+            raise ValueError(n)
+        return 2 * n
+
+    def test_prefetch(self) -> None:
+        """A prefetched result serves the first call, and only the first."""
+        p = self.prefetcher
+        p.prefetch(self.double, 1)
+        p.prefetch(self.double, 1)
+        self.assertEqual(p.call(self.double, 1), 2)
+        self.assertEqual(self.calls, [1])
+        self.assertEqual(p.call(self.double, 1), 2)
+        self.assertEqual(self.calls, [1, 1])
+        # A call that was not prefetched calls the function.
+        self.assertEqual(p.call(self.double, 3), 6)
+        self.assertEqual(self.calls, [1, 1, 3])
+
+    def test_exception(self) -> None:
+        """A prefetched call that raises an exception makes call raise it."""
+        self.prefetcher.prefetch(self.double, -1)
+        with self.assertRaises(ValueError):
+            self.prefetcher.call(self.double, -1)
+        self.assertEqual(self.calls, [-1])
+
+    def test_concurrent(self) -> None:
+        """Prefetched calls run at the same time."""
+        # Each call waits until every call has started.
+        barrier = threading.Barrier(3, timeout=10)
+
+        def wait(n: int) -> int:
+            barrier.wait()
+            return n
+
+        for n in range(3):
+            self.prefetcher.prefetch(wait, n)
+        self.assertEqual([self.prefetcher.call(wait, n) for n in range(3)], [0, 1, 2])
+
+
+###########################################################################
 ### --classify
 ###
 
@@ -712,9 +775,55 @@ class ClassifyTest(unittest.TestCase):
                     " github.com"
                 ),
             ),
+            # GitHub closed git's SSH connection, as in a CircleCI job of
+            # typetools/checker-framework.
+            (
+                (
+                    "git-clone-related: destination ../jdk does not exist; will create it.\n"
+                    "Connection to github.com closed by remote host.\n"
+                    "fatal: Could not read from remote repository."
+                ),
+                "Connection to github.com closed by remote host.",
+            ),
+            # GitHub closed git's SSH connection, and OpenSSH named the server's address.
+            (
+                (
+                    "Connection closed by 140.82.112.3 port 22\n"
+                    "fatal: Could not read from remote repository."
+                ),
+                "Connection closed by 140.82.112.3 port 22",
+            ),
             (
                 "\033[31mCaused by: java.net.SocketTimeoutException: Read timed out\033[0m\r",
                 "Caused by: java.net.SocketTimeoutException: Read timed out",
+            ),
+            # An exception that has no message, whose stack trace follows its class name.
+            (
+                (
+                    "java.net.SocketTimeoutException\n"
+                    "\tat java.base/java.net.Socket.connect(Socket.java:633)"
+                ),
+                "java.net.SocketTimeoutException",
+            ),
+            # An exception that has no message, in a stack trace whose module has a version.
+            (
+                "java.net.SocketTimeoutException\n\tat com.foo@1.0/com.foo.Bar.baz(Bar.java:10)",
+                "java.net.SocketTimeoutException",
+            ),
+            # An exception that has no message, in a stack trace of a Kotlin method.
+            (
+                "java.net.SocketTimeoutException\n\tat Foo.`connects to server`(Foo.kt:5)",
+                "java.net.SocketTimeoutException",
+            ),
+            # An exception that has no message, which Gradle reports without a stack trace.
+            (
+                (
+                    "    FooTest > bar FAILED\n"
+                    "        java.net.UnknownHostException\n"
+                    "\n"
+                    "BUILD FAILED in 7m 52s"
+                ),
+                "java.net.UnknownHostException",
             ),
             ("We stopped hearing from agent Azure Pipelines 3.", None),
             ("The runner has received a shutdown signal.", None),
@@ -1024,6 +1133,15 @@ class ClassifyTest(unittest.TestCase):
         """A log that does not show a transient failure yields nothing."""
         for log in [
             "Execution failed for task ':spotlessJavaCheck'.\nBUILD FAILED in 28s",
+            # A test's listing of the classes of the JDK names exceptions that no code threw.
+            (
+                "    Contents of remainingJdkStubFiles:\n"
+                "      java.net.SocketPermission\n"
+                "      java.net.SocketTimeoutException\n"
+                "      java.net.UnknownHostException\n"
+                "      java.net.URI\n"
+                "BUILD FAILED in 7m 52s"
+            ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
             # A repository other than Maven Central refused to serve an artifact.
@@ -2172,6 +2290,123 @@ class SlowRunnerTest(unittest.TestCase):
         )
 
 
+class RecurrenceDiagnosisTest(unittest.TestCase):
+    """Tests for recurrence_diagnosis."""
+
+    def test_same_way(self) -> None:
+        """Runs whose transient lines are the same failed in the same way."""
+        runs = [
+            rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
+            rerun_failed_ci.JobRun.unexamined("log cannot be read"),
+            rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
+        ]
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs),
+            [
+                "  Runs of build:",
+                "    run 1: transient: Connection reset by peer",
+                "    run 2: log cannot be read",
+                "    run 3: transient: Connection reset by peer",
+                (
+                    "  Each of the 2 counted runs of build failed in the same way, which the"
+                    ' pattern "Connection (reset|refused)" matches, so the failure probably'
+                    " recurs on every run and is not transient."
+                ),
+                (
+                    "  An AI agent that reads this should suggest to the user a change to"
+                    " rerun-failed-ci that recognizes this failure as not transient, so that"
+                    " rerun-failed-ci reports such a failure at once instead of rerunning the"
+                    " job."
+                ),
+            ],
+        )
+
+    def test_same_way_except_digits(self) -> None:
+        """Lines that differ only in their digits show the same failure."""
+        for line1, line2 in [
+            ("artifact a:1.2 exists", "artifact a:1.3 exists"),
+            ("Read timed out after 30000 ms", "Read timed out after 30001 ms"),
+        ]:
+            runs = [
+                rerun_failed_ci.JobRun.transiently_failed(line1),
+                rerun_failed_ci.JobRun.transiently_failed(line2),
+            ]
+            self.assertIn(
+                "failed in the same way",
+                rerun_failed_ci.recurrence_diagnosis("build", runs)[-2],
+            )
+
+    def test_same_pattern_different_lines(self) -> None:
+        """Lines that one pattern matches, but that differ, show different failures."""
+        runs = [
+            rerun_failed_ci.JobRun.transiently_failed("connect: Connection refused"),
+            rerun_failed_ci.JobRun.transiently_failed("Connection reset by peer"),
+        ]
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs)[-1],
+            "  The runs of build did not all fail in the same way, so build is probably flaky.",
+        )
+
+    def test_runner_failure(self) -> None:
+        """A run whose runner failed is not counted, even if its runner failed again."""
+        lost = "We stopped hearing from agent Azure Pipelines 3."
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis(
+                "build",
+                [
+                    rerun_failed_ci.JobRun.transiently_failed(lost),
+                    rerun_failed_ci.JobRun.transiently_failed(lost),
+                ],
+            ),
+            [
+                "  Runs of build:",
+                f"    run 1: transient: {lost} (not counted, because the runner failed)",
+                f"    run 2: transient: {lost} (not counted, because the runner failed)",
+                "  This command counted too few runs of build to tell whether its failure recurs.",
+            ],
+        )
+        lines = rerun_failed_ci.recurrence_diagnosis(
+            "build",
+            [
+                rerun_failed_ci.JobRun.transiently_failed("Read timed out"),
+                rerun_failed_ci.JobRun.transiently_failed(
+                    rerun_failed_ci.CIRCLECI_INFRASTRUCTURE_FAILURE
+                ),
+                rerun_failed_ci.JobRun.transiently_failed("Read timed out"),
+            ],
+        )
+        self.assertIn("  Each of the 2 counted runs of build failed in the same way", lines[-2])
+
+    def test_different_ways(self) -> None:
+        """Runs that failed in different ways show that the job is flaky."""
+        for earlier in [
+            rerun_failed_ci.JobRun.transiently_failed("Read timed out"),
+            rerun_failed_ci.JobRun("not transient", None, examined=True),
+            rerun_failed_ci.JobRun("succeeded", None, examined=True),
+        ]:
+            lines = rerun_failed_ci.recurrence_diagnosis(
+                "build", [earlier, rerun_failed_ci.JobRun.transiently_failed("Connection reset")]
+            )
+            self.assertEqual(
+                lines[-1],
+                "  The runs of build did not all fail in the same way, so build is probably flaky.",
+            )
+
+    def test_too_few(self) -> None:
+        """Fewer than two counted runs do not show whether a failure recurs."""
+        lines = rerun_failed_ci.recurrence_diagnosis(
+            "build",
+            [
+                rerun_failed_ci.JobRun.unexamined("log cannot be read"),
+                rerun_failed_ci.JobRun.transiently_failed("Connection reset"),
+            ],
+        )
+        self.assertEqual(
+            lines[-1],
+            "  This command counted too few runs of build to tell whether its failure recurs.",
+        )
+
+
 ###########################################################################
 ### Azure Pipelines
 ###
@@ -2232,6 +2467,69 @@ class AzureTest(RerunTestCase):
             "rerun the other stages",
         ]:
             self.assertIn(message, output)
+
+    def test_recurring_at_limit(self) -> None:
+        """A job at the limit is reported with its earlier attempts, if they failed the same way."""
+        self.server.azure_timeline(500, ("s1", 3, "a", "failed", "Connection reset by peer"))
+        timeline = self.server.urls[f"{AZURE}/500/timeline"]
+        job = next(r for r in timeline["records"] if r["id"] == "a")
+        job["previousAttempts"] = [
+            {"attempt": 2, "timelineId": "t2", "recordId": "a2"},
+            {"attempt": 1, "timelineId": "t1", "recordId": "a1"},
+        ]
+        for attempt, log in [(1, "Connection reset by peer"), (2, None)]:
+            self.server.urls[f"{AZURE}/500/timeline/t{attempt}"] = {
+                "records": [
+                    {"id": f"a{attempt}", "type": "Job", "name": "a", "result": "failed"},
+                    {
+                        "id": f"task-a{attempt}",
+                        "parentId": f"a{attempt}",
+                        "type": "Task",
+                        "result": "failed",
+                        "log": {"id": 50 + attempt},
+                    },
+                ]
+            }
+            if log is not None:
+                self.server.urls[f"{AZURE}/500/logs/{50 + attempt}"] = log
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn("  Not rerunning:  the build has already been run 3 times.\n", output)
+        # rerun-failed-ci prints the diagnosis with one call, so no warning, such as a
+        # ResourceWarning about the HTTPError for the unreadable log, lands within it.
+        self.assertIn(
+            "  Runs of a:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: log cannot be read\n"
+            "    run 3: transient: Connection reset by peer\n"
+            "  Each of the 2 counted runs of a failed in the same way, which the pattern"
+            ' "Connection (reset|refused)" matches,',
+            output,
+        )
+
+    def test_recurring_at_limit_malformed(self) -> None:
+        """An earlier attempt that names no timeline, or an empty one, is not examined."""
+        self.server.azure_timeline(
+            500,
+            ("s1", 3, "a", "failed", "Connection reset by peer"),
+            ("s2", 3, "b", "failed", "Connection reset by peer"),
+        )
+        timeline = self.server.urls[f"{AZURE}/500/timeline"]
+        job = next(r for r in timeline["records"] if r["id"] == "a")
+        job["previousAttempts"] = [
+            {"attempt": 1, "recordId": "a1"},
+            {"attempt": 2, "timelineId": "t2", "recordId": "a2"},
+        ]
+        self.server.urls[f"{AZURE}/500/timeline/t2"] = None
+        output = self.assert_reruns([], self.BUILD)
+        self.assertIn(
+            "  Runs of a:\n"
+            "    run 1: timeline not named\n"
+            "    run 2: timeline has no records\n"
+            "    run 3: transient: Connection reset by peer\n",
+            output,
+        )
+        # Job b has no earlier run, so nothing shows whether its failure recurs.
+        self.assertNotIn("Runs of b:", output)
 
     def test_unreadable_log(self) -> None:
         """A stage that has a job whose log cannot be read is not rerun."""
@@ -2531,6 +2829,55 @@ class CircleciTest(RerunTestCase):
         s.circleci_jobs(3, [(31, "success"), (33, "not_run")])
         output = self.assert_reruns([], url)
         self.assertIn("It has no failed or cancelled job.", output)
+
+    def test_recurring_at_limit(self) -> None:
+        """A job at the limit is reported with its earlier runs, if they failed the same way."""
+        s = self.server
+        s.circleci_workflow(3, "failed", [(1, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")])
+        for workflow, job, log in [
+            (1, 11, "Connection reset by peer"),
+            (2, 21, None),
+            (3, 31, "Connection reset by peer"),
+        ]:
+            status = "infrastructure_fail" if log is None else "failed"
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(workflow)}/job"] = {
+                "items": [{"job_number": job, "id": f"id{job}", "status": status, "name": "test"}],
+                "next_page_token": None,
+            }
+            if log is not None:
+                s.circleci_job(job, log)
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
+        self.assertIn(
+            "  Not rerunning:  the workflow has already been run 3 times.\n"
+            "  Runs of test:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: transient: CircleCI infrastructure failure (not counted, because the"
+            " runner failed)\n"
+            "    run 3: transient: Connection reset by peer\n"
+            "  Each of the 2 counted runs of test failed in the same way,",
+            output,
+        )
+
+    def test_recurring_at_limit_copied_job(self) -> None:
+        """A job that a workflow lists with the number of an earlier job is not another run."""
+        s = self.server
+        s.circleci_workflow(3, "failed", [(1, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")])
+        # Workflow 3 lists job 21 of workflow 2, because the rerun that created workflow 3
+        # did not rerun it.
+        for workflow, job, status in [(1, 11, "not_run"), (2, 21, "failed"), (3, 21, "failed")]:
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(workflow)}/job"] = {
+                "items": [{"job_number": job, "id": f"id{job}", "status": status, "name": "test"}],
+                "next_page_token": None,
+            }
+        s.circleci_job(21, "Connection reset by peer")
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
+        self.assertIn(
+            "  Runs of test:\n"
+            "    run 1: status not_run\n"
+            "    run 2: transient: Connection reset by peer\n"
+            "  This command counted too few runs of test to tell whether its failure recurs.",
+            output,
+        )
 
     def test_paginated_jobs(self) -> None:
         """The jobs on every page are examined."""
@@ -3686,6 +4033,100 @@ Cleaning up orphan processes
         output = self.assert_reruns(["gh run rerun --repo org/repo --job 103"], self.RUN)
         self.assertIn("Not rerunning a:  it has already been run 3 times.", output)
 
+    def test_recurring_at_limit(self) -> None:
+        """A job at the limit is reported with its earlier runs, if they failed the same way."""
+
+        def job(job_id: int, name: str, started: str, attempt: int) -> dict[str, Any]:
+            return {
+                "id": job_id,
+                "name": name,
+                "conclusion": "failure",
+                "started_at": started,
+                "run_attempt": attempt,
+            }
+
+        # Each of three attempts reran job a, and the third attempt lists job a of the
+        # second attempt again, with a new id but with the same start time.
+        self.server.gha_run("completed", "failure", [(101, "a", "failure")])
+        self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
+            {"jobs": [job(1, "a", "T1", 1)]},
+            {"jobs": [job(2, "a", "T2", 2), job(3, "a", "T2", 3)]},
+            {"jobs": [job(101, "a", "T3", 3)]},
+        ]
+        self.server.gha_job(1, "Connection reset by peer")
+        self.server.gha_job(2, "Connection reset by peer")
+        self.server.gha_job(101, "Connection reset by peer")
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn(
+            "  Not rerunning a:  it has already been run 3 times.\n"
+            "  Runs of a:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: transient: Connection reset by peer\n"
+            "    run 3: transient: Connection reset by peer\n"
+            "  Each of the 3 counted runs of a failed in the same way, which the pattern"
+            ' "Connection (reset|refused)" matches,',
+            output,
+        )
+        self.assertIn("An AI agent that reads this should suggest", output)
+        # `gh run view` is told the attempt of an earlier run's job.
+        self.assertIn(
+            "gh run view --repo org/repo --job 1 --attempt 1 --log-failed",
+            self.server.gh_log_requests,
+        )
+
+    def test_recurring_at_limit_cancelled(self) -> None:
+        """An earlier run that was cancelled does not make a recurring failure look flaky."""
+        self.server.gha_run("completed", "failure", [(101, "a", "failure")])
+        self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
+            {"jobs": [{"id": i, "name": "a", "started_at": f"T{n}", "run_attempt": n} | c]}
+            for n, i, c in [
+                (1, 1, {"conclusion": "cancelled"}),
+                (2, 2, {"conclusion": "failure"}),
+                (3, 101, {"conclusion": "failure"}),
+            ]
+        ]
+        self.server.gha_job(1, "Terminate orphan process", "The operation was canceled.")
+        self.server.gha_job(2, "Connection reset")
+        self.server.gha_job(101, "Connection reset")
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn(
+            "  Runs of a:\n"
+            "    run 1: cancelled\n"
+            "    run 2: transient: Connection reset\n"
+            "    run 3: transient: Connection reset\n"
+            "  Each of the 2 counted runs of a failed in the same way,",
+            output,
+        )
+
+    def test_recurring_at_limit_timed_out(self) -> None:
+        """An earlier run that ran longer than its time limit failed, not transiently."""
+        self.server.gha_run("completed", "failure", [(101, "a", "failure")])
+        self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
+            {"jobs": [{"id": i, "name": "a", "started_at": f"T{n}", "run_attempt": n} | c]}
+            for n, i, c in [
+                (1, 1, {"conclusion": "cancelled"}),
+                (2, 2, {"conclusion": "failure"}),
+                (3, 101, {"conclusion": "failure"}),
+            ]
+        ]
+        self.server.gha_job(
+            1,
+            "Running tests",
+            "The job running on runner GitHub Actions 2 has exceeded the maximum execution"
+            " time of 360 minutes.",
+        )
+        self.server.gha_job(2, "connect: Connection refused")
+        self.server.gha_job(101, "Connection reset")
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn(
+            "  Runs of a:\n"
+            "    run 1: not transient\n"
+            "    run 2: transient: connect: Connection refused\n"
+            "    run 3: transient: Connection reset\n"
+            "  The runs of a did not all fail in the same way, so a is probably flaky.",
+            output,
+        )
+
 
 ###########################################################################
 ### Pull requests
@@ -3840,6 +4281,60 @@ class BlockedTest(RerunTestCase):
             [], "--exit-4-if-not-transient", "--exit-5-if-blocked", "6", status=4
         )
         self.assertIn("a: not transient", output)
+
+    def test_blocked_not_determined(self) -> None:
+        """Whether a pull request is blocked is not determined if no job would be rerun."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
+        s.gha_job(101, "Test failed")
+        s.gha_job(102, "Read timed out")
+        s.pr_checks["6"][0]["bucket"] = "fail"
+        blocked_pr_numbers = rerun_failed_ci.blocked_pr_numbers
+        assert isinstance(blocked_pr_numbers, mock.Mock)
+        # With --only-if-all-transient, job b would not be rerun, because job a did not
+        # fail transiently.
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "--exit-5-if-blocked",
+            "6", status=4,
+        )  # fmt: skip
+        self.assertNotIn("blocked", output)
+        blocked_pr_numbers.assert_not_called()
+        # Without it, job b would be rerun, so the pull request is found to be blocked.
+        output = self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        self.assertIn("Not rerunning job 102:  the pull request is blocked.", output)
+        blocked_pr_numbers.assert_called_once()
+        # With --only-if-all-transient, if every job is to be rerun, none is.
+        s.gha_job(101, "Read timed out")
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5
+        )
+        self.assertIn(
+            "Pull request 6 is blocked by an open prerequisite, so cancel-blocked-ci cancels"
+            " its CI jobs; rerunning none of them.\n"
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "  Not rerunning the failed jobs:  the pull request is blocked.\n",
+            output,
+        )
+
+    def test_blocked_not_transient_cancelled(self) -> None:
+        """A blocked pull request with a cancelled job and a job that needs a fix is blocked."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "failure", [(101, "a", "cancelled"), (102, "b", "failure")])
+        s.gha_job(102, "Test failed")
+        s.pr_checks["6"].append(
+            {"name": "b", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/102"}
+        )  # fmt: skip
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "--exit-5-if-blocked",
+            "6", status=4,
+        )  # fmt: skip
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        self.assertIn("b: not transient", output)
+        # No job was withheld only because the pull request is blocked.
+        self.assert_reruns([], "--only-if-all-transient", "--exit-5-if-blocked", "6")
 
     def test_blocked_unsupported_service(self) -> None:
         """A blocked pull request with a check from an unsupported CI service is not status 5."""
@@ -4156,6 +4651,43 @@ class OnlyIfAllTransientTest(RerunTestCase):
         self.assertIn(
             f"{self.NOT_ALL}Azure Pipelines build pipeline has already been run 3 times.", output
         )
+
+    def test_stop_if_not_transient(self) -> None:
+        """With --stop-if-not-transient, no job is examined after one that is not transient."""
+        s = self.server
+        args = ["--only-if-all-transient", "--stop-if-not-transient", "--exit-4-if-not-transient"]
+        stop = "Examining no more jobs:  "
+        # A job that failed transiently does not stop the examination.
+        output = self.assert_reruns([self.AZURE_RETRY, self.GHA_RERUN], *args, "5")
+        self.assertNotIn(stop, output)
+        # The Azure Pipelines job did not fail transiently, so the GitHub Actions workflow
+        # run is not examined.
+        s.azure_timeline(500, ("s1", 1, "p", "failed", "Test failed"))
+        output = self.assert_reruns([], *args, "5", status=4)
+        self.assertIn(f"p: not transient\n{stop}p did not fail transiently.\n", output)
+        self.assertNotIn("GitHub Actions", output)
+        # Job a of the GitHub Actions workflow run did not fail transiently, so job c is
+        # not examined, and the Azure Pipelines build is not rerun.
+        s.azure_timeline(500, ("s1", 1, "p", "failed", "Connection reset"))
+        s.gha_job(101, "Test failed")
+        output = self.assert_reruns([], *args, "5", status=4)
+        self.assertIn("p: transient", output)
+        self.assertIn(f"a: not transient\n{stop}a did not fail transiently.\n", output)
+        self.assertNotIn("c: transient", output)
+        self.assertIn(f"{self.NOT_ALL}job a did not fail transiently.", output)
+        # Without the option, job c is examined.
+        output = self.assert_reruns([], *args[::2], "5", status=4)
+        self.assertIn("c: transient", output)
+        # The examination of the next argument starts again.
+        azure = "https://dev.azure.com/org/proj/_build/results?buildId=500"
+        output = self.assert_reruns(
+            [self.AZURE_RETRY], *args, "https://github.com/org/repo/actions/runs/100", azure,
+            status=4,
+        )  # fmt: skip
+        self.assertIn("p: transient", output)
+        # The option requires --only-if-all-transient.
+        with self.assertRaises(SystemExit):
+            self.rerun("--stop-if-not-transient", "5")
 
     def test_unsupported_service(self) -> None:
         """If some failed check is from an unsupported CI service, no job is rerun."""

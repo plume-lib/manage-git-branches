@@ -3077,11 +3077,18 @@ class DefaultConfigTest(unittest.TestCase):
     """Tests for default_config."""
 
     def default_config(
-        self, prs, entries=None, identity_error=False, other_prs=None, unlisted=frozenset()
+        self,
+        prs,
+        entries=None,
+        identity_error=False,
+        other_prs=None,
+        unlisted=frozenset(),
+        repo_name=None,
     ):
         """Return the config that default_config constructs, given the open PRs on GitHub.
 
-        What default_config writes to standard error is in self.stderr afterward.
+        What default_config writes to standard error is in self.stderr afterward, and the
+        commands that it runs are in self.commands.
 
         Args:
             prs: the open PRs of git/git and of gitgitgadget/git, as dicts parsed from the
@@ -3096,6 +3103,8 @@ class DefaultConfigTest(unittest.TestCase):
                 such as "o/jdk"; by default, no other repository has an open PR.
             unlisted: the GitHub slugs, such as "o/jdk", of the repositories whose open PRs
                 GitHub does not list; for each, `gh pr list` fails.
+            repo_name: the repository name to pass to default_config, such as "tools", or
+                None.
 
         Returns:
             The config, as default_config returns it.
@@ -3114,6 +3123,7 @@ class DefaultConfigTest(unittest.TestCase):
             Returns:
                 What gh prints, such as the JSON of a repository.
             """
+            self.commands.append(cmd)
             if cmd[1:3] == ["api", "user"] or "@me" in cmd:
                 if identity_error:
                     stderr = "HTTP 403: Resource not accessible by integration"
@@ -3149,13 +3159,14 @@ class DefaultConfigTest(unittest.TestCase):
             return parent and f"{parent['owner']['login']}/{parent['name']}".lower()
 
         self.stderr = io.StringIO()
+        self.commands = []
         with (
             mock.patch.object(pr_status, "git_entries", return_value=entries),
             mock.patch.object(pr_status, "run", side_effect=fake_run),
             mock.patch.object(pr_status, "fork_source", side_effect=fake_fork_source),
             mock.patch("sys.stderr", self.stderr),
         ):
-            return pr_status.default_config("/base")
+            return pr_status.default_config("/base", repo_name)
 
     def reported(self, prs, identity_error=False):
         """Return the repositories that default_config reports on, given git/git's prs.
@@ -3275,6 +3286,24 @@ class DefaultConfigTest(unittest.TestCase):
         """A fork without open PRs stands for its parent."""
         cfg = self.default_config([], entries=JDK_CLONES)
         self.assertEqual([r["gh"] for r in cfg["repos"].values()], ["up/jdk"])
+
+    def test_repo_name(self):
+        """With a repository name, the config describes that repository and reads no other."""
+        prs = [self.pr("me", "me", "z")]
+        cfg = self.default_config(prs, repo_name="Tools")
+        self.assertEqual([r["gh"] for r in cfg["repos"].values()], ["o/tools"])
+        self.assertTrue(self.commands)
+        self.assertFalse([c for c in self.commands if "git" in " ".join(c)], self.commands)
+        cfg = self.default_config(prs, repo_name="git")
+        self.assertEqual([r["gh"] for r in cfg["repos"].values()], ["git/git"])
+        # A repository that the config without the name would not describe is not
+        # described, and that is not an error.
+        cfg = self.default_config([self.pr("other", "other", "x")], repo_name="git")
+        self.assertEqual(cfg["repos"], {})
+        self.assertEqual(cfg["order"], [])
+        cfg = self.default_config(prs, repo_name="unknown")
+        self.assertEqual(cfg["repos"], {})
+        self.assertEqual(self.commands, [])
 
     def test_only_git_git_without_own_pr(self):
         """With only clones of git/git, none of whose open PRs is the user's, says so."""
