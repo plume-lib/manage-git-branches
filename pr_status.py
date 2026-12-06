@@ -2959,7 +2959,9 @@ def gen_graph(models: list[Model], cfg: dict[str, Any]) -> list[str]:
 def dependency_cells(model: Model, n: int, mark_failed: bool = False) -> list[str]:
     """Return the dependency cells of PR n, which has a prerequisite.
 
-    If mark_failed is true, each prerequisite in the "Depends on" cell whose CI failed is
+    The "Stated in description" cell is "not applicable" if PR n has no direct or external
+    prerequisite, as can happen to a PR in or after a cycle of dependencies.  If mark_failed
+    is true, each prerequisite in the "Depends on" cell whose CI failed is
     followed by a red X that links to the prerequisite's failed check or its Checks tab (see
     Repo.failed_link).  The cells name each PR of model's repository as "#N".
 
@@ -2979,7 +2981,9 @@ def dependency_cells(model: Model, n: int, mark_failed: bool = False) -> list[st
         for d in direct
         if d not in model.stated[n] and n not in model.stated_dependents[d]
     ]
-    if not unstated:
+    if not stated and not unstated:
+        stated_text = "not applicable"
+    elif not unstated:
         stated_text = "yes"
     elif not stated:
         stated_text = "no"

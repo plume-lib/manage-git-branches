@@ -665,7 +665,8 @@ class ModelTest(unittest.TestCase):
     def test_details_of_cycle(self):
         """The details list each PR in or after a cycle, with its prerequisites and a red arrow.
 
-        No PR has a direct prerequisite, because each member of a cycle covers the others.
+        No PR has a direct prerequisite, because each member of a cycle covers the others, so
+        whether a description states one is not applicable.
         """
         model = self.model(
             {1: "Land after #2.", 2: "Land after #3.", 3: "Land after #1.", 4: "Land after #1."},
@@ -684,10 +685,10 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(
             [line for line in lines if line.startswith("| #")],
             [
-                f"| #1 Title b1 | | #2 and #3 {arrow} | yes | yes |",
-                f"| #2 Title b2 | | #1 and #3 {arrow} | yes | yes |",
-                f"| #3 Title b3 | | #1 and #2 {arrow} | yes | yes |",
-                f"| #4 Title b4 | | #1, #2, and #3 {arrow} | yes | yes |",
+                f"| #1 Title b1 | | #2 and #3 {arrow} | not applicable | yes |",
+                f"| #2 Title b2 | | #1 and #3 {arrow} | not applicable | yes |",
+                f"| #3 Title b3 | | #1 and #2 {arrow} | not applicable | yes |",
+                f"| #4 Title b4 | | #1, #2, and #3 {arrow} | not applicable | yes |",
             ],
         )
 
