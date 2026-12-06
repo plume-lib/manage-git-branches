@@ -171,6 +171,18 @@ The commands are:
   the session did nothing worth continuing, and running `git-push-to` again,
   once the agent can run, asks the agent to do its task again.
 
+  It locks each directory before it first examines it, and holds the lock
+  until the chain ends; `git-pull-upstream` locks its directory until it
+  exits.  While another run of `git-push-to` or `git-pull-upstream` holds a
+  directory's lock, as when that run's AI agent is resolving a merge's
+  conflicts there, `git-push-to` refuses the directory, and the chain fails,
+  with a diagnostic that names the other run's process.  It changes nothing
+  in a refused directory, not even AGENT-TODO.md.  The next run that finds a
+  lock whose process is no longer running removes the lock.  A run on
+  another host, or in another PID namespace such as a container's, cannot
+  tell whether the process is running, so it refuses the directory and
+  names the lock, which a person can remove.
+
   With `--summary FILE`, it appends to FILE each change by the agent to
   review, each commit that a hook rejected and that it did not make again,
   with the reason, each file that changed after it staged a hook's changes,
@@ -220,7 +232,8 @@ The commands are:
   otherwise it ignores those lines.
 
   Unlike `git-pull-from`, it needs no working tree for the default branch.
-  It handles conflicts and a failed build as `git-push-to` does.
+  It handles conflicts and a failed build as `git-push-to` does, and it
+  locks the working tree as `git-push-to` does.
 * [`pr-status`](pr-status)
   `[--check | --no-documents | --print-document | --print-config |`
   `--print-land-after ORG/REPO |`
