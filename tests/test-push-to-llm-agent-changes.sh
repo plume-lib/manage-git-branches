@@ -45,9 +45,12 @@ case "${push_output}" in
 esac
 # The entry in AGENT-TODO.md says that the created file is the only reason
 # for the rejection, which another program could have caused.
-# The backquotes are Markdown, not a command substitution.
+# The backquotes are Markdown, not a command substitution.  The pattern is a
+# basic regular expression, and it writes each period as "[.]" because
+# checkbashisms reads a backquote followed by ".  " as the start of a command
+# substitution that sources a script with arguments.
 # shellcheck disable=SC2016
-if ! grep -q -F 'claude, an AI agent, resolved the conflicts, but git-push-to rejected the resolution only because files that the agent must not change changed while it ran:  created a file: `scratch.txt`.  If another program, not the agent, changed those files, review the resolution in the working tree, and finish the merge.' \
+if ! grep -q 'claude, an AI agent, resolved the conflicts, but git-push-to rejected the resolution only because files that the agent must not change changed while it ran:  created a file: `scratch[.]txt`[.]  If another program, not the agent, changed those files, review the resolution in the working tree, and finish the merge[.]' \
   "${feature_dir}/AGENT-TODO.md" 2> /dev/null; then
   fail "agent that creates a file: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
 fi
