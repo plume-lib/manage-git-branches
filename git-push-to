@@ -146,6 +146,31 @@
 # such as `git pull`, `git push`, `git-new-branch`, or `git-checkout-branch`,
 # does not count.
 
+# Other scripts in the same directory
+#
+# This script locks each directory of a chain before it first examines the
+# directory, and holds the lock until the chain ends.  `git-pull-upstream`
+# does the same for its directory, until it exits.  While another run of
+# either script holds the lock of a directory, this script refuses that
+# directory, and the chain fails, with a diagnostic that names the other
+# run's process, such as
+#   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
+# This script otherwise leaves a refused directory alone:  it does not abort
+# or finish a merge in progress there, and does not note anything about it in
+# AGENT-TODO.md, because the run that holds the lock is working on that
+# merge, perhaps with an AI agent.  Without the lock, that run would find the
+# note that this script wrote, which is a file that its agent did not
+# create, and so would reject the agent's resolution of the conflicts.
+# The lock is the symbolic link manage-git-branches-lock in the directory's
+# git directory, such as .git/worktrees/NAME for a linked worktree; its
+# target, such as "4242 git-push-to myhost/4026531836", names the process
+# that holds it and the host and PID namespace in which that process runs.
+# The next run that finds a lock whose process is no longer running, as when
+# SIGKILL ended the process, removes the lock.  A run on another host or in
+# another PID namespace, such as a container's, cannot tell whether the
+# process is running, so it refuses the directory and names the lock, which
+# a person can remove.
+
 # Rebasing
 #
 # With "--rebase", after every pair has been pushed, each directory's branch
@@ -788,6 +813,10 @@ git_push_to() {
     return 1
   fi
 
+  push_step="locking ${from}"
+  if ! lock_working_tree "${from_absolute}"; then
+    return 1
+  fi
   # Remove the entries of AGENT-TODO.md that no longer apply, such as one
   # about a merge that a person finished or aborted (see `prune_agent_todo`).
   (cd -- "${from_absolute}" && prune_agent_todo 0)
@@ -825,6 +854,11 @@ git_push_to() {
   fi
 
   if ! check_branch_exists "${to_absolute}"; then
+    return 1
+  fi
+
+  push_step="locking ${to}"
+  if ! lock_working_tree "${to_absolute}"; then
     return 1
   fi
 
@@ -1175,6 +1209,10 @@ pull_only() {
     report_not_working_tree_top "$1"
     return 1
   fi
+  push_step="locking $1"
+  if ! lock_working_tree "${from_absolute}"; then
+    return 1
+  fi
   # As in `git_push_to`.
   (cd -- "${from_absolute}" && prune_agent_todo 0)
   # As in `push_chain`, a directory with a merge in progress is not checked:
@@ -1227,17 +1265,27 @@ push_chain() {
     # in a working tree.
     if { [ -z "$prev" ] && [ "${pull_from}" -eq 0 ]; } \
       || ! arg_absolute="$(absolute_path "$arg")" \
-      || ! git -C "${arg_absolute}" rev-parse --is-inside-work-tree > /dev/null 2>&1 \
-      || git -C "${arg_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+      || ! git -C "${arg_absolute}" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+      prev="$arg"
+      continue
+    fi
+    if [ -z "$prev" ]; then
+      arg_step="failed to push ${arg} into $2"
+    else
+      arg_step="failed to push ${prev} into ${arg}"
+    fi
+    # Before the check of uncommitted changes, which would report the edits
+    # of another script's AI agent as a person's.
+    if ! lock_working_tree "${arg_absolute}"; then
+      chain_failed "${arg_step}, while locking ${arg}"
+      return 1
+    fi
+    if git -C "${arg_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
       prev="$arg"
       continue
     fi
     if ! refuse_uncommitted_changes "${arg_absolute}"; then
-      if [ -z "$prev" ]; then
-        chain_failed "failed to push ${arg} into $2, while checking ${arg} for uncommitted changes"
-      else
-        chain_failed "failed to push ${prev} into ${arg}, while checking ${arg} for uncommitted changes"
-      fi
+      chain_failed "${arg_step}, while checking ${arg} for uncommitted changes"
       return 1
     fi
     prev="$arg"
@@ -1496,6 +1544,12 @@ if [ "$#" -eq 1 ] && [ "${no_pull_first}" -eq 1 ]; then
   exit 1
 fi
 
+# This script locks each directory before it first examines it; see "Other
+# scripts in the same directory".
+if ! init_working_tree_locks; then
+  exit 1
+fi
+
 num_slugs=0
 for arg; do
   if is_slug "$arg"; then
@@ -1624,6 +1678,9 @@ for key in ${keys}; do
         else
           unpulled_dirs="${unpulled_dirs}${chain_first}${newline}"
         fi
+        # Release the locks that the subshell took, so that they do not
+        # outlive its work while the later chains run.
+        release_working_tree_locks
         ;;
     esac
     case "${unpulled_dirs}" in
@@ -1653,6 +1710,8 @@ for key in ${keys}; do
     # Every directory of the chain but the first.
     updated_dirs="${updated_dirs}${chain#*"${newline}"}"
   fi
+  # As after the pull above.
+  release_working_tree_locks
   IFS="${newline}"
 done
 IFS="${saved_ifs}"

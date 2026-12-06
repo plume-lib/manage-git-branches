@@ -321,6 +321,13 @@ if [ "$#" -ne 0 ]; then
   exit 1
 fi
 
+# Lock the working tree before examining it, so that this command does not
+# work in it while another run of this command or of `git-push-to` does, as
+# when that run has asked an AI agent to resolve a merge's conflicts there.
+if ! init_working_tree_locks || ! lock_working_tree "$(pwd)"; then
+  exit 1
+fi
+
 # Check that the current branch can be pulled, choose the upstream remote and
 # fetch it, and refuse a push that would be a mistake, so that a run that
 # fails for any of these reasons does so before the pull changes the current

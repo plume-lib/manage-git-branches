@@ -219,6 +219,175 @@ make_temp_dir() {
   trap 'rm -rf -- "${temp_dir}"; trap - TERM EXIT; kill -s TERM "$$"' TERM
 }
 
+## Usage: init_working_tree_locks
+## For `git-push-to` and `git-pull-upstream`, which call it once, in the main
+## shell, before they call `lock_working_tree`.  Creates a temporary file,
+## ${working_tree_lock_registry}, in which `lock_working_tree` records each
+## lock that this script holds, and installs traps that release those locks
+## (see `release_working_tree_locks`) and remove that file when this shell
+## exits or when SIGHUP, SIGINT, or SIGTERM ends it.  The traps replace any
+## earlier traps for those conditions.  `lock_working_tree` records a lock
+## that it takes in a subshell, such as one that runs a chain of
+## `git-push-to`, in the file, which outlives the subshell, so the main shell
+## releases that lock too.  As in `trap_branch_cleanup`, each signal handler
+## restores the default disposition and re-sends the signal to this shell.
+## Returns 1, after printing a diagnostic, if the file cannot be created.
+init_working_tree_locks() {
+  # A lock's owner:  this shell's process id, which is also the value of $$
+  # in every subshell, this script's name, and the place where this shell
+  # runs (see `process_place`), so that a later script can tell whether the
+  # owner is still running (see `process_runs_script`).
+  working_tree_lock_place="$(process_place)"
+  working_tree_lock_owner="$$ ${SCRIPT_NAME} ${working_tree_lock_place}"
+  if ! working_tree_lock_registry="$(mktemp "${TMPDIR:-/tmp}/${SCRIPT_NAME}-locks.XXXXXX")" \
+    || [ -z "${working_tree_lock_registry}" ]; then
+    echo "${SCRIPT_NAME}: cannot create a temporary file to record the locks of working trees" >&2
+    return 1
+  fi
+  trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"' EXIT
+  trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"; trap - HUP EXIT; kill -s HUP "$$"' HUP
+  trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"; trap - TERM EXIT; kill -s TERM "$$"' TERM
+  # Bash, the /bin/sh of macOS, runs the EXIT trap when SIGINT ends it.  A
+  # trap for SIGINT would end bash after a command that it runs, such as an
+  # AI agent, handles SIGINT and exits normally; without that trap, bash
+  # goes on, and this script reports that the command was interrupted.  Dash,
+  # the /bin/sh of Debian and Ubuntu, does not run the EXIT trap when SIGINT
+  # ends it, and SIGINT ends it whether or not the command handles SIGINT.
+  # Dash leaves BASH_VERSION unset.  The expansion is in single quotes
+  # because checkbashisms reports any expansion of BASH_VERSION.
+  eval 'iwtl_bash_version="${BASH_VERSION:-}"'
+  if [ -z "${iwtl_bash_version}" ]; then
+    trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"; trap - INT EXIT; kill -s INT "$$"' INT
+  fi
+}
+
+## Usage: process_place
+## Prints the place where this shell runs, which tells whether a process id
+## that a lock records (see `lock_working_tree`) names a process that this
+## shell can see:  the host name, as `uname -n` prints it, followed, where
+## /proc shows it, by "/" and the number of this shell's PID namespace, as in
+## "myhost/4026531836".  A container or a sandbox, such as one that bubblewrap
+## creates, can have a PID namespace of its own, in which process ids name
+## other processes.
+process_place() {
+  pp_namespace="$(readlink /proc/self/ns/pid 2> /dev/null)" || pp_namespace=''
+  # `readlink` prints, for example, "pid:[4026531836]".
+  pp_namespace="${pp_namespace#'pid:['}"
+  pp_namespace="${pp_namespace%']'}"
+  printf '%s%s\n' "$(uname -n)" "${pp_namespace:+/${pp_namespace}}"
+}
+
+## Usage: lock_working_tree DIRECTORY
+## Locks the working tree that contains DIRECTORY, so that no other run of a
+## script that locks working trees (`git-push-to` or `git-pull-upstream`)
+## works in it until this script exits.  The lock is the symbolic link
+## manage-git-branches-lock in the working tree's own git directory, such as
+## .git/worktrees/NAME/manage-git-branches-lock for a linked worktree; its
+## target is ${working_tree_lock_owner}, such as
+## "4242 git-push-to myhost/4026531836" (see `process_place`), which is not a
+## file.  `ln -s` creates the link only if it does not exist, so two scripts
+## cannot both create it.  Returns 0 if this script already holds the lock.
+## If a script that is no longer running left the lock, as when SIGKILL
+## ended it, this function removes the lock, with a diagnostic, and takes it.
+## Returns 1, after printing a diagnostic, if another running script holds
+## the lock; if a script that runs in another place holds it, because this
+## function cannot tell whether that script is running; or if the lock
+## cannot be created.  It then changes nothing, in particular not
+## AGENT-TODO.md:  the script that holds the lock owns any merge in progress
+## in the working tree, and records that merge itself if it leaves it in
+## progress.  `init_working_tree_locks` must have run.
+lock_working_tree() {
+  # `git rev-parse --path-format=absolute --git-path` would follow the lock,
+  # a symbolic link, to its target.
+  if ! lwt_git_dir="$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null)" \
+    || [ -z "${lwt_git_dir}" ]; then
+    echo "${SCRIPT_NAME}: $1 is not in a git repository" >&2
+    return 1
+  fi
+  lwt_lock="${lwt_git_dir}/manage-git-branches-lock"
+  # Each try either creates the lock or finds its owner.  A try finds no
+  # owner if the owner released the lock just after the `ln` failed; one
+  # finds an owner that is not running once for each stale lock removed.
+  # Three tries suffice unless other scripts keep taking and releasing the
+  # lock.
+  lwt_tries=1
+  until ln -s -- "${working_tree_lock_owner}" "${lwt_lock}" 2> /dev/null; do
+    if [ "${lwt_tries}" -ge 3 ]; then
+      echo "${SCRIPT_NAME}: cannot create the lock ${lwt_lock}" >&2
+      return 1
+    fi
+    lwt_tries=$((lwt_tries + 1))
+    if ! lwt_holder="$(readlink -- "${lwt_lock}" 2> /dev/null)"; then
+      continue
+    fi
+    if [ "${lwt_holder}" = "${working_tree_lock_owner}" ]; then
+      return 0
+    fi
+    lwt_pid="${lwt_holder%% *}"
+    lwt_rest="${lwt_holder#* }"
+    lwt_name="${lwt_rest%% *}"
+    case "${lwt_rest}" in
+      *' '*) lwt_place="${lwt_rest#* }" ;;
+      *) lwt_place='' ;;
+    esac
+    if [ "${lwt_place}" != "${working_tree_lock_place}" ]; then
+      echo "${SCRIPT_NAME}: ${lwt_name} (process ${lwt_pid} on ${lwt_place:-an unknown host}) holds the lock of $1.  This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  Run \`${SCRIPT_NAME}\` again after it finishes, or, if it is no longer running, remove the lock ${lwt_lock}" >&2
+      return 1
+    fi
+    if process_runs_script "${lwt_pid}" "${lwt_name}"; then
+      echo "${SCRIPT_NAME}: ${lwt_name} (process ${lwt_pid}) is working in $1; run \`${SCRIPT_NAME}\` again after it finishes" >&2
+      return 1
+    fi
+    echo "${SCRIPT_NAME}: removing the lock of $1 that ${lwt_name} (process ${lwt_pid}) left, because that process is no longer running" >&2
+    # Between the `readlink` above and the `mv`, another script that found
+    # the same stale lock might have removed it and taken the lock.  `mv`
+    # renames the lock atomically, so this function can tell which lock it
+    # renamed, and it puts back a lock that is not the stale one.  Only a
+    # third script that takes the lock while it is renamed loses its lock
+    # to the one that this function puts back.
+    lwt_renamed="${lwt_lock}.$$"
+    if mv -- "${lwt_lock}" "${lwt_renamed}" 2> /dev/null; then
+      if [ "$(readlink -- "${lwt_renamed}" 2> /dev/null)" = "${lwt_holder}" ]; then
+        rm -f -- "${lwt_renamed}"
+      else
+        mv -- "${lwt_renamed}" "${lwt_lock}"
+      fi
+    fi
+  done
+  printf '%s\n' "${lwt_lock}" >> "${working_tree_lock_registry}"
+}
+
+## Usage: process_runs_script PID NAME
+## Returns 0 if process PID is running a script named NAME, such as
+## "git-push-to", as its command line shows, as in
+## "/bin/sh /home/me/bin/git-push-to main feature".  Returns 1 otherwise, as
+## when no process PID is running, or when the system reused PID for another
+## command.
+process_runs_script() {
+  case " $(ps -o args= -p "$1" 2> /dev/null) " in
+    *"/$2 "* | *" $2 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+## Usage: release_working_tree_locks
+## Removes each lock that ${working_tree_lock_registry} records (see
+## `lock_working_tree`) and that this script still holds, and empties the
+## file ${working_tree_lock_registry}.  The traps that
+## `init_working_tree_locks` installs run this, as does `git-push-to` after
+## each chain of directories that it pushes.
+release_working_tree_locks() {
+  if [ -z "${working_tree_lock_registry:-}" ] || [ ! -f "${working_tree_lock_registry}" ]; then
+    return 0
+  fi
+  while IFS= read -r rwtl_lock; do
+    if [ "$(readlink -- "${rwtl_lock}" 2> /dev/null)" = "${working_tree_lock_owner}" ]; then
+      rm -f -- "${rwtl_lock}"
+    fi
+  done < "${working_tree_lock_registry}"
+  : > "${working_tree_lock_registry}"
+}
+
 ## Usage: review_notice MESSAGE
 ## Prints MESSAGE, which names something that an AI agent or a hook did that a
 ## person should review, as a diagnostic, and appends it to the summary (see
@@ -387,6 +556,11 @@ note_copy_for_submodules() {
 ## administrative directory holds that worktree's index and the repositories
 ## of its submodules, which can be large.
 ##
+## `.git/manage-git-branches-lock` is not copied.  It is the lock of this
+## working tree (see `lock_working_tree`), and in the copy it would make each
+## run of `git-push-to` or `git-pull-upstream` refuse the copy while the
+## script that holds the lock runs.
+##
 ## The branches that `add_worktree` created for those worktrees, which
 ## `branch.NAME.createdForBranchDirectory` marks, except BRANCH and the
 ## branch that HEAD names.  They belong to the other branch directories, and
@@ -398,7 +572,8 @@ copy_repository() {
     echo "${SCRIPT_NAME}: ERROR: cannot create $1" >&2
     exit 1
   fi
-  copy_working_tree "$1" .git/worktrees
+  copy_working_tree "$1" '.git/worktrees
+.git/manage-git-branches-lock'
   copy_repository_head="$(current_branch "$1")" || copy_repository_head=''
   # `--bool` normalizes the value, and git prints the key in lower case.
   copy_repository_marked="$(git -C "$1" config --bool --get-regexp \
@@ -419,8 +594,9 @@ copy_repository() {
 
 ## Usage: copy_working_tree DESTINATION [OMIT]
 ## Copies the contents of the current directory, the top level of a working
-## tree, into the existing directory DESTINATION, except the entry OMIT, a
-## pathname relative to the current directory, and each worktree of this
+## tree, into the existing directory DESTINATION, except the entries that
+## OMIT names, a list of pathnames relative to the current directory, one per
+## line, and each worktree of this
 ## repository that is nested in the current directory.  Says on standard error
 ## which nested worktrees it leaves out.  Exits on failure.
 ##
