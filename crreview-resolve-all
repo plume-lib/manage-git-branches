@@ -260,6 +260,13 @@ fi
 
 make_temp_dir
 work="${temp_dir}"
+# Each run locks the working trees that it can change; see the loop below.
+# The traps that this installs remove ${temp_dir}, as those of
+# `make_temp_dir` did.
+# shellcheck disable=SC2016 # The trap expands ${temp_dir}.
+if ! init_working_tree_locks 'rm -rf -- "${temp_dir}"'; then
+  exit 1
+fi
 
 # The GitHub login of the user, such as "octocat".
 if ! me="$(with_timeout "${github_query_seconds}" gh api user --jq .login < /dev/null)" \
@@ -699,6 +706,9 @@ agent_todo_state() {
 # The directories where `crreview-resolve` or the crreview-resolve skill
 # failed, one per line.
 failed=""
+# The directories that were skipped, because another script was working in
+# them or in the directory of a related pull request, one per line.
+busy=""
 # The directories where the user should address the comments in an
 # interactive session, because `crreview-resolve` refused to run Codex or
 # the non-interactive session of the skill failed, one per line.
@@ -789,6 +799,10 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
     }' "${work}/runs" > "${work}/related"
   # The related directories, separated by ", ", for --dry-run.
   shown=""
+  # The working trees that the run can change, one per line:  its own and
+  # those of the related pull requests.
+  run_dirs="${base}/${dir}
+"
   # The related pull requests, with absolute pathnames, for run_skill.
   : > "${work}/skill-related"
   while IFS="${tab}" read -r related_kind related_url related_dir; do
@@ -798,10 +812,51 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
     if [ -d "${base}/${related_dir}" ]; then
       set -- "$@" "--${related_kind}-dir" "${base}/${related_dir}"
       shown="${shown:+${shown}, }${related_dir}"
+      run_dirs="${run_dirs}${base}/${related_dir}
+"
     fi
   done < "${work}/related"
   if [ "${dry_run}" = true ]; then
     echo "Would run crreview-resolve in ${dir} for ${url}${shown:+, which could also push to ${shown}}"
+    continue
+  fi
+  # Lock the working trees that the run can change, so that no run of
+  # `git-push-to` or `git-pull-upstream` merges into them while the run, or
+  # the session of the skill, edits and pushes them (see "Other scripts in
+  # the same directory" in `git-push-to`).  `crreview-resolve` takes the same
+  # locks, which this script's locks let it take.  The locks are released
+  # after the run, rather than when this script exits, so that the other
+  # pull requests' runs do not keep them.
+  # The working trees whose locks this run took, one per line.
+  locked_dirs=""
+  run_busy=false
+  # The loop runs in this shell, not in a pipe's subshell, so that its
+  # assignments last.  It splits ${run_dirs} on newlines only, without
+  # expanding patterns.
+  run_ifs="${IFS}"
+  IFS="
+"
+  set -f
+  for run_dir in ${run_dirs}; do
+    if ! lock_working_tree "${run_dir}"; then
+      run_busy=true
+      break
+    fi
+    if [ "${lwt_acquired}" -eq 1 ]; then
+      locked_dirs="${locked_dirs}${run_dir}
+"
+    fi
+  done
+  set +f
+  IFS="${run_ifs}"
+  if [ "${run_busy}" = true ]; then
+    printf '%s' "${locked_dirs}" | while IFS= read -r locked_dir; do
+      unlock_working_tree "${locked_dir}"
+    done
+    echo "${SCRIPT_NAME}: skipping ${dir}, because another script is working in it or in the directory of a related pull request"
+    busy="${busy}${dir}
+"
+    status=1
     continue
   fi
   # The pipeline's status is that of print_with_header, so the run writes its
@@ -838,7 +893,15 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
       status=1
       ;;
   esac
+  printf '%s' "${locked_dirs}" | while IFS= read -r locked_dir; do
+    unlock_working_tree "${locked_dir}"
+  done
 done 3< "${work}/plan"
+
+if [ -n "${busy}" ]; then
+  echo "${SCRIPT_NAME}: another script was working in these directories, or in those of their related pull requests, so crreview-resolve did not run there:" >&2
+  printf '%s' "${busy}" >&2
+fi
 
 if [ -n "${failed}" ]; then
   echo "${SCRIPT_NAME}: crreview-resolve or the crreview-resolve skill failed in:" >&2

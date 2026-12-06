@@ -150,9 +150,11 @@
 #
 # This script locks each directory of a chain before it first examines the
 # directory, and holds the lock until it exits.  `git-pull-upstream` does the
-# same for its directory.  While another run of either script holds the lock
+# same for its directory, `crreview-resolve-all` does so for the directories
+# of each of its runs, and a script outside this package, such as `fix-ci`,
+# can do so with `working-tree-lock`.  While another script holds the lock
 # of a directory, this script refuses that directory, and the chain fails,
-# with a diagnostic that names the other run's process, such as
+# with a diagnostic that names the other script's process, such as
 #   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
 # A refused directory is otherwise left alone:  this script does not abort or
 # finish a merge in progress there, and does not note anything about it in
@@ -164,7 +166,10 @@
 # git directory, such as .git/worktrees/NAME for a linked worktree; its
 # target, such as "4242 git-push-to", names the process that holds it.  A
 # lock whose process is no longer running, as when the process was killed by
-# SIGKILL, is removed by the next run that finds it.
+# SIGKILL, is removed by the next run that finds it.  A process that the
+# lock's holder runs, directly or indirectly, can lock the directory too,
+# without replacing the holder's lock, as `git-pull-upstream` can when
+# `fix-ci` runs it:  that process works on the directory for the holder.
 
 # Rebasing
 #

@@ -148,9 +148,13 @@ case "\$1 \$2" in
   *) exit 1 ;;
 esac
 EOF
+# It also records, in ${work}/locks/DIR, the owner of the lock of its
+# working tree (see `lock_working_tree` in common-functions.sh).
+mkdir "${work}/locks"
 cat > "${work}/bin/crreview-resolve" << EOF
 #!/bin/sh
 dir="\$(basename -- "\$(pwd)")"
+readlink "\$(git rev-parse --absolute-git-dir)/manage-git-branches-lock" > "${work}/locks/\${dir}" 2> /dev/null || true
 if [ "\$*" = --resolve-printed ]; then
   echo "\${dir}" >> "${work}/resolve.log"
   rm -f "\$(git rev-parse --absolute-git-dir)/crreview-resolve-printed.json"
@@ -676,6 +680,51 @@ esac
 if [ -s "${work}/claude.log" ]; then
   fail "claude ran without the skill in: $(cat "${work}/claude.log")"
 fi
+
+# Each run's working trees are locked while the run works in them, by the
+# process of crreview-resolve-all, and unlocked afterward.
+case "$(cat "${work}/locks/proj-branch-feature")" in
+  [0-9]*" crreview-resolve-all") ;;
+  *) fail "crreview-resolve-all did not lock the working tree of a run: $(cat "${work}/locks/proj-branch-feature")" ;;
+esac
+if [ -L "$(git -C "${scan}/proj-branch-feature" rev-parse --absolute-git-dir)/manage-git-branches-lock" ]; then
+  fail "crreview-resolve-all did not unlock the working tree of a run"
+fi
+
+# A run is skipped if another running script, such as git-push-to, holds the
+# lock of its working tree (see "Other scripts in the same directory" in
+# git-push-to), and the exit status is 1.  The stand-in for git-push-to is a
+# process whose command line names it.
+mkdir "${work}/holder-bin"
+printf '#!/bin/sh\nwhile :; do sleep 1; done\n' > "${work}/holder-bin/git-push-to"
+sh "${work}/holder-bin/git-push-to" &
+holder_pid=$!
+holder_lock="$(git -C "${scan}/proj-branch-warns" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+ln -s "${holder_pid} git-push-to" "${holder_lock}"
+: > "${work}/runs.log"
+output="$(CDPATH='' cd -- "${scan}" \
+  && GH_REPO=someone/outer "${CRREVIEW_RESOLVE_ALL}" --agent codex < /dev/null 2>&1)"
+run_status="$?"
+kill "${holder_pid}" 2> /dev/null || true
+wait "${holder_pid}" 2> /dev/null || true
+if [ "${run_status}" -ne 1 ]; then
+  fail "with a locked working tree, the exit status is ${run_status}, not 1"
+fi
+if grep -q '^proj-branch-warns ' "${work}/runs.log"; then
+  fail "crreview-resolve ran in a working tree whose lock another script holds"
+fi
+if ! grep -q '^proj-branch-current ' "${work}/runs.log"; then
+  fail "a locked working tree kept the other runs from running: $(cat "${work}/runs.log")"
+fi
+case "${output}" in
+  *"git-push-to (process ${holder_pid}) is working in ${scan}/proj-branch-warns"*"
+proj-branch-warns"*) ;;
+  *) fail "crreview-resolve-all did not report the locked working tree: ${output}" ;;
+esac
+if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-push-to" ]; then
+  fail "crreview-resolve-all changed the lock that another script holds"
+fi
+rm -f "${holder_lock}"
 
 # --dry-run runs nothing.
 : > "${work}/runs.log"
