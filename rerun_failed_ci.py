@@ -4371,8 +4371,7 @@ def gha_jobs(repo: str, run: int, which: str) -> list[dict[str, Any]]:
 # cache, and a later `gh run view` command for the attempt reads that file.  `gh` writes
 # the file in place, so a command that starts while another command is writing the file
 # reads a partial file:  `gh` fails ("zip: not a valid zip file") or, with exit status 0,
-# prints only part of the job's log.  The locks guard only the threads of this process,
-# not other processes that run `gh`.
+# prints only part of the job's log.
 GHA_LOG_DOWNLOAD_LOCKS: dict[tuple[str, int, int | None], threading.Lock] = {}
 # The attempts whose logs `gh` has cached, with keys as in GHA_LOG_DOWNLOAD_LOCKS.
 GHA_CACHED_LOGS: set[tuple[str, int, int | None]] = set()
