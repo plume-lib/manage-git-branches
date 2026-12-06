@@ -219,11 +219,13 @@ fi
 expected="$(printf '%s\n' \
   'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* no such first myrepo-branch-feature (skipped)' \
+  '    its first directory could not be pulled' \
   '* no such first myrepo-branch-main (skipped)' \
+  '    its first directory could not be pulled' \
   '* no such first (failed)' \
   '    failed to pull no such first, while checking no such first' \
   'resolve-conflicts: 0 of 2 dependency chains failed, and 2 were skipped; first directories that could not be pulled: 1')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6)" != "${expected}" ]; then
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 8)" != "${expected}" ]; then
   fail "unpulled: wrong summary: ${resolve_output}"
 fi
 
@@ -244,11 +246,13 @@ fi
 expected="$(printf '%s\n' \
   'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
   '* no such dir other dir (skipped)' \
+  '    its first directory, no such dir, was not updated (an earlier chain failed to push myrepo-branch-main into no such dir, while checking the directories)' \
   '* other dir myrepo-branch-feature (skipped)' \
+  '    its first directory, other dir, was not updated (an earlier chain failed to push myrepo-branch-main into no such dir, while checking the directories)' \
   '* myrepo-branch-main no such dir (failed)' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: 1 of 4 dependency chains failed, and 2 were skipped')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6)" != "${expected}" ]; then
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 8)" != "${expected}" ]; then
   fail "skipped: wrong summary: ${resolve_output}"
 fi
 expected="$(printf '%s\n' one two-feature two-main three)"
@@ -289,10 +293,11 @@ esac
 # omits that line.
 expected="$(printf '%s\n' \
   '* myrepo-branch-other myrepo-branch-feature (skipped)' \
+  '    the build of myrepo-branch-feature already failed at its current commit, although no merge broke it' \
   '* myrepo-branch-main myrepo-branch-feature (failed)' \
   '    failed to push myrepo-branch-main into myrepo-branch-feature, while building' \
   'resolve-conflicts: 1 of 2 dependency chains failed, and 1 were skipped')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 5 | grep -v '^    in ')" != "${expected}" ]; then
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
 fi
 
@@ -362,6 +367,114 @@ esac
 feature_head="$(git -C "${case_dir}/myrepo-branch-feature" rev-parse HEAD)"
 if ! git -C "${case_dir}/myrepo.git" merge-base --is-ancestor "${feature_head}" refs/heads/other; then
   fail "pushed: the second chain did not merge what the first chain pushed"
+fi
+
+## A chain stops just before a directory in which an AI agent is working on a
+## merge in progress, and resolve-conflicts fails.  The stand-in agent is a
+## copy of `sleep` named `claude`, or, where such a copy cannot run, the
+## script `claude` below, which runs until it is killed; either way, its
+## command name is "claude" (see test-push-to-llm-reruns.sh).  The merge in
+## other has a conflict in file.txt.  The first chain pushes main into feature
+## and stops before other; the second chain is skipped, because its first
+## directory is other; the third is skipped, because its first directory comes
+## after other in the first chain, so it was not updated.
+mkdir "${WORK_DIR}/agent-bin"
+agent_command="${WORK_DIR}/agent-bin/claude"
+if ! cp -- "$(command -v sleep)" "${agent_command}" 2> /dev/null \
+  || ! "${agent_command}" 0 > /dev/null 2>&1; then
+  printf '%s\n' '#!/bin/sh' 'while :; do sleep 1; done' > "${agent_command}"
+  chmod +x "${agent_command}"
+fi
+## Usage: wait_until_named_claude PID
+## Returns 0 as soon as `ps` names process PID "claude", or 1 if it does not
+## within about 10 seconds.  Until the subshell that starts the stand-in agent
+## runs `exec`, `ps` names it after the shell.
+wait_until_named_claude() {
+  named_tries=0
+  while [ "$(basename -- "$(ps -o comm= -p "$1")")" != claude ]; do
+    named_tries=$((named_tries + 1))
+    if [ "${named_tries}" -gt 10 ]; then
+      return 1
+    fi
+    sleep 1
+  done
+}
+(cd -- "${WORK_DIR}" && exec "${agent_command}" 100000) &
+agent_pid=$!
+agent_named=1
+wait_until_named_claude "${agent_pid}" || agent_named=0
+kill "${agent_pid}" 2> /dev/null || true
+wait "${agent_pid}" 2> /dev/null || true
+if [ "${agent_named}" -eq 0 ]; then
+  echo "${SCRIPT_NAME}: skipping the test of an AI agent working on a merge, because ps does not name the stand-in agent claude"
+else
+  setup_case agent
+  for branch in other part; do
+    git -C "${case_dir}/seed" push -q origin "main:refs/heads/${branch}"
+    git clone -q -b "${branch}" "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-${branch}"
+    git -C "${case_dir}/myrepo-branch-${branch}" config pull.rebase false
+  done
+  other_dir="${case_dir}/myrepo-branch-other"
+  printf '%s\n' one two-other three > "${other_dir}/file.txt"
+  git -C "${other_dir}" commit -q -a -m "Change other"
+  git -C "${other_dir}" push -q
+  git -C "${other_dir}" fetch -q
+  if git -C "${other_dir}" merge -q --no-edit origin/main > /dev/null 2>&1; then
+    fail "agent: the merge into other did not conflict"
+  fi
+  (cd -- "${other_dir}" && exec "${agent_command}" 100000) &
+  agent_pid=$!
+  if ! wait_until_named_claude "${agent_pid}"; then
+    kill "${agent_pid}" 2> /dev/null || true
+    fail "agent: ps does not name the stand-in agent claude"
+  fi
+  # The stand-in agent has the test's terminal, if the test has one.
+  agent_tty="$(ps -o tty= -p "${agent_pid}" | tr -d ' ')"
+  case "${agent_tty}" in
+    '' | '?' | '??') agent_where='' ;;
+    *) agent_where=", in terminal ${agent_tty}" ;;
+  esac
+  STUB_CHAINS="$(printf '%s\n' \
+    "$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-other\tmyrepo-branch-part')" \
+    "$(printf 'myrepo-branch-other\tmyrepo-branch-feature')" \
+    "$(printf 'myrepo-branch-part\tmyrepo-branch-feature')")"
+  resolve_conflicts
+  kill "${agent_pid}" 2> /dev/null || true
+  wait "${agent_pid}" 2> /dev/null || true
+  if [ "${resolve_status}" -eq 0 ]; then
+    fail "agent: resolve-conflicts succeeded: ${resolve_output}"
+  fi
+  if [ "$(grep -c -x pr-status "${STUB_LOG}")" -ne 1 ]; then
+    fail "agent: expected pr-status once, but ran: $(cat "${STUB_LOG}")"
+  fi
+  if ! printf '%s\n' "${resolve_output}" \
+    | grep -q 'git-push-to --claude --no-pull-first myrepo-branch-main myrepo-branch-feature$'; then
+    fail "agent: the first chain did not run up to feature: ${resolve_output}"
+  fi
+  if printf '%s\n' "${resolve_output}" | grep -q 'git-push-to .*myrepo-branch-other'; then
+    fail "agent: git-push-to ran on other: ${resolve_output}"
+  fi
+  if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'an AI agent is working on the merge in progress in myrepo-branch-other, so no chain pushes into it')" -ne 1 ]; then
+    fail "agent: the agent's merge was not reported exactly once: ${resolve_output}"
+  fi
+  merge_head="$(git -C "${other_dir}" rev-parse --short MERGE_HEAD)"
+  expected="$(printf '%s\n' \
+    'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the merges in progress that AI agents are working on:' \
+    '* myrepo-branch-part myrepo-branch-feature (skipped)' \
+    '    its first directory, myrepo-branch-part, was not updated (an AI agent is working on the merge in progress in myrepo-branch-other)' \
+    '* myrepo-branch-other (an AI agent is working on its merge in progress)' \
+    "    The merge of commit ${merge_head} (Merge remote-tracking branch 'origin/main' into other) is in progress, with conflicts in file.txt.  claude (process ${agent_pid}${agent_where}) is working there." \
+    '    These chains stopped there:' \
+    '      myrepo-branch-main myrepo-branch-feature myrepo-branch-other myrepo-branch-part' \
+    '      myrepo-branch-other myrepo-branch-feature' \
+    'resolve-conflicts: 2 of 3 dependency chains stopped at a merge that an AI agent is working on, and 1 were skipped')"
+  if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9)" != "${expected}" ]; then
+    fail "agent: wrong summary: ${resolve_output}"
+  fi
+  expected="$(printf '%s\n' one two-feature two-main three)"
+  if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
+    fail "agent: the chain was not pushed up to the directory before other"
+  fi
 fi
 
 echo "${SCRIPT_NAME}: all tests passed"
