@@ -385,13 +385,27 @@ if ! cp -- "$(command -v sleep)" "${agent_command}" 2> /dev/null \
   printf '%s\n' '#!/bin/sh' 'while :; do sleep 1; done' > "${agent_command}"
   chmod +x "${agent_command}"
 fi
+## Usage: wait_until_named_claude PID
+## Returns 0 as soon as `ps` names process PID "claude", or 1 if it does not
+## within about 10 seconds.  Until the subshell that starts the stand-in agent
+## runs `exec`, `ps` names it after the shell.
+wait_until_named_claude() {
+  named_tries=0
+  while [ "$(basename -- "$(ps -o comm= -p "$1")")" != claude ]; do
+    named_tries=$((named_tries + 1))
+    if [ "${named_tries}" -gt 10 ]; then
+      return 1
+    fi
+    sleep 1
+  done
+}
 (cd -- "${WORK_DIR}" && exec "${agent_command}" 100000) &
 agent_pid=$!
-sleep 1
-agent_name="$(ps -o comm= -p "${agent_pid}")" || agent_name=''
+agent_named=1
+wait_until_named_claude "${agent_pid}" || agent_named=0
 kill "${agent_pid}" 2> /dev/null || true
 wait "${agent_pid}" 2> /dev/null || true
-if [ "$(basename -- "${agent_name}")" != claude ]; then
+if [ "${agent_named}" -eq 0 ]; then
   echo "${SCRIPT_NAME}: skipping the test of an AI agent working on a merge, because ps does not name the stand-in agent claude"
 else
   setup_case agent
@@ -410,16 +424,16 @@ else
   fi
   (cd -- "${other_dir}" && exec "${agent_command}" 100000) &
   agent_pid=$!
-  agent_tries=0
-  # Until the subshell runs `exec`, `ps` names it after the shell.
-  while [ "$(basename -- "$(ps -o comm= -p "${agent_pid}")")" != claude ]; do
-    agent_tries=$((agent_tries + 1))
-    if [ "${agent_tries}" -gt 10 ]; then
-      kill "${agent_pid}" 2> /dev/null || true
-      fail "agent: ps does not name the stand-in agent claude"
-    fi
-    sleep 1
-  done
+  if ! wait_until_named_claude "${agent_pid}"; then
+    kill "${agent_pid}" 2> /dev/null || true
+    fail "agent: ps does not name the stand-in agent claude"
+  fi
+  # The stand-in agent has the test's terminal, if the test has one.
+  agent_tty="$(ps -o tty= -p "${agent_pid}" | tr -d ' ')"
+  case "${agent_tty}" in
+    '' | '?' | '??') agent_where='' ;;
+    *) agent_where=", in terminal ${agent_tty}" ;;
+  esac
   STUB_CHAINS="$(printf '%s\n' \
     "$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-other\tmyrepo-branch-part')" \
     "$(printf 'myrepo-branch-other\tmyrepo-branch-feature')" \
@@ -449,7 +463,7 @@ else
     '* myrepo-branch-part myrepo-branch-feature (skipped)' \
     '    its first directory, myrepo-branch-part, was not updated (an AI agent is working on the merge in progress in myrepo-branch-other)' \
     '* myrepo-branch-other (an AI agent is working on its merge in progress)' \
-    "    The merge of commit ${merge_head} (Merge remote-tracking branch 'origin/main' into other) is in progress, with conflicts in file.txt.  claude (process ${agent_pid}) is working there." \
+    "    The merge of commit ${merge_head} (Merge remote-tracking branch 'origin/main' into other) is in progress, with conflicts in file.txt.  claude (process ${agent_pid}${agent_where}) is working there." \
     '    These chains stopped there:' \
     '      myrepo-branch-main myrepo-branch-feature myrepo-branch-other myrepo-branch-part' \
     '      myrepo-branch-other myrepo-branch-feature' \

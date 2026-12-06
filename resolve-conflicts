@@ -52,7 +52,7 @@
 # stopped there; then the chains and pulls that failed, just above the count
 # of failed chains, as in
 #   * myrepo-branch-part2 myrepo-branch-part3 (skipped)
-#       myrepo-branch-part2 was not updated:  an earlier chain failed to push myrepo-branch-feature into myrepo-branch-part2, while building
+#       its first directory, myrepo-branch-part2, was not updated (an earlier chain failed to push myrepo-branch-feature into myrepo-branch-part2, while building)
 #   * myrepo-branch-other (an AI agent is working on its merge in progress)
 #       The merge of commit 1a2b3c4 (Merge branch 'main' into other) is in progress, with conflicts in README.md.  claude (process 4242, in terminal pts/3) is working there.  See /home/me/myrepo-branch-other/AGENT-TODO.md.
 #       These chains stopped there:
@@ -394,8 +394,10 @@ while :; do
   num_failed=0
   num_skipped=0
   num_unpulled=0
-  # The chains that stopped at, or were skipped because of, a directory in
-  # which an AI agent is working on a merge in progress.
+  # The chains that contain a directory in which an AI agent is working on a
+  # merge in progress, and so stopped before that directory.  A chain whose
+  # first directory was not updated because an earlier chain stopped is
+  # skipped, not stopped.
   num_stopped=0
   # Each directory that a chain that failed, that stopped, or that was
   # skipped would have pushed into (every directory of the chain but the
