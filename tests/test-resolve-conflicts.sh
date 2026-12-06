@@ -11,7 +11,8 @@
 # and a stub `claude` stands in for the agent.
 #
 # The test creates its repositories under a temporary directory, which it
-# removes when it exits.
+# removes when it exits, and it kills the stand-in process that it runs in
+# the background, if any.
 
 set -e
 
@@ -20,12 +21,22 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 COMMANDS_DIR="$(CDPATH='' cd -- "${TESTS_DIR}/.." && pwd -P)" || exit 1
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")"
+# The process id of the stand-in process that runs in the background, such
+# as a stand-in AI agent, or empty if none runs.
+background_pid=''
+## Kills the process ${background_pid}, if any, and removes ${WORK_DIR}.
+clean_up() {
+  if [ -n "${background_pid}" ]; then
+    kill "${background_pid}" 2> /dev/null || true
+  fi
+  rm -rf "${WORK_DIR}"
+}
 # The signal handlers re-raise the signal with the handler removed, so that
 # the script dies of the signal rather than resuming where it was
 # interrupted, and so that the caller sees that it was killed by a signal.
-trap 'rm -rf "${WORK_DIR}"' EXIT
-trap 'rm -rf "${WORK_DIR}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${WORK_DIR}"; trap - TERM; kill -s TERM "$$"' TERM
+trap clean_up EXIT
+trap 'clean_up; trap - INT; kill -s INT "$$"' INT
+trap 'clean_up; trap - TERM; kill -s TERM "$$"' TERM
 
 # shellcheck source=lib-git-test-env.sh
 . "${TESTS_DIR}/lib-git-test-env.sh"
@@ -401,10 +412,12 @@ wait_until_named_claude() {
 }
 (cd -- "${WORK_DIR}" && exec "${agent_command}" 100000) &
 agent_pid=$!
+background_pid="${agent_pid}"
 agent_named=1
 wait_until_named_claude "${agent_pid}" || agent_named=0
 kill "${agent_pid}" 2> /dev/null || true
 wait "${agent_pid}" 2> /dev/null || true
+background_pid=''
 if [ "${agent_named}" -eq 0 ]; then
   echo "${SCRIPT_NAME}: skipping the test of an AI agent working on a merge, because ps does not name the stand-in agent claude"
 else
@@ -424,6 +437,7 @@ else
   fi
   (cd -- "${other_dir}" && exec "${agent_command}" 100000) &
   agent_pid=$!
+  background_pid="${agent_pid}"
   if ! wait_until_named_claude "${agent_pid}"; then
     kill "${agent_pid}" 2> /dev/null || true
     fail "agent: ps does not name the stand-in agent claude"
@@ -441,6 +455,7 @@ else
   resolve_conflicts
   kill "${agent_pid}" 2> /dev/null || true
   wait "${agent_pid}" 2> /dev/null || true
+  background_pid=''
   if [ "${resolve_status}" -eq 0 ]; then
     fail "agent: resolve-conflicts succeeded: ${resolve_output}"
   fi
@@ -492,6 +507,7 @@ mkdir "${WORK_DIR}/holder-bin"
 printf '%s\n' '#!/bin/sh' 'while :; do sleep 1; done' > "${WORK_DIR}/holder-bin/git-pull-upstream"
 sh "${WORK_DIR}/holder-bin/git-pull-upstream" &
 holder_pid=$!
+background_pid="${holder_pid}"
 holder_lock="$(git -C "${case_dir}/myrepo-branch-fix" rev-parse --absolute-git-dir)/manage-git-branches-lock"
 # The place where the scripts run, as `process_place` in common-functions.sh
 # prints it.
@@ -511,6 +527,7 @@ STUB_CHAINS="$(printf '%s\n' \
 resolve_conflicts
 kill "${holder_pid}" 2> /dev/null || true
 wait "${holder_pid}" 2> /dev/null || true
+background_pid=''
 if [ "${resolve_status}" -eq 0 ]; then
   fail "locked: resolve-conflicts succeeded: ${resolve_output}"
 fi
@@ -526,7 +543,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c "git-pull-upstream (process 
 fi
 expected="$(printf '%s\n' \
   'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
-  '* myrepo-branch-fix (another script is working in it)' \
+  '* myrepo-branch-fix (another script holds its lock)' \
   "    git-pull-upstream (process ${holder_pid}${holder_where}) holds the lock of the directory." \
   '    These chains stopped there:' \
   '      myrepo-branch-main myrepo-branch-feature myrepo-branch-fix' \
@@ -541,6 +558,32 @@ fi
 expected="$(printf '%s\n' one two-feature two-main three)"
 if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
   fail "locked: the chain was not pushed up to the directory before fix"
+fi
+
+## A lock that a process left when it stopped without removing the lock, as
+## when it was killed with SIGKILL, does not stop a chain:  the chain runs
+## through that directory.
+setup_case stale-lock
+git -C "${case_dir}/seed" push -q origin main:refs/heads/fix
+git clone -q -b fix "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-fix"
+git -C "${case_dir}/myrepo-branch-fix" config pull.rebase false
+sh -c 'exit 0' &
+dead_pid=$!
+wait "${dead_pid}" || true
+holder_lock="$(git -C "${case_dir}/myrepo-branch-fix" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+ln -s "${dead_pid} git-pull-upstream ${place}" "${holder_lock}"
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-fix')"
+resolve_conflicts
+if [ "${resolve_status}" -ne 0 ]; then
+  fail "stale-lock: resolve-conflicts failed: ${resolve_output}"
+fi
+if ! printf '%s\n' "${resolve_output}" \
+  | grep -q 'git-push-to --claude --no-pull-first myrepo-branch-main myrepo-branch-feature myrepo-branch-fix$'; then
+  fail "stale-lock: the chain did not run through fix: ${resolve_output}"
+fi
+expected="$(printf '%s\n' one two-feature two-main three)"
+if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/fix:file.txt)" != "${expected}" ]; then
+  fail "stale-lock: the chain was not pushed into fix"
 fi
 
 ## A chain stops just before a directory whose lock a script on another host
@@ -563,6 +606,16 @@ fi
 if ! printf '%s\n' "${resolve_output}" \
   | grep -q "git-pull-upstream (process 4242 on another-host) holds the lock of myrepo-branch-fix, so no chain pushes into it:  .*remove the lock ${holder_lock}\\.$"; then
   fail "locked-elsewhere: the lock on another host was not reported: ${resolve_output}"
+fi
+expected="$(printf '%s\n' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
+  '* myrepo-branch-fix (another script holds its lock)' \
+  "    git-pull-upstream (process 4242 on another-host) holds the lock of the directory.  This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  If it is no longer running, remove the lock ${holder_lock}." \
+  '    These chains stopped there:' \
+  '      myrepo-branch-main myrepo-branch-feature myrepo-branch-fix' \
+  'resolve-conflicts: 1 of 1 dependency chains stopped at a directory that another script or an AI agent is working in')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6)" != "${expected}" ]; then
+  fail "locked-elsewhere: wrong summary: ${resolve_output}"
 fi
 if [ "$(readlink "${holder_lock}")" != "4242 git-pull-upstream another-host" ]; then
   fail "locked-elsewhere: the lock of fix changed"

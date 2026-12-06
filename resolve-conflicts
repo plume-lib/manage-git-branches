@@ -59,7 +59,7 @@
 #       The merge of commit 1a2b3c4 (Merge branch 'main' into other) is in progress, with conflicts in README.md.  claude (process 4242, in terminal pts/3) is working there.  See /home/me/myrepo-branch-other/AGENT-TODO.md.
 #       These chains stopped there:
 #         myrepo-branch-main myrepo-branch-other myrepo-branch-part4
-#   * myrepo-branch-fix (another script is working in it)
+#   * myrepo-branch-fix (another script holds its lock)
 #       git-pull-upstream (process 4343, in terminal pts/5) holds the lock of the directory.
 #       These chains stopped there:
 #         myrepo-branch-main myrepo-branch-fix
@@ -207,12 +207,12 @@ run_git_push_to() {
 ## there (see `agent_processes_in`), as in "The merge of commit 1a2b3c4
 ## (Merge branch 'main' into other) is in progress, with conflicts in
 ## README.md.  claude (process 4242, in terminal pts/3) is working there.  See
-## /home/me/myrepo-branch-other/AGENT-TODO.md."  The terminal is the one in
-## which a person can talk to the agent; an agent that `git-push-to` runs has
-## none.  Prints nothing, and returns 1, if DIRECTORY is not in a working
-## tree, if no merge is in progress there, or if no AI agent is known to be
-## working there; `git-push-to` then diagnoses whatever keeps it from pushing
-## into DIRECTORY, including an agent whose current directory cannot be read.
+## /home/me/myrepo-branch-other/AGENT-TODO.md."  `process_description`
+## says which terminal it names.  Prints nothing, and returns 1, if
+## DIRECTORY is not in a working tree, if no merge is in progress there, or
+## if no AI agent is known to be working there; `git-push-to` then
+## diagnoses whatever keeps it from pushing into DIRECTORY, including an
+## agent whose current directory cannot be read.
 agent_merge_note() {
   if ! note_top="$(git -C "$1" rev-parse --show-toplevel 2> /dev/null)" \
     || ! note_top="$(physical_path "${note_top}")" \
@@ -263,9 +263,10 @@ agent_merge_note() {
 ## Usage: process_description PID NAME
 ## Prints NAME, the command name of process PID, followed by the process id
 ## and the process's terminal, if it has one, as in
-## "claude (process 4242, in terminal pts/3)".  The terminal is the one in
-## which a person can talk to an AI agent or watch a script; an agent that
-## `git-push-to` runs has none.
+## "claude (process 4242, in terminal pts/3)".  The terminal is the
+## process's controlling terminal:  the one in which a person can talk to an
+## AI agent or watch a script.  A process that a script starts, such as an
+## agent that `git-push-to` runs, has the terminal of that script, if any.
 process_description() {
   description_tty="$(ps -o tty= -p "$1" 2> /dev/null | tr -d ' ')"
   case "${description_tty}" in
@@ -304,13 +305,13 @@ first_busy_dir() {
       *"${newline}${first_dir}${newline}"*) continue ;;
     esac
     if first_holder="$(working_tree_lock_holder "${first_dir}")"; then
-      first_label='another script is working in it'
+      first_label='another script holds its lock'
       first_pid="${first_holder%% *}"
       first_name="${first_holder#* }"
       case "${first_name}" in
         *' '*)
           busy_clause="${first_name%% *} (process ${first_pid} on ${first_name#* }) holds the lock of ${first_dir}"
-          first_note="This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  If it is no longer running, remove the lock $(working_tree_lock_path "${first_dir}")."
+          first_note="${first_name%% *} (process ${first_pid} on ${first_name#* }) holds the lock of the directory.  This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  If it is no longer running, remove the lock $(working_tree_lock_path "${first_dir}")."
           ;;
         *)
           busy_clause="${first_name} (process ${first_pid}) is working in ${first_dir}"
@@ -368,8 +369,8 @@ failure_cause() {
 }
 
 ## Prints, for each directory in ${busy_dirs}, a line "* " followed by the
-## directory and its label in parentheses, such as "(another script is
-## working in it)", then its paragraph, indented, and then the chains that
+## directory and its label in parentheses, such as "(another script holds
+## its lock)", then its paragraph, indented, and then the chains that
 ## stopped there, if any.
 print_busy_dirs() {
   printf '%s' "${busy_dirs}" | while IFS="${tab}" read -r print_dir print_label _ print_note; do
