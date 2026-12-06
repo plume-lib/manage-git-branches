@@ -314,11 +314,13 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import datetime as dt
 import enum
 import functools
 import io
 import json
 import operator
+import os
 import re
 import shutil
 import subprocess
@@ -4362,15 +4364,17 @@ def gha_jobs(repo: str, run: int, which: str) -> list[dict[str, Any]]:
     return [job for page in pages for job in page["jobs"]]
 
 
-# Guards each `gh run view --log-failed` command for an attempt of a GitHub Actions
-# workflow run whose logs `gh` has not yet cached.  `gh` downloads the logs of every job of
-# an attempt, as one zip file, into its cache, and a later `gh run view` command for the
-# attempt reads that file.  `gh` writes the file in place, so a command that starts while
-# another command is writing the file reads a partial file:  `gh` fails ("zip: not a valid
-# zip file") or, with exit status 0, prints only part of the job's log.
-GHA_LOG_DOWNLOAD_LOCK = threading.Lock()
-# The attempts whose logs `gh` has cached, each as a repository's GitHub slug, a run's id,
-# and an attempt number or None for the latest attempt.
+# For each attempt of a GitHub Actions workflow run, a lock that guards each `gh run view
+# --log-failed` command for the attempt until `gh` has cached the attempt's logs.  Each key
+# is a repository's GitHub slug, a run's id, and an attempt number or None for the latest
+# attempt.  `gh` downloads the logs of every job of an attempt, as one zip file, into its
+# cache, and a later `gh run view` command for the attempt reads that file.  `gh` writes
+# the file in place, so a command that starts while another command is writing the file
+# reads a partial file:  `gh` fails ("zip: not a valid zip file") or, with exit status 0,
+# prints only part of the job's log.  The locks guard only the threads of this process,
+# not other processes that run `gh`.
+GHA_LOG_DOWNLOAD_LOCKS: dict[tuple[str, int, int | None], threading.Lock] = {}
+# The attempts whose logs `gh` has cached, with keys as in GHA_LOG_DOWNLOAD_LOCKS.
 GHA_CACHED_LOGS: set[tuple[str, int, int | None]] = set()
 
 
@@ -4378,8 +4382,11 @@ def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) ->
     """Return the output of `gh run view --log-failed` for GitHub Actions job `job`.
 
     Until a `gh run view` command for the attempt succeeds, this runs each such command
-    while it holds GHA_LOG_DOWNLOAD_LOCK, so that no other command reads the attempt's
-    logs while `gh` writes them into its cache.
+    while it holds the attempt's lock in GHA_LOG_DOWNLOAD_LOCKS, so that no other command
+    reads the attempt's logs while `gh` writes them into its cache.  If such a command
+    fails, this removes the file in which `gh` caches the attempt's logs, because the file
+    can be partial, as when the command ran too long and request_util.run stopped it.  The
+    next command for the attempt then downloads the logs again.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -4397,16 +4404,45 @@ def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) ->
     """
     attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
     cmd = ["gh", "run", "view", "--repo", repo, "--job", str(job), *attempt_args, "--log-failed"]
-    cached = (repo, run, attempt)
+    attempt_key = (repo, run, attempt)
     try:
-        if cached in GHA_CACHED_LOGS:
-            return request_util.run(cmd)
-        with GHA_LOG_DOWNLOAD_LOCK:
-            log = request_util.run(cmd)
-            GHA_CACHED_LOGS.add(cached)
-            return log
+        if attempt_key not in GHA_CACHED_LOGS:
+            with GHA_LOG_DOWNLOAD_LOCKS.setdefault(attempt_key, threading.Lock()):
+                # Another thread might have cached the logs while this one waited.
+                if attempt_key not in GHA_CACHED_LOGS:
+                    try:
+                        log = request_util.run(cmd)
+                    except request_util.REQUEST_ERRORS:
+                        gha_remove_cached_logs(repo, run, attempt)
+                        raise
+                    GHA_CACHED_LOGS.add(attempt_key)
+                    return log
+        return request_util.run(cmd)
     except request_util.REQUEST_ERRORS:
         return ""
+
+
+def gha_remove_cached_logs(repo: str, run: int, attempt: int | None) -> None:
+    """Remove the file in which `gh` caches the logs of an attempt of run `run`, if any.
+
+    `gh` names the file, such as "~/.cache/gh/run-log-123-1795122089.zip", for the run's id
+    and for the time, in seconds since the epoch, at which the attempt started.  If `gh`
+    fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run: the id of a GitHub Actions workflow run of the repository, an integer such as
+            123 in "https://github.com/ORG/REPO/actions/runs/123".
+        attempt: an attempt of the run, an integer such as 2, or None for the latest
+            attempt.
+    """
+    attempt_path = "" if attempt is None else f"/attempts/{attempt}"
+    run_json = request_util.gh_api(f"repos/{repo}/actions/runs/{run}{attempt_path}")
+    # A time such as "2026-11-28T17:54:49Z".  Before Python 3.11, fromisoformat rejects "Z".
+    started = (run_json["run_started_at"] or run_json["created_at"]).replace("Z", "+00:00")
+    epoch = int(dt.datetime.fromisoformat(started).timestamp())
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "gh"
+    (cache_dir / f"run-log-{run}-{epoch}.zip").unlink(missing_ok=True)
 
 
 def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
