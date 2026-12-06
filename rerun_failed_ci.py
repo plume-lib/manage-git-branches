@@ -4378,7 +4378,14 @@ GHA_CACHED_LOGS: set[tuple[str, int, int | None]] = set()
 
 
 def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) -> str:
-    """Return the output of `gh run view --log-failed` for GitHub Actions job `job`.
+    """Return the log of the failed steps of GitHub Actions job `job`, as `gh` prints it.
+
+    The result is the output of `gh run view --log-failed`.  If that command fails, as it
+    does for each job of a run that is still in progress, the result is instead the whole
+    log of the job, which the GitHub API serves for each job that has finished.  This
+    procedure formats that log as `gh run view` prints the whole log of a job when it
+    cannot find the log of each step:  each line starts with the job's id and "UNKNOWN
+    STEP", each followed by a tab.
 
     Until a `gh run view` command for the attempt succeeds, this runs each such command
     while it holds the attempt's lock in GHA_LOG_DOWNLOAD_LOCKS, so that no other command
@@ -4399,7 +4406,7 @@ def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) ->
             attempt unless it is told the earlier attempt.
 
     Returns:
-        The output, or "" if `gh` fails.
+        The log, or "" if neither `gh run view` nor the GitHub API serves it.
     """
     attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
     cmd = ["gh", "run", "view", "--repo", repo, "--job", str(job), *attempt_args, "--log-failed"]
@@ -4418,7 +4425,12 @@ def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) ->
                     return log
         return request_util.run(cmd)
     except request_util.REQUEST_ERRORS:
+        pass
+    try:
+        log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    except request_util.REQUEST_ERRORS:
         return ""
+    return "".join(f"{job}\tUNKNOWN STEP\t{line}\n" for line in log.splitlines())
 
 
 def gha_remove_cached_logs(repo: str, run: int, attempt: int | None) -> None:
@@ -4448,17 +4460,16 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     """Return the log of a GitHub Actions job's failed steps, and the given annotations.
 
     The errors in the result are the job's failure annotations.  Warning and notice
-    annotations are omitted, because a step that succeeded can produce them.  If `gh`
-    cannot find the log of each step, the log is that of the whole job, without the lines
-    of its "Complete job" step and, if the runner set up the job, its "Set up job" step.
-    The log is unreadable if `gh` fails or prints nothing, as it does for a job that has
-    no failed step or whose log it cannot find.  The log is readable if `gh` prints only
-    the lines of the "Set up job" and "Complete job" steps, though the log in the result
-    is then empty.
+    annotations are omitted, because a step that succeeded can produce them.  If `log` is
+    the whole log of the job, as when `gh` cannot find the log of each step, the log in
+    the result is the whole log without the lines of the job's "Complete job" step and,
+    if the runner set up the job, its "Set up job" step.  The log is unreadable if `log`
+    is empty, as it is for a job that has no failed step or whose log neither `gh` nor
+    the GitHub API serves.  The log is readable if `log` holds only the lines of the "Set
+    up job" and "Complete job" steps, though the log in the result is then empty.
 
     Args:
-        log: the output of `gh run view --log-failed` for a job, as gha_log_failed
-            returns it.
+        log: the log of a job's failed steps, as gha_log_failed returns it.
         annotations: the job's failure annotations, as gha_failure_annotations returns
             them, or None if they cannot be read.
 
@@ -4470,7 +4481,8 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     parts = [line_fields[-1] for line_fields in fields]
     read = any(part.strip() for part in parts)
     # When `gh` cannot find the log of each step, it prints the whole log of the job,
-    # labeling each line "UNKNOWN STEP".  That log includes the lines of the "Set up job"
+    # labeling each line "UNKNOWN STEP", and so does gha_log_failed when it reads the
+    # log from the GitHub API.  That log includes the lines of the "Set up job"
     # and "Complete job" steps, which show no failure if the runner set up the job.  This
     # function does not trim the log of a step, because a step can print lines that look
     # like the runner's, as when it prints a downloaded job log.

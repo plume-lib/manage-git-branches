@@ -318,6 +318,12 @@ class FakeServer:
             return response if isinstance(response, str) else json.dumps(response)
         if cmd[:3] == ["gh", "run", "view"]:
             self.gh_log_requests.append(" ".join(cmd))
+            # Like `gh`, this prints no log of a job of run 100 while the run is in
+            # progress, even for a job that has finished.
+            run = self.gh.get("repos/org/repo/actions/runs/100")
+            if run is not None and run["status"] != "completed":
+                stderr = "run 100 is still in progress; logs will be available when it is complete"
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
             job = int(cmd[cmd.index("--job") + 1])
             if job not in self.gh_logs:
                 raise subprocess.CalledProcessError(1, cmd, "", "log not found")
@@ -888,6 +894,9 @@ class GhaLogFailedTest(unittest.TestCase):
                 subprocess.TimeoutExpired: if this writes part of the cache file and stops.
                 subprocess.CalledProcessError: if the cache file is partial.
             """
+            if cmd[:2] == ["gh", "api"]:
+                self.assertEqual(cmd[2], "repos/org/repo/actions/jobs/1/logs")
+                return "line 1\nline 2\n"
             if not cache_file.exists():
                 downloads.append(cmd)
                 cache_file.write_text("partial")
@@ -912,7 +921,11 @@ class GhaLogFailedTest(unittest.TestCase):
             mock.patch.object(request_util, "run", gh),
             mock.patch.object(request_util, "gh_api", gh_api),
         ):
-            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+            # The GitHub API serves the whole log of the job.
+            self.assertEqual(
+                rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2),
+                "1\tUNKNOWN STEP\tline 1\n1\tUNKNOWN STEP\tline 2\n",
+            )
             self.assertFalse(cache_file.exists())
             self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), self.log(1))
 
@@ -4306,6 +4319,7 @@ Cleaning up orphan processes
             [(101, "a", "failure"), (102, "b", None), (103, "c", "timed_out")],
         )
         s.gha_job(103, "Tests hung", "The job has exceeded the maximum execution time of 1m0s")
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = gha_log(GRADLE_429)
         # A run that is in progress has a job that failed transiently.
         output = self.assert_reruns(
             [], "--exit-4-if-not-transient", "--exit-3-if-reran", f"{self.RUN}/job/101"
@@ -4319,6 +4333,36 @@ Cleaning up orphan processes
         self.assertNotIn("b:", output)
         # Without the option, the exit status does not show it.
         self.assert_reruns([], self.RUN)
+
+    def test_in_progress_whole_log(self) -> None:
+        """A finished job of a run that is in progress is examined by its whole log.
+
+        `gh run view` prints no log of a run that is in progress, but the GitHub API serves
+        the whole log of each job that has finished.
+        """
+        s = self.server
+        s.gha_run("in_progress", None, [(104, "d", "failure"), (102, "b", None)])
+        s.gha_job(104, None)
+        for lines, status, classification in [
+            (("Test failed",), 4, "d: not transient"),
+            (("Connection reset",), 0, "d: transient: Connection reset"),
+        ]:
+            with self.subTest(lines=lines):
+                s.gh["repos/org/repo/actions/jobs/104/logs"] = gha_log(
+                    "Current runner version: '2.330.0'",
+                    "Complete job name: d",
+                    "##[group]Run ./gradlew build",
+                    "##[endgroup]",
+                    *lines,
+                    "##[error]Process completed with exit code 1.",
+                    "Cleaning up orphan processes",
+                )
+                output = self.assert_reruns(
+                    [], "--exit-4-if-not-transient", self.RUN, status=status
+                )
+                self.assertIn("Its status is in_progress.", output)
+                self.assertIn(classification, output)
+                self.assertNotIn("cannot read the log", output)
 
     def test_in_progress_unreadable_log(self) -> None:
         """An unreadable log of a run that is in progress does not make the status 1."""
