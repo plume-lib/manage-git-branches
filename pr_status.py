@@ -17,7 +17,7 @@ must not itself be in a git working copy, or pass that directory with -C):
   pr-status --no-change-report  # like pr-status, but print no change (for scripts)
 
 Inputs:
-  pr-status-config.json    hand-maintained:  repositories, notes, labels, decisions
+  pr-status-config.json    hand-maintained:  repositories, titles, labels, decisions
                            (optional; see default_config for the default, and
                            pr-status-config.md for the format)
   .pr-status-snapshot.json written by the previous run.  It records the facts of the
@@ -887,6 +887,10 @@ def external_link(model: Model, ref: str) -> str:
 # The mark that follows a PR whose CI failed.
 FAILED_MARK = "❌"
 
+# The mark of a PR that is in, or depends on, a cycle of dependencies:  a red clockwise
+# open circle arrow.
+CYCLE_MARK = '<span style="color:red">↻</span>'
+
 # Maps each character that can end a Markdown link's target early, such as the space in
 # "https://ci.example.com/a b", to its percent-encoding.
 MARKDOWN_LINK_TARGET_ESCAPES = str.maketrans({" ": "%20", "(": "%28", ")": "%29"})
@@ -1720,10 +1724,12 @@ class Model:
             unresolved review threads and how many of them are outdated, if the PR has any;
             a red X that links to the PR's failed check or its Checks tab (see
             Repo.failed_link) if the PR's CI failed, or else a green checkmark if its CI
-            completed and passed; and shuffle arrows (🔀) if merging the default branch, or a
+            completed and passed; shuffle arrows (🔀) if merging the default branch, or a
             branch that the PR's branch is updated from, into the PR would conflict, in any
-            file.  If GitHub could not say what the review threads and the CI results are, a
-            "?" replaces the first two parts.  The result is "" if no part applies.
+            file; and a red clockwise arrow (CYCLE_MARK) if the PR is in, or depends on, a
+            cycle of dependencies.  If GitHub could not say what the review threads and the
+            CI results are, a "?" replaces the first two parts.  The result is "" if no part
+            applies.
         """
         reviews_and_ci = self.repo.reviews_and_ci
         threads = reviews_and_ci.review_threads.get(n, [])
@@ -1738,6 +1744,8 @@ class Model:
             cell.append("✅")
         if n in self.repo.master_conflicts or self.conflicting_prerequisites(n):
             cell.append("🔀")
+        if n in self.cycle_affected:
+            cell.append(CYCLE_MARK)
         return " ".join(cell)
 
     def head_status(self, a: int, b: int) -> str:
@@ -2169,43 +2177,6 @@ def depends_on(model: Model, n: int, mark_failed: bool = False, short: bool = Fa
     return text
 
 
-def auto_notes(model: Model, n: int, master: bool = True) -> list[str]:
-    """Generate the notes about PR n that do not come from the config.
-
-    If master is false, omit the note about conflicts with the default branch, which the
-    table that contains the notes gives in another column, such as "Textual conflicts" or
-    "Depends on".
-
-    Returns:
-        Note fragments, each starting with a lowercase letter, which name each PR of model's
-        repository as "#N".
-    """
-    r = model.repo
-    notes = []
-    if n in model.cyclic:
-        notes.append("it is in a cycle of dependencies")
-    elif n in model.cycle_affected:
-        notes.append("it depends on a cycle of dependencies")
-    if n in model.lands_into:
-        notes.append(
-            f"it fixes, and lands into, {r.link(model.lands_into[n], short=True)}'s branch"
-        )
-    elif n in model.base_pr:
-        notes.append(f"its base branch is {r.link(model.base_pr[n], short=True)}'s branch")
-    landed = [c.number for c in model.stated_closed[n] if c.state == "landed"]
-    if landed:
-        notes.append(
-            f"its description still names the landed {r.links(landed, short=True)} as "
-            + ("a prerequisite" if len(landed) == 1 else "prerequisites")
-        )
-    if master and n in r.master_conflicts:
-        notes.append(
-            f"conflicts with `{r.default_branch}` in "
-            + and_list(f"`{f}`" for f in r.master_conflicts[n])
-        )
-    return notes
-
-
 def table_row(cells: Iterable[str]) -> str:
     """Return a Markdown table row containing cells.
 
@@ -2246,43 +2217,6 @@ def author_cells(repo: Repo, n: int, show_author: bool) -> list[str]:
         else the empty list.
     """
     return [repo.prs[n]["author"]["login"]] if show_author else []
-
-
-def capitalize(s: str) -> str:
-    """Capitalize the first letter of s, leaving the rest of s unchanged.
-
-    Returns:
-        s, with its first letter in uppercase.
-    """
-    return s[:1].upper() + s[1:] if s else s
-
-
-def unblocked_notes(model: Model, cfg: dict[str, Any], n: int, master: bool = True) -> str:
-    """Return the "Notes" cell of PR n in a table of unblocked PRs.
-
-    If master is false, omit the note about conflicts with the default branch.
-
-    Returns:
-        The PR's notes from the config, followed by the generated ones.
-    """
-    manual = cfg["repos"][model.repo.name].get("unblocked_notes", {}).get(str(n), "")
-    parts = ([manual] if manual else []) + auto_notes(model, n, master)
-    return capitalize("; ".join(parts))
-
-
-def detail_notes(model: Model, cfg: dict[str, Any], n: int, master: bool = True) -> str:
-    """Return the "Notes" cell of PR n in a table of PRs that have dependencies.
-
-    If master is false, omit the note about conflicts with the default branch.
-
-    Returns:
-        The PR's notes from the config, followed by the generated ones, as sentences.
-    """
-    manual = cfg["repos"][model.repo.name].get("detail_notes", {}).get(str(n), "")
-    parts = ([manual] if manual else []) + [
-        capitalize(s) + "." for s in auto_notes(model, n, master)
-    ]
-    return "  ".join(parts)
 
 
 def title(model: Model, cfg: dict[str, Any], n: int) -> str:
@@ -2755,7 +2689,6 @@ def unblocked_doc(
             "Title",
             "Directory",
             "Needed by",
-            "Notes",
         ]
         lines += [
             "",
@@ -2774,7 +2707,6 @@ def unblocked_doc(
                 title(m, cfg, n),
                 pr_directory(r, n, base),
                 needed_by(m, n, short=True),
-                unblocked_notes(m, cfg, n),
             ]
             lines.append(table_row(cells))
     # Each model, its excluded PRs that are open, and the reason for excluding them.
@@ -2886,9 +2818,10 @@ def gen_status(models: list[Model]) -> list[str]:
 
     Returns:
         The section's lines:  a "Status" heading and which PRs are in a cycle of dependencies,
-        which PRs conflict with the default branch, which dormant PRs the dependency chains
-        with conflicts omit (see Model.dormant_conflicting), and which dependent branches lack
-        their prerequisites' current commits; or no lines if there is no such PR or branch.
+        which PRs conflict with the default branch, which PRs' descriptions name a landed
+        prerequisite, which dormant PRs the dependency chains with conflicts omit (see
+        Model.dormant_conflicting), and which dependent branches lack their prerequisites'
+        current commits; or no lines if there is no such PR or branch.
     """
     lines = []
     for m in models:
@@ -2899,6 +2832,17 @@ def gen_status(models: list[Model]) -> list[str]:
         if conflicting:
             lines.append(
                 f"* {r.label} PRs that conflict with `{r.default_branch}`: {r.links(conflicting)}."
+            )
+        # A description can name a landed prerequisite in prose, such as "This builds on #12.",
+        # which updating the description's landing-order lines does not change.
+        stale = [
+            f"{r.link(n)} ({r.links(landed)})"
+            for n in sorted(m.open)
+            if (landed := [c.number for c in m.stated_closed[n] if c.state == "landed"])
+        ]
+        if stale:
+            lines.append(
+                f"* {r.label} PRs whose descriptions name a landed prerequisite: {and_list(stale)}."
             )
         if m.dormant_conflicting:
             lines.append(f"* {dormant_note(m)}.")
@@ -3082,25 +3026,22 @@ def gen_details(model: Model, cfg: dict[str, Any], label: str | None) -> list[st
         "Depends on",
         "Stated in description",
         "Branch contains prerequisites' commits",
-        "Notes",
     ]
     lines = [table_row(heading), "|" + " --- |" * len(heading)]
     for n in shown:
         t = title(model, cfg, n)
-        has_prerequisite = bool(model.direct[n] or model.external[n])
-        if has_prerequisite:
+        if model.direct[n] or model.external[n]:
             cells = dependency_cells(model, n)
         else:
             cells = ["none", "not applicable", branch_contains(model, n)]
-        # The "Depends on" cell of a PR that has a prerequisite marks the PR's conflict with
-        # the default branch, unless a direct prerequisite conflicts too.
-        notes = detail_notes(model, cfg, n, master=not has_prerequisite)
+        # The table has no "Unresolved threads" cell, which marks a cycle in other tables.
+        if n in model.cycle_affected:
+            cells[0] += " " + CYCLE_MARK
         row = [
             r.link(n) + " " + t,
             *author_cells(r, n, r.show_author),
             model.assigned_to(n),
             *cells,
-            notes,
         ]
         lines.append(table_row(row))
     return headed("Dependency details", label, lines)
@@ -3211,7 +3152,6 @@ def gen_independent(model: Model, cfg: dict[str, Any], label: str | None) -> lis
     independent = model.independent()
     if not independent:
         return []
-    notes = cfg["repos"][r.name].get("independent_notes", {})
     heading = [
         "PR",
         *author_heading(r.show_author),
@@ -3219,13 +3159,9 @@ def gen_independent(model: Model, cfg: dict[str, Any], label: str | None) -> lis
         "Unresolved threads",
         "Title",
         "Textual conflicts",
-        "Notes",
     ]
     lines = [table_row(heading), "|" + " --- |" * len(heading)]
     for n in independent:
-        note = notes.get(str(n), "")
-        auto = auto_notes(model, n, master=False)
-        note = capitalize("; ".join(([note] if note else []) + auto))
         cells = [
             r.link(n),
             *author_cells(r, n, r.show_author),
@@ -3233,7 +3169,6 @@ def gen_independent(model: Model, cfg: dict[str, Any], label: str | None) -> lis
             model.unresolved_threads(n),
             title(model, cfg, n),
             textual_conflicts(model, cfg, n),
-            note,
         ]
         lines.append(table_row(cells))
     return headed("Independent PRs", label, lines)
@@ -3304,15 +3239,11 @@ def gen_unblocked(model: Model, cfg: dict[str, Any], base: str, label: str | Non
         model,
         cfg,
         base,
-        ["Needed by", "Textual conflicts", "Notes"],
+        ["Needed by", "Textual conflicts"],
         [
             (
                 n,
-                [
-                    needed_by(model, n, short=True),
-                    textual_conflicts(model, cfg, n),
-                    unblocked_notes(model, cfg, n, master=False),
-                ],
+                [needed_by(model, n, short=True), textual_conflicts(model, cfg, n)],
             )
             for n in unblocked
         ],
@@ -3341,17 +3272,8 @@ def gen_blocked(model: Model, cfg: dict[str, Any], base: str, label: str | None)
         model,
         cfg,
         base,
-        ["Depends on", "Stated in description", "Branch contains prerequisites' commits", "Notes"],
-        [
-            (
-                n,
-                [
-                    *dependency_cells(model, n, mark_failed=True),
-                    detail_notes(model, cfg, n, master=False),
-                ],
-            )
-            for n in blocked
-        ],
+        ["Depends on", "Stated in description", "Branch contains prerequisites' commits"],
+        [(n, dependency_cells(model, n, mark_failed=True)) for n in blocked],
     )
     return headed("Blocked PRs", label, table)
 
@@ -4595,7 +4517,7 @@ def default_config(base: str, repo_name: str | None = None) -> dict[str, Any]:
     has_own_pr).  Clones are grouped by repository name, so the clones of a repository and
     of its forks are counted together, and the repository of a group is the one that the
     most clones in the group are clones of, or its upstream.
-    The config has no notes or decisions, and its only document is pr-status.md.
+    The config has no decisions, and its only document is pr-status.md.
     (Its "Unblocked PRs" sections serve in place of an unblocked document.)
 
     Args:

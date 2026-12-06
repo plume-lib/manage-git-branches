@@ -167,7 +167,7 @@ class ReadConfigFileTest(unittest.TestCase):
             "extra_dependencies": [[1, 2, 3], [1, "2"]],
             "extra_external_dependencies": {"x": ["o/r#5", "o/r"]},
             "titles": {"527": 5},
-            "detail_notes": {"530": "a\nb"},
+            "labels": {"530": "a\nb"},
             "show_author": "yes",
         }
         self.assertEqual(
@@ -190,7 +190,7 @@ class ReadConfigFileTest(unittest.TestCase):
                     ' not a PR such as "ORG/REPO#95"'
                 ),
                 'repos.daikon.titles."527" is 5, not a string on one line',
-                'repos.daikon.detail_notes."530" is "a\\nb", not a string on one line',
+                'repos.daikon.labels."530" is "a\\nb", not a string on one line',
                 'repos.daikon.show_author is "yes", not true or false',
             ],
         )
