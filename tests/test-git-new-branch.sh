@@ -549,11 +549,17 @@ if [ "$(git -C "${fresh}" rev-parse --path-format=absolute --git-common-dir)" \
 fi
 
 # `--copy`:  an independent clone whose contents, and whose status, are the
-# source's.
+# source's, without the lock that a running `git-push-to` holds on the source
+# (see `lock_working_tree` in common-functions.sh).
+ln -s "$$ git-push-to elsewhere" "${modes}/.git/manage-git-branches-lock"
 if ! out="$(cd "${modes}" && "${GIT_NEW_BRANCH}" --copy copied 2>&1)"; then
   fail "nonzero exit status for --copy: ${out}"
 fi
+rm -f "${modes}/.git/manage-git-branches-lock"
 copied="${modes_parent}/modes-branch-copied"
+if [ -L "${copied}/.git/manage-git-branches-lock" ]; then
+  fail "--copy copied the lock of the source's working tree"
+fi
 if [ ! -d "${copied}/.git" ]; then
   fail "--copy's .git is not a directory"
 fi

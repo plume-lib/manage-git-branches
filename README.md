@@ -172,13 +172,16 @@ The commands are:
   once the agent can run, asks the agent to do its task again.
 
   It locks each directory before it first examines it, and holds the lock
-  until it exits; `git-pull-upstream` does the same.  While another run of
-  `git-push-to` or `git-pull-upstream` holds a directory's lock, as when that
-  run's AI agent is resolving a merge's conflicts there, `git-push-to`
-  refuses the directory, and the chain fails, with a diagnostic that names
-  the other run's process.  It changes nothing in a refused directory, not
-  even AGENT-TODO.md.  A lock whose process is no longer running is removed
-  by the next run that finds it.
+  until the chain ends; `git-pull-upstream` locks its directory until it
+  exits.  While another run of `git-push-to` or `git-pull-upstream` holds a
+  directory's lock, as when that run's AI agent is resolving a merge's
+  conflicts there, `git-push-to` refuses the directory, and the chain fails,
+  with a diagnostic that names the other run's process.  It changes nothing
+  in a refused directory, not even AGENT-TODO.md.  The next run that finds a
+  lock whose process is no longer running removes the lock.  A run on
+  another host, or in another PID namespace such as a container's, cannot
+  tell whether the process is running, so it refuses the directory and
+  names the lock, which a person can remove.
 
   With `--summary FILE`, it appends to FILE each change by the agent to
   review, each commit that a hook rejected and that it did not make again,

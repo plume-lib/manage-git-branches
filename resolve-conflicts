@@ -305,8 +305,18 @@ first_busy_dir() {
     esac
     if first_holder="$(working_tree_lock_holder "${first_dir}")"; then
       first_label='another script is working in it'
-      busy_clause="${first_holder#* } (process ${first_holder%% *}) is working in ${first_dir}"
-      first_note="$(process_description "${first_holder%% *}" "${first_holder#* }") holds the lock of the directory."
+      first_pid="${first_holder%% *}"
+      first_name="${first_holder#* }"
+      case "${first_name}" in
+        *' '*)
+          busy_clause="${first_name%% *} (process ${first_pid} on ${first_name#* }) holds the lock of ${first_dir}"
+          first_note="This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  If it is no longer running, remove the lock $(working_tree_lock_path "${first_dir}")."
+          ;;
+        *)
+          busy_clause="${first_name} (process ${first_pid}) is working in ${first_dir}"
+          first_note="$(process_description "${first_pid}" "${first_name}") holds the lock of the directory."
+          ;;
+      esac
     elif first_note="$(agent_merge_note "${first_dir}")"; then
       first_label='an AI agent is working on its merge in progress'
       busy_clause="an AI agent is working on the merge in progress in ${first_dir}"

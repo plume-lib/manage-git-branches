@@ -493,7 +493,13 @@ printf '%s\n' '#!/bin/sh' 'while :; do sleep 1; done' > "${WORK_DIR}/holder-bin/
 sh "${WORK_DIR}/holder-bin/git-pull-upstream" &
 holder_pid=$!
 holder_lock="$(git -C "${case_dir}/myrepo-branch-fix" rev-parse --absolute-git-dir)/manage-git-branches-lock"
-ln -s "${holder_pid} git-pull-upstream" "${holder_lock}"
+# The place where the scripts run, as `process_place` in common-functions.sh
+# prints it.
+namespace="$(readlink /proc/self/ns/pid 2> /dev/null)" || namespace=''
+namespace="${namespace#'pid:['}"
+namespace="${namespace%']'}"
+place="$(uname -n)${namespace:+/${namespace}}"
+ln -s "${holder_pid} git-pull-upstream ${place}" "${holder_lock}"
 holder_tty="$(ps -o tty= -p "${holder_pid}" | tr -d ' ')"
 case "${holder_tty}" in
   '' | '?' | '??') holder_where='' ;;
@@ -529,12 +535,37 @@ expected="$(printf '%s\n' \
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 7)" != "${expected}" ]; then
   fail "locked: wrong summary: ${resolve_output}"
 fi
-if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-pull-upstream" ]; then
+if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-pull-upstream ${place}" ]; then
   fail "locked: the lock of fix changed"
 fi
 expected="$(printf '%s\n' one two-feature two-main three)"
 if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
   fail "locked: the chain was not pushed up to the directory before fix"
+fi
+
+## A chain stops just before a directory whose lock a script on another host
+## holds, because resolve-conflicts cannot tell whether that script is
+## running.
+setup_case locked-elsewhere
+git -C "${case_dir}/seed" push -q origin main:refs/heads/fix
+git clone -q -b fix "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-fix"
+git -C "${case_dir}/myrepo-branch-fix" config pull.rebase false
+holder_lock="$(git -C "${case_dir}/myrepo-branch-fix" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+ln -s "4242 git-pull-upstream another-host" "${holder_lock}"
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-fix')"
+resolve_conflicts
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "locked-elsewhere: resolve-conflicts succeeded: ${resolve_output}"
+fi
+if printf '%s\n' "${resolve_output}" | grep -q 'git-push-to .*myrepo-branch-fix'; then
+  fail "locked-elsewhere: git-push-to ran on fix: ${resolve_output}"
+fi
+if ! printf '%s\n' "${resolve_output}" \
+  | grep -q "git-pull-upstream (process 4242 on another-host) holds the lock of myrepo-branch-fix, so no chain pushes into it:  .*remove the lock ${holder_lock}\\.$"; then
+  fail "locked-elsewhere: the lock on another host was not reported: ${resolve_output}"
+fi
+if [ "$(readlink "${holder_lock}")" != "4242 git-pull-upstream another-host" ]; then
+  fail "locked-elsewhere: the lock of fix changed"
 fi
 
 echo "${SCRIPT_NAME}: all tests passed"
