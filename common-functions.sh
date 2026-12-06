@@ -229,7 +229,9 @@ make_temp_dir() {
 ## 'rm -rf -- "${temp_dir}"', if it is given, when this shell exits or when
 ## SIGHUP, SIGINT, or SIGTERM ends it.  The traps replace any earlier traps
 ## for those conditions, such as those of `make_temp_dir`, so CLEANUP must do
-## what they did.  `lock_working_tree` records a lock that it takes in a
+## what they did.  Under bash, this function removes any earlier SIGINT trap
+## instead, and the EXIT trap does the work when SIGINT ends this shell.
+## `lock_working_tree` records a lock that it takes in a
 ## subshell, such as one that runs a chain of `git-push-to`, in the file,
 ## which outlives the subshell, so the main shell releases that lock too.  As
 ## in `trap_branch_cleanup`, each signal handler restores the default
@@ -263,11 +265,15 @@ init_working_tree_locks() {
   # the /bin/sh of Debian and Ubuntu, does not run the EXIT trap when SIGINT
   # ends it, and SIGINT ends it whether or not the command handles SIGINT.
   # Dash leaves BASH_VERSION unset.  The expansion is in single quotes
-  # because checkbashisms reports any expansion of BASH_VERSION.
+  # because checkbashisms reports any expansion of BASH_VERSION.  Under bash,
+  # an earlier SIGINT trap, such as that of `make_temp_dir`, would clear the
+  # EXIT trap and leave the locks behind, so this function removes it.
   eval 'iwtl_bash_version="${BASH_VERSION:-}"'
   if [ -z "${iwtl_bash_version}" ]; then
     # shellcheck disable=SC2064
     trap "${iwtl_cleanup}"'; trap - INT EXIT; kill -s INT "$$"' INT
+  else
+    trap - INT
   fi
 }
 
@@ -301,7 +307,10 @@ process_place() {
 ## cannot both create it.  Returns 0 if this script already holds the lock,
 ## or if a process that runs this script, directly or indirectly, holds it,
 ## as when `fix-ci` runs `git-pull-upstream`:  that process works on the
-## directory through this script.  Sets ${lwt_acquired} to 1 if this call
+## directory through this script.  That exception does not apply to a lock
+## that `git-push-to` or `git-pull-upstream` holds, because each of them
+## runs an AI agent that resolves a merge's conflicts, and that agent must
+## not run a script that works on the merge.  Sets ${lwt_acquired} to 1 if this call
 ## created the lock, and to 0 otherwise.  If a script that is no longer
 ## running left the lock, as when SIGKILL ended it, this function removes the
 ## lock, with a diagnostic, and takes it.  Returns 1, after printing a
@@ -349,9 +358,14 @@ lock_working_tree() {
       return 1
     fi
     if process_runs_script "${lwt_pid}" "${lwt_name}"; then
-      if is_ancestor_process "${lwt_pid}"; then
-        return 0
-      fi
+      case "${lwt_name}" in
+        git-push-to | git-pull-upstream) ;;
+        *)
+          if is_ancestor_process "${lwt_pid}"; then
+            return 0
+          fi
+          ;;
+      esac
       echo "${SCRIPT_NAME}: ${lwt_name} (process ${lwt_pid}) is working in $1; run \`${SCRIPT_NAME}\` again after it finishes" >&2
       return 1
     fi

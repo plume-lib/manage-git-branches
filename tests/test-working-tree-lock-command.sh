@@ -3,7 +3,8 @@
 # Tests `working-tree-lock`:
 #  * "lock" locks working trees for a script, which other scripts then
 #    refuse, and which a process that the script runs can lock again, as
-#    `git-pull-upstream` can when `fix-ci` runs it.
+#    `git-pull-upstream` can when `fix-ci` runs it, unless the script is
+#    `git-push-to` or `git-pull-upstream`.
 #  * "lock" refuses a working tree whose lock another running script holds,
 #    and then releases the locks that it took.
 #  * "unlock" releases only the script's own locks.
@@ -136,6 +137,34 @@ if [ "$(cat "${workdir}/lock-in-child")" != "$(cat "${workdir}/parent-pid") fix-
 fi
 if [ -n "$(lock_of two)" ]; then
   fail "the parent's unlock did not unlock two: $(lock_of two)"
+fi
+
+# A process that `git-push-to` runs, such as a command of the AI agent that
+# resolves a merge's conflicts, cannot lock `git-push-to`'s working trees.
+# The stand-in script git-push-to locks two, and runs fix-ci-child, which
+# tries to lock two too.
+cat > "${workdir}/holder-bin/git-push-to" << EOF
+#!/bin/sh
+"${REPO_DIR}/working-tree-lock" lock "\$\$" git-push-to "${workdir}/two" || exit 3
+echo "\$\$" > "${workdir}/parent-pid"
+sh "${workdir}/holder-bin/fix-ci-child"
+status=\$?
+"${REPO_DIR}/working-tree-lock" unlock "\$\$" git-push-to "${workdir}/two"
+exit "\${status}"
+EOF
+if sh "${workdir}/holder-bin/git-push-to"; then
+  status=0
+else
+  status=$?
+fi
+if [ "${status}" -ne 1 ]; then
+  fail "a process that git-push-to runs got status ${status}, not 1, when it locked git-push-to's working tree"
+fi
+if ! grep -q "^fix-ci-child: git-push-to (process $(cat "${workdir}/parent-pid")) is working in ${workdir}/two; run \`fix-ci-child\` again after it finishes$" "${workdir}/errors"; then
+  fail "a process that git-push-to runs did not name git-push-to when it could not lock git-push-to's working tree"
+fi
+if [ -n "$(lock_of two)" ]; then
+  fail "the stand-in git-push-to did not unlock two: $(lock_of two)"
 fi
 
 # A failed lock releases the locks that it took:  two is free, one is not.

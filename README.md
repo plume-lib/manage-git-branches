@@ -180,7 +180,9 @@ The commands are:
   `git-push-to` refuses the directory, and the chain fails, with a
   diagnostic that names the other script's process.  A process that the
   holder runs, directly or indirectly, can work in the directory, as
-  `git-pull-upstream` can when `fix-ci` runs it.  `git-push-to` changes
+  `git-pull-upstream` can when `fix-ci` runs it, unless the holder is
+  `git-push-to` or `git-pull-upstream`, whose AI agent must not run a script
+  that works on the merge that the agent resolves.  `git-push-to` changes
   nothing in a refused directory, not even AGENT-TODO.md.  The next run that
   finds a lock whose process is no longer running removes the lock.  A run
   on another host, or in another PID namespace such as a container's, cannot
@@ -376,8 +378,8 @@ The commands are:
   While a run works in a directory and in its related pull requests'
   directories, it holds their locks, as `git-push-to` does, so that no run
   of `git-push-to` or `git-pull-upstream` merges into them meanwhile.  It
-  skips a pull request if another script holds one of those locks, and
-  lists the skipped directories at the end.
+  skips a pull request if it cannot take one of those locks, as when another
+  script holds it, and lists the skipped directories at the end.
 
   With `--dry-run`, it prints the directories, the pull requests, and the
   related pull requests' directories, but runs nothing.  `--agent` is passed

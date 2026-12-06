@@ -174,7 +174,9 @@
 # a person can remove.  A process that the lock's holder runs, directly or
 # indirectly, can lock the directory too, without replacing the holder's
 # lock, as `git-pull-upstream` can when `fix-ci` runs it:  that process works
-# on the directory for the holder.
+# on the directory for the holder.  That exception does not apply when the
+# holder is this script or `git-pull-upstream`, whose AI agent must not run
+# a script that works on the merge that the agent resolves.
 
 # Rebasing
 #

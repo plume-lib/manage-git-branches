@@ -16,12 +16,14 @@
 # "/bin/bash /home/me/bin/fix-ci".  The lock records both, and the host
 # and PID namespace in which this command runs (see `process_place` in
 # common-functions.sh), so that another script can name its owner and can
-# tell when the owner is no longer running.  Each DIRECTORY is in a working tree, such as ".".
+# tell when the owner is no longer running.  Each DIRECTORY is in a working
+# tree, such as ".".
 #
 # "lock" locks the working tree of each DIRECTORY, in order.  It succeeds
 # for a working tree that the script already locked, and for one whose lock
 # a process that runs the script, directly or indirectly, holds, as when
-# `crreview-resolve-all` runs `crreview-resolve`.  If another running script
+# `crreview-resolve-all` runs `crreview-resolve`, unless that process is
+# `git-push-to` or `git-pull-upstream`.  If another running script
 # holds the lock of some DIRECTORY, it prints a diagnostic that names that
 # script, such as
 #   fix-ci: git-push-to (process 4242) is working in /home/me/myrepo-branch-feature; run `fix-ci` again after it finishes

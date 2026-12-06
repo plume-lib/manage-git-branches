@@ -706,9 +706,10 @@ agent_todo_state() {
 # The directories where `crreview-resolve` or the crreview-resolve skill
 # failed, one per line.
 failed=""
-# The directories that were skipped, because another script was working in
-# them or in the directory of a related pull request, one per line.
-busy=""
+# The directories in which crreview-resolve did not run, because this
+# script could not lock their working trees or those of their related pull
+# requests, as when another script was working in one of them, one per line.
+lock_failed_dirs=""
 # The directories where the user should address the comments in an
 # interactive session, because `crreview-resolve` refused to run Codex or
 # the non-interactive session of the skill failed, one per line.
@@ -829,7 +830,7 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
   # pull requests' runs do not keep them.
   # The working trees whose locks this run took, one per line.
   locked_dirs=""
-  run_busy=false
+  run_lock_failed=false
   # The loop runs in this shell, not in a pipe's subshell, so that its
   # assignments last.  It splits ${run_dirs} on newlines only, without
   # expanding patterns.
@@ -839,7 +840,7 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
   set -f
   for run_dir in ${run_dirs}; do
     if ! lock_working_tree "${run_dir}"; then
-      run_busy=true
+      run_lock_failed=true
       break
     fi
     if [ "${lwt_acquired}" -eq 1 ]; then
@@ -849,12 +850,12 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
   done
   set +f
   IFS="${run_ifs}"
-  if [ "${run_busy}" = true ]; then
+  if [ "${run_lock_failed}" = true ]; then
     printf '%s' "${locked_dirs}" | while IFS= read -r locked_dir; do
       unlock_working_tree "${locked_dir}"
     done
-    echo "${SCRIPT_NAME}: skipping ${dir}, because another script is working in it or in the directory of a related pull request"
-    busy="${busy}${dir}
+    echo "${SCRIPT_NAME}: skipping ${dir}, because this script could not lock its working tree or that of a related pull request" >&2
+    lock_failed_dirs="${lock_failed_dirs}${dir}
 "
     status=1
     continue
@@ -898,9 +899,9 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
   done
 done 3< "${work}/plan"
 
-if [ -n "${busy}" ]; then
-  echo "${SCRIPT_NAME}: another script was working in these directories, or in those of their related pull requests, so crreview-resolve did not run there:" >&2
-  printf '%s' "${busy}" >&2
+if [ -n "${lock_failed_dirs}" ]; then
+  echo "${SCRIPT_NAME}: crreview-resolve did not run in these directories, because this script could not lock their working trees or those of their related pull requests:" >&2
+  printf '%s' "${lock_failed_dirs}" >&2
 fi
 
 if [ -n "${failed}" ]; then
