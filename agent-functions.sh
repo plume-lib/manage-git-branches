@@ -157,8 +157,9 @@ index_digest() {
 ##
 ## An agent that fails, other than by running out of time or by a signal, as
 ## when the user interrupts it, without changing HEAD, the index, or any file
-## of the working tree, even one that git ignores, did no work that anyone
-## must review, and it might succeed if it is run again, as when its service
+## of the working tree, even one that git ignores, other than AGENT-TODO.md,
+## which another program can write meanwhile, did no work that anyone must
+## review, and it might succeed if it is run again, as when its service
 ## was briefly unavailable.  It is run again, up to ${agent_retries} more
 ## times, each after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE}
 ## seconds, 60 by default.  All of the attempts, with the pauses between
@@ -399,7 +400,7 @@ run_agent() {
     if [ "${run_agent_watched}" -eq 0 ] \
       || [ "$(git rev-parse --verify --quiet HEAD)" != "${run_agent_head}" ] \
       || [ "$(index_digest)" != "${run_agent_index}" ] \
-      || [ -n "$(: | working_tree_changes "${run_agent_paths}" "${run_agent_marker}")" ]; then
+      || [ -n "$(printf '%s\n' "${agent_todo_file}" | working_tree_changes "${run_agent_paths}" "${run_agent_marker}")" ]; then
       run_agent_remove_marker
       return 1
     fi

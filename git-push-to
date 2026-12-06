@@ -311,7 +311,9 @@
 # automatic merge of the rest can combine changes that do not fit together,
 # such as a call to a method that the other side renamed.  It can also
 # delete files, but it cannot create one:  a command that it runs can create
-# files as a side effect, which would then be committed.  It cannot change a
+# files as a side effect, which would then be committed.  AGENT-TODO.md is an
+# exception, because another program, such as a script that runs in the same
+# directory, can write it while the agent runs.  It cannot change a
 # hook in the working tree, as with `core.hooksPath` ".githooks", unless the
 # hook has conflicts, because this script's commit would run it outside the
 # agent's sandbox.  It can, however, change a tracked file that a hook or the
@@ -388,7 +390,11 @@
 # deletes the file if it has no entry left and you added nothing to it.
 # `prune_agent_todo` in agent-functions.sh says which entries are deleted.
 # When the agent could not resolve the conflicts, the entry also tells an AI
-# agent that reads it to ask a person for help with them.  But when the
+# agent that reads it to ask a person for help with them.  When this script
+# rejected the agent's resolution only because files that the agent must not
+# change changed while it ran, the entry names those files, and says to
+# review the resolution and finish the merge if another program changed
+# them, and to ask a person for help otherwise.  But when the
 # agent was not ready to run, or failed each time without changing anything
 # and then was not ready to run, the entry instead says that running this
 # script again, once the agent can run, asks the agent to do its task again;

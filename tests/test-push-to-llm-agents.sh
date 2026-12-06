@@ -375,9 +375,10 @@ case "${push_output}" in
 esac
 
 ## When the agent's work is rejected, the user is told how to continue its
-## session.
+## session.  The agent deletes the conflicted file, which no other program
+## would do, so the entry in AGENT-TODO.md asks for a person's help.
 setup_case session
-push_to create --llm
+push_to delete-conflicted --llm
 check_not_resolved "rejected resolution"
 ## The command that continues Claude's session names the session that the
 ## stub was given.  The directory is a physical path, as on macOS, where

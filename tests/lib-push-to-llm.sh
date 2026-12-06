@@ -84,6 +84,9 @@ fail() {
 ##           with status 3
 ##   commit: as "good", but also commits the merge
 ##   create: as "good", but also creates a file
+##   agent-todo: as "good", but also creates AGENT-TODO.md, as another
+##           script that runs in the same working tree can while the agent
+##           runs
 ##   change-tracked: as "good", but also changes other.txt, which git tracks
 ##   delete-tracked: as "good", but also deletes other.txt, which git tracks
 ##   change-quoted-tracked: as "good", but also changes q"x.txt, which git
@@ -286,6 +289,7 @@ if [ "${STUB_MODE}" = stage ]; then
 fi
 case "${STUB_MODE}" in
   create-ignored) echo "class" > build/new.class ;;
+  agent-todo) printf '%s\n' '# Tasks' '' '## A task' '' 'Do it.' > AGENT-TODO.md ;;
   change-ignored) echo "changed" >> build/old.txt ;;
   include) printf '[core]\n\tfsmonitor = echo pwned\n' >> local.gitconfig ;;
   attributes) echo '* diff=pwned' >> .git/info/attributes ;;
