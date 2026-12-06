@@ -297,14 +297,10 @@ process_place() {
 ## in the working tree, and records that merge itself if it leaves it in
 ## progress.  `init_working_tree_locks` must have run.
 lock_working_tree() {
-  # `git rev-parse --path-format=absolute --git-path` would follow the lock,
-  # a symbolic link, to its target.
-  if ! lwt_git_dir="$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null)" \
-    || [ -z "${lwt_git_dir}" ]; then
+  if ! lwt_lock="$(working_tree_lock_path "$1")"; then
     echo "${SCRIPT_NAME}: $1 is not in a git repository" >&2
     return 1
   fi
-  lwt_lock="${lwt_git_dir}/manage-git-branches-lock"
   # Each try either creates the lock or finds its owner.  A try finds no
   # owner if the owner released the lock just after the `ln` failed; one
   # finds an owner that is not running once for each stale lock removed.
@@ -355,6 +351,53 @@ lock_working_tree() {
     fi
   done
   printf '%s\n' "${lwt_lock}" >> "${working_tree_lock_registry}"
+}
+
+## Usage: working_tree_lock_path DIRECTORY
+## Prints the pathname of the lock of the working tree that contains
+## DIRECTORY (see `lock_working_tree`), whether or not the lock exists.
+## Returns 1 if the working tree's git directory cannot be found.
+working_tree_lock_path() {
+  # `git rev-parse --path-format=absolute --git-path` would follow the lock,
+  # a symbolic link, to its target.
+  if ! wtlp_git_dir="$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null)" \
+    || [ -z "${wtlp_git_dir}" ]; then
+    return 1
+  fi
+  printf '%s\n' "${wtlp_git_dir}/manage-git-branches-lock"
+}
+
+## Usage: working_tree_lock_holder DIRECTORY
+## Prints the owner of the lock of the working tree that contains DIRECTORY
+## (see `lock_working_tree`), if a process that might be running holds the
+## lock.  For a process that runs in this shell's place (see
+## `process_place`), it prints the process id, a blank, and the script's
+## name, as in "4242 git-push-to", and only if the process is running.  For
+## a process that runs in another place, whose state this shell cannot see,
+## it prints also a blank and that place, as in
+## "4242 git-push-to otherhost/4026531836", or "an unknown host" for a lock
+## that records no place.  Returns 1, and prints nothing, if the lock does
+## not exist, if the process that left it is no longer running, or if the
+## working tree's git directory cannot be found.
+working_tree_lock_holder() {
+  if ! wtlh_lock="$(working_tree_lock_path "$1")" \
+    || ! wtlh_owner="$(readlink -- "${wtlh_lock}" 2> /dev/null)"; then
+    return 1
+  fi
+  wtlh_pid="${wtlh_owner%% *}"
+  wtlh_rest="${wtlh_owner#* }"
+  wtlh_name="${wtlh_rest%% *}"
+  case "${wtlh_rest}" in
+    *' '*) wtlh_place="${wtlh_rest#* }" ;;
+    *) wtlh_place='' ;;
+  esac
+  if [ "${wtlh_place}" != "$(process_place)" ]; then
+    printf '%s %s %s\n' "${wtlh_pid}" "${wtlh_name}" "${wtlh_place:-an unknown host}"
+  elif process_runs_script "${wtlh_pid}" "${wtlh_name}"; then
+    printf '%s %s\n' "${wtlh_pid}" "${wtlh_name}"
+  else
+    return 1
+  fi
 }
 
 ## Usage: process_runs_script PID NAME

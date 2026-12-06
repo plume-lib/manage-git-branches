@@ -328,7 +328,10 @@ The commands are:
   with `--claude` (or `--codex`), which asks an AI agent for help, and with
   `--no-pull-first`.  Before the first chain that starts with a directory,
   it pulls that directory, with `git-push-to` given that single directory,
-  unless an earlier chain pushed into it.  It ends with a summary of the
+  unless an earlier chain pushed into it.  It stops a chain just before a
+  busy directory:  one whose lock another running script holds (see
+  `git-push-to`), or one in which an AI agent is working on a merge in
+  progress.  It ends with a summary of the
   chains and pulls that were skipped, that failed, or that have changes by
   the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
