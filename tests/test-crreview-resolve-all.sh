@@ -681,10 +681,17 @@ if [ -s "${work}/claude.log" ]; then
   fail "claude ran without the skill in: $(cat "${work}/claude.log")"
 fi
 
+# The place where the scripts run, as `process_place` in common-functions.sh
+# prints it.
+namespace="$(readlink /proc/self/ns/pid 2> /dev/null)" || namespace=''
+namespace="${namespace#'pid:['}"
+namespace="${namespace%']'}"
+place="$(uname -n)${namespace:+/${namespace}}"
+
 # Each run's working trees are locked while the run works in them, by the
 # process of crreview-resolve-all, and unlocked afterward.
 case "$(cat "${work}/locks/proj-branch-feature")" in
-  [0-9]*" crreview-resolve-all") ;;
+  [0-9]*" crreview-resolve-all ${place}") ;;
   *) fail "crreview-resolve-all did not lock the working tree of a run: $(cat "${work}/locks/proj-branch-feature")" ;;
 esac
 if [ -L "$(git -C "${scan}/proj-branch-feature" rev-parse --absolute-git-dir)/manage-git-branches-lock" ]; then
@@ -700,7 +707,7 @@ printf '#!/bin/sh\nwhile :; do sleep 1; done\n' > "${work}/holder-bin/git-push-t
 sh "${work}/holder-bin/git-push-to" &
 holder_pid=$!
 holder_lock="$(git -C "${scan}/proj-branch-warns" rev-parse --absolute-git-dir)/manage-git-branches-lock"
-ln -s "${holder_pid} git-push-to" "${holder_lock}"
+ln -s "${holder_pid} git-push-to ${place}" "${holder_lock}"
 : > "${work}/runs.log"
 output="$(CDPATH='' cd -- "${scan}" \
   && GH_REPO=someone/outer "${CRREVIEW_RESOLVE_ALL}" --agent codex < /dev/null 2>&1)"
@@ -721,7 +728,7 @@ case "${output}" in
 proj-branch-warns"*) ;;
   *) fail "crreview-resolve-all did not report the locked working tree: ${output}" ;;
 esac
-if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-push-to" ]; then
+if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-push-to ${place}" ]; then
   fail "crreview-resolve-all changed the lock that another script holds"
 fi
 rm -f "${holder_lock}"

@@ -13,9 +13,10 @@
 #
 # PID is the process id of the script, usually its "$$", and NAME is its
 # name, such as "fix-ci", which its command line must show, as in
-# "/bin/bash /home/me/bin/fix-ci".  The lock records both, so that another
-# script can name its owner and can tell when the owner is no longer
-# running.  Each DIRECTORY is in a working tree, such as ".".
+# "/bin/bash /home/me/bin/fix-ci".  The lock records both, and the host
+# and PID namespace in which this command runs (see `process_place` in
+# common-functions.sh), so that another script can name its owner and can
+# tell when the owner is no longer running.  Each DIRECTORY is in a working tree, such as ".".
 #
 # "lock" locks the working tree of each DIRECTORY, in order.  It succeeds
 # for a working tree that the script already locked, and for one whose lock
@@ -97,7 +98,10 @@ case "$3" in
     exit 2
     ;;
 esac
-working_tree_lock_owner="$2 $3"
+working_tree_lock_place="$(process_place)"
+working_tree_lock_owner="$2 $3 ${working_tree_lock_place}"
+owner_pid="$2"
+owner_name="$3"
 shift 3
 
 if [ "${action}" = unlock ]; then
@@ -108,12 +112,12 @@ if [ "${action}" = unlock ]; then
 fi
 
 # A lock whose owner is not running would be removed as stale.
-if ! process_runs_script "${working_tree_lock_owner%% *}" "${working_tree_lock_owner#* }"; then
-  echo "${SCRIPT_NAME}: process ${working_tree_lock_owner%% *} is not running ${working_tree_lock_owner#* }" >&2
+if ! process_runs_script "${owner_pid}" "${owner_name}"; then
+  echo "${SCRIPT_NAME}: process ${owner_pid} is not running ${owner_name}" >&2
   exit 2
 fi
 # The diagnostics of `lock_working_tree` speak for the script.
-SCRIPT_NAME="${working_tree_lock_owner#* }"
+SCRIPT_NAME="${owner_name}"
 # `lock_working_tree` records each lock that it takes; the locks outlive
 # this command, so the record is not needed.
 working_tree_lock_registry=/dev/null

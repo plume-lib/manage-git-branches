@@ -51,6 +51,13 @@ for repo in one two; do
   git init -q -b main "${workdir}/${repo}"
 done
 
+# The place where the scripts run, as `process_place` in common-functions.sh
+# prints it.
+namespace="$(readlink /proc/self/ns/pid 2> /dev/null)" || namespace=''
+namespace="${namespace#'pid:['}"
+namespace="${namespace%']'}"
+place="$(uname -n)${namespace:+/${namespace}}"
+
 ## Usage: lock_of REPO
 ## Prints the target of the lock of ${workdir}/REPO, or nothing if it has
 ## none.
@@ -77,7 +84,7 @@ if ! "${REPO_DIR}/working-tree-lock" lock "${fix_ci_pid}" fix-ci \
   fail "lock failed"
 fi
 for repo in one two; do
-  if [ "$(lock_of "${repo}")" != "${fix_ci_pid} fix-ci" ]; then
+  if [ "$(lock_of "${repo}")" != "${fix_ci_pid} fix-ci ${place}" ]; then
     fail "lock did not lock ${repo}: $(lock_of "${repo}")"
   fi
 done
@@ -124,7 +131,7 @@ EOF
 if ! sh "${workdir}/holder-bin/fix-ci-parent"; then
   fail "a process that a script runs could not lock the script's working tree"
 fi
-if [ "$(cat "${workdir}/lock-in-child")" != "$(cat "${workdir}/parent-pid") fix-ci-parent" ]; then
+if [ "$(cat "${workdir}/lock-in-child")" != "$(cat "${workdir}/parent-pid") fix-ci-parent ${place}" ]; then
   fail "the child replaced or removed the parent's lock: $(cat "${workdir}/lock-in-child")"
 fi
 if [ -n "$(lock_of two)" ]; then
@@ -142,7 +149,7 @@ fi
 
 # unlock releases only the script's own locks.
 "${REPO_DIR}/working-tree-lock" unlock "${other_pid}" crreview-resolve "${workdir}/one"
-if [ "$(lock_of one)" != "${fix_ci_pid} fix-ci" ]; then
+if [ "$(lock_of one)" != "${fix_ci_pid} fix-ci ${place}" ]; then
   fail "unlock removed another script's lock"
 fi
 "${REPO_DIR}/working-tree-lock" unlock "${fix_ci_pid}" fix-ci "${workdir}/one"

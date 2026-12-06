@@ -6,8 +6,10 @@
 #    a merge is in progress, `git-pull-upstream` and `git-push-to` refuse the
 #    working tree, name the other script's process, leave the merge in
 #    progress, and write no AGENT-TODO.md.
-#  * A lock whose process is no longer running is removed, and the run
-#    proceeds.
+#  * A run refuses a working tree whose lock names a process on another
+#    host, and names the lock.
+#  * A run removes a lock whose process is no longer running, and proceeds.
+#  * Outside a git repository, `git-pull-upstream` says so.
 #  * `git-push-to` holds the lock of the directory that it pushes, as a
 #    pre-push hook sees, and releases every lock when it exits.
 #
@@ -46,6 +48,10 @@ workdir="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")"
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
+# The scripts name a directory by its physical path, which differs from the
+# one that `mktemp` prints on macOS, where /var is a symbolic link to
+# /private/var and ${TMPDIR} ends in "/".
+workdir="$(CDPATH='' cd -- "${workdir}" && pwd -P)"
 
 sanitize_git_env "${workdir}"
 MANAGE_GIT_BRANCHES_SKIP_COMPILE_PROJECT=1
@@ -88,14 +94,46 @@ if git -C "${workdir}/to" merge -q origin/main > /dev/null 2>&1; then
   fail "the merge of origin/main into feature did not conflict"
 fi
 
+# Outside a git repository, `git-pull-upstream` says so.
+mkdir "${workdir}/not-a-repository"
+if (cd "${workdir}/not-a-repository" && TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-pull-upstream" \
+  --no-llm --nocompile --noformat) > /dev/null 2> "${workdir}/errors"; then
+  fail "git-pull-upstream succeeded outside a git repository"
+fi
+if ! grep -q "${workdir}/not-a-repository is not in a git repository" "${workdir}/errors"; then
+  fail "git-pull-upstream did not say that the directory is not in a git repository"
+fi
+
+# The place where the scripts run, as `process_place` in common-functions.sh
+# prints it.
+namespace="$(readlink /proc/self/ns/pid 2> /dev/null)" || namespace=''
+namespace="${namespace#'pid:['}"
+namespace="${namespace%']'}"
+place="$(uname -n)${namespace:+/${namespace}}"
+
+# A lock that a script on another host holds:  its process id is that of a
+# running process here, which is not the holder.
+lock="$(git -C "${workdir}/to" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+ln -s "$$ git-push-to another-host" "${lock}"
+if (cd "${workdir}/to" && TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-pull-upstream" \
+  --no-llm --nocompile --noformat --allow-dependent) > /dev/null 2> "${workdir}/errors"; then
+  fail "git-pull-upstream succeeded in a working tree whose lock a script on another host holds"
+fi
+if ! grep -q "git-push-to (process $$ on another-host) holds the lock of ${workdir}/to\..*remove the lock ${lock}" "${workdir}/errors"; then
+  fail "git-pull-upstream did not name the lock that a script on another host holds"
+fi
+if [ "$(readlink "${lock}")" != "$$ git-push-to another-host" ]; then
+  fail "git-pull-upstream changed the lock that a script on another host holds"
+fi
+rm -f "${lock}"
+
 # Another script that holds the lock of "to":  a process whose command line
 # names `git-push-to`, as that of a running `git-push-to` does.
 mkdir "${workdir}/holder"
 printf '#!/bin/sh\nwhile :; do sleep 1; done\n' > "${workdir}/holder/git-push-to"
 sh "${workdir}/holder/git-push-to" &
 holder_pid=$!
-lock="$(git -C "${workdir}/to" rev-parse --absolute-git-dir)/manage-git-branches-lock"
-ln -s "${holder_pid} git-push-to" "${lock}"
+ln -s "${holder_pid} git-push-to ${place}" "${lock}"
 
 if (cd "${workdir}/to" && TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-pull-upstream" \
   --no-llm --nocompile --noformat --allow-dependent) > /dev/null 2> "${workdir}/errors"; then
@@ -110,7 +148,7 @@ fi
 if ! git -C "${workdir}/to" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
   fail "git-pull-upstream ended the merge in progress in a working tree whose lock another script holds"
 fi
-if [ "$(readlink "${lock}")" != "${holder_pid} git-push-to" ]; then
+if [ "$(readlink "${lock}")" != "${holder_pid} git-push-to ${place}" ]; then
   fail "git-pull-upstream changed the lock that another script holds"
 fi
 
@@ -127,7 +165,7 @@ fi
 if [ -e "${workdir}/to/AGENT-TODO.md" ]; then
   fail "git-push-to wrote AGENT-TODO.md in a working tree whose lock another script holds"
 fi
-if [ "$(readlink "${lock}")" != "${holder_pid} git-push-to" ]; then
+if [ "$(readlink "${lock}")" != "${holder_pid} git-push-to ${place}" ]; then
   fail "git-push-to changed the lock that another script holds"
 fi
 if [ -n "$(ls "${workdir}/tmp")" ]; then
@@ -157,7 +195,7 @@ if [ "$(git -C "${remote}" rev-parse feature)" != "$(git -C "${workdir}/to" rev-
   fail "git-push-to did not push after removing the stale lock"
 fi
 case "$(cat "${workdir}/lock-during-push")" in
-  [0-9]*" git-push-to") ;;
+  [0-9]*" git-push-to ${place}") ;;
   *) fail "git-push-to did not hold the lock of the directory that it pushed; the pre-push hook saw: $(cat "${workdir}/lock-during-push")" ;;
 esac
 for dir in from to; do
