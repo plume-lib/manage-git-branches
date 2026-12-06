@@ -157,10 +157,12 @@ index_digest() {
 ##
 ## An agent that fails, other than by running out of time or by a signal, as
 ## when the user interrupts it, without changing HEAD, the index, or any file
-## of the working tree, even one that git ignores, other than AGENT-TODO.md,
-## which another program can write meanwhile, did no work that anyone must
-## review, and it might succeed if it is run again, as when its service
-## was briefly unavailable.  It is run again, up to ${agent_retries} more
+## of the working tree, even one that git ignores, did no work that anyone
+## must review, and it might succeed if it is run again, as when its service
+## was briefly unavailable.  Entries of the form that a script of
+## manage-git-branches appends to AGENT-TODO.md, as another program can
+## while the agent runs, do not count as a change (see
+## `agent_todo_appended`).  It is run again, up to ${agent_retries} more
 ## times, each after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE}
 ## seconds, 60 by default.  All of the attempts, with the pauses between
 ## them, take at most ${MANAGE_GIT_BRANCHES_LLM_TIMEOUT} seconds together,
@@ -177,11 +179,12 @@ index_digest() {
 ## MARKER and PATHS, if given, are what the caller uses to find the agent's
 ## changes:  MARKER is a file in the git directory, which neither agent can
 ## write, and PATHS is the output of `working_tree_paths`, which the caller
-## ran after `wait_for_later_time MARKER`; see `resolve_with_agent`.  This
-## function then uses them too, and leaves MARKER in place.  Otherwise, it
-## writes a marker of its own, waits, and lists the pathnames, before the
-## first attempt.  An attempt that changed nothing leaves both valid for the
-## next attempt.
+## ran after `wait_for_later_time MARKER`, and the caller also ran
+## `agent_todo_snapshot MARKER.agent-todo`; see `resolve_with_agent`.  This
+## function then uses them too, and leaves MARKER and MARKER.agent-todo in
+## place.  Otherwise, it writes a marker and a copy of AGENT-TODO.md of its
+## own, waits, and lists the pathnames, before the first attempt.  An
+## attempt that changed nothing leaves them valid for the next attempt.
 ##
 ## Appends to ${agent_session_ids}, a blank-separated list, the UUID that
 ## names the agent's last attempt's session, such as
@@ -273,6 +276,7 @@ run_agent() {
     run_agent_own_marker="${run_agent_marker}"
     if wait_for_later_time "${run_agent_marker}" "$(pwd)"; then
       run_agent_paths="$(working_tree_paths)"
+      agent_todo_snapshot "${run_agent_marker}.agent-todo"
       run_agent_watched=1
     fi
   fi
@@ -397,10 +401,16 @@ run_agent() {
       echo "${SCRIPT_NAME}: $1 was ended by signal $((run_agent_status - 128)), so it is not run again" >&2
       return 1
     fi
+    if [ "${run_agent_watched}" -eq 1 ]; then
+      run_agent_changes="$(: | working_tree_changes "${run_agent_paths}" "${run_agent_marker}")"
+      if agent_todo_appended "${run_agent_marker}.agent-todo"; then
+        run_agent_changes="$(printf '%s\n' "${run_agent_changes}" | without_agent_todo_change)"
+      fi
+    fi
     if [ "${run_agent_watched}" -eq 0 ] \
       || [ "$(git rev-parse --verify --quiet HEAD)" != "${run_agent_head}" ] \
       || [ "$(index_digest)" != "${run_agent_index}" ] \
-      || [ -n "$(printf '%s\n' "${agent_todo_file}" | working_tree_changes "${run_agent_paths}" "${run_agent_marker}")" ]; then
+      || [ -n "${run_agent_changes}" ]; then
       run_agent_remove_marker
       return 1
     fi
@@ -440,7 +450,7 @@ run_agent() {
 ## For `run_agent`:  removes the marker that it wrote, if any.
 run_agent_remove_marker() {
   if [ -n "${run_agent_own_marker}" ]; then
-    rm -f -- "${run_agent_own_marker}"
+    rm -f -- "${run_agent_own_marker}" "${run_agent_own_marker}.agent-todo"
   fi
 }
 
@@ -598,6 +608,108 @@ agent_todo_path() {
     return 1
   fi
   printf '%s\n' "${agent_todo_top}/${agent_todo_file}"
+}
+
+## Usage: agent_todo_snapshot SNAPSHOT
+## Copies the file AGENT-TODO.md in the current directory, the top level of a
+## working tree, to SNAPSHOT, a pathname in the git directory, which no AI
+## agent can write, such as "/home/me/myrepo/.git/manage-git-branches-
+## agent-start.agent-todo".  Removes SNAPSHOT instead if AGENT-TODO.md does
+## not exist or is unsafe to write (see `is_unsafe_to_write`).
+## `agent_todo_appended SNAPSHOT` later compares AGENT-TODO.md with SNAPSHOT.
+agent_todo_snapshot() {
+  rm -f -- "$1"
+  if [ -f "${agent_todo_file}" ] && ! is_unsafe_to_write "${agent_todo_file}"; then
+    cp -- "${agent_todo_file}" "$1" || rm -f -- "$1"
+  fi
+}
+
+## Usage: agent_todo_appended SNAPSHOT
+## Returns 0 if the file AGENT-TODO.md in the current directory, the top
+## level of a working tree, is what it was when `agent_todo_snapshot SNAPSHOT`
+## ran, followed by nothing but entries of the form that a script of
+## manage-git-branches appends:  each one a blank line, a heading that ends
+## with the script's name and a time, as in "## Fix the build after merges
+## (git-push-to, 2026-11-10 07:51:59)", and text without a heading.  If
+## SNAPSHOT does not exist, then AGENT-TODO.md must either not exist or begin
+## with ${agent_todo_preamble} or ${agent_todo_preamble_without_merge}, as
+## `append_agent_todo` writes it.  Returns 1 otherwise:  if AGENT-TODO.md was
+## deleted, if any of its text was changed or removed, if text other than
+## such entries was added to it, or if it is unsafe to write (see
+## `is_unsafe_to_write`).  Sets ${agent_todo_grew} to 1 if it returns 0 and
+## AGENT-TODO.md has entries that SNAPSHOT lacks, and to 0 otherwise.
+##
+## An AI agent that runs in the working tree can append such an entry as
+## easily as another program can, so a caller reports an appended entry for
+## review.
+agent_todo_appended() {
+  agent_todo_grew=0
+  if [ ! -e "${agent_todo_file}" ] && [ ! -L "${agent_todo_file}" ]; then
+    [ ! -f "$1" ]
+    return
+  fi
+  if [ ! -f "${agent_todo_file}" ] || is_unsafe_to_write "${agent_todo_file}"; then
+    return 1
+  fi
+  if [ -f "$1" ]; then
+    # The number of bytes of SNAPSHOT, which AGENT-TODO.md must begin with.
+    appended_size="$(wc -c < "$1")" || return 1
+    appended_size=$((appended_size))
+    if ! head -c "${appended_size}" -- "${agent_todo_file}" | cmp -s - "$1"; then
+      return 1
+    fi
+    appended_entries="$(tail -c +"$((appended_size + 1))" -- "${agent_todo_file}" \
+      | agent_todo_entries_only '')" || return 1
+  elif ! appended_entries="$(agent_todo_entries_only "${agent_todo_preamble}" < "${agent_todo_file}")" \
+    && ! appended_entries="$(agent_todo_entries_only "${agent_todo_preamble_without_merge}" < "${agent_todo_file}")"; then
+    return 1
+  fi
+  if [ "${appended_entries}" -gt 0 ]; then
+    agent_todo_grew=1
+  fi
+  return 0
+}
+
+## Usage: without_agent_todo_change
+## Copies standard input, an output of `working_tree_changes`, to standard
+## output, without the line that says that AGENT-TODO.md at the top level was
+## created or changed.  A caller uses it after `agent_todo_appended` returned
+## 0.
+without_agent_todo_change() {
+  grep -F -x -v -e "created a file: ${agent_todo_file}" -e "changed a file: ${agent_todo_file}" || true
+}
+
+## Usage: agent_todo_entries_only PREAMBLE
+## For `agent_todo_appended`:  prints the number of entries in standard
+## input, and returns 0 if standard input is PREAMBLE, which is empty or one
+## of the preambles that `append_agent_todo` writes, followed by nothing but
+## blank lines and entries of the form that a script of manage-git-branches
+## appends (see `agent_todo_appended`).  Returns 1 otherwise.
+agent_todo_entries_only() {
+  AGENT_TODO_PREAMBLE="$1" awk '
+    BEGIN {
+      preamble_lines = ENVIRON["AGENT_TODO_PREAMBLE"] == "" ? 0 : split(ENVIRON["AGENT_TODO_PREAMBLE"], preamble, "\n")
+      # The same pattern as script_heading_re in prune-agent-todo.awk.
+      script_heading_re = "^## .* \\([A-Za-z0-9._-]+, [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\\)$"
+      ok = 1
+      entries = 0
+    }
+    { sub(/\r$/, "") }
+    NR <= preamble_lines { if ($0 != preamble[NR]) ok = 0; next }
+    # Every heading, and every other line that begins with "#", must be the
+    # heading of an entry, which a blank line precedes.
+    /^#/ {
+      if ($0 ~ script_heading_re && previous == "") entries++
+      else ok = 0
+    }
+    # Text before the first entry.
+    !/^#/ && $0 != "" && entries == 0 { ok = 0 }
+    { previous = $0 }
+    END {
+      if (NR < preamble_lines) ok = 0
+      print entries
+      exit !ok
+    }'
 }
 
 ## Usage: prune_agent_todo BUILT [RERUN]
@@ -1164,9 +1276,13 @@ build_logged() {
 ## feature.  Branch feature has commits that ...".  Once the build succeeds,
 ## commits the agent's changes, if any, with the message MESSAGE, such as
 ## "Fix the build after merging branch 'main'", and prints a notice that
-## names the commit, for review (see `review_notice`).  If a pre-commit hook
-## rejects the commit after changing files, builds again before committing
-## the files as the hook left them (see `commit_staged`).  Returns 1, after
+## names the commit, for review (see `review_notice`).  An entry that
+## another program, or the agent, appends to AGENT-TODO.md while the agent
+## runs is reported for review and not committed; any other change to
+## AGENT-TODO.md makes this function return 1 (see `agent_todo_appended`).
+## If a pre-commit hook rejects the commit after changing files, builds
+## again before committing the files as the hook left them (see
+## `commit_staged`).  Returns 1, after
 ## printing a diagnostic, if the build still fails or the changes cannot be
 ## committed; the agent's changes then remain, staged but not committed.
 ## Returns 3 instead if `run_agent` returned 3 for the first attempt:  the
@@ -1221,9 +1337,30 @@ Finish with a brief summary of the cause of the failure and of your fix.
 The end of the build output:
 
 $(tail -n 100 "${fix_log}")"
+    # AGENT-TODO.md, unless git tracks it, is compared with its copy after
+    # the agent runs (see `agent_todo_appended`).
+    fix_todo_snapshot=''
+    if agent_todo_path > /dev/null \
+      && fix_todo_snapshot="$(git rev-parse --path-format=absolute --git-path manage-git-branches-build-fix-agent-todo)"; then
+      agent_todo_snapshot "${fix_todo_snapshot}"
+    fi
     echo "${SCRIPT_NAME}: asking ${fix_with} to fix the build in $(pwd) (attempt ${fix_attempt} of ${build_fix_attempts})" >&2
     run_agent "${fix_with}" "${fix_prompt}"
     fix_agent_status=$?
+    # Another program can append entries to AGENT-TODO.md while the agent
+    # runs, and the agent can too.  Neither is staged, and both are reported.
+    # Any other change to the file is rejected.
+    fix_todo_ok=1
+    agent_todo_grew=0
+    if [ -n "${fix_todo_snapshot}" ]; then
+      if ! agent_todo_appended "${fix_todo_snapshot}"; then
+        fix_todo_ok=0
+      fi
+      rm -f -- "${fix_todo_snapshot}"
+    fi
+    if [ "${agent_todo_grew}" -eq 1 ]; then
+      review_notice "entries were appended to ${agent_todo_file} while ${fix_with} ran, by another program or by ${fix_with}; review them"
+    fi
     if [ "${fix_agent_status}" -ne 0 ]; then
       # After a later attempt, the earlier attempts' changes remain staged.
       if [ "${fix_agent_status}" -eq 3 ] && [ "${fix_attempt}" -eq 1 ]; then
@@ -1235,16 +1372,22 @@ $(tail -n 100 "${fix_log}")"
       echo "${SCRIPT_NAME}: ${fix_with} changed HEAD in $(pwd)" >&2
       return 1
     fi
+    if [ "${fix_todo_ok}" -eq 0 ]; then
+      echo "${SCRIPT_NAME}: ${fix_with}, or another program, changed ${agent_todo_file} in $(pwd) other than by appending entries" >&2
+      return 1
+    fi
     # Stage the agent's changes:  to tracked files, and the files that it
     # created.  The changes of earlier attempts are already staged.
     if ! fix_now_untracked="$(untracked_files)"; then
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
     fi
-    fix_new="$(printf '%s\n' "${fix_now_untracked}" | grep -F -x -v -- "${fix_untracked}")"
+    fix_new="$(printf '%s\n' "${fix_now_untracked}" | grep -F -x -v -- "${fix_untracked}" \
+      | grep -F -x -v -e "${agent_todo_file}")"
     # A file that git ignores would not be committed, but the build could use
     # it.
-    fix_new_ignored="$(ignored_files | grep -F -x -v -- "${fix_ignored}")"
+    fix_new_ignored="$(ignored_files | grep -F -x -v -- "${fix_ignored}" \
+      | grep -F -x -v -e "${agent_todo_file}")"
     if [ -n "${fix_new_ignored}" ]; then
       printf '%s\n' "${fix_new_ignored}" | sed -e "s/^/${SCRIPT_NAME}: ${fix_with} created a file that git ignores: /" >&2
       return 1

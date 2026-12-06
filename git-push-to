@@ -312,11 +312,13 @@
 # such as a call to a method that the other side renamed.  It can also
 # delete files, but it cannot create one:  a command that it runs can create
 # files as a side effect, which would then be committed.  AGENT-TODO.md is an
-# exception, because another program, such as a script that runs in the same
-# directory, can write it while the agent runs.  It cannot change a
-# hook in the working tree, as with `core.hooksPath` ".githooks", unless the
-# hook has conflicts, because this script's commit would run it outside the
-# agent's sandbox.  It can, however, change a tracked file that a hook or the
+# exception:  another program, such as a script that runs in the same
+# directory, can append entries to it while the agent runs.  This script
+# reports such entries for review, because the agent can append them too,
+# and it rejects any other creation, change, or deletion of AGENT-TODO.md.
+# The agent cannot change a hook in the working tree, as with
+# `core.hooksPath` ".githooks", unless the hook has conflicts, because this
+# script's commit would run it outside the agent's sandbox.  It can, however, change a tracked file that a hook or the
 # build reads or runs, such as prek.toml or a Makefile, and this script's
 # commit and build then run that code outside the sandbox; the agent that
 # fixes a failed build can do the same.  This script rejects any file that the
@@ -392,9 +394,12 @@
 # When the agent could not resolve the conflicts, the entry also tells an AI
 # agent that reads it to ask a person for help with them.  When this script
 # rejected the agent's resolution only because files that the agent must not
-# change changed while it ran, the entry names those files, and says to
-# review the resolution and finish the merge if another program changed
-# them, and to ask a person for help otherwise.  But when the
+# change changed while it ran, and another program could have changed them,
+# the entry names those files, and says to review the resolution and finish
+# the merge if another program changed them, and to ask a person for help
+# otherwise.  Another program could have changed only a file that git does
+# not track, that is not a hook, that contains no conflict marker line, and
+# whose name has no unusual character, such as a space.  But when the
 # agent was not ready to run, or failed each time without changing anything
 # and then was not ready to run, the entry instead says that running this
 # script again, once the agent can run, asks the agent to do its task again;

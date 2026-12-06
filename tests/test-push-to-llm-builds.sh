@@ -41,6 +41,27 @@ if [ "$(git -C "${remote}" rev-parse refs/heads/feature^1^2)" != "$(git -C "${ma
   fail "build fix: the fix is not on top of the merge"
 fi
 
+## AGENT-TODO.md, which another script that runs in the same working tree can
+## create while the agent fixes the build, is neither committed nor a
+## reason to reject the fix, but its entry is reported for review.
+setup_case build-fix-agent-todo build
+# shellcheck disable=SC2154 # agent_todo_preamble is set in agent-functions.sh.
+todo_preamble="$(SCRIPT_NAME=git-push-to SCRIPT_DIR="${COMMANDS_DIR}" sh -c '. "${SCRIPT_DIR}/common-functions.sh" && printf "%s\n" "${agent_todo_preamble}"')"
+push_to STUB_BUILD=fix-todo STUB_TODO_PREAMBLE="${todo_preamble}" good --llm
+if [ "${push_status}" -ne 0 ]; then
+  fail "build fix with AGENT-TODO.md: git-push-to failed: ${push_output}"
+fi
+if git -C "${remote}" cat-file -e refs/heads/feature:AGENT-TODO.md 2> /dev/null; then
+  fail "build fix with AGENT-TODO.md: AGENT-TODO.md was committed"
+fi
+if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "fine" ]; then
+  fail "build fix with AGENT-TODO.md: the fix was not committed"
+fi
+case "${push_output}" in
+  *"entries were appended to AGENT-TODO.md while claude ran, by another program or by claude; review them"*) ;;
+  *) fail "build fix with AGENT-TODO.md: no notice of the entry: ${push_output}" ;;
+esac
+
 ## A pre-commit hook that, like a formatter's, rejects the commit of the fix
 ## after reformatting the fixed file does not stop git-push-to, which builds
 ## the file as the hook left it and commits it.  The hook leaves a merge
