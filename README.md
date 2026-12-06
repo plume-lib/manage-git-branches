@@ -649,6 +649,11 @@ takes effect when it is set to a non-empty value.
   `git-new-branch`, `git-checkout-branch`, and `git-push-to` use this standard
   Git variable to determine whether the selected SSH command accepts OpenSSH
   options.
+* `XDG_CACHE_HOME`: `rerun-failed-ci` uses this standard variable, as `gh`
+  does, to find the directory in which `gh` caches the logs of GitHub Actions
+  runs:  `$XDG_CACHE_HOME/gh`, or `~/.cache/gh` if the variable is not set.
+  When `gh` fails to download a log, `rerun-failed-ci` removes the file from
+  that directory, so that a later `gh` command does not read a partial log.
 
 ## Installation
 
