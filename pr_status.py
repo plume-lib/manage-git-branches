@@ -2111,13 +2111,19 @@ def needed_by(model: Model, n: int, short: bool = False) -> str:
             prefix, as for Repo.link.
 
     Returns:
-        The PR's direct dependents, followed by its transitive ones, or "" if it has none.
+        The PR's direct dependents, followed by its transitive ones, or "" if it has none.  If
+        PR n is a fix, which lands into its base PR's branch, the base PR is followed by
+        "(lands into its branch)".
     """
     direct = model.dependents[n]
     if not direct:
         return ""
     r = model.repo
-    text = r.links(direct, short=short)
+    base = model.lands_into.get(n)
+    text = and_list(
+        r.link(d, short=short) + (" (lands into its branch)" if d == base else "")
+        for d in sorted(direct)
+    )
     more = model.all_dependents[n] - direct
     if more:
         text += f" (and transitively {r.links(more, short=short)})"
@@ -2151,9 +2157,10 @@ def depends_on(model: Model, n: int, mark_failed: bool = False, short: bool = Fa
 
     Returns:
         The PR's direct prerequisites, followed by its transitive ones.  Shuffle arrows (🔀)
-        follow each direct prerequisite whose branch cannot be merged cleanly into the PR's.
-        If there is none but the PR conflicts with the default branch, such as master, the
-        cell ends with "(and `master` 🔀)".
+        follow each direct prerequisite whose branch cannot be merged cleanly into the PR's,
+        and "(fix)" follows each direct prerequisite that is a fix to the PR, which lands
+        into the PR's branch.  If no direct prerequisite conflicts but the PR conflicts with
+        the default branch, such as master, the cell ends with "(and `master` 🔀)".
     """
     r = model.repo
 
@@ -2164,9 +2171,12 @@ def depends_on(model: Model, n: int, mark_failed: bool = False, short: bool = Fa
         return external_link(model, e) + (external_failed_mark(model, e) if mark_failed else "")
 
     conflicting = model.conflicting_prerequisites(n) & model.direct[n]
-    items = [link(d) + (" 🔀" if d in conflicting else "") for d in sorted(model.direct[n])] + [
-        ext_link(e) for e in model.external[n]
-    ]
+    items = [
+        link(d)
+        + (" 🔀" if d in conflicting else "")
+        + (" (fix)" if model.lands_into.get(d) == n else "")
+        for d in sorted(model.direct[n])
+    ] + [ext_link(e) for e in model.external[n]]
     more = and_list(link(d) for d in sorted(model.all_deps[n] - model.direct[n]))
     # In a cycle of dependencies, a PR can have no direct prerequisite.
     text = and_list(items) if items else more
@@ -2817,17 +2827,27 @@ def gen_status(models: list[Model]) -> list[str]:
     """Generate the "status" section.
 
     Returns:
-        The section's lines:  a "Status" heading and which PRs are in a cycle of dependencies,
-        which PRs conflict with the default branch, which PRs' descriptions name a landed
-        prerequisite, which dormant PRs the dependency chains with conflicts omit (see
-        Model.dormant_conflicting), and which dependent branches lack their prerequisites'
-        current commits; or no lines if there is no such PR or branch.
+        The section's lines:  a "Status" heading; which PRs are in a cycle of dependencies and
+        which depend on one, both of which the other sections mark with CYCLE_MARK; which PRs
+        conflict with the default branch; which PRs' descriptions name a landed prerequisite;
+        which dormant PRs the dependency chains with conflicts omit (see
+        Model.dormant_conflicting); and which dependent branches lack their prerequisites'
+        current commits.  The section has no lines if there is no such PR or branch.
     """
     lines = []
     for m in models:
         r = m.repo
         if m.cyclic:
-            lines.append(f"* {r.label} PRs in a cycle of dependencies: {r.links(m.cyclic)}.")
+            lines.append(
+                f"* {r.label} PRs in a cycle of dependencies, marked {CYCLE_MARK}:"
+                f" {r.links(m.cyclic)}."
+            )
+        after_cycle = m.cycle_affected - set(m.cyclic)
+        if after_cycle:
+            lines.append(
+                f"* {r.label} PRs that depend on a cycle of dependencies, also marked"
+                f" {CYCLE_MARK}: {r.links(after_cycle)}."
+            )
         conflicting = sorted(r.master_conflicts)
         if conflicting:
             lines.append(
@@ -3012,11 +3032,13 @@ def gen_details(model: Model, cfg: dict[str, Any], label: str | None) -> list[st
             None to omit it.
 
     Returns:
-        The section's lines:  a "Dependency details" heading and a table of the PRs in the
-        dependency graph, or no lines if no PR is in the dependency graph.
+        The section's lines:  a "Dependency details" heading and a table of the PRs that have
+        a prerequisite or a direct dependent, or no lines if there is no such PR.
     """
     r = model.repo
-    shown = [n for n in sorted(model.open) if model.in_graph(n) or model.external[n]]
+    # A PR in or after a cycle of dependencies can be blocked with no direct prerequisite or
+    # direct dependent.
+    shown = [n for n in sorted(model.open) if model.in_graph(n) or model.is_blocked(n)]
     if not shown:
         return []
     heading = [
@@ -3030,10 +3052,13 @@ def gen_details(model: Model, cfg: dict[str, Any], label: str | None) -> list[st
     lines = [table_row(heading), "|" + " --- |" * len(heading)]
     for n in shown:
         t = title(model, cfg, n)
-        if model.direct[n] or model.external[n]:
+        if model.is_blocked(n):
             cells = dependency_cells(model, n)
         else:
             cells = ["none", "not applicable", branch_contains(model, n)]
+            # No other cell of the table shows that the PR conflicts with the default branch.
+            if n in r.master_conflicts:
+                cells[0] += f" (and `{r.default_branch}` 🔀)"
         # The table has no "Unresolved threads" cell, which marks a cycle in other tables.
         if n in model.cycle_affected:
             cells[0] += " " + CYCLE_MARK
