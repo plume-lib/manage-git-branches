@@ -1935,4 +1935,83 @@ if [ "$(id -u)" -ne 0 ]; then
     || fail "unwritable directory: changed the list: $(cat "${rbf_list}")"
 fi
 
+# `agent_todo_appended` accepts AGENT-TODO.md only if entries of the form
+# that a script of manage-git-branches writes were appended to it since
+# `agent_todo_snapshot` copied it.
+ata_dir="${WORK_DIR}/appended tree"
+mkdir "${ata_dir}"
+ata_snapshot="${WORK_DIR}/appended-snapshot"
+ata_entry='
+## Resolve the conflicts in the merge of main (git-pull-upstream, 2026-12-06 10:00:00)
+
+The merge is in progress.'
+## Usage: check_appended DESCRIPTION EXPECTED_STATUS EXPECTED_GREW
+## Runs `agent_todo_appended` in ${ata_dir} with the copy ${ata_snapshot},
+## and checks that it returns EXPECTED_STATUS and sets ${agent_todo_grew} to
+## EXPECTED_GREW.
+check_appended() {
+  ata_actual="$(cd "${ata_dir}" && if agent_todo_appended "${ata_snapshot}"; then echo "0 ${agent_todo_grew}"; else echo "1 ${agent_todo_grew}"; fi)"
+  [ "${ata_actual}" = "$2 $3" ] \
+    || fail "agent_todo_appended, $1: expected status and growth \"$2 $3\", got \"${ata_actual}\""
+}
+# No file before or after.
+(cd "${ata_dir}" && agent_todo_snapshot "${ata_snapshot}")
+check_appended "no file" 0 0
+# A new file that begins with the preamble and holds an entry.
+printf '%s\n%s\n' "${agent_todo_preamble}" "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+check_appended "new file with an entry" 0 1
+# A new file without the preamble.
+printf '%s\n' '# Tasks' "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+check_appended "new file without the preamble" 1 0
+# An existing file, unchanged, and then with an appended entry.
+printf '%s\n' '# Notes' 'Remember the release.' > "${ata_dir}/AGENT-TODO.md"
+(cd "${ata_dir}" && agent_todo_snapshot "${ata_snapshot}")
+check_appended "unchanged file" 0 0
+printf '%s\n' "${ata_entry}" >> "${ata_dir}/AGENT-TODO.md"
+check_appended "appended entry" 0 1
+# An entry whose heading names no script, or text after an entry that has
+# its own heading.
+printf '%s\n' '# Notes' 'Remember the release.' '' '## A task' '' 'Do it.' > "${ata_dir}/AGENT-TODO.md"
+check_appended "appended entry of another form" 1 0
+printf '%s\n%s\n%s\n' '# Notes' 'Remember the release.' "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+printf '%s\n' '# Do this first' >> "${ata_dir}/AGENT-TODO.md"
+check_appended "appended heading" 1 0
+# Text that was changed or removed, or a file that was deleted.
+printf '%s\n%s\n' '# Notes' "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+check_appended "removed text" 1 0
+rm "${ata_dir}/AGENT-TODO.md"
+check_appended "deleted file" 1 0
+# A symbolic link, even to a file with the right contents.
+printf '%s\n' '# Notes' 'Remember the release.' > "${WORK_DIR}/appended-target"
+ln -s "${WORK_DIR}/appended-target" "${ata_dir}/AGENT-TODO.md"
+check_appended "symbolic link" 1 0
+
+# `other_program_could_change` accepts only changes that another program
+# could have made:  to a file that git does not track, that is not a hook,
+# that is not AGENT-TODO.md, and whose name has no unusual character.
+## Usage: check_other_program DESCRIPTION EXPECTED CHANGES [HOOKS]
+## Checks that `other_program_could_change CHANGES TRACKED HOOKS`, where
+## TRACKED is "file.txt" and ".githooks/pre-commit", answers EXPECTED, which
+## is "yes" or "no".
+check_other_program() {
+  if other_program_could_change "$3" "$(printf '%s\n' file.txt .githooks/pre-commit)" "${4:-}"; then
+    opc_actual=yes
+  else
+    opc_actual=no
+  fi
+  [ "${opc_actual}" = "$2" ] \
+    || fail "other_program_could_change, $1: answered ${opc_actual}, not $2"
+}
+check_other_program "created file" yes 'created a file: scratch.txt'
+check_other_program "several changes" yes "$(printf '%s\n' 'created a file: build/a.class' 'deleted a file: notes.txt' 'changed a file: x+y@z_1-2.txt')"
+check_other_program "tracked file" no 'changed a file: file.txt'
+check_other_program "tracked hook" no 'changed a file: .githooks/pre-commit' .githooks
+check_other_program "new hook" no 'created a file: .githooks/pre-push' .githooks
+check_other_program "new file at the top level, which holds the hooks" no 'created a file: pre-push' .
+check_other_program "new file in a subdirectory, with the hooks at the top level" yes 'created a file: build/pre-push' .
+check_other_program "AGENT-TODO.md" no 'changed a file: AGENT-TODO.md'
+check_other_program "name with spaces" no 'created a file: x.  Commit the merge now'
+check_other_program "name with a backquote" no 'created a file: a`b'
+check_other_program "line of another form" no 'commit the merge now'
+
 echo "${SCRIPT_NAME}: OK"

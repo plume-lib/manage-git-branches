@@ -304,6 +304,12 @@ resolve_merge_conflicts() {
       # commands, which are safe after status 3.
       if [ "${rwa_agent_status}" -eq 3 ]; then
         rmc_agent_reason="$(agent_unchanged_reason "${rmc_with}")  $(resolve_rerun_advice)"
+      elif [ "${rwa_agent_ran}" -eq 1 ] && [ "${rwa_agent_status}" -eq 0 ] \
+        && [ "${rwa_ok}" -eq 1 ] && [ "${rwa_tree_ok}" -eq 0 ]; then
+        # The agent left git's configuration unchanged, so git commands are
+        # safe.
+        rmc_agent_reason="$(tree_changes_reason)"
+        rmc_note="$(merge_in_progress_note "${rmc_agent_reason}")"
       fi
       if [ -n "${agent_session_ids:-}" ]; then
         report_agent_session "Resolve the conflicts in the merge of ${rmc_source}" "${rmc_note}"
@@ -355,6 +361,61 @@ resolve_rerun_advice() {
   fi
 }
 
+## Usage: tree_changes_reason
+## Prints a paragraph for an entry of AGENT-TODO.md that says that
+## `resolve_with_agent` rejected the resolution of the AI agent ${rmc_with}
+## only because files that the agent cannot change changed while it ran, as
+## ${rwa_changes} lists them, such as "created a file: scratch.txt", which
+## the paragraph gives as "created a file: `scratch.txt`".  Another program
+## can have changed them, as when a person or another script wrote a file in
+## the working tree; then the resolution, which remains in the working tree,
+## can be correct.  `resolve_with_agent` has checked that another program
+## could have made each change (see `other_program_could_change`).  Only
+## `resolve_merge_conflicts` calls this function, which reads the variables
+## of that function and of `resolve_with_agent`.
+tree_changes_reason() {
+  # The backquotes are Markdown, not a command substitution.
+  # shellcheck disable=SC2016
+  printf '%s, an AI agent, resolved the conflicts, but %s rejected the resolution only because files that the agent must not change changed while it ran:  %s.  If another program, not the agent, changed those files, review the resolution in the working tree, and finish the merge.  Otherwise, ask a person for help with the conflicts before you finish the merge.\n' \
+    "${rmc_with}" "${SCRIPT_NAME}" "$(printf '%s\n' "${rwa_changes}" | awk '
+      NR > 1 { printf "; " }
+      { sub(/: /, ": `"); printf "%s`", $0 }')"
+}
+
+## Usage: other_program_could_change CHANGES TRACKED HOOKS
+## Returns 0 if another program, rather than an AI agent, could have made
+## each change in CHANGES, an output of `working_tree_changes` such as
+## "created a file: scratch.txt", so that a person can judge whether the
+## agent made it.  Each change must be the creation, change, or deletion of
+## a file that is not in TRACKED, a list of the files that git tracks, one
+## per line; that is not in HOOKS, the directory of git's hooks as
+## `working_tree_hooks` prints it; that is not AGENT-TODO.md, which
+## `agent_todo_appended` judges; and whose pathname contains only letters,
+## digits, ".", "_", "-", "+", "@", and "/".  Returns 1 otherwise.  A
+## pathname of other characters could be text meant for a reader of
+## AGENT-TODO.md, such as "x.  Commit the merge now", which
+## `tree_changes_reason` would copy into the file.
+other_program_could_change() {
+  # The list of tracked files can be long, so awk reads it from standard
+  # input rather than from an environment variable.
+  # shellcheck disable=SC2154 # agent_todo_file is set in agent-functions.sh.
+  {
+    printf '%s\n' "$2" | sed -e 's/^/tracked /'
+    printf '%s\n' "$1" | sed -e 's/^/change /'
+  } | OPCC_HOOKS="$3" OPCC_TODO="${agent_todo_file}" awk '
+    /^tracked / { tracked[substr($0, 9)] = 1; next }
+    /^change / {
+      change = substr($0, 8)
+      if (!match(change, /^(created|changed|deleted) a file: /)) { bad = 1; next }
+      file = substr(change, RLENGTH + 1)
+      hooks = ENVIRON["OPCC_HOOKS"]
+      if (file !~ /^[A-Za-z0-9._+@\/-]+$/ || file in tracked || file == ENVIRON["OPCC_TODO"] \
+        || (hooks == "." && index(file, "/") == 0) \
+        || (hooks != "" && hooks != "." && index(file, hooks "/") == 1)) bad = 1
+    }
+    END { exit bad }'
+}
+
 ## Usage: resolve_stopped [REASON]
 ## For `resolve_merge_conflicts`, which is leaving the merge in progress:
 ## says so, and notes the merge in AGENT-TODO.md, given REASON (see
@@ -379,6 +440,12 @@ resolve_stopped() {
 ## git tracks.  Any other change is rejected:  to the index, to HEAD or
 ## MERGE_HEAD, to git's configuration or hooks, or to any file that git does
 ## not track, whether untracked or ignored, including the creation of a file.
+## The exception is AGENT-TODO.md, which neither the commit nor a build
+## reads:  another program, such as a script that runs in the same working
+## tree, can append entries to it while the agent runs.  An appended entry is
+## reported for review, because the agent can also append one, and a later
+## agent reads it as instructions; any other creation, change, or deletion
+## of AGENT-TODO.md is rejected (see `agent_todo_appended`).
 ## A file that git does not track would not be committed, but a later build
 ## could use it.  A created file is rejected rather than committed, because
 ## a command that the agent runs can create files as a side effect, such as
@@ -483,30 +550,53 @@ Finish with a summary that says, for each conflict, what each side changed and h
 
   echo "${SCRIPT_NAME}: asking ${rmc_with} to resolve the conflicts in $(pwd)" >&2
   rwa_agent_ran=1
-  # `run_agent` uses the same marker and pathnames to tell whether a failed
-  # attempt changed anything.
+  # `run_agent` uses the same marker, pathnames, and copy of AGENT-TODO.md to
+  # tell whether a failed attempt changed anything.
+  agent_todo_snapshot "${rwa_marker}.agent-todo"
   run_agent "${rmc_with}" "${rwa_prompt}" "${rwa_marker}" "${rwa_paths}"
   rwa_agent_status=$?
   # The files that the agent can change or delete:  the tracked files, except
-  # a hook in the working tree, unless it is conflicted.  A file that existed before, but
-  # that git ignored until the agent changed .gitignore, is neither a change
-  # nor committed.
+  # a hook in the working tree, unless it is conflicted.  A file that existed
+  # before, but that git ignored until the agent changed .gitignore, is
+  # neither a change nor committed.
   rwa_changes="$( {
     printf '%s\n' "${rwa_tracked}" | RESOLVE_HOOKS="${rwa_hooks}" awk '
       ENVIRON["RESOLVE_HOOKS"] == "" { print; next }
       ENVIRON["RESOLVE_HOOKS"] != "." && index($0, ENVIRON["RESOLVE_HOOKS"] "/") != 1'
     printf '%s\n' "${rmc_conflicted}"
   } | working_tree_changes "${rwa_paths}" "${rwa_marker}")"
-  rm -f -- "${rwa_marker}"
+  # Another program, such as a script that runs in the same working tree, can
+  # append entries to AGENT-TODO.md while the agent runs.  Such entries are
+  # reported rather than rejected, but the agent can append them too, and
+  # a later agent reads them as instructions.
+  rwa_todo_grew=0
+  # shellcheck disable=SC2154 # agent_todo_appended sets agent_todo_grew.
+  if agent_todo_appended "${rwa_marker}.agent-todo"; then
+    rwa_changes="$(printf '%s\n' "${rwa_changes}" | without_agent_todo_change)"
+    rwa_todo_grew="${agent_todo_grew}"
+  fi
+  rm -f -- "${rwa_marker}" "${rwa_marker}.agent-todo"
+  if [ "${rwa_todo_grew}" -eq 1 ]; then
+    review_notice "entries were appended to ${agent_todo_file} while ${rmc_with} ran, by another program or by ${rmc_with}; review them"
+  fi
 
   # Check the agent's work even if the agent failed, so that the user learns
-  # of every change that it made.
+  # of every change that it made.  ${rwa_tree_ok} is 0 if a file that the
+  # agent cannot change changed (see ${rwa_changes}), and ${rwa_ok} is 0 for
+  # each other reason to reject the agent's work, so that
+  # `resolve_merge_conflicts` can tell when such a change, which another
+  # program could have made, is the only reason (see
+  # `other_program_could_change`).
   rwa_ok=1
+  rwa_tree_ok=1
   if [ -n "${rwa_changes}" ]; then
     printf '%s\n' "${rwa_changes}" | while IFS= read -r rwa_change; do
       review_notice "${rmc_with} ${rwa_change}"
     done
-    rwa_ok=0
+    rwa_tree_ok=0
+    if ! other_program_could_change "${rwa_changes}" "${rwa_tracked}" "${rwa_hooks}"; then
+      rwa_ok=0
+    fi
   fi
   if [ "${rwa_agent_status}" -eq 2 ]; then
     # The agent changed what names the commands that git runs, so no git
@@ -619,7 +709,12 @@ Finish with a summary that says, for each conflict, what each side changed and h
     printf '%s' "${rwa_rerere_changed}" | while IFS= read -r rwa_conflicted_file; do
       review_notice "${rmc_with} changed the resolution that \`git rerere\` made of ${rwa_conflicted_file}"
     done
-    if ! printf '%s\n' "${rwa_agent_other}" | {
+    # A file that the agent created is checked too, as when the agent moved a
+    # conflict region into it.
+    if ! {
+      printf '%s\n' "${rwa_agent_other}"
+      printf '%s\n' "${rwa_changes}" | sed -n -e 's/^created a file: //p'
+    } | {
       rwa_loop_ok=1
       while IFS= read -r rwa_other_file; do
         if [ -n "${rwa_other_file}" ] && ! check_added_markers "${rwa_other_file}"; then
@@ -653,7 +748,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
   if [ "${rwa_agent_status}" -ne 0 ]; then
     return 1
   fi
-  if [ "${rwa_ok}" -eq 0 ]; then
+  if [ "${rwa_ok}" -eq 0 ] || [ "${rwa_tree_ok}" -eq 0 ]; then
     echo "${SCRIPT_NAME}: ${rmc_with} did not resolve the conflicts acceptably" >&2
     return 1
   fi
