@@ -639,16 +639,58 @@ class ModelTest(unittest.TestCase):
         model.repo.link = lambda n, **_: f"#{n}"
         model.repo.links = lambda ns, **_: pr_status.and_list(f"#{n}" for n in sorted(ns))
         model.repo.prs[2]["assignees"] = []
-        self.assertEqual(pr_status.depends_on(model, 1), "#2")
-        self.assertEqual(pr_status.needed_by(model, 2), "#1")
+        self.assertEqual(pr_status.depends_on(model, 1), "#2 (fix)")
+        self.assertEqual(pr_status.needed_by(model, 2), "#1 (lands into its branch)")
         self.assertEqual(pr_status.needed_by(model, 1), "")
         self.assertEqual(
             pr_status.gen_prerequisites(model, None)[-2],
-            "Prerequisites with no prerequisite of their own: #2 (needed by #1).",
+            "Prerequisites with no prerequisite of their own:"
+            " #2 (needed by #1 (lands into its branch)).",
         )
         # The base PR's branch does not contain its fix's commits, and need not.
         with mock.patch.object(model, "head_status", side_effect=AssertionError):
-            self.assertEqual(pr_status.dependency_cells(model, 1), ["#2", "yes", "not applicable"])
+            self.assertEqual(
+                pr_status.dependency_cells(model, 1), ["#2 (fix)", "yes", "not applicable"]
+            )
+
+    def test_pr_that_builds_on_base_pr_is_not_marked(self):
+        """The cells of a PR that builds on its base PR, and of the base PR, have no marks."""
+        model = self.model({1: "", 2: ""}, {(2, 1)}, bases={2: 1})
+        model.repo.master_conflicts = {}
+        model.repo.pair_conflicts = {}
+        model.repo.link = lambda n, **_: f"#{n}"
+        self.assertEqual(pr_status.depends_on(model, 2), "#1")
+        self.assertEqual(pr_status.needed_by(model, 1), "#2")
+
+    def test_details_of_cycle(self):
+        """The details list each PR in or after a cycle, with its prerequisites and a red arrow.
+
+        No PR has a direct prerequisite, because each member of a cycle covers the others, so
+        whether a description states one is not applicable.
+        """
+        model = self.model(
+            {1: "Land after #2.", 2: "Land after #3.", 3: "Land after #1.", 4: "Land after #1."},
+            set(),
+        )
+        model.repo.master_conflicts = {}
+        model.repo.pair_conflicts = {}
+        model.repo.show_author = False
+        model.repo.link = lambda n, **_: f"#{n}"
+        for pr in model.repo.prs.values():
+            pr.update(title=f"Title {pr['headRefName']}", assignees=[])
+        cfg = {"repos": {"owner/repo": {}}}
+        with mock.patch.object(pr_status, "branch_contains", return_value="yes"):
+            lines = pr_status.gen_details(model, cfg, None)
+        arrow = pr_status.CYCLE_MARK
+        self.assertEqual(
+            [line for line in lines if line.startswith("| #")],
+            [
+                f"| #1 Title b1 | | #2 and #3 {arrow} | not applicable | yes |",
+                f"| #2 Title b2 | | #1 and #3 {arrow} | not applicable | yes |",
+                f"| #3 Title b3 | | #1 and #2 {arrow} | not applicable | yes |",
+                f"| #4 Title b4 | | #1, #2, and #3 {arrow} | not applicable | yes |",
+            ],
+        )
 
     def test_containment_is_dependency(self):
         """A PR whose branch contains another's commits depends on it."""
@@ -749,6 +791,15 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
             ["2 (1 outdated) [❌](checks/1) 🔀", "[❌](checks/2) 🔀", "🔀", "1 ✅"],
+        )
+
+    def test_unresolved_threads_shows_cycle(self):
+        """The cell shows a red clockwise arrow for a PR in, or after, a cycle of dependencies."""
+        model = self.conflicting_model()
+        model.cycle_affected = {2, 4}
+        self.assertEqual(
+            [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
+            ["🔀", "🔀 " + pr_status.CYCLE_MARK, "🔀", pr_status.CYCLE_MARK],
         )
 
     def test_unresolved_threads_shows_unknown_reviews_and_ci(self):
@@ -2452,9 +2503,7 @@ class PrSectionsTest(unittest.TestCase):
             [
                 "needed_by",
                 "textual_conflicts",
-                "unblocked_notes",
                 "dependency_cells",
-                "detail_notes",
             ],
             mock.DEFAULT,
         )
@@ -2910,10 +2959,77 @@ class SimpleSectionsTest(unittest.TestCase):
             default_branch="master",
             links=lambda ns: ", ".join(f"#{n}" for n in ns),
         )
-        model = types.SimpleNamespace(repo=repo, cyclic=[], open=set(), dormant_conflicting=[])
+        model = types.SimpleNamespace(
+            repo=repo, cyclic=[], cycle_affected=set(), open=set(), dormant_conflicting=[]
+        )
         self.assertEqual(
             pr_status.gen_status([model]),
             ["", "## Status", "", "* repo PRs that conflict with `master`: #1.", ""],
+        )
+
+    def test_status_cycle(self):
+        """The section lists the PRs in a cycle and those after one, and names their mark."""
+        repo = types.SimpleNamespace(
+            label="repo",
+            master_conflicts={},
+            links=lambda ns: ", ".join(f"#{n}" for n in sorted(ns)),
+        )
+        model = types.SimpleNamespace(
+            repo=repo,
+            cyclic=[1, 2],
+            cycle_affected={1, 2, 3},
+            open=set(),
+            dormant_conflicting=[],
+        )
+        arrow = pr_status.CYCLE_MARK
+        self.assertEqual(
+            pr_status.gen_status([model]),
+            [
+                "",
+                "## Status",
+                "",
+                f"* repo PRs in a cycle of dependencies, marked {arrow}: #1, #2.",
+                f"* repo PRs that depend on a cycle of dependencies, also marked {arrow}: #3.",
+                "",
+            ],
+        )
+
+    def test_status_landed_prerequisite(self):
+        """The section lists the PRs whose descriptions name a landed prerequisite."""
+        repo = types.SimpleNamespace(
+            label="repo",
+            master_conflicts={},
+            default_branch="master",
+            link=lambda n: f"#{n}",
+            links=lambda ns: ", ".join(f"#{n}" for n in ns),
+        )
+        closed = {
+            1: [pr_status.ClosedPr(5, "landed"), pr_status.ClosedPr(6, "landed")],
+            2: [pr_status.ClosedPr(7, "closed")],
+            3: [],
+            4: [pr_status.ClosedPr(8, "landed")],
+        }
+        model = types.SimpleNamespace(
+            repo=repo,
+            cyclic=[],
+            cycle_affected=set(),
+            open={1, 2, 3, 4},
+            stated_closed=closed,
+            dormant_conflicting=[],
+            update_direct={1: set(), 2: set(), 3: set(), 4: set()},
+        )
+        self.assertEqual(
+            pr_status.gen_status([model]),
+            [
+                "",
+                "## Status",
+                "",
+                (
+                    "* repo PRs whose descriptions name a landed prerequisite:"
+                    " #1 (#5, #6) and #4 (#8)."
+                ),
+                "",
+            ],
         )
 
     def test_status_dormant(self):
@@ -2925,7 +3041,9 @@ class SimpleSectionsTest(unittest.TestCase):
             links=lambda ns: ", ".join(f"#{n}" for n in ns),
             dormant_after_days=730,
         )
-        model = types.SimpleNamespace(repo=repo, cyclic=[], open=set(), dormant_conflicting=[1, 2])
+        model = types.SimpleNamespace(
+            repo=repo, cyclic=[], cycle_affected=set(), open=set(), dormant_conflicting=[1, 2]
+        )
         self.assertEqual(
             pr_status.gen_status([model]),
             [
@@ -3488,12 +3606,17 @@ class AuthorColumnTest(unittest.TestCase):
             independent=lambda: [1],
             assigned_to=lambda _: "",
             unresolved_threads=lambda _: "✅",
+            cycle_affected=set(),
+            is_blocked=lambda _: False,
         )
 
-    def tables(self, **extra):
+    def tables(self, master_conflicts=None, **extra):
         """Return the tables of the "details" and "independent" sections.
 
         Args:
+            master_conflicts: a map from the number of each PR that conflicts with the
+                default branch to the conflicting files, such as {1: ["a.txt"]}, as
+                Repo.master_conflicts.
             extra: config keys of the repository, such as show_author.
 
         Returns:
@@ -3501,12 +3624,11 @@ class AuthorColumnTest(unittest.TestCase):
             with "|", including each table's header and separator rows.
         """
         model = self.model(**extra)
+        model.repo.master_conflicts = master_conflicts or {}
         cfg = {"repos": {"repo": {}}}
         with mock.patch.multiple(
             pr_status,
             branch_contains=mock.Mock(return_value="not applicable"),
-            detail_notes=mock.Mock(return_value=""),
-            auto_notes=mock.Mock(return_value=[]),
             textual_conflicts=mock.Mock(return_value="none"),
         ):
             details = pr_status.gen_details(model, cfg, None)
@@ -3521,17 +3643,23 @@ class AuthorColumnTest(unittest.TestCase):
             [
                 (
                     "| PR | Author | Assigned to | Depends on | Stated in description"
-                    " | Branch contains prerequisites' commits | Notes |"
+                    " | Branch contains prerequisites' commits |"
                 ),
-                "| --- | --- | --- | --- | --- | --- | --- |",
-                f"| {link} Fix it | octocat | | none | not applicable | not applicable | |",
-                (
-                    "| PR | Author | Assigned to | Unresolved threads | Title | Textual conflicts"
-                    " | Notes |"
-                ),
-                "| --- | --- | --- | --- | --- | --- | --- |",
-                f"| {link} | octocat | | ✅ | Fix it | none | |",
+                "| --- | --- | --- | --- | --- | --- |",
+                f"| {link} Fix it | octocat | | none | not applicable | not applicable |",
+                "| PR | Author | Assigned to | Unresolved threads | Title | Textual conflicts |",
+                "| --- | --- | --- | --- | --- | --- |",
+                f"| {link} | octocat | | ✅ | Fix it | none |",
             ],
+        )
+
+    def test_details_shows_master_conflict(self):
+        """The details of a PR with no prerequisite show that it conflicts with master."""
+        link = "[#1](https://github.com/Owner/Repo/pull/1)"
+        self.assertEqual(
+            self.tables(master_conflicts={1: ["a.txt"]})[2],
+            f"| {link} Fix it | octocat | | none (and `master` 🔀)"
+            " | not applicable | not applicable |",
         )
 
     def test_hidden_if_configured(self):

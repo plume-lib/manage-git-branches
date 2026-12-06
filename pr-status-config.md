@@ -6,8 +6,8 @@ computes dependencies as `pr-status` does, and
 `pr-status` reports on) reads the optional file
 `pr-status-config.json` in the directory that holds the working copy
 directories.  The file is hand-maintained.  It names the repositories to
-report on and the documents to generate, and it records decisions and notes
-that `pr-status` cannot compute from GitHub.
+report on and the documents to generate, and it records decisions and text
+about PRs, such as titles, that `pr-status` cannot compute from GitHub.
 
 If the file does not exist, `pr-status` constructs a default config.  The
 default config reports on each GitHub repository that at least 2 of the git
@@ -23,7 +23,7 @@ of a personal fork stands for the upstream repository, but if the directory
 holds clones of `typetools/jdk` and none of `openjdk/jdk`, the default config
 reports on `typetools/jdk`.  Writing
 a config file is a way to choose the repositories, to name other documents,
-and to record notes and decisions.
+and to record decisions and text about PRs.
 
 `pr-status` checks the whole file before it does anything else.  If the file
 is not valid JSON or is not a valid config, `pr-status` reports every problem
@@ -77,9 +77,7 @@ each repository:
       "extra_external_dependencies": {"530": ["codespecs/fjalar#95"]},
       "titles": {"527": "Refactor the instrumenter"},
       "labels": {"527": "instrumenter refactoring"},
-      "cluster_names": {"527": "instrumenter work"},
-      "unblocked_notes": {"527": "needs a review from the instrumenter's author"},
-      "detail_notes": {"530": "Rebase after #527 lands."}
+      "cluster_names": {"527": "instrumenter work"}
     },
     "fjalar": {
       "gh": "codespecs/fjalar",
@@ -290,20 +288,6 @@ cell, and it replaces each double quote in a label by a single quote.
   clusters" section and the comments in the Mermaid graph show it.  Any
   member of the cluster can name it; if several members do, the one with the
   smallest PR number wins.
-* `"unblocked_notes"`:  a note that precedes the generated notes in the
-  "Notes" cell of the PR's row in a table of unblocked PRs (one that has no
-  prerequisite).  The note and the generated notes are joined by "; ", so
-  write the note as a phrase, such as `"needs a review from the
-  instrumenter's author"`.
-* `"detail_notes"`:  a note that precedes the generated notes in the
-  "Notes" cell of the PR's row in a table of blocked PRs (one that has a
-  prerequisite) and in the optional section `"details"`.  The generated
-  notes are sentences, so write the note as one or more sentences, such as
-  `"Rebase after #527 lands."`.
-* `"independent_notes"`:  a note that precedes the generated notes in the
-  "Notes" cell of the PR's row in the optional section `"independent"`,
-  which lists the PRs that have no prerequisite and no dependent.  Write the
-  note as a phrase, as for `"unblocked_notes"`.
 
 ## The documents object
 
