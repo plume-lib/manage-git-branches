@@ -7,6 +7,7 @@ responses and recording the reruns.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import http.server
 import io
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 import urllib.error
@@ -722,6 +724,82 @@ class PrefetcherTest(unittest.TestCase):
         for n in range(3):
             self.prefetcher.prefetch(wait, n)
         self.assertEqual([self.prefetcher.call(wait, n) for n in range(3)], [0, 1, 2])
+
+
+class GhaLogFailedTest(unittest.TestCase):
+    """Tests for gha_log_failed's use of the log cache of `gh`."""
+
+    def setUp(self) -> None:
+        """Replace `gh` by a fake that caches the logs of one run as `gh` does."""
+        self.lock = threading.Lock()
+        # "writing" while the fake `gh` writes the run's logs into its cache, "cached"
+        # after it has written them, and None before it starts writing them.
+        self.cache_state: str | None = None
+        # Each call of the fake `gh` waits at the barrier, if it is not None.
+        self.barrier: threading.Barrier | None = None
+        for patcher in (
+            mock.patch.object(request_util, "run", self.gh),
+            mock.patch.object(rerun_failed_ci, "GHA_CACHED_LOGS", set()),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def log(job: int | str) -> str:
+        """Return the log that the fake `gh` prints for job `job`.
+
+        Returns:
+            Two lines of a log.
+        """
+        return f"job {job}\tbuild\tline 1\njob {job}\tbuild\tline 2\n"
+
+    def gh(self, cmd: list[str]) -> str:
+        """Run `cmd`, a `gh run view` command, as `gh` does, but with a fake log.
+
+        Like `gh`, the fake writes the run's logs into its cache in place, so a command
+        that reads them while another command writes them reads only part of them.
+
+        Returns:
+            The log of the job that `cmd` names, or only its first line if the fake reads
+            a partial cache entry.
+        """
+        if self.barrier is not None:
+            self.barrier.wait()
+        log = self.log(cmd[cmd.index("--job") + 1])
+        with self.lock:
+            state = self.cache_state
+            if state is None:
+                self.cache_state = "writing"
+        if state is None:
+            time.sleep(0.2)
+            with self.lock:
+                self.cache_state = "cached"
+            return log
+        if state == "writing":
+            return log.splitlines(keepends=True)[0]
+        return log
+
+    def logs(self, jobs: list[int]) -> list[str]:
+        """Return the output of gha_log_failed for each of `jobs`, called concurrently.
+
+        Returns:
+            The outputs, in the order of `jobs`.
+        """
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            return list(
+                pool.map(lambda job: rerun_failed_ci.gha_log_failed("org/repo", 7, job), jobs)
+            )
+
+    def test_concurrent_download(self) -> None:
+        """Commands that start before `gh` caches the logs read every line of them."""
+        self.assertEqual(self.logs([1, 2, 3]), [self.log(job) for job in [1, 2, 3]])
+
+    def test_concurrent_after_download(self) -> None:
+        """Commands that read logs that `gh` has already cached run at the same time."""
+        rerun_failed_ci.gha_log_failed("org/repo", 7, 1)
+        # Each call of the fake `gh` waits until every call has started.
+        self.barrier = threading.Barrier(3, timeout=10)
+        self.assertEqual(self.logs([1, 2, 3]), [self.log(job) for job in [1, 2, 3]])
 
 
 ###########################################################################

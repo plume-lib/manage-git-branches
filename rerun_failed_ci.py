@@ -323,6 +323,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -3245,7 +3246,7 @@ class Rerunner:
         # reads them for each job that it examines.
         for job in failed_jobs:
             self.prefetcher.prefetch(gha_failure_annotations, repo, job["id"])
-            self.prefetcher.prefetch(gha_log_failed, repo, job["id"])
+            self.prefetcher.prefetch(gha_log_failed, repo, run, job["id"])
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if run_json["conclusion"] == "failure":
@@ -3373,7 +3374,8 @@ class Rerunner:
         while to_examine:
             job = to_examine.popleft()
             log = gha_job_log(
-                self.prefetcher.call(gha_log_failed, repo, job["id"]), job_annotations(job["id"])
+                self.prefetcher.call(gha_log_failed, repo, run, job["id"]),
+                job_annotations(job["id"]),
             )
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
@@ -3501,7 +3503,7 @@ class Rerunner:
                 and 2 <= attempts < self.max_attempts
                 and self.recurs(
                     job["name"],
-                    gha_earlier_runs(repo, job, all_jobs, latest_only=True),
+                    gha_earlier_runs(repo, run, job, all_jobs, latest_only=True),
                     transient,
                     attempts,
                 )
@@ -3516,7 +3518,7 @@ class Rerunner:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
                 if transient is not None:
-                    earlier = gha_earlier_runs(repo, job, all_jobs, latest_only=False)
+                    earlier = gha_earlier_runs(repo, run, job, all_jobs, latest_only=False)
                     self.report_recurrence(
                         job["name"], [*earlier, JobRun.transiently_failed(transient)]
                     )
@@ -4360,26 +4362,49 @@ def gha_jobs(repo: str, run: int, which: str) -> list[dict[str, Any]]:
     return [job for page in pages for job in page["jobs"]]
 
 
-def gha_log_failed(repo: str, job: int, attempt: int | None = None) -> str:
-    """Return the output of `gh run view --log-failed` for the given GitHub Actions job.
+# Guards each `gh run view --log-failed` command for an attempt of a GitHub Actions
+# workflow run whose logs `gh` has not yet cached.  `gh` downloads the logs of every job of
+# an attempt, as one zip file, into its cache, and a later `gh run view` command for the
+# attempt reads that file.  `gh` writes the file in place, so a command that starts while
+# another command is writing the file reads a partial file:  `gh` fails ("zip: not a valid
+# zip file") or, with exit status 0, prints only part of the job's log.
+GHA_LOG_DOWNLOAD_LOCK = threading.Lock()
+# The attempts whose logs `gh` has cached, each as a repository's GitHub slug, a run's id,
+# and an attempt number or None for the latest attempt.
+GHA_CACHED_LOGS: set[tuple[str, int, int | None]] = set()
+
+
+def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) -> str:
+    """Return the output of `gh run view --log-failed` for GitHub Actions job `job`.
+
+    Until a `gh run view` command for the attempt succeeds, this runs each such command
+    while it holds GHA_LOG_DOWNLOAD_LOCK, so that no other command reads the attempt's
+    logs while `gh` writes them into its cache.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
-        job: the id of a job of the repository, an integer such as 456 in
+        run: the id of a workflow run of the repository, an integer such as 123 in
+            "https://github.com/ORG/REPO/actions/runs/123".
+        job: the id of a job of the run, an integer such as 456 in
             "https://github.com/ORG/REPO/actions/runs/123/job/456".
-        attempt: the attempt of the job's workflow run that the job belongs to, an integer
-            such as 2, or None for the latest attempt.  Given the id of a job of an
-            earlier attempt, `gh run view` prints the log of the job with the same name in
-            the latest attempt unless it is told the earlier attempt.
+        attempt: the attempt of the run that the job belongs to, an integer such as 2, or
+            None for the latest attempt.  Given the id of a job of an earlier attempt,
+            `gh run view` prints the log of the job with the same name in the latest
+            attempt unless it is told the earlier attempt.
 
     Returns:
         The output, or "" if `gh` fails.
     """
     attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
+    cmd = ["gh", "run", "view", "--repo", repo, "--job", str(job), *attempt_args, "--log-failed"]
+    cached = (repo, run, attempt)
     try:
-        return request_util.run(
-            ["gh", "run", "view", "--repo", repo, "--job", str(job), *attempt_args, "--log-failed"]
-        )
+        if cached in GHA_CACHED_LOGS:
+            return request_util.run(cmd)
+        with GHA_LOG_DOWNLOAD_LOCK:
+            log = request_util.run(cmd)
+            GHA_CACHED_LOGS.add(cached)
+            return log
     except request_util.REQUEST_ERRORS:
         return ""
 
@@ -4427,7 +4452,7 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
 
 
 def gha_earlier_runs(
-    repo: str, job: dict[str, Any], all_jobs: list[dict[str, Any]], latest_only: bool
+    repo: str, run: int, job: dict[str, Any], all_jobs: list[dict[str, Any]], latest_only: bool
 ) -> list[JobRun]:
     """Return the earlier runs of `job`, oldest first.
 
@@ -4439,11 +4464,11 @@ def gha_earlier_runs(
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
-        job: a job of the latest attempt of a workflow run of the repository, as a dict
-            parsed from the GitHub API's JSON, with keys such as "id", "name", and
-            "started_at".
-        all_jobs: the jobs of every attempt of the job's workflow run, as gha_jobs
-            returns them.
+        run: the id of a workflow run of the repository, an integer such as 123 in
+            "https://github.com/ORG/REPO/actions/runs/123".
+        job: a job of the latest attempt of the run, as a dict parsed from the GitHub
+            API's JSON, with keys such as "id", "name", and "started_at".
+        all_jobs: the jobs of every attempt of the run, as gha_jobs returns them.
         latest_only: True if only the latest of the earlier runs is to be returned.
 
     Returns:
@@ -4475,17 +4500,17 @@ def gha_earlier_runs(
             annotations: list[str] | None = gha_failure_annotations(repo, j["id"])
         except request_util.REQUEST_ERRORS:
             annotations = None
-        log = gha_job_log(gha_log_failed(repo, j["id"], j.get("run_attempt")), annotations)
-        run = JobRun.from_log(log)
+        log = gha_job_log(gha_log_failed(repo, run, j["id"], j.get("run_attempt")), annotations)
+        job_run = JobRun.from_log(log)
         # Like gha_rerun_failed, this procedure examines a run that ran longer than its
         # time limit like a failed one.
         if (
             conclusion == GITHUB_CANCELLED
-            and run.transient is None
+            and job_run.transient is None
             and not JOB_TIMEOUT_RE.search(log.text)
         ):
             return JobRun.unexamined("cancelled")
-        return run
+        return job_run
 
     ordered = sorted(earlier.values(), key=lambda j: ((j.get("run_attempt") or 1), run_key(j)))
     return [earlier_run(j) for j in (ordered[-1:] if latest_only else ordered)]
