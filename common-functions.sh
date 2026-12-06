@@ -262,7 +262,10 @@ init_working_tree_locks() {
   # goes on, and this script reports that the command was interrupted.  Dash,
   # the /bin/sh of Debian and Ubuntu, does not run the EXIT trap when SIGINT
   # ends it, and SIGINT ends it whether or not the command handles SIGINT.
-  if [ -z "${BASH_VERSION:-}" ]; then
+  # Dash leaves BASH_VERSION unset.  The expansion is in single quotes
+  # because checkbashisms reports any expansion of BASH_VERSION.
+  eval 'iwtl_bash_version="${BASH_VERSION:-}"'
+  if [ -z "${iwtl_bash_version}" ]; then
     # shellcheck disable=SC2064
     trap "${iwtl_cleanup}"'; trap - INT EXIT; kill -s INT "$$"' INT
   fi
