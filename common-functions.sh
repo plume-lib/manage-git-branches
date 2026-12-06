@@ -219,6 +219,127 @@ make_temp_dir() {
   trap 'rm -rf -- "${temp_dir}"; trap - TERM EXIT; kill -s TERM "$$"' TERM
 }
 
+## Usage: init_working_tree_locks
+## For `git-push-to` and `git-pull-upstream`, which call it once, in the main
+## shell, before they call `lock_working_tree`.  Creates a temporary file,
+## ${working_tree_lock_registry}, in which `lock_working_tree` records each
+## lock that this script holds, and installs traps that release those locks
+## (see `release_working_tree_locks`) when this shell exits or is killed by
+## SIGHUP, SIGINT, or SIGTERM.  The traps replace any earlier traps for those
+## conditions.  A lock taken in a subshell, such as one that runs a chain of
+## `git-push-to`, is recorded in the file, which outlives the subshell, so
+## the main shell releases it too.  As in `trap_branch_cleanup`, each signal
+## handler restores the default disposition and re-sends the signal to this
+## shell.  Returns 1, after printing a diagnostic, if the file cannot be
+## created.
+init_working_tree_locks() {
+  # A lock's owner:  this shell's process id, which is also the value of $$
+  # in every subshell, and this script's name, so that a later script can
+  # tell whether the owner is still running (see `process_runs_script`).
+  working_tree_lock_owner="$$ ${SCRIPT_NAME}"
+  if ! working_tree_lock_registry="$(mktemp "${TMPDIR:-/tmp}/${SCRIPT_NAME}-locks.XXXXXX")" \
+    || [ -z "${working_tree_lock_registry}" ]; then
+    echo "${SCRIPT_NAME}: cannot create a temporary file to record the locks of working trees" >&2
+    return 1
+  fi
+  trap release_working_tree_locks EXIT
+  trap 'release_working_tree_locks; trap - HUP EXIT; kill -s HUP "$$"' HUP
+  trap 'release_working_tree_locks; trap - INT EXIT; kill -s INT "$$"' INT
+  trap 'release_working_tree_locks; trap - TERM EXIT; kill -s TERM "$$"' TERM
+}
+
+## Usage: lock_working_tree DIRECTORY
+## Locks the working tree that contains DIRECTORY, so that no other run of a
+## script that locks working trees (`git-push-to` or `git-pull-upstream`)
+## works in it until this script exits.  The lock is the symbolic link
+## manage-git-branches-lock in the working tree's own git directory, such as
+## .git/worktrees/NAME/manage-git-branches-lock for a linked worktree; its
+## target is ${working_tree_lock_owner}, such as "4242 git-push-to", which is
+## not a file.  `ln -s` creates the link only if it does not exist, so two
+## scripts cannot both create it.  Returns 0 if this script already holds
+## the lock.  If a script that is no longer running left the lock, as when
+## it was killed by SIGKILL, this function removes it, with a diagnostic, and
+## takes it.  Returns 1, after printing a diagnostic, if another running
+## script holds the lock, or if the lock cannot be created.  It then changes
+## nothing, in particular not AGENT-TODO.md:  the script that holds the lock
+## owns any merge in progress in the working tree, and records that merge
+## itself if it leaves it in progress.  `init_working_tree_locks` must have
+## run.
+lock_working_tree() {
+  # `git rev-parse --path-format=absolute --git-path` would follow the lock,
+  # a symbolic link, to its target.
+  if ! lwt_git_dir="$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null)" \
+    || [ -z "${lwt_git_dir}" ]; then
+    echo "${SCRIPT_NAME}: cannot lock $1, because its git directory cannot be found" >&2
+    return 1
+  fi
+  lwt_lock="${lwt_git_dir}/manage-git-branches-lock"
+  # Each try either creates the lock or finds its owner.  A try finds no
+  # owner if the owner released the lock just after the `ln` failed; one
+  # finds an owner that is not running once for each stale lock removed.
+  # Three tries suffice unless other scripts keep taking and releasing the
+  # lock.
+  lwt_tries=1
+  until ln -s -- "${working_tree_lock_owner}" "${lwt_lock}" 2> /dev/null; do
+    if [ "${lwt_tries}" -ge 3 ]; then
+      echo "${SCRIPT_NAME}: cannot create the lock ${lwt_lock}" >&2
+      return 1
+    fi
+    lwt_tries=$((lwt_tries + 1))
+    if ! lwt_holder="$(readlink -- "${lwt_lock}" 2> /dev/null)"; then
+      continue
+    fi
+    if [ "${lwt_holder}" = "${working_tree_lock_owner}" ]; then
+      return 0
+    fi
+    lwt_pid="${lwt_holder%% *}"
+    lwt_name="${lwt_holder#* }"
+    if process_runs_script "${lwt_pid}" "${lwt_name}"; then
+      echo "${SCRIPT_NAME}: ${lwt_name} (process ${lwt_pid}) is working in $1; run \`${SCRIPT_NAME}\` again after it finishes" >&2
+      return 1
+    fi
+    echo "${SCRIPT_NAME}: removing the lock of $1 that ${lwt_name} (process ${lwt_pid}) left, because that process is no longer running" >&2
+    # Another script that found the same stale lock might have removed it
+    # and taken the lock already; that lock is not removed.  The two
+    # commands are not atomic, but only two scripts that find the same stale
+    # lock at the same moment can both take it.
+    if [ "$(readlink -- "${lwt_lock}" 2> /dev/null)" = "${lwt_holder}" ]; then
+      rm -f -- "${lwt_lock}"
+    fi
+  done
+  printf '%s\n' "${lwt_lock}" >> "${working_tree_lock_registry}"
+}
+
+## Usage: process_runs_script PID NAME
+## Returns 0 if process PID is running a script named NAME, such as
+## "git-push-to", as its command line shows, as in
+## "/bin/sh /home/me/bin/git-push-to main feature".  Returns 1 otherwise, as
+## when no process PID is running, or when the system reused PID for another
+## command.
+process_runs_script() {
+  case " $(ps -o args= -p "$1" 2> /dev/null) " in
+    *"/$2 "* | *" $2 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+## Usage: release_working_tree_locks
+## Removes each lock that ${working_tree_lock_registry} records (see
+## `lock_working_tree`) and that this script still holds, and removes the
+## file ${working_tree_lock_registry}.  The traps that
+## `init_working_tree_locks` installs run this.
+release_working_tree_locks() {
+  if [ -z "${working_tree_lock_registry:-}" ] || [ ! -f "${working_tree_lock_registry}" ]; then
+    return 0
+  fi
+  while IFS= read -r rwtl_lock; do
+    if [ "$(readlink -- "${rwtl_lock}" 2> /dev/null)" = "${working_tree_lock_owner}" ]; then
+      rm -f -- "${rwtl_lock}"
+    fi
+  done < "${working_tree_lock_registry}"
+  rm -f -- "${working_tree_lock_registry}"
+}
+
 ## Usage: review_notice MESSAGE
 ## Prints MESSAGE, which names something that an AI agent or a hook did that a
 ## person should review, as a diagnostic, and appends it to the summary (see

@@ -146,6 +146,26 @@
 # such as `git pull`, `git push`, `git-new-branch`, or `git-checkout-branch`,
 # does not count.
 
+# Other scripts in the same directory
+#
+# This script locks each directory of a chain before it first examines the
+# directory, and holds the lock until it exits.  `git-pull-upstream` does the
+# same for its directory.  While another run of either script holds the lock
+# of a directory, this script refuses that directory, and the chain fails,
+# with a diagnostic that names the other run's process, such as
+#   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
+# A refused directory is otherwise left alone:  this script does not abort or
+# finish a merge in progress there, and does not note anything about it in
+# AGENT-TODO.md, because the run that holds the lock is working on that
+# merge, perhaps with an AI agent.  Without the lock, that run would find the
+# note that this script wrote, which is a file that its agent did not
+# create, and so would reject the agent's resolution of the conflicts.
+# The lock is the symbolic link manage-git-branches-lock in the directory's
+# git directory, such as .git/worktrees/NAME for a linked worktree; its
+# target, such as "4242 git-push-to", names the process that holds it.  A
+# lock whose process is no longer running, as when the process was killed by
+# SIGKILL, is removed by the next run that finds it.
+
 # Rebasing
 #
 # With "--rebase", after every pair has been pushed, each directory's branch
@@ -788,6 +808,10 @@ git_push_to() {
     return 1
   fi
 
+  push_step="locking ${from}"
+  if ! lock_working_tree "${from_absolute}"; then
+    return 1
+  fi
   # Remove the entries of AGENT-TODO.md that no longer apply, such as one
   # about a merge that a person finished or aborted (see `prune_agent_todo`).
   (cd -- "${from_absolute}" && prune_agent_todo 0)
@@ -825,6 +849,11 @@ git_push_to() {
   fi
 
   if ! check_branch_exists "${to_absolute}"; then
+    return 1
+  fi
+
+  push_step="locking ${to}"
+  if ! lock_working_tree "${to_absolute}"; then
     return 1
   fi
 
@@ -1175,6 +1204,10 @@ pull_only() {
     report_not_working_tree_top "$1"
     return 1
   fi
+  push_step="locking $1"
+  if ! lock_working_tree "${from_absolute}"; then
+    return 1
+  fi
   # As in `git_push_to`.
   (cd -- "${from_absolute}" && prune_agent_todo 0)
   # As in `push_chain`, a directory with a merge in progress is not checked:
@@ -1227,17 +1260,27 @@ push_chain() {
     # in a working tree.
     if { [ -z "$prev" ] && [ "${pull_from}" -eq 0 ]; } \
       || ! arg_absolute="$(absolute_path "$arg")" \
-      || ! git -C "${arg_absolute}" rev-parse --is-inside-work-tree > /dev/null 2>&1 \
-      || git -C "${arg_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+      || ! git -C "${arg_absolute}" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+      prev="$arg"
+      continue
+    fi
+    if [ -z "$prev" ]; then
+      arg_step="failed to push ${arg} into $2"
+    else
+      arg_step="failed to push ${prev} into ${arg}"
+    fi
+    # Before the check of uncommitted changes, which would report the edits
+    # of another script's AI agent as a person's.
+    if ! lock_working_tree "${arg_absolute}"; then
+      chain_failed "${arg_step}, while locking ${arg}"
+      return 1
+    fi
+    if git -C "${arg_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
       prev="$arg"
       continue
     fi
     if ! refuse_uncommitted_changes "${arg_absolute}"; then
-      if [ -z "$prev" ]; then
-        chain_failed "failed to push ${arg} into $2, while checking ${arg} for uncommitted changes"
-      else
-        chain_failed "failed to push ${prev} into ${arg}, while checking ${arg} for uncommitted changes"
-      fi
+      chain_failed "${arg_step}, while checking ${arg} for uncommitted changes"
       return 1
     fi
     prev="$arg"
@@ -1493,6 +1536,12 @@ if [ "$#" -lt 1 ]; then
 fi
 if [ "$#" -eq 1 ] && [ "${no_pull_first}" -eq 1 ]; then
   echo "${SCRIPT_NAME}: given a single directory, which it only pulls, --no-pull-first leaves nothing to do: $1" >&2
+  exit 1
+fi
+
+# Each directory is locked before this script first examines it; see "Other
+# scripts in the same directory".
+if ! init_working_tree_locks; then
   exit 1
 fi
 
