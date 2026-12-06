@@ -459,7 +459,7 @@ else
   fi
   merge_head="$(git -C "${other_dir}" rev-parse --short MERGE_HEAD)"
   expected="$(printf '%s\n' \
-    'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the merges in progress that AI agents are working on:' \
+    'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
     '* myrepo-branch-part myrepo-branch-feature (skipped)' \
     '    its first directory, myrepo-branch-part, was not updated (an AI agent is working on the merge in progress in myrepo-branch-other)' \
     '* myrepo-branch-other (an AI agent is working on its merge in progress)' \
@@ -467,7 +467,7 @@ else
     '    These chains stopped there:' \
     '      myrepo-branch-main myrepo-branch-feature myrepo-branch-other myrepo-branch-part' \
     '      myrepo-branch-other myrepo-branch-feature' \
-    'resolve-conflicts: 2 of 3 dependency chains stopped at a merge that an AI agent is working on, and 1 were skipped')"
+    'resolve-conflicts: 2 of 3 dependency chains stopped at a directory that another script or an AI agent is working in, and 1 were skipped')"
   if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9)" != "${expected}" ]; then
     fail "agent: wrong summary: ${resolve_output}"
   fi
@@ -475,6 +475,66 @@ else
   if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
     fail "agent: the chain was not pushed up to the directory before other"
   fi
+fi
+
+## A chain stops just before a directory whose lock another running script
+## holds (see "Other scripts in the same directory" in `git-push-to`), even
+## with no merge in progress there, and resolve-conflicts fails without
+## running git-push-to on that directory.  The stand-in for the other script
+## is a process whose command line names git-pull-upstream.  The first chain
+## pushes main into feature and stops before fix; the second chain starts
+## with fix, so it does not run at all.
+setup_case locked
+git -C "${case_dir}/seed" push -q origin main:refs/heads/fix
+git clone -q -b fix "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-fix"
+git -C "${case_dir}/myrepo-branch-fix" config pull.rebase false
+mkdir "${WORK_DIR}/holder-bin"
+printf '%s\n' '#!/bin/sh' 'while :; do sleep 1; done' > "${WORK_DIR}/holder-bin/git-pull-upstream"
+sh "${WORK_DIR}/holder-bin/git-pull-upstream" &
+holder_pid=$!
+holder_lock="$(git -C "${case_dir}/myrepo-branch-fix" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+ln -s "${holder_pid} git-pull-upstream" "${holder_lock}"
+holder_tty="$(ps -o tty= -p "${holder_pid}" | tr -d ' ')"
+case "${holder_tty}" in
+  '' | '?' | '??') holder_where='' ;;
+  *) holder_where=", in terminal ${holder_tty}" ;;
+esac
+STUB_CHAINS="$(printf '%s\n' \
+  "$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-fix')" \
+  "$(printf 'myrepo-branch-fix\tmyrepo-branch-feature')")"
+resolve_conflicts
+kill "${holder_pid}" 2> /dev/null || true
+wait "${holder_pid}" 2> /dev/null || true
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "locked: resolve-conflicts succeeded: ${resolve_output}"
+fi
+if ! printf '%s\n' "${resolve_output}" \
+  | grep -q 'git-push-to --claude --no-pull-first myrepo-branch-main myrepo-branch-feature$'; then
+  fail "locked: the first chain did not run up to feature: ${resolve_output}"
+fi
+if printf '%s\n' "${resolve_output}" | grep -q 'git-push-to .*myrepo-branch-fix'; then
+  fail "locked: git-push-to ran on fix: ${resolve_output}"
+fi
+if [ "$(printf '%s\n' "${resolve_output}" | grep -c "git-pull-upstream (process ${holder_pid}) is working in myrepo-branch-fix, so no chain pushes into it")" -ne 1 ]; then
+  fail "locked: the locked directory was not reported exactly once: ${resolve_output}"
+fi
+expected="$(printf '%s\n' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
+  '* myrepo-branch-fix (another script is working in it)' \
+  "    git-pull-upstream (process ${holder_pid}${holder_where}) holds the lock of the directory." \
+  '    These chains stopped there:' \
+  '      myrepo-branch-main myrepo-branch-feature myrepo-branch-fix' \
+  '      myrepo-branch-fix myrepo-branch-feature' \
+  'resolve-conflicts: 2 of 2 dependency chains stopped at a directory that another script or an AI agent is working in')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 7)" != "${expected}" ]; then
+  fail "locked: wrong summary: ${resolve_output}"
+fi
+if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-pull-upstream" ]; then
+  fail "locked: the lock of fix changed"
+fi
+expected="$(printf '%s\n' one two-feature two-main three)"
+if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
+  fail "locked: the chain was not pushed up to the directory before fix"
 fi
 
 echo "${SCRIPT_NAME}: all tests passed"
