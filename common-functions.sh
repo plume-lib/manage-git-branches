@@ -428,6 +428,39 @@ is_ancestor_process() {
   return 1
 }
 
+## Usage: working_tree_lock_holder DIRECTORY
+## Prints the owner of the lock of the working tree that contains DIRECTORY
+## (see `lock_working_tree`), if a process that might be running holds the
+## lock.  For a process that runs in this shell's place (see
+## `process_place`), it prints the process id, a blank, and the script's
+## name, as in "4242 git-push-to", and only if the process is running.  For
+## a process that runs in another place, whose state this shell cannot see,
+## it prints also a blank and that place, as in
+## "4242 git-push-to otherhost/4026531836", or "an unknown host" for a lock
+## that records no place.  Returns 1, and prints nothing, if the lock does
+## not exist, if the process that left it is no longer running, or if the
+## working tree's git directory cannot be found.
+working_tree_lock_holder() {
+  if ! wtlh_lock="$(working_tree_lock_path "$1")" \
+    || ! wtlh_owner="$(readlink -- "${wtlh_lock}" 2> /dev/null)"; then
+    return 1
+  fi
+  wtlh_pid="${wtlh_owner%% *}"
+  wtlh_rest="${wtlh_owner#* }"
+  wtlh_name="${wtlh_rest%% *}"
+  case "${wtlh_rest}" in
+    *' '*) wtlh_place="${wtlh_rest#* }" ;;
+    *) wtlh_place='' ;;
+  esac
+  if [ "${wtlh_place}" != "$(process_place)" ]; then
+    printf '%s %s %s\n' "${wtlh_pid}" "${wtlh_name}" "${wtlh_place:-an unknown host}"
+  elif process_runs_script "${wtlh_pid}" "${wtlh_name}"; then
+    printf '%s %s\n' "${wtlh_pid}" "${wtlh_name}"
+  else
+    return 1
+  fi
+}
+
 ## Usage: process_runs_script PID NAME
 ## Returns 0 if process PID is running a script named NAME, such as
 ## "git-push-to", as its command line shows, as in

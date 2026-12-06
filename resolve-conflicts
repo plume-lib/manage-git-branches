@@ -35,28 +35,34 @@
 #    chain, so that all chains that start with a directory merge the same
 #    commit of it (see `git-push-to`, under "Several chains"); a chain is
 #    skipped if its first directory could not be pulled,
-#  * stop a chain just before a directory in which a merge is in progress
-#    and an AI agent is working (see `agent_processes_in` in
+#  * stop a chain just before a busy directory:  one whose lock another
+#    running script, such as `git-pull-upstream`, holds (see "Other scripts
+#    in the same directory" in `git-push-to`), or one in which a merge is in
+#    progress and an AI agent is working (see `agent_processes_in` in
 #    merge-functions.sh), as when a person is resolving the merge's
 #    conflicts in an agent's session; `git-push-to` would refuse to push
 #    into that directory, so the chain runs only up to the directory before
 #    it, and not at all if that directory is the chain's first one,
 #  * if every chain succeeded, start over, until no chain has conflicts.
-# It fails if a chain or a pull fails, if a chain stops at a directory in
-# which an AI agent is working, or if chains with conflicts remain after
-# ${max_rounds} rounds.  It ends with a summary of the chains and pulls that
-# were skipped, that failed, or that have changes by an AI agent or by a hook
-# to review, each with what `git-push-to --summary` wrote for it or why it was
-# skipped; then each directory in which an AI agent is working on a merge in
-# progress, with the merge's conflicted files, the agents, and the chains that
-# stopped there; then the chains and pulls that failed, just above the count
-# of failed chains, as in
+# It fails if a chain or a pull fails, if a chain stops at a busy directory,
+# or if chains with conflicts remain after ${max_rounds} rounds.  It ends
+# with a summary of the chains and pulls that were skipped, that failed, or
+# that have changes by an AI agent or by a hook to review, each with what
+# `git-push-to --summary` wrote for it or why it was skipped; then each busy
+# directory, with the script that holds its lock, or with the merge's
+# conflicted files and the agents, and the chains that stopped there; then
+# the chains and pulls that failed, just above the count of failed chains,
+# as in
 #   * myrepo-branch-part2 myrepo-branch-part3 (skipped)
 #       its first directory, myrepo-branch-part2, was not updated (an earlier chain failed to push myrepo-branch-feature into myrepo-branch-part2, while building)
 #   * myrepo-branch-other (an AI agent is working on its merge in progress)
 #       The merge of commit 1a2b3c4 (Merge branch 'main' into other) is in progress, with conflicts in README.md.  claude (process 4242, in terminal pts/3) is working there.  See /home/me/myrepo-branch-other/AGENT-TODO.md.
 #       These chains stopped there:
 #         myrepo-branch-main myrepo-branch-other myrepo-branch-part4
+#   * myrepo-branch-fix (another script holds its lock)
+#       git-pull-upstream (process 4343, in terminal pts/5) holds the lock of the directory.
+#       These chains stopped there:
+#         myrepo-branch-main myrepo-branch-fix
 #   * myrepo-branch-main myrepo-branch-feature myrepo-branch-part2 (failed)
 #       in /home/me/myrepo-branch-feature: claude also changed: README.md
 #       failed to push myrepo-branch-feature into myrepo-branch-part2, while building
@@ -160,15 +166,17 @@ tab='	'
 # chain that was skipped, a line "* " followed by the chain and "(skipped)",
 # then a line that says why, indented.
 summary=''
-# For each directory in which an AI agent is working on a merge in progress,
-# in the order in which the chains reached them, a line of the directory, a
-# tab, and the paragraph that `agent_merge_note` printed for it.  It starts
-# with a newline, so that a pattern can match a directory at the start of a
-# line.
-agent_merges="${newline}"
-# For each chain that stopped at such a directory, a line of the directory, a
+# For each busy directory (see `first_busy_dir`), in the order in which the
+# chains reached them, a line of four fields separated by tabs:  the
+# directory; a label for the summary, such as "another script is working in
+# it"; a clause that says why no chain pushes into it, such as
+# "git-pull-upstream (process 4343) is working in myrepo-branch-fix"; and a
+# paragraph that describes it.  It starts with a newline, so that a pattern
+# can match a directory at the start of a line.
+busy_dirs="${newline}"
+# For each chain that stopped at a busy directory, a line of the directory, a
 # tab, and the chain, its directories separated by blanks.
-agent_merge_chains=''
+busy_dir_chains=''
 # Like ${summary}, for each run of `git-push-to` that failed, with "(failed)"
 # after the chain or directory.  print_summary prints it last, so that the
 # failures are not lost among the other entries.
@@ -199,12 +207,12 @@ run_git_push_to() {
 ## there (see `agent_processes_in`), as in "The merge of commit 1a2b3c4
 ## (Merge branch 'main' into other) is in progress, with conflicts in
 ## README.md.  claude (process 4242, in terminal pts/3) is working there.  See
-## /home/me/myrepo-branch-other/AGENT-TODO.md."  The terminal is the one in
-## which a person can talk to the agent; an agent that `git-push-to` runs has
-## none.  Prints nothing, and returns 1, if DIRECTORY is not in a working
-## tree, if no merge is in progress there, or if no AI agent is known to be
-## working there; `git-push-to` then diagnoses whatever keeps it from pushing
-## into DIRECTORY, including an agent whose current directory cannot be read.
+## /home/me/myrepo-branch-other/AGENT-TODO.md."  `process_description`
+## says which terminal it names.  Prints nothing, and returns 1, if
+## DIRECTORY is not in a working tree, if no merge is in progress there, or
+## if no AI agent is known to be working there; `git-push-to` then
+## diagnoses whatever keeps it from pushing into DIRECTORY, including an
+## agent whose current directory cannot be read.
 agent_merge_note() {
   if ! note_top="$(git -C "$1" rev-parse --show-toplevel 2> /dev/null)" \
     || ! note_top="$(physical_path "${note_top}")" \
@@ -232,12 +240,7 @@ agent_merge_note() {
     note_pid="${note_line%% *}"
     note_command="${note_line#* }"
     note_count=$((note_count + 1))
-    note_tty="$(ps -o tty= -p "${note_pid}" 2> /dev/null | tr -d ' ')"
-    case "${note_tty}" in
-      '' | '?' | '??') note_where='' ;;
-      *) note_where=", in terminal ${note_tty}" ;;
-    esac
-    note_who="${note_who:+${note_who}, }${note_command##*/} (process ${note_pid}${note_where})"
+    note_who="${note_who:+${note_who}, }$(process_description "${note_pid}" "${note_command##*/}")"
   done
   IFS="${note_ifs}"
   printf 'The merge of commit %s%s is in progress' "${note_head}" "${note_subject:+ (${note_subject})}"
@@ -257,35 +260,75 @@ agent_merge_note() {
   printf '\n'
 }
 
-## Usage: first_agent_merge DIRECTORY...
-## Sets ${agent_index} to the position, counted from 1, of the first
-## DIRECTORY in which an AI agent is working on a merge in progress (see
-## `agent_merge_note`), or to 0 if there is none.  The first time that it
-## finds such a directory, it prints a diagnostic and adds the directory to
-## ${agent_merges}.  It looks at each directory at most once per round:  it
-## remembers in ${checked_dirs} each directory in which no agent was working
-## on a merge.
-first_agent_merge() {
-  agent_index=0
+## Usage: process_description PID NAME
+## Prints NAME, the command name of process PID, followed by the process id
+## and the process's terminal, if it has one, as in
+## "claude (process 4242, in terminal pts/3)".  The terminal is the
+## process's controlling terminal:  the one in which a person can talk to an
+## AI agent or watch a script.  A process that a script starts, such as an
+## agent that `git-push-to` runs, has the terminal of that script, if any.
+process_description() {
+  description_tty="$(ps -o tty= -p "$1" 2> /dev/null | tr -d ' ')"
+  case "${description_tty}" in
+    '' | '?' | '??') printf '%s (process %s)\n' "$2" "$1" ;;
+    *) printf '%s (process %s, in terminal %s)\n' "$2" "$1" "${description_tty}" ;;
+  esac
+}
+
+## Usage: first_busy_dir DIRECTORY...
+## Sets ${busy_index} to the position, counted from 1, of the first busy
+## DIRECTORY, or to 0 if there is none, and sets ${busy_clause} to the clause
+## that says why no chain pushes into that directory (see ${busy_dirs}).  A
+## directory is busy if another running script holds its lock (see
+## `working_tree_lock_holder`), or else if an AI agent is working on a merge
+## in progress there (see `agent_merge_note`).  The lock comes first,
+## because an agent that a running script started works for that script.
+## The first time that it finds a busy directory, it prints a diagnostic and
+## adds the directory to ${busy_dirs}.  It looks at each directory at most
+## once per round:  it remembers in ${checked_dirs} each directory that was
+## not busy.  A directory can become busy after it was checked; then
+## `git-push-to` refuses it, and the chain fails.
+first_busy_dir() {
+  busy_index=0
+  busy_clause=''
   first_position=0
   for first_dir in "$@"; do
     first_position=$((first_position + 1))
-    case "${agent_merges}" in
+    case "${busy_dirs}" in
       *"${newline}${first_dir}${tab}"*)
-        agent_index="${first_position}"
+        busy_index="${first_position}"
+        busy_clause="$(printf '%s' "${busy_dirs}" | FIRST_DIR="${first_dir}" awk -F "${tab}" '$1 == ENVIRON["FIRST_DIR"] { print $3; exit }')"
         return 0
         ;;
     esac
     case "${checked_dirs}" in
       *"${newline}${first_dir}${newline}"*) continue ;;
     esac
-    if first_note="$(agent_merge_note "${first_dir}")"; then
-      echo "${SCRIPT_NAME}: an AI agent is working on the merge in progress in ${first_dir}, so no chain pushes into it:  ${first_note}" >&2
-      agent_merges="${agent_merges}${first_dir}${tab}$(printf '%s' "${first_note}" | tr '\t' ' ')${newline}"
-      agent_index="${first_position}"
-      return 0
+    if first_holder="$(working_tree_lock_holder "${first_dir}")"; then
+      first_label='another script holds its lock'
+      first_pid="${first_holder%% *}"
+      first_name="${first_holder#* }"
+      case "${first_name}" in
+        *' '*)
+          busy_clause="${first_name%% *} (process ${first_pid} on ${first_name#* }) holds the lock of ${first_dir}"
+          first_note="${first_name%% *} (process ${first_pid} on ${first_name#* }) holds the lock of the directory.  This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  If it is no longer running, remove the lock $(working_tree_lock_path "${first_dir}")."
+          ;;
+        *)
+          busy_clause="${first_name} (process ${first_pid}) is working in ${first_dir}"
+          first_note="$(process_description "${first_pid}" "${first_name}") holds the lock of the directory."
+          ;;
+      esac
+    elif first_note="$(agent_merge_note "${first_dir}")"; then
+      first_label='an AI agent is working on its merge in progress'
+      busy_clause="an AI agent is working on the merge in progress in ${first_dir}"
+    else
+      checked_dirs="${checked_dirs}${first_dir}${newline}"
+      continue
     fi
-    checked_dirs="${checked_dirs}${first_dir}${newline}"
+    echo "${SCRIPT_NAME}: ${busy_clause}, so no chain pushes into it:  ${first_note}" >&2
+    busy_dirs="${busy_dirs}${first_dir}${tab}${first_label}${tab}${busy_clause}${tab}$(printf '%s' "${first_note}" | tr '\t' ' ')${newline}"
+    busy_index="${first_position}"
+    return 0
   done
 }
 
@@ -325,16 +368,17 @@ failure_cause() {
   fi
 }
 
-## Prints, for each directory in ${agent_merges}, a line "* " followed by the
-## directory and "(an AI agent is working on its merge in progress)", then
-## its paragraph, indented, and then the chains that stopped there, if any.
-print_agent_merges() {
-  printf '%s' "${agent_merges}" | while IFS="${tab}" read -r print_dir print_note; do
+## Prints, for each directory in ${busy_dirs}, a line "* " followed by the
+## directory and its label in parentheses, such as "(another script holds
+## its lock)", then its paragraph, indented, and then the chains that
+## stopped there, if any.
+print_busy_dirs() {
+  printf '%s' "${busy_dirs}" | while IFS="${tab}" read -r print_dir print_label _ print_note; do
     if [ -z "${print_dir}" ]; then
       continue
     fi
-    printf '* %s (an AI agent is working on its merge in progress)\n    %s\n' "${print_dir}" "${print_note}"
-    print_chains="$(printf '%s' "${agent_merge_chains}" \
+    printf '* %s (%s)\n    %s\n' "${print_dir}" "${print_label}" "${print_note}"
+    print_chains="$(printf '%s' "${busy_dir_chains}" \
       | PRINT_DIR="${print_dir}" awk -F "${tab}" '$1 == ENVIRON["PRINT_DIR"] { print "      " $2 }')"
     if [ -n "${print_chains}" ]; then
       printf '    These chains stopped there:\n%s\n' "${print_chains}"
@@ -342,19 +386,19 @@ print_agent_merges() {
   done
 }
 
-## Prints ${summary}, then the merges that AI agents are working on (see
-## `print_agent_merges`), and then ${failed_summary}, if any of them is not
+## Prints ${summary}, then the busy directories (see `print_busy_dirs`), and
+## then ${failed_summary}, if any of them is not
 ## empty, as a diagnostic.
 print_summary() {
-  if [ "${agent_merges}" != "${newline}" ]; then
-    echo "${SCRIPT_NAME}: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the merges in progress that AI agents are working on:" >&2
+  if [ "${busy_dirs}" != "${newline}" ]; then
+    echo "${SCRIPT_NAME}: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:" >&2
   elif [ -n "${summary}${failed_summary}" ]; then
     echo "${SCRIPT_NAME}: the dependency chains and pulls that were skipped, that failed, or that have changes to review:" >&2
   else
     return 0
   fi
   printf '%s' "${summary}" >&2
-  print_agent_merges >&2
+  print_busy_dirs >&2
   printf '%s' "${failed_summary}" >&2
 }
 
@@ -394,8 +438,8 @@ while :; do
   num_failed=0
   num_skipped=0
   num_unpulled=0
-  # The chains that contain a directory in which an AI agent is working on a
-  # merge in progress, and so stopped before that directory.  A chain whose
+  # The chains that contain a busy directory (see `first_busy_dir`), and so
+  # stopped before that directory.  A chain whose
   # first directory was not updated because an earlier chain stopped is
   # skipped, not stopped.
   num_stopped=0
@@ -414,8 +458,8 @@ while :; do
   # The first directories of this round's chains so far, each followed by a
   # newline, that could not be pulled.
   unpulled_dirs="${newline}"
-  # The directories, each followed by a newline, in which no AI agent was
-  # working on a merge in progress (see `first_agent_merge`).
+  # The directories, each followed by a newline, that were not busy (see
+  # `first_busy_dir`).
   checked_dirs="${newline}"
   # The chains run so far in this round, each followed by a newline, their
   # directories separated by tabs, so that a chain that stopped is not run
@@ -434,12 +478,12 @@ while :; do
     skip_reason=''
     skip_cause=''
     skip_stopped=0
-    # A chain that stopped at a directory marked it stale, so this test
+    # A chain that stopped at a busy directory marked it stale, so this test
     # precedes the test for a stale first directory.
-    first_agent_merge "$1"
-    if [ "${agent_index}" -ne 0 ]; then
-      skip_reason="an AI agent is working on the merge in progress in its first directory, $1"
-      skip_cause="an AI agent is working on the merge in progress in $1"
+    first_busy_dir "$1"
+    if [ "${busy_index}" -ne 0 ]; then
+      skip_reason="${busy_clause}, its first directory"
+      skip_cause="${busy_clause}"
       skip_stopped=1
     else
       case "${stale_dirs}" in
@@ -491,7 +535,7 @@ while :; do
       echo "${SCRIPT_NAME}: skipped the chain, because ${skip_reason}: $*" >&2
       if [ "${skip_stopped}" -eq 1 ]; then
         num_stopped=$((num_stopped + 1))
-        agent_merge_chains="${agent_merge_chains}$1${tab}$*${newline}"
+        busy_dir_chains="${busy_dir_chains}$1${tab}$*${newline}"
       else
         num_skipped=$((num_skipped + 1))
         summary="${summary}* $* (skipped)${newline}    ${skip_reason}${newline}"
@@ -500,31 +544,30 @@ while :; do
       mark_stale "${skip_cause}" "$@"
       continue
     fi
-    # The chain stops just before the first directory in which an AI agent
-    # is working on a merge in progress.
-    first_agent_merge "$@"
-    if [ "${agent_index}" -ne 0 ]; then
+    # The chain stops just before its first busy directory.
+    first_busy_dir "$@"
+    if [ "${busy_index}" -ne 0 ]; then
       stop_count="$#"
       stop_position=0
       for dir in "$@"; do
         stop_position=$((stop_position + 1))
-        if [ "${stop_position}" -lt "${agent_index}" ]; then
+        if [ "${stop_position}" -lt "${busy_index}" ]; then
           set -- "$@" "${dir}"
         else
-          if [ "${stop_position}" -eq "${agent_index}" ]; then
+          if [ "${stop_position}" -eq "${busy_index}" ]; then
             stop_dir="${dir}"
           fi
-          mark_stale "an AI agent is working on the merge in progress in ${stop_dir}" "${dir}"
+          mark_stale "${busy_clause}" "${dir}"
         fi
       done
       shift "${stop_count}"
-      agent_merge_chains="${agent_merge_chains}${stop_dir}${tab}${chain_text}${newline}"
+      busy_dir_chains="${busy_dir_chains}${stop_dir}${tab}${chain_text}${newline}"
       if [ "$#" -lt 2 ]; then
-        echo "${SCRIPT_NAME}: skipped the chain, because an AI agent is working on the merge in progress in ${stop_dir}: ${chain_text}" >&2
+        echo "${SCRIPT_NAME}: skipped the chain, because ${busy_clause}: ${chain_text}" >&2
         num_stopped=$((num_stopped + 1))
         continue
       fi
-      echo "${SCRIPT_NAME}: stopping the chain before ${stop_dir}, because an AI agent is working on the merge in progress there: ${chain_text}" >&2
+      echo "${SCRIPT_NAME}: stopping the chain before ${stop_dir}, because ${busy_clause}: ${chain_text}" >&2
       # An earlier chain already ran the same directories.
       case "${ran_chains}" in
         *"${newline}$(printf '%s\t' "$@")${newline}"*)
@@ -563,7 +606,7 @@ while :; do
 
   if [ "${num_failed}" -ne 0 ] || [ "${num_unpulled}" -ne 0 ] || [ "${num_stopped}" -ne 0 ]; then
     print_summary
-    stopped_message="stopped at a merge that an AI agent is working on"
+    stopped_message="stopped at a directory that another script or an AI agent is working in"
     if [ "${num_failed}" -eq 0 ] && [ "${num_stopped}" -ne 0 ]; then
       message="${num_stopped} of ${num_chains} dependency chains ${stopped_message}"
     else

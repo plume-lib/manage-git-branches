@@ -59,7 +59,7 @@ GH_SLUG_RE = re.compile(r"[\w.-]+/[\w.-]+")
 EXTERNAL_PR_RE = re.compile(r"[\w.-]+/[\w.-]+#[1-9][0-9]*")
 # Matches a Mermaid node id prefix, such as "daikon_".
 NODE_PREFIX_RE = re.compile(r"[A-Za-z0-9_]+")
-# Matches a key that a config path shows without quotes, such as "detail_notes".
+# Matches a key that a config path shows without quotes, such as "cluster_names".
 PLAIN_KEY_RE = re.compile(r"[A-Za-z_][\w-]*")
 # The most characters of a value that an error message shows.
 SHOWN_LENGTH = 40
@@ -281,7 +281,7 @@ ONE_LINE_RE = re.compile(r"[^\n\r]*")
 NONEMPTY_LINE_RE = re.compile(r"[^\n\r]+")
 LINE_CHECKER = pattern_checker(ONE_LINE_RE, "a string on one line")
 NAME_CHECKER = pattern_checker(NONEMPTY_LINE_RE, "a non-empty string on one line")
-NOTES_CHECKER = map_checker(LINE_CHECKER, pr_keys=True)
+PR_TEXT_CHECKER = map_checker(LINE_CHECKER, pr_keys=True)
 REPO_CHECKER = object_checker(
     {
         "gh": pattern_checker(GH_SLUG_RE, 'a GitHub slug such as "ORG/REPO"'),
@@ -304,12 +304,9 @@ REPO_CHECKER = object_checker(
             list_checker(pattern_checker(EXTERNAL_PR_RE, 'a PR such as "ORG/REPO#95"')),
             pr_keys=True,
         ),
-        "titles": NOTES_CHECKER,
-        "labels": NOTES_CHECKER,
-        "cluster_names": NOTES_CHECKER,
-        "unblocked_notes": NOTES_CHECKER,
-        "detail_notes": NOTES_CHECKER,
-        "independent_notes": NOTES_CHECKER,
+        "titles": PR_TEXT_CHECKER,
+        "labels": PR_TEXT_CHECKER,
+        "cluster_names": PR_TEXT_CHECKER,
     },
     required=["gh"],
     forbidden={"name": 'a repository\'s name is its key in "repos"'},
