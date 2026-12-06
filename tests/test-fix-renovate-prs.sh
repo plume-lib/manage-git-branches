@@ -225,7 +225,9 @@ pr_view 15 "${failure}, ${running}"
 # except for pull request 6, whose failed check is GitHub Actions workflow
 # run 60, and pull request 15, whose failed check is run 150.  Run 60's one
 # job, 61, failed transiently.  Run 150 is in progress, and its job 151 did
-# not fail transiently.  `gh run rerun` appends its arguments to
+# not fail transiently.  Like `gh`, `gh run view` prints no log of a job of
+# run 150, because the run is in progress; the GitHub API serves the steps
+# and the whole log of job 151.  `gh run rerun` appends its arguments to
 # ${work}/reruns.
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
@@ -239,6 +241,8 @@ case "\$1" in
       */check-runs/61/annotations* | */check-runs/151/annotations*) echo '[[]]' ;;
       */actions/runs/150) echo '{"name": "ci", "status": "in_progress", "conclusion": null}' ;;
       */actions/runs/150/jobs*) echo '[{"jobs": [{"id": 151, "name": "build", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}, {"id": 152, "name": "test", "conclusion": null}]}]' ;;
+      */actions/jobs/151) echo '{"id": 151, "steps": [{"name": "compile", "conclusion": "failure", "started_at": "2026-01-01T00:00:01Z", "completed_at": "2026-01-01T00:00:01Z"}]}' ;;
+      */actions/jobs/151/logs) echo '2026-01-01T00:00:01.0000000Z error: cannot find symbol' ;;
       *) echo "unexpected gh api request: \${path}" >&2; exit 1 ;;
     esac
     exit 0
@@ -247,7 +251,10 @@ case "\$1" in
     case "\$2" in
       view)
         case "\$*" in
-          *"--job 151"*) printf 'build\tstep\terror: cannot find symbol\n' ;;
+          *"--job 151"*)
+            echo "run 150 is still in progress; logs will be available when it is complete" >&2
+            exit 1
+            ;;
           *) printf 'build\tstep\tConnection reset by peer\n' ;;
         esac
         ;;

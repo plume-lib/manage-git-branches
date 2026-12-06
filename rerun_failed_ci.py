@@ -907,6 +907,10 @@ GHA_SET_UP_END_RE = re.compile(r"(?:\S+Z )?Complete job name: ")
 GHA_COMPLETE_JOB_START_RE = re.compile(
     r"(?:\S+Z )?(?:Cleaning up orphan processes|Evaluate and set job outputs)$"
 )
+# Matches the error that `gh` reports when the file in which it caches the logs of a GitHub
+# Actions run is not a valid zip file, such as "failed to get run log: zip: not a valid
+# zip file".
+GHA_INVALID_ZIP_RE = re.compile(r"zip: not a valid zip file")
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
@@ -3248,7 +3252,7 @@ class Rerunner:
         # reads them for each job that it examines.
         for job in failed_jobs:
             self.prefetcher.prefetch(gha_failure_annotations, repo, job["id"])
-            self.prefetcher.prefetch(gha_log_failed, repo, run, job["id"])
+            self.prefetcher.prefetch(gha_log_failed, repo, run, job["id"], None, not in_progress)
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if run_json["conclusion"] == "failure":
@@ -3376,7 +3380,7 @@ class Rerunner:
         while to_examine:
             job = to_examine.popleft()
             log = gha_job_log(
-                self.prefetcher.call(gha_log_failed, repo, run, job["id"]),
+                self.prefetcher.call(gha_log_failed, repo, run, job["id"], None, not in_progress),
                 job_annotations(job["id"]),
             )
             examination = examine_log(log.text)
@@ -4377,15 +4381,25 @@ GHA_LOG_DOWNLOAD_LOCKS: dict[tuple[str, int, int | None], threading.Lock] = {}
 GHA_CACHED_LOGS: set[tuple[str, int, int | None]] = set()
 
 
-def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) -> str:
-    """Return the output of `gh run view --log-failed` for GitHub Actions job `job`.
+def gha_log_failed(
+    repo: str, run: int, job: int, attempt: int | None = None, completed: bool = True
+) -> str:
+    """Return the log of the failed steps of GitHub Actions job `job`, as `gh` prints it.
+
+    If `completed` is true, the result is the output of `gh run view --log-failed`.  If
+    `completed` is false, or if that command fails, the result is instead the log that
+    gha_api_log_failed returns, because `gh run view` prints no log of a run that is still
+    in progress, though the GitHub API serves the log of each job that has finished.
 
     Until a `gh run view` command for the attempt succeeds, this runs each such command
     while it holds the attempt's lock in GHA_LOG_DOWNLOAD_LOCKS, so that no other command
     reads the attempt's logs while `gh` writes them into its cache.  If such a command
-    fails, this removes the file in which `gh` caches the attempt's logs, because the file
-    can be partial, as when the command ran too long and request_util.run stopped it.  The
-    next command for the attempt then downloads the logs again.
+    fails in a way that shows that the file in which `gh` caches the attempt's logs can be
+    partial, this removes the file, and the next command for the attempt downloads the
+    logs again.  The command shows that if it ran too long, so that request_util.run
+    stopped it while `gh` might have been writing the file, or if `gh` reported that the
+    file is not a valid zip file, as it does when it reads a file that an interrupted
+    download wrote.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -4397,32 +4411,96 @@ def gha_log_failed(repo: str, run: int, job: int, attempt: int | None = None) ->
             None for the latest attempt.  Given the id of a job of an earlier attempt,
             `gh run view` prints the log of the job with the same name in the latest
             attempt unless it is told the earlier attempt.
+        completed: True if the attempt has completed, and False if it is still in
+            progress.
 
     Returns:
-        The output, or "" if `gh` fails.
+        The log, or "" if neither `gh run view` nor the GitHub API serves it.
     """
-    attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
-    cmd = ["gh", "run", "view", "--repo", repo, "--job", str(job), *attempt_args, "--log-failed"]
-    attempt_key = (repo, run, attempt)
+    if completed:
+        attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
+        cmd = [
+            "gh",
+            "run",
+            "view",
+            "--repo",
+            repo,
+            "--job",
+            str(job),
+            *attempt_args,
+            "--log-failed",
+        ]
+        attempt_key = (repo, run, attempt)
+        try:
+            if attempt_key not in GHA_CACHED_LOGS:
+                with GHA_LOG_DOWNLOAD_LOCKS.setdefault(attempt_key, threading.Lock()):
+                    # Another thread might have cached the logs while this one waited.
+                    if attempt_key not in GHA_CACHED_LOGS:
+                        try:
+                            log = request_util.run(cmd)
+                        except request_util.REQUEST_ERRORS as e:
+                            if isinstance(e, subprocess.TimeoutExpired) or (
+                                isinstance(e, subprocess.CalledProcessError)
+                                and GHA_INVALID_ZIP_RE.search(e.stderr or "")
+                            ):
+                                gha_remove_cached_logs(repo, run, attempt)
+                            raise
+                        GHA_CACHED_LOGS.add(attempt_key)
+                        return log
+            return request_util.run(cmd)
+        except request_util.REQUEST_ERRORS:
+            pass
     try:
-        if attempt_key not in GHA_CACHED_LOGS:
-            with GHA_LOG_DOWNLOAD_LOCKS.setdefault(attempt_key, threading.Lock()):
-                # Another thread might have cached the logs while this one waited.
-                if attempt_key not in GHA_CACHED_LOGS:
-                    try:
-                        log = request_util.run(cmd)
-                    except request_util.REQUEST_ERRORS:
-                        gha_remove_cached_logs(repo, run, attempt)
-                        raise
-                    GHA_CACHED_LOGS.add(attempt_key)
-                    return log
-        return request_util.run(cmd)
+        return gha_api_log_failed(repo, job)
     except request_util.REQUEST_ERRORS:
         return ""
 
 
+def gha_api_log_failed(repo: str, job: int) -> str:
+    """Return the log of the failed steps of GitHub Actions job `job`, from the GitHub API.
+
+    The result has the form of the output of `gh run view --log-failed`:  each line starts
+    with the job's id and the name of a step, each followed by a tab.  The GitHub API
+    serves the whole log of each job that has finished, even while its run is in progress,
+    but it does not divide the log into steps.  Each line of the log starts with a time,
+    such as "2026-12-06T06:31:06.2239290Z", and the API gives the second in which each step
+    started and the second in which it completed, such as "2026-12-06T06:31:06Z".  The
+    result holds each line whose time lies within those seconds of a failed step.  It can
+    therefore hold some lines of the step that precedes or follows a failed step, from the
+    second in which the failed step started or completed.
+
+    If the GitHub API does not serve the job or its log, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+
+    Returns:
+        The lines of the log that the job's failed steps wrote.
+    """
+    steps = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")["steps"]
+    log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    # Each failed step's name, and the seconds in which it started and completed, such as
+    # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings.
+    failed = [
+        (step["name"], step["started_at"][:19], step["completed_at"][:19])
+        for step in steps
+        if step["conclusion"] in GITHUB_FAILED
+    ]
+    result = []
+    for line in log.splitlines():
+        # The first line of the log starts with a byte order mark.
+        second = line.lstrip("﻿")[:19]
+        name = next((name for name, start, end in failed if start <= second <= end), None)
+        if name is not None:
+            result.append(f"{job}\t{name}\t{line}\n")
+    return "".join(result)
+
+
 def gha_remove_cached_logs(repo: str, run: int, attempt: int | None) -> None:
-    """Remove the file in which `gh` caches the logs of an attempt of run `run`, if any.
+    """Remove the file in which `gh` caches the logs of attempt `attempt` of run `run`, if any.
 
     `gh` names the file, such as "~/.cache/gh/run-log-123-1795122089.zip", for the run's id
     and for the time, in seconds since the epoch, at which the attempt started.  If `gh`
@@ -4448,17 +4526,16 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     """Return the log of a GitHub Actions job's failed steps, and the given annotations.
 
     The errors in the result are the job's failure annotations.  Warning and notice
-    annotations are omitted, because a step that succeeded can produce them.  If `gh`
-    cannot find the log of each step, the log is that of the whole job, without the lines
-    of its "Complete job" step and, if the runner set up the job, its "Set up job" step.
-    The log is unreadable if `gh` fails or prints nothing, as it does for a job that has
-    no failed step or whose log it cannot find.  The log is readable if `gh` prints only
-    the lines of the "Set up job" and "Complete job" steps, though the log in the result
-    is then empty.
+    annotations are omitted, because a step that succeeded can produce them.  If `log` is
+    the whole log of the job, as when `gh` cannot find the log of each step, the log in
+    the result is the whole log without the lines of the job's "Complete job" step and,
+    if the runner set up the job, its "Set up job" step.  The log is unreadable if `log`
+    is empty, as it is for a job that has no failed step or whose log neither `gh` nor
+    the GitHub API serves.  The log is readable if `log` holds only the lines of the "Set
+    up job" and "Complete job" steps, though the log in the result is then empty.
 
     Args:
-        log: the output of `gh run view --log-failed` for a job, as gha_log_failed
-            returns it.
+        log: the log of a job's failed steps, as gha_log_failed returns it.
         annotations: the job's failure annotations, as gha_failure_annotations returns
             them, or None if they cannot be read.
 

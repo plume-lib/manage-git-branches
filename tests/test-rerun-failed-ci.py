@@ -318,6 +318,12 @@ class FakeServer:
             return response if isinstance(response, str) else json.dumps(response)
         if cmd[:3] == ["gh", "run", "view"]:
             self.gh_log_requests.append(" ".join(cmd))
+            # Like `gh`, this prints no log of a job of run 100 while the run is in
+            # progress, even for a job that has finished.
+            run = self.gh.get("repos/org/repo/actions/runs/100")
+            if run is not None and run["status"] != "completed":
+                stderr = "run 100 is still in progress; logs will be available when it is complete"
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
             job = int(cmd[cmd.index("--job") + 1])
             if job not in self.gh_logs:
                 raise subprocess.CalledProcessError(1, cmd, "", "log not found")
@@ -522,6 +528,7 @@ class FakeServer:
             "head_repository": {"full_name": "me/repo"},
             "head_sha": "abc",
             "created_at": "2026-11-24T22:40:03Z",
+            "run_started_at": "2026-11-24T22:40:03Z",
         }
         page = [{"jobs": [{"id": i, "name": n, "conclusion": c} for i, n, c in jobs]}]
         self.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = page
@@ -550,6 +557,36 @@ class FakeServer:
             [{"message": annotation, "annotation_level": level}]
         ]
 
+    def gha_api_log(self, job: int, steps: list[tuple[str, str, list[str]]]) -> None:
+        """Serve the steps and the whole log of GitHub Actions job `job`, as the API does.
+
+        Step i, counting from 0, starts and completes in second i of 13:36 on 2026-12-03,
+        and it writes each of its lines in that second.
+
+        Args:
+            job: a job's id.
+            steps: for each step of the job, its name, its conclusion, such as "success",
+                and the lines that it writes, without timestamps.
+        """
+        self.gh[f"repos/org/repo/actions/jobs/{job}"] = {
+            "id": job,
+            "steps": [
+                {
+                    "number": i + 1,
+                    "name": name,
+                    "conclusion": conclusion,
+                    "started_at": f"2026-12-03T13:36:{i:02}Z",
+                    "completed_at": f"2026-12-03T13:36:{i:02}Z",
+                }
+                for i, (name, conclusion, _) in enumerate(steps)
+            ],
+        }
+        self.gh[f"repos/org/repo/actions/jobs/{job}/logs"] = "\ufeff" + "".join(
+            f"2026-12-03T13:36:{i:02}.4940402Z {line}\n"
+            for i, (_, _, lines) in enumerate(steps)
+            for line in lines
+        )
+
 
 class RerunTestCase(unittest.TestCase):
     """A test of rerun-failed-ci against a FakeServer."""
@@ -558,7 +595,12 @@ class RerunTestCase(unittest.TestCase):
         """Create the FakeServer and install it in place of the real servers."""
         self.server = FakeServer()
         rerun_failed_ci.server_serves_file.cache_clear()
+        # The directory in which `gh` caches logs, so that no test removes a file from the
+        # real one.
+        cache_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache_dir)
         for patcher in [
+            mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_dir}),
             mock.patch.object(request_util, "http", self.server.http),
             mock.patch.object(request_util, "head", self.server.head),
             mock.patch.object(request_util, "run", self.server.run),
@@ -864,19 +906,50 @@ class GhaLogFailedTest(unittest.TestCase):
         self.barrier = threading.Barrier(3, timeout=10)
         self.assertEqual(self.logs([1, 2, 3]), [self.log(job) for job in [1, 2, 3]])
 
-    def test_failed_download(self) -> None:
-        """A command that stops while `gh` writes the logs leaves no partial cache file."""
+    def cache_file(self) -> Path:
+        """Return the file in which a fake cache directory of `gh` holds the logs of run 7.
+
+        The file does not exist.  Run 7's attempt 2 started at 1796521873 seconds since the
+        epoch.  While the test runs, XDG_CACHE_HOME names the fake cache directory.
+
+        Returns:
+            The file.
+        """
         cache_dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, cache_dir)
-        # The file in which `gh` caches the logs of run 7, whose attempt 2 started at
-        # 1796521873 seconds since the epoch.
+        patcher = mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache_dir)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         cache_file = cache_dir / "gh" / "run-log-7-1796521873.zip"
         cache_file.parent.mkdir()
+        return cache_file
+
+    def gh_api(self, path: str) -> dict[str, Any]:
+        """Serve `path`, a GitHub API request for attempt 2 of run 7 or for job 1.
+
+        Job 1 has one step, which failed.
+
+        Returns:
+            The attempt, as a dict with keys "run_started_at" and "created_at", or the job,
+            as a dict with key "steps".
+        """
+        if path == "repos/org/repo/actions/jobs/1":
+            second = "2026-12-06T01:51:20Z"
+            step = {"name": "build", "conclusion": "failure"}
+            return {"steps": [{**step, "started_at": second, "completed_at": second}]}
+        self.assertEqual(path, "repos/org/repo/actions/runs/7/attempts/2")
+        return {"run_started_at": "2026-12-06T01:51:13Z", "created_at": None}
+
+    def test_failed_download(self) -> None:
+        """A command that stops while `gh` writes the logs leaves no partial cache file."""
+        cache_file = self.cache_file()
         # The number of times that the fake `gh` has started to download the logs.
         downloads = []
+        # The whole log of job 1, as the GitHub API serves it.
+        log_lines = ["2026-12-06T01:51:20.1Z line 1", "2026-12-06T01:51:20.2Z line 2"]
 
         def gh(cmd: list[str]) -> str:
-            """Run `cmd`, a `gh run view` command, as `gh` does, but with a fake log.
+            """Run `cmd`, a `gh` command, as `gh` does, but with a fake log.
 
             The first download of the logs writes part of the cache file and stops, as
             request_util.run stops a command that runs too long.
@@ -888,6 +961,9 @@ class GhaLogFailedTest(unittest.TestCase):
                 subprocess.TimeoutExpired: if this writes part of the cache file and stops.
                 subprocess.CalledProcessError: if the cache file is partial.
             """
+            if cmd[:2] == ["gh", "api"]:
+                self.assertEqual(cmd[2], "repos/org/repo/actions/jobs/1/logs")
+                return "".join(f"{line}\n" for line in log_lines)
             if not cache_file.exists():
                 downloads.append(cmd)
                 cache_file.write_text("partial")
@@ -895,26 +971,46 @@ class GhaLogFailedTest(unittest.TestCase):
                     raise subprocess.TimeoutExpired(cmd, 300)
                 cache_file.write_text("complete")
             if cache_file.read_text() == "partial":
-                raise subprocess.CalledProcessError(1, cmd, "zip: not a valid zip file")
+                stderr = "failed to get run log: zip: not a valid zip file"
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
             return self.log(cmd[cmd.index("--job") + 1])
 
-        def gh_api(path: str) -> dict[str, Any]:
-            """Return the run that `path` requests, with its start time.
-
-            Returns:
-                The run, as a dict with keys "run_started_at" and "created_at".
-            """
-            self.assertEqual(path, "repos/org/repo/actions/runs/7/attempts/2")
-            return {"run_started_at": "2026-12-06T01:51:13Z", "created_at": None}
-
         with (
-            mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache_dir)}),
             mock.patch.object(request_util, "run", gh),
-            mock.patch.object(request_util, "gh_api", gh_api),
+            mock.patch.object(request_util, "gh_api", self.gh_api),
         ):
-            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+            # The GitHub API serves the log of the job's failed step.
+            self.assertEqual(
+                rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2),
+                "".join(f"1\tbuild\t{line}\n" for line in log_lines),
+            )
             self.assertFalse(cache_file.exists())
             self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), self.log(1))
+
+    def test_partial_cache_file(self) -> None:
+        """A command that reads a partial cache file removes it."""
+        cache_file = self.cache_file()
+        cache_file.write_text("partial")
+        stderr = "failed to get run log: zip: not a valid zip file"
+        error = subprocess.CalledProcessError(1, ["gh"], "", stderr)
+        with (
+            mock.patch.object(request_util, "run", side_effect=error),
+            mock.patch.object(request_util, "gh_api", self.gh_api),
+        ):
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+        self.assertFalse(cache_file.exists())
+
+    def test_failure_keeps_cache_file(self) -> None:
+        """A command that fails for another reason does not remove the cache file."""
+        cache_file = self.cache_file()
+        cache_file.write_text("complete")
+        error = subprocess.CalledProcessError(1, ["gh"], "", "log not found")
+        with (
+            mock.patch.object(request_util, "run", side_effect=error),
+            mock.patch.object(request_util, "gh_api", self.gh_api),
+        ):
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+        self.assertTrue(cache_file.exists())
 
 
 ###########################################################################
@@ -4306,6 +4402,7 @@ Cleaning up orphan processes
             [(101, "a", "failure"), (102, "b", None), (103, "c", "timed_out")],
         )
         s.gha_job(103, "Tests hung", "The job has exceeded the maximum execution time of 1m0s")
+        s.gha_api_log(101, [("Run ./gradlew build", "failure", [GRADLE_429])])
         # A run that is in progress has a job that failed transiently.
         output = self.assert_reruns(
             [], "--exit-4-if-not-transient", "--exit-3-if-reran", f"{self.RUN}/job/101"
@@ -4319,6 +4416,49 @@ Cleaning up orphan processes
         self.assertNotIn("b:", output)
         # Without the option, the exit status does not show it.
         self.assert_reruns([], self.RUN)
+
+    def test_in_progress_failed_steps_log(self) -> None:
+        """A finished job of a run that is in progress is examined by its failed steps.
+
+        `gh run view` prints no log of a run that is in progress, but the GitHub API serves
+        the whole log of each job that has finished, and the times of its steps.
+        """
+        s = self.server
+        s.gha_run("in_progress", None, [(104, "d", "failure"), (102, "b", None)])
+        s.gha_job(104, None)
+        for lines, status, classification in [
+            (("Test failed",), 4, "d: not transient"),
+            (("Connection reset",), 0, "d: transient: Connection reset"),
+        ]:
+            with self.subTest(lines=lines):
+                s.gha_api_log(
+                    104,
+                    [
+                        ("Set up job", "success", ["Current runner version: '2.330.0'"]),
+                        # A step that succeeded after a transient failure.
+                        ("Install", "success", ["Connection reset", "Retrying", "Installed"]),
+                        (
+                            "Build",
+                            "failure",
+                            [
+                                "##[group]Run ./gradlew build",
+                                "##[endgroup]",
+                                *lines,
+                                "##[error]Process completed with exit code 1.",
+                            ],
+                        ),
+                        ("Complete job", "success", ["Cleaning up orphan processes"]),
+                    ],
+                )
+                output = self.assert_reruns(
+                    [], "--exit-4-if-not-transient", self.RUN, status=status
+                )
+                self.assertIn("Its status is in_progress.", output)
+                self.assertIn(classification, output)
+                self.assertNotIn("cannot read the log", output)
+        # No `gh run view` command ran, because `gh` prints no log of a run that is in
+        # progress.
+        self.assertEqual(s.gh_log_requests, [])
 
     def test_in_progress_unreadable_log(self) -> None:
         """An unreadable log of a run that is in progress does not make the status 1."""
