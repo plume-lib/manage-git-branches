@@ -149,22 +149,27 @@
 # Other scripts in the same directory
 #
 # This script locks each directory of a chain before it first examines the
-# directory, and holds the lock until it exits.  `git-pull-upstream` does the
-# same for its directory.  While another run of either script holds the lock
-# of a directory, this script refuses that directory, and the chain fails,
-# with a diagnostic that names the other run's process, such as
+# directory, and holds the lock until the chain ends.  `git-pull-upstream`
+# does the same for its directory, until it exits.  While another run of
+# either script holds the lock of a directory, this script refuses that
+# directory, and the chain fails, with a diagnostic that names the other
+# run's process, such as
 #   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
-# A refused directory is otherwise left alone:  this script does not abort or
-# finish a merge in progress there, and does not note anything about it in
+# This script otherwise leaves a refused directory alone:  it does not abort
+# or finish a merge in progress there, and does not note anything about it in
 # AGENT-TODO.md, because the run that holds the lock is working on that
 # merge, perhaps with an AI agent.  Without the lock, that run would find the
 # note that this script wrote, which is a file that its agent did not
 # create, and so would reject the agent's resolution of the conflicts.
 # The lock is the symbolic link manage-git-branches-lock in the directory's
 # git directory, such as .git/worktrees/NAME for a linked worktree; its
-# target, such as "4242 git-push-to", names the process that holds it.  A
-# lock whose process is no longer running, as when the process was killed by
-# SIGKILL, is removed by the next run that finds it.
+# target, such as "4242 git-push-to myhost/4026531836", names the process
+# that holds it and the host and PID namespace in which that process runs.
+# The next run that finds a lock whose process is no longer running, as when
+# SIGKILL ended the process, removes the lock.  A run on another host or in
+# another PID namespace, such as a container's, cannot tell whether the
+# process is running, so it refuses the directory and names the lock, which
+# a person can remove.
 
 # Rebasing
 #
@@ -1539,7 +1544,7 @@ if [ "$#" -eq 1 ] && [ "${no_pull_first}" -eq 1 ]; then
   exit 1
 fi
 
-# Each directory is locked before this script first examines it; see "Other
+# This script locks each directory before it first examines it; see "Other
 # scripts in the same directory".
 if ! init_working_tree_locks; then
   exit 1
@@ -1673,6 +1678,9 @@ for key in ${keys}; do
         else
           unpulled_dirs="${unpulled_dirs}${chain_first}${newline}"
         fi
+        # Release the locks that the subshell took, so that they do not
+        # outlive its work while the later chains run.
+        release_working_tree_locks
         ;;
     esac
     case "${unpulled_dirs}" in
@@ -1702,6 +1710,8 @@ for key in ${keys}; do
     # Every directory of the chain but the first.
     updated_dirs="${updated_dirs}${chain#*"${newline}"}"
   fi
+  # As after the pull above.
+  release_working_tree_locks
   IFS="${newline}"
 done
 IFS="${saved_ifs}"
