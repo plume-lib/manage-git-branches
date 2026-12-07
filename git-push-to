@@ -150,10 +150,12 @@
 #
 # This script locks each directory of a chain before it first examines the
 # directory, and holds the lock until the chain ends.  `git-pull-upstream`
-# does the same for its directory, until it exits.  While another run of
-# either script holds the lock of a directory, this script refuses that
-# directory, and the chain fails, with a diagnostic that names the other
-# run's process, such as
+# does the same for its directory, until it exits; `crreview-resolve-all`
+# does so for the directories of each of its runs, until the run ends; and a
+# script outside this package, such as `fix-ci`, can do so with
+# `working-tree-lock`.  While another script holds the lock of a directory,
+# this script refuses that directory, and the chain fails, with a diagnostic
+# that names the other script's process, such as
 #   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
 # This script otherwise leaves a refused directory alone:  it does not abort
 # or finish a merge in progress there, and does not note anything about it in
@@ -169,7 +171,12 @@
 # SIGKILL ended the process, removes the lock.  A run on another host or in
 # another PID namespace, such as a container's, cannot tell whether the
 # process is running, so it refuses the directory and names the lock, which
-# a person can remove.
+# a person can remove.  A process that the lock's holder runs, directly or
+# indirectly, can lock the directory too, without replacing the holder's
+# lock, as `git-pull-upstream` can when `fix-ci` runs it:  that process works
+# on the directory for the holder.  That exception does not apply when the
+# holder is this script or `git-pull-upstream`, whose AI agent must not run
+# a script that works on the merge that the agent resolves.
 
 # Rebasing
 #

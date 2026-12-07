@@ -219,19 +219,25 @@ make_temp_dir() {
   trap 'rm -rf -- "${temp_dir}"; trap - TERM EXIT; kill -s TERM "$$"' TERM
 }
 
-## Usage: init_working_tree_locks
-## For `git-push-to` and `git-pull-upstream`, which call it once, in the main
-## shell, before they call `lock_working_tree`.  Creates a temporary file,
-## ${working_tree_lock_registry}, in which `lock_working_tree` records each
-## lock that this script holds, and installs traps that release those locks
-## (see `release_working_tree_locks`) and remove that file when this shell
-## exits or when SIGHUP, SIGINT, or SIGTERM ends it.  The traps replace any
-## earlier traps for those conditions.  `lock_working_tree` records a lock
-## that it takes in a subshell, such as one that runs a chain of
-## `git-push-to`, in the file, which outlives the subshell, so the main shell
-## releases that lock too.  As in `trap_branch_cleanup`, each signal handler
-## restores the default disposition and re-sends the signal to this shell.
-## Returns 1, after printing a diagnostic, if the file cannot be created.
+## Usage: init_working_tree_locks [CLEANUP]
+## For `git-push-to`, `git-pull-upstream`, and `crreview-resolve-all`, which
+## call it once, in the main shell, before they call `lock_working_tree`.
+## Creates a temporary file, ${working_tree_lock_registry}, in which
+## `lock_working_tree` records each lock that this script holds, and installs
+## traps that release those locks (see `release_working_tree_locks`), remove
+## that file, and then run CLEANUP, a shell command such as
+## 'rm -rf -- "${temp_dir}"', if it is given, when this shell exits or when
+## SIGHUP, SIGINT, or SIGTERM ends it.  The traps replace any earlier traps
+## for those conditions, such as those of `make_temp_dir`, so CLEANUP must do
+## what they did.  Under bash, this function removes any earlier SIGINT trap
+## instead, and the EXIT trap does the work when SIGINT ends this shell.
+## `lock_working_tree` records a lock that it takes in a
+## subshell, such as one that runs a chain of `git-push-to`, in the file,
+## which outlives the subshell, so the main shell releases that lock too.  As
+## in `trap_branch_cleanup`, each signal handler restores the default
+## disposition and re-sends the signal to this shell.  Returns 1, after
+## printing a diagnostic, if the file cannot be created.
+# shellcheck disable=SC2120 # CLEANUP is optional.
 init_working_tree_locks() {
   # A lock's owner:  this shell's process id, which is also the value of $$
   # in every subshell, this script's name, and the place where this shell
@@ -244,9 +250,14 @@ init_working_tree_locks() {
     echo "${SCRIPT_NAME}: cannot create a temporary file to record the locks of working trees" >&2
     return 1
   fi
-  trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"' EXIT
-  trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"; trap - HUP EXIT; kill -s HUP "$$"' HUP
-  trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"; trap - TERM EXIT; kill -s TERM "$$"' TERM
+  # shellcheck disable=SC2016 # The traps expand ${working_tree_lock_registry}.
+  iwtl_cleanup='release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"'"${1:+; $1}"
+  # shellcheck disable=SC2064 # Expand ${iwtl_cleanup} now.
+  trap "${iwtl_cleanup}" EXIT
+  # shellcheck disable=SC2064
+  trap "${iwtl_cleanup}"'; trap - HUP EXIT; kill -s HUP "$$"' HUP
+  # shellcheck disable=SC2064
+  trap "${iwtl_cleanup}"'; trap - TERM EXIT; kill -s TERM "$$"' TERM
   # Bash, the /bin/sh of macOS, runs the EXIT trap when SIGINT ends it.  A
   # trap for SIGINT would end bash after a command that it runs, such as an
   # AI agent, handles SIGINT and exits normally; without that trap, bash
@@ -254,10 +265,15 @@ init_working_tree_locks() {
   # the /bin/sh of Debian and Ubuntu, does not run the EXIT trap when SIGINT
   # ends it, and SIGINT ends it whether or not the command handles SIGINT.
   # Dash leaves BASH_VERSION unset.  The expansion is in single quotes
-  # because checkbashisms reports any expansion of BASH_VERSION.
+  # because checkbashisms reports any expansion of BASH_VERSION.  Under bash,
+  # an earlier SIGINT trap, such as that of `make_temp_dir`, would clear the
+  # EXIT trap and leave the locks behind, so this function removes it.
   eval 'iwtl_bash_version="${BASH_VERSION:-}"'
   if [ -z "${iwtl_bash_version}" ]; then
-    trap 'release_working_tree_locks; rm -f -- "${working_tree_lock_registry}"; trap - INT EXIT; kill -s INT "$$"' INT
+    # shellcheck disable=SC2064
+    trap "${iwtl_cleanup}"'; trap - INT EXIT; kill -s INT "$$"' INT
+  else
+    trap - INT
   fi
 }
 
@@ -279,24 +295,35 @@ process_place() {
 
 ## Usage: lock_working_tree DIRECTORY
 ## Locks the working tree that contains DIRECTORY, so that no other run of a
-## script that locks working trees (`git-push-to` or `git-pull-upstream`)
-## works in it until this script exits.  The lock is the symbolic link
+## script that locks working trees (`git-push-to`, `git-pull-upstream`,
+## `crreview-resolve-all`, or a script that runs `working-tree-lock`, such as
+## `fix-ci`) works in it until this script exits or calls
+## `unlock_working_tree`.  The lock is the symbolic link
 ## manage-git-branches-lock in the working tree's own git directory, such as
 ## .git/worktrees/NAME/manage-git-branches-lock for a linked worktree; its
 ## target is ${working_tree_lock_owner}, such as
 ## "4242 git-push-to myhost/4026531836" (see `process_place`), which is not a
 ## file.  `ln -s` creates the link only if it does not exist, so two scripts
-## cannot both create it.  Returns 0 if this script already holds the lock.
-## If a script that is no longer running left the lock, as when SIGKILL
-## ended it, this function removes the lock, with a diagnostic, and takes it.
-## Returns 1, after printing a diagnostic, if another running script holds
-## the lock; if a script that runs in another place holds it, because this
-## function cannot tell whether that script is running; or if the lock
-## cannot be created.  It then changes nothing, in particular not
-## AGENT-TODO.md:  the script that holds the lock owns any merge in progress
-## in the working tree, and records that merge itself if it leaves it in
-## progress.  `init_working_tree_locks` must have run.
+## cannot both create it.  Returns 0 if this script already holds the lock,
+## or if a process that runs this script, directly or indirectly, holds it,
+## as when `fix-ci` runs `git-pull-upstream`:  that process works on the
+## directory through this script.  That exception does not apply to a lock
+## that `git-push-to` or `git-pull-upstream` holds, because each of them
+## runs an AI agent that resolves a merge's conflicts, and that agent must
+## not run a script that works on the merge.  Sets ${lwt_acquired} to 1 if this call
+## created the lock, and to 0 otherwise.  If a script that is no longer
+## running left the lock, as when SIGKILL ended it, this function removes the
+## lock, with a diagnostic, and takes it.  Returns 1, after printing a
+## diagnostic, if another running script holds the lock; if a script that
+## runs in another place holds it, because this function cannot tell whether
+## that script is running; or if the lock cannot be created.  It then changes
+## nothing, in particular not AGENT-TODO.md:  the script that holds the lock
+## owns any merge in progress in the working tree, and records that merge
+## itself if it leaves it in progress.  `init_working_tree_locks` must have
+## run.
+# shellcheck disable=SC2034 # Callers read ${lwt_acquired}.
 lock_working_tree() {
+  lwt_acquired=0
   if ! lwt_lock="$(working_tree_lock_path "$1")"; then
     echo "${SCRIPT_NAME}: $1 is not in a git repository" >&2
     return 1
@@ -331,6 +358,14 @@ lock_working_tree() {
       return 1
     fi
     if process_runs_script "${lwt_pid}" "${lwt_name}"; then
+      case "${lwt_name}" in
+        git-push-to | git-pull-upstream) ;;
+        *)
+          if is_ancestor_process "${lwt_pid}"; then
+            return 0
+          fi
+          ;;
+      esac
       echo "${SCRIPT_NAME}: ${lwt_name} (process ${lwt_pid}) is working in $1; run \`${SCRIPT_NAME}\` again after it finishes" >&2
       return 1
     fi
@@ -350,7 +385,20 @@ lock_working_tree() {
       fi
     fi
   done
+  lwt_acquired=1
   printf '%s\n' "${lwt_lock}" >> "${working_tree_lock_registry}"
+}
+
+## Usage: unlock_working_tree DIRECTORY
+## Removes the lock of the working tree that contains DIRECTORY (see
+## `lock_working_tree`), if this script holds it, before this script exits.
+## Does nothing if this script does not hold it, as when a process that runs
+## this script holds it.
+unlock_working_tree() {
+  if uwt_lock="$(working_tree_lock_path "$1")" \
+    && [ "$(readlink -- "${uwt_lock}" 2> /dev/null)" = "${working_tree_lock_owner}" ]; then
+    rm -f -- "${uwt_lock}"
+  fi
 }
 
 ## Usage: working_tree_lock_path DIRECTORY
@@ -365,6 +413,19 @@ working_tree_lock_path() {
     return 1
   fi
   printf '%s\n' "${wtlp_git_dir}/manage-git-branches-lock"
+}
+
+## Usage: is_ancestor_process PID
+## Returns 0 if process PID is this shell or one of its ancestors.
+is_ancestor_process() {
+  iap_pid=$$
+  while [ -n "${iap_pid}" ] && [ "${iap_pid}" -gt 1 ]; do
+    if [ "${iap_pid}" = "$1" ]; then
+      return 0
+    fi
+    iap_pid="$(ps -o ppid= -p "${iap_pid}" 2> /dev/null | tr -d ' ')"
+  done
+  return 1
 }
 
 ## Usage: working_tree_lock_holder DIRECTORY

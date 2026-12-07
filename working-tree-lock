@@ -1,0 +1,140 @@
+#!/bin/sh
+
+# Locks or unlocks working trees for a script outside this package, such as
+# `fix-ci` or `crreview-resolve`, so that no run of `git-push-to`,
+# `git-pull-upstream`, or `crreview-resolve-all` works in them while that
+# script does, and so that the script does not work in a working tree in
+# which one of them works.  See "Other scripts in the same directory" in
+# `git-push-to`.
+#
+# Usage:
+#   working-tree-lock lock PID NAME DIRECTORY...
+#   working-tree-lock unlock PID NAME DIRECTORY...
+#
+# PID is the process id of the script, usually its "$$", and NAME is its
+# name, such as "fix-ci", which its command line must show, as in
+# "/bin/bash /home/me/bin/fix-ci".  The lock records both, and the host
+# and PID namespace in which this command runs (see `process_place` in
+# common-functions.sh), so that another script can name its owner and can
+# tell when the owner is no longer running.  Each DIRECTORY is in a working
+# tree, such as ".".
+#
+# "lock" locks the working tree of each DIRECTORY, in order.  It succeeds
+# for a working tree that the script already locked, and for one whose lock
+# a process that runs the script, directly or indirectly, holds, as when
+# `crreview-resolve-all` runs `crreview-resolve`, unless that process is
+# `git-push-to` or `git-pull-upstream`.  If another running script
+# holds the lock of some DIRECTORY, it prints a diagnostic that names that
+# script, such as
+#   fix-ci: git-push-to (process 4242) is working in /home/me/myrepo-branch-feature; run `fix-ci` again after it finishes
+# unlocks the working trees that it locked, and exits with status 1.
+#
+# "unlock" removes the lock of the working tree of each DIRECTORY that PID
+# and NAME hold.  A script calls it before it exits, as in an EXIT trap:
+#   working-tree-lock lock "$$" fix-ci . || exit 1
+#   trap 'working-tree-lock unlock "$$" fix-ci .' EXIT
+# A lock that the script leaves, as when it is killed by SIGKILL, is removed
+# by the next script that finds it, once the script is no longer running.
+#
+# The exit status is 0 on success, 1 if a lock cannot be taken, and 2 for a
+# usage error.
+
+script_path="$0"
+case "${script_path}" in
+  */*) ;;
+  *)
+    # The shell found this script on the PATH, so "${script_path}" is a bare
+    # command name.  Interpreting it as a file name would resolve it relative
+    # to the current directory and make ${SCRIPT_DIR} the current directory.
+    script_path="$(command -v -- "${script_path}")"
+    case "${script_path}" in
+      */*) ;;
+      *)
+        echo "$(basename -- "$0"): cannot find this script on the PATH: $0" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+script_links=0
+while [ -L "${script_path}" ]; do
+  script_links=$((script_links + 1))
+  if [ "${script_links}" -gt 40 ]; then
+    echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+    exit 1
+  fi
+  if ! script_link="$(readlink -- "${script_path}")"; then
+    echo "$(basename -- "$0"): cannot read symbolic link: ${script_path}" >&2
+    exit 1
+  fi
+  case "${script_link}" in
+    /*) script_path="${script_link}" ;;
+    *) script_path="$(dirname -- "${script_path}")/${script_link}" ;;
+  esac
+done
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${script_path}")" && pwd -P)"
+SCRIPT_NAME="$(basename -- "$0")"
+
+if [ ! -r "${SCRIPT_DIR}/common-functions.sh" ]; then
+  echo "${SCRIPT_NAME}: cannot read ${SCRIPT_DIR}/common-functions.sh" >&2
+  exit 1
+fi
+# shellcheck source=common-functions.sh
+. "${SCRIPT_DIR}/common-functions.sh"
+unset_git_location_variables
+
+if [ "$#" -lt 4 ] || { [ "$1" != lock ] && [ "$1" != unlock ]; }; then
+  echo "Usage: ${SCRIPT_NAME} lock|unlock PID NAME DIRECTORY..." >&2
+  exit 2
+fi
+action="$1"
+case "$2" in
+  '' | *[!0-9]*)
+    echo "${SCRIPT_NAME}: not a process id: $2" >&2
+    exit 2
+    ;;
+esac
+case "$3" in
+  '' | *' '* | */*)
+    echo "${SCRIPT_NAME}: not a script name: $3" >&2
+    exit 2
+    ;;
+esac
+working_tree_lock_place="$(process_place)"
+working_tree_lock_owner="$2 $3 ${working_tree_lock_place}"
+owner_pid="$2"
+owner_name="$3"
+shift 3
+
+if [ "${action}" = unlock ]; then
+  for dir in "$@"; do
+    unlock_working_tree "${dir}"
+  done
+  exit 0
+fi
+
+# A lock whose owner is not running would be removed as stale.
+if ! process_runs_script "${owner_pid}" "${owner_name}"; then
+  echo "${SCRIPT_NAME}: process ${owner_pid} is not running ${owner_name}" >&2
+  exit 2
+fi
+# The diagnostics of `lock_working_tree` speak for the script.
+SCRIPT_NAME="${owner_name}"
+# `lock_working_tree` records each lock that it takes; the locks outlive
+# this command, so the record is not needed.
+working_tree_lock_registry=/dev/null
+# The directories whose locks this command took, one per line.
+taken=''
+for dir in "$@"; do
+  if ! lock_working_tree "${dir}"; then
+    printf '%s' "${taken}" | while IFS= read -r taken_dir; do
+      unlock_working_tree "${taken_dir}"
+    done
+    exit 1
+  fi
+  if [ "${lwt_acquired}" -eq 1 ]; then
+    taken="${taken}${dir}
+"
+  fi
+done
+exit 0

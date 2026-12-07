@@ -173,13 +173,19 @@ The commands are:
 
   It locks each directory before it first examines it, and holds the lock
   until the chain ends; `git-pull-upstream` locks its directory until it
-  exits.  While another run of `git-push-to` or `git-pull-upstream` holds a
-  directory's lock, as when that run's AI agent is resolving a merge's
-  conflicts there, `git-push-to` refuses the directory, and the chain fails,
-  with a diagnostic that names the other run's process.  It changes nothing
-  in a refused directory, not even AGENT-TODO.md.  The next run that finds a
-  lock whose process is no longer running removes the lock.  A run on
-  another host, or in another PID namespace such as a container's, cannot
+  exits, `crreview-resolve-all` locks the directories of each run until the
+  run ends, and a script outside this package can lock a directory with
+  `working-tree-lock`.  While another script holds a directory's lock, as
+  when that script's AI agent is resolving a merge's conflicts there,
+  `git-push-to` refuses the directory, and the chain fails, with a
+  diagnostic that names the other script's process.  A process that the
+  holder runs, directly or indirectly, can work in the directory, as
+  `git-pull-upstream` can when `fix-ci` runs it, unless the holder is
+  `git-push-to` or `git-pull-upstream`, whose AI agent must not run a script
+  that works on the merge that the agent resolves.  `git-push-to` changes
+  nothing in a refused directory, not even AGENT-TODO.md.  The next run that
+  finds a lock whose process is no longer running removes the lock.  A run
+  on another host, or in another PID namespace such as a container's, cannot
   tell whether the process is running, so it refuses the directory and
   names the lock, which a person can remove.
 
@@ -372,10 +378,26 @@ The commands are:
   Claude Code session.  With `--agent codex`, it prints a command that runs
   the skill in an interactive Codex session instead of running the skill.
 
+  While a run works in a directory and in its related pull requests'
+  directories, it holds their locks, as `git-push-to` does, so that no run
+  of `git-push-to` or `git-pull-upstream` merges into them meanwhile.  It
+  skips a pull request if it cannot take one of those locks, as when another
+  script holds it, and lists the skipped directories at the end.
+
   With `--dry-run`, it prints the directories, the pull requests, and the
   related pull requests' directories, but runs nothing.  `--agent` is passed
   to `crreview-resolve`.  Run it in a directory that holds the working copy
   directories, or pass that directory with `-C`.
+* [`working-tree-lock`](working-tree-lock)
+  `lock|unlock PID NAME DIRECTORY...`:
+  Locks or unlocks the working trees of the DIRECTORYs, as `git-push-to`
+  does, for a script outside this package, such as `fix-ci` or
+  `crreview-resolve`, whose process id is PID and whose name is NAME.
+  While the script holds the locks, `git-push-to`, `git-pull-upstream`, and
+  `crreview-resolve-all` refuse those working trees, and `lock` fails, with
+  a diagnostic, if another script holds one of them.  A script typically
+  runs `working-tree-lock lock "$$" NAME .` when it starts, and
+  `working-tree-lock unlock "$$" NAME .` in an EXIT trap.
 * [`fix-ci-all`](fix-ci-all)
   `[--dry-run] [--no-pr-status] [-C DIR] [-- CLAUDE-OPTION...]`:
   Runs `pr-status --previous-arguments --no-change-report`, then runs

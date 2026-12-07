@@ -12,6 +12,8 @@
 #  * Outside a git repository, `git-pull-upstream` says so.
 #  * `git-push-to` holds the lock of the directory that it pushes, as a
 #    pre-push hook sees, and releases every lock when it exits.
+#  * Under bash, SIGINT releases the locks of a script that calls
+#    `make_temp_dir` before `init_working_tree_locks`.
 #
 # Usage:
 #   tests/test-working-tree-lock.sh
@@ -205,6 +207,36 @@ for dir in from to; do
 done
 if [ -n "$(ls "${workdir}/tmp")" ]; then
   fail "git-push-to left files in its temporary directory: $(ls "${workdir}/tmp")"
+fi
+
+# Under bash, the /bin/sh of macOS, a script that calls `make_temp_dir`
+# before `init_working_tree_locks`, as `crreview-resolve-all` does, releases
+# its locks and removes its temporary directory when SIGINT ends it.  The
+# script sends SIGINT to itself, because a shell ignores SIGINT in a
+# command that it runs in the background.
+if command -v bash > /dev/null; then
+  git init -q "${workdir}/interrupted"
+  cat > "${workdir}/interrupted.sh" << 'EOF'
+SCRIPT_DIR="$1"
+SCRIPT_NAME=interrupted
+. "${SCRIPT_DIR}/common-functions.sh"
+make_temp_dir
+echo "${temp_dir}" > "$2/interrupted-temp-dir"
+init_working_tree_locks 'rm -rf -- "${temp_dir}"' || exit 1
+lock_working_tree "$2/interrupted" || exit 1
+kill -s INT "$$"
+EOF
+  TMPDIR="${workdir}/tmp" bash "${workdir}/interrupted.sh" "${REPO_DIR}" "${workdir}" \
+    2> "${workdir}/errors" || true
+  if [ -L "$(git -C "${workdir}/interrupted" rev-parse --absolute-git-dir)/manage-git-branches-lock" ]; then
+    fail "under bash, SIGINT left the lock of a script that called make_temp_dir first"
+  fi
+  if [ -e "$(cat "${workdir}/interrupted-temp-dir")" ]; then
+    fail "under bash, SIGINT left the temporary directory of a script that called make_temp_dir first"
+  fi
+  if [ -n "$(ls "${workdir}/tmp")" ]; then
+    fail "under bash, SIGINT left files in the temporary directory: $(ls "${workdir}/tmp")"
+  fi
 fi
 
 echo "${SCRIPT_NAME}: all tests passed"
