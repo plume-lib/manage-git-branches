@@ -552,7 +552,7 @@ The commands are:
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
-  [--exit-5-if-blocked] [PR | BRANCH | URL]...`:
+  [--exit-5-if-blocked] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -586,6 +586,14 @@ The commands are:
   a check from an unsupported CI service or a job whose log it cannot read.
   With `--only-if-all-transient`, any reason to rerun no job, such as a job
   that did not fail transiently, prevents status 5.
+  With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
+  steps of each job that did not fail transiently, the URL of each such
+  job, and the script that each step ran, if the job's log or the CI service
+  shows it, so that a caller can run the scripts again, as on a newer
+  commit.  It removes FILE when it starts, so FILE does not exist if an
+  error stops it early.  With `--stop-if-not-transient`, FILE holds, for each
+  pull request, only the failed steps of the job that stopped its
+  examination.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or

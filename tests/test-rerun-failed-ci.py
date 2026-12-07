@@ -235,6 +235,8 @@ class FakeServer:
         blocked: the lowercase URLs of the blocked pull requests, such as
             "https://github.com/org/repo/pull/5".
         reruns: the rerun requests, as strings.
+        http_requests: the GET and HEAD requests, in order, each as its method and URL
+            joined by a space, such as "GET https://circleci.com/api/v1.1/project/...".
         gh_requests: the paths of the `gh api` requests, in order.
         gh_log_requests: the `gh run view` commands, in order, each as its arguments
             joined by spaces, such as "gh run view --repo org/repo --job 1 --log-failed".
@@ -256,6 +258,7 @@ class FakeServer:
         self.pr_urls: dict[str, str | None] = {}
         self.blocked: set[str] = set()
         self.reruns: list[str] = []
+        self.http_requests: list[str] = []
         self.gh_requests: list[str] = []
         self.gh_log_requests: list[str] = []
         self.azure_reruns_cancelled = True
@@ -289,6 +292,7 @@ class FakeServer:
                     if record["type"] == "Job" and record["result"] in rerun_results:
                         record["attempt"] += 1
             return b'{"workflow_id": "new-workflow"}' if "circleci" in url else b"{}"
+        self.http_requests.append(f"{method} {url}")
         path, _, query = url.partition("?")
         if "page-token=" in query:
             path += "#" + query.split("page-token=")[1].split("&")[0]
@@ -660,6 +664,23 @@ class RerunTestCase(unittest.TestCase):
         output = self.rerun(*args, status=status)
         self.assertEqual(self.server.reruns, expected, output)
         return output
+
+
+def failed_steps(test: RerunTestCase, expected_reruns: list[str], *args: str) -> Any:
+    """Run rerun-failed-ci with --failed-steps-file and `args`, and return what it wrote.
+
+    Args:
+        test: a test, which runs rerun-failed-ci.
+        expected_reruns: the reruns that rerun-failed-ci is expected to make.
+        args: the command-line arguments other than --failed-steps-file.
+
+    Returns:
+        The failed steps that rerun-failed-ci wrote, as a list parsed from the JSON.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp) / "failed-steps.json"
+        test.assert_reruns(expected_reruns, "--failed-steps-file", str(file), *args)
+        return json.loads(file.read_text())
 
 
 ###########################################################################
@@ -2374,6 +2395,25 @@ class ClassifyTest(unittest.TestCase):
                 result = subprocess.run([RERUN, *args], capture_output=True, check=False)
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_error_removes_failed_steps_file(self) -> None:
+        """A bad option does not leave the --failed-steps-file of an earlier invocation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "failed-steps.json"
+            for args in [
+                ["--stop-if-not-transient", "1"],
+                ["--max-attempts", "0", "1"],
+                ["--no-such-option", "1"],
+            ]:
+                with self.subTest(args=args):
+                    file.write_text("[]\n")
+                    result = subprocess.run(
+                        [RERUN, "--failed-steps-file", str(file), *args],
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(file.exists())
+
 
 class RerunLabelTest(unittest.TestCase):
     """Tests for rerun_label."""
@@ -2786,6 +2826,30 @@ class AzureTest(RerunTestCase):
         ]:
             self.assertIn(message, output)
 
+    def test_failed_steps_file(self) -> None:
+        """--failed-steps-file records the failed steps of the jobs that need a fix."""
+        log = (
+            "##[section]Starting: Bash\nScript contents:\n./gradlew test\n"
+            "========================== Starting Command Output ===========================\n"
+            "/usr/bin/bash /home/vsts/work/_temp/0b6f.sh\nTest failed"
+        )
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", GRADLE_429), ("s1", 1, "b", "failed", log)
+        )
+        self.assertEqual(
+            failed_steps(self, [], self.BUILD),
+            [
+                {
+                    "job": "b",
+                    "url": f"{self.BUILD}&view=logs&j=b",
+                    "step": "Bash",
+                    "shell": "/usr/bin/bash {0}",
+                    "script": "./gradlew test",
+                    "timed_out": False,
+                }
+            ],
+        )
+
     def azure_two_attempts(self, earlier_log: str) -> None:
         """Serve build 500, whose job a failed in its second attempt and in its first.
 
@@ -3151,6 +3215,34 @@ class CircleciTest(RerunTestCase):
             f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(2)}",
         )
 
+    def test_failed_steps_file(self) -> None:
+        """--failed-steps-file records the failed steps of the jobs that need a fix."""
+        url = f"https://app.circleci.com/workflow/{uuid(2)}"
+        rerun = f'POST {CIRCLECI}/v2/workflow/{uuid(2)}/rerun {{"jobs": ["id21", "id23"]}}'
+        steps = self.server.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/22"]["steps"]
+        steps[1]["name"] = "Run tests"
+        steps[1]["actions"][0]["bash_command"] = "#!/bin/bash -eo pipefail\nmake test"
+        # A step that failed in 2 containers, as with "parallelism: 2", is recorded once.
+        steps[1]["actions"].append(dict(steps[1]["actions"][0], index=1))
+        self.assertEqual(
+            failed_steps(self, [rerun], url),
+            [
+                {
+                    "job": "job22",
+                    "url": f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(2)}"
+                    "/jobs/22",
+                    "step": "Run tests",
+                    "shell": "/bin/bash -eo pipefail {0}",
+                    "script": "make test",
+                    "timed_out": False,
+                }
+            ],
+        )
+        # The details of the job, read for its log, give its failed steps too.
+        self.assertEqual(
+            self.server.http_requests.count(f"GET {CIRCLECI}/v1.1/project/github/org/repo/22"), 1
+        )
+
     def test_job_url(self) -> None:
         """A URL that names one job reruns only that job, if it failed transiently."""
         details = f"https://app.circleci.com/pipelines/gh/org/repo/7/details?workflowId={uuid(2)}"
@@ -3345,6 +3437,514 @@ class CircleciTest(RerunTestCase):
         self.assertIn("job42: not transient\n", output)
 
 
+class FailedStepsTest(unittest.TestCase):
+    """Tests for gha_failed_steps, azure_failed_steps, and circleci_failed_step."""
+
+    # The log of a GitHub Actions job whose action step succeeded and whose script step
+    # failed, as `gh run view --log-failed` prints it when it cannot find the log of each
+    # step:  it prints the whole log, and it prints the escape character as "^[".
+    GHA_LOG = gha_log(
+        "##[group]Run actions/checkout@v4",
+        "with:",
+        "  fetch-depth: 1",
+        "##[endgroup]",
+        "Syncing repository: org/repo",
+        "##[group]Run echo start",
+        "^[[36;1mecho start^[[0m",
+        "^[[36;1m  ./gradlew build^[[0m",
+        "shell: /usr/bin/bash -e {0}",
+        "env:",
+        "  JAVA_HOME: /opt/hostedtoolcache/jdk",
+        "##[endgroup]",
+        "start",
+        "error: cannot find symbol",
+        "##[error]Process completed with exit code 1.",
+    )
+
+    def test_gha(self) -> None:
+        """A failed step's script and shell are found, and a step that succeeded is not."""
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(self.GHA_LOG),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run echo start", "/usr/bin/bash -e {0}", "echo start\n  ./gradlew build"
+                )
+            ],
+        )
+
+    def test_gha_labeled(self) -> None:
+        """Each step that `gh` labels failed, and its label is its name."""
+        log = "".join(
+            f"build\t{step}\t{line}"
+            for step, line in [
+                ("Check out", "##[group]Run actions/checkout@v4\n"),
+                ("Check out", "##[endgroup]\n"),
+                ("Check out", "##[error]cannot fetch\n"),
+                ("Build", "##[group]Run ./gradlew build\n"),
+                ("Build", "^[[36;1m./gradlew build^[[0m\n"),
+                ("Build", "shell: /usr/bin/bash -e {0}\n"),
+                ("Build", "##[endgroup]\n"),
+                ("Build", "Test failed\n"),
+            ]
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep("Check out", None, None),
+                rerun_failed_ci.FailedStep("Build", "/usr/bin/bash -e {0}", "./gradlew build"),
+            ],
+        )
+
+    def test_gha_script_group(self) -> None:
+        """A group that a script opens, as with "::group::Run unit tests", is not a step."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "^[[36;1m./ci.sh^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run unit tests",
+            "> Task :test FAILED",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        expected = [rerun_failed_ci.FailedStep("Run ./ci.sh", "/usr/bin/bash -e {0}", "./ci.sh")]
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(log), expected)
+        labeled = "".join(f"build\tRun ./ci.sh\t{line}\n" for line in log.splitlines())
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(labeled), expected)
+
+    def test_gha_empty_script_group(self) -> None:
+        """An empty group that a script opens, as with "::group::Run lint", is not a step."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "^[[36;1m./ci.sh^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run lint",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Run ./ci.sh", "/usr/bin/bash -e {0}", "./ci.sh")],
+        )
+        # The empty header of a step that runs an action that has no inputs is a step.
+        action = gha_log(
+            "##[group]Run org/checker@v1", "##[endgroup]", "##[error]checker found 2 problems"
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(action),
+            [rerun_failed_ci.FailedStep("Run org/checker@v1", None, None)],
+        )
+
+    def test_gha_labeled_earlier_step(self) -> None:
+        """Lines of the step before, labeled with a failed step's name, do not name its script."""
+        log = "".join(
+            f"build\tBuild\t{line}\n"
+            for line in [
+                "##[group]Run chmod +x gradlew",
+                "^[[36;1mchmod +x gradlew^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[group]Run ./gradlew build",
+                "^[[36;1m./gradlew build^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[error]Process completed with exit code 1.",
+                "##[group]Run actions/upload-artifact@v4",
+                "with:",
+                "  path: build/reports",
+                "##[endgroup]",
+            ]
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Build", "/usr/bin/bash -e {0}", "./gradlew build")],
+        )
+
+    def test_gha_multiline_input(self) -> None:
+        """A step whose action has a multi-line input, which is not indented, is a step."""
+        lines = [
+            "##[group]Run ./gradlew assemble",
+            "^[[36;1m./gradlew assemble^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run actions/github-script@v7",
+            "with:",
+            "  script: const x = 1;",
+            "console.log(x);",
+            "",
+            "  github-token: ***",
+            "##[endgroup]",
+            "##[error]Unhandled error",
+        ]
+        expected = rerun_failed_ci.FailedStep("Script", None, None)
+        labeled = "".join(f"build\tScript\t{line}\n" for line in lines)
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(labeled), [expected])
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(gha_log(*lines)),
+            [expected._replace(step="Run actions/github-script@v7")],
+        )
+
+    def test_gha_labeled_earlier_annotation(self) -> None:
+        """An "::error::" of the step before does not name a failed step's script."""
+        log = "".join(
+            f"build\tTest\t{line}\n"
+            for line in [
+                "##[group]Run ./lint",
+                "^[[36;1m./lint^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[error]style problem",
+                "##[group]Run ./gradlew test",
+                "^[[36;1m./gradlew test^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[error]Process completed with exit code 1.",
+            ]
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Test", "/usr/bin/bash -e {0}", "./gradlew test")],
+        )
+
+    def test_gha_cleanup(self) -> None:
+        """An error in the steps that clean up after a job's steps fails no step."""
+        log = gha_log(
+            "##[group]Run ./gradlew build",
+            "^[[36;1m./gradlew build^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+            "##[group]Run actions/upload-artifact@v4",
+            "with:",
+            "  path: build/reports",
+            "##[endgroup]",
+            "Artifact uploaded",
+            "Post job cleanup.",
+            "##[error]cannot remove the cache",
+            "Cleaning up orphan processes",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run ./gradlew build", "/usr/bin/bash -e {0}", "./gradlew build"
+                )
+            ],
+        )
+
+    def test_gha_caret_in_script(self) -> None:
+        """A script's text that looks like a color code in caret notation is kept."""
+        log = gha_log(
+            "##[group]Run grep -q '^[[:space:]]*$' f",
+            "^[[36;1mgrep -q '^[[:space:]]*$' f^[[0m",
+            "^[[36;1m[[ $x =~ ^[[:digit:]]+$ ]]^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run grep -q '^[[:space:]]*$' f",
+                    "/usr/bin/bash -e {0}",
+                    "grep -q '^[[:space:]]*$' f\n[[ $x =~ ^[[:digit:]]+$ ]]",
+                )
+            ],
+        )
+
+    def test_gha_empty_local_action_group(self) -> None:
+        """An empty group that a script opens with the name of a local action is not a step."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "^[[36;1m./ci.sh^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run ./scripts/lint.sh",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        expected = rerun_failed_ci.FailedStep("Run ./ci.sh", "/usr/bin/bash -e {0}", "./ci.sh")
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(log), [expected])
+        # In lines that `gh` labels with a step's name, such a group might be the header
+        # of the failed step, which runs a local action, so the script is not known.
+        labeled = "".join(f"build\tCI\t{line}\n" for line in log.splitlines())
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(labeled),
+            [rerun_failed_ci.FailedStep("CI", None, None)],
+        )
+
+    def test_gha_labeled_earlier_step_local_action(self) -> None:
+        """A failed step that runs a local action without inputs does not get a script."""
+        log = "".join(
+            f"build\tBuild\t{line}\n"
+            for line in [
+                "##[group]Run chmod +x gradlew",
+                "^[[36;1mchmod +x gradlew^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[group]Run ./.github/actions/build",
+                "##[endgroup]",
+                "##[error]build failed",
+            ]
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log), [rerun_failed_ci.FailedStep("Build", None, None)]
+        )
+
+    def test_gha_unclosed_script_group(self) -> None:
+        """A group that a failed script opens and does not close does not end at a later step."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "^[[36;1m./ci.sh^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run unit tests",
+            "> Task :test FAILED",
+            "##[error]Process completed with exit code 1.",
+            "##[group]Run cat report",
+            "^[[36;1mcat report^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Run ./ci.sh", "/usr/bin/bash -e {0}", "./ci.sh")],
+        )
+
+    def test_gha_windows_crash(self) -> None:
+        """A script that crashes on Windows, with a negative exit code, failed."""
+        log = gha_log(
+            "##[group]Run ./test.exe",
+            "^[[36;1m./test.exe^[[0m",
+            "shell: C:\\Program Files\\PowerShell\\7\\pwsh.EXE -command \". '{0}'\"",
+            "##[endgroup]",
+            "##[error]Process completed with exit code -1073741819.",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run ./test.exe",
+                    "C:\\Program Files\\PowerShell\\7\\pwsh.EXE -command \". '{0}'\"",
+                    "./test.exe",
+                )
+            ],
+        )
+
+    def test_gha_labeled_same_name(self) -> None:
+        """Consecutive failed steps that have the same name are each recorded."""
+        log = "".join(
+            f"build\tLint\t{line}\n"
+            for script in ["./a.sh", "./b.sh"]
+            for line in [
+                f"##[group]Run {script}",
+                f"^[[36;1m{script}^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[error]Process completed with exit code 1.",
+            ]
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep("Lint", "/usr/bin/bash -e {0}", "./a.sh"),
+                rerun_failed_ci.FailedStep("Lint", "/usr/bin/bash -e {0}", "./b.sh"),
+            ],
+        )
+
+    def test_gha_action_error_annotation(self) -> None:
+        """An action step that reports an error, followed by a step that failed, did not fail."""
+        log = gha_log(
+            "##[group]Run org/lint@v1",
+            "with:",
+            "  strict: true",
+            "##[endgroup]",
+            "##[error]style problem",
+            "##[group]Run ./gradlew build",
+            "^[[36;1m./gradlew build^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run ./gradlew build", "/usr/bin/bash -e {0}", "./gradlew build"
+                )
+            ],
+        )
+
+    def test_gha_labeled_timed_out_without_header(self) -> None:
+        """A labeled step with no header that ran longer than its time limit timed out."""
+        log = (
+            "build\tTest\tTesting\n"
+            "build\tTest\t##[error]The action 'Test' has timed out after 30 minutes.\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Test", None, None, timed_out=True)],
+        )
+
+    def test_gha_labeled_carriage_return(self) -> None:
+        """A carriage return in a step's output does not hide the label of the step."""
+        log = (
+            "build\tBuild\t##[group]Run ./gradlew build\n"
+            "build\tBuild\tshell: /usr/bin/bash -e {0}\n"
+            "build\tBuild\t##[endgroup]\n"
+            "build\tBuild\tDownloading 50%\rDone\n"
+            "build\tBuild\t##[error]Process completed with exit code 1.\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Build", "/usr/bin/bash -e {0}", "")],
+        )
+
+    def test_gha_step_timed_out(self) -> None:
+        """A step that ran longer than its own time limit has no script, and it timed out."""
+        lines = [
+            "##[group]Run ./gradlew test",
+            "^[[36;1m./gradlew test^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]The action 'Test' has timed out after 30 minutes.",
+        ]
+        expected = rerun_failed_ci.FailedStep("Test", None, None, timed_out=True)
+        labeled = "".join(f"build\tTest\t{line}\n" for line in lines)
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(labeled), [expected])
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(gha_log(*lines)),
+            [expected._replace(step="Run ./gradlew test")],
+        )
+
+    def test_gha_error_annotation(self) -> None:
+        """A script step that reports an error but exits with status 0 did not fail."""
+        log = gha_log(
+            "##[group]Run ./lint",
+            "^[[36;1m./lint^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]style problem",
+        )
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(log), [])
+
+    def test_gha_action(self) -> None:
+        """A failed step that runs an action has no script."""
+        log = gha_log(
+            "##[group]Run org/checker@v1",
+            "with:",
+            "  strict: true",
+            "##[endgroup]",
+            "##[error]checker found 2 problems",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Run org/checker@v1", None, None)],
+        )
+
+    def test_azure(self) -> None:
+        """A failed task's script is found, and bash runs it."""
+        log = (
+            "2026-12-03T13:36:28.4940402Z ##[section]Starting: Run tests\n"
+            "2026-12-03T13:36:28.4940402Z Generating script.\n"
+            "2026-12-03T13:36:28.4940402Z Script contents:\n"
+            "2026-12-03T13:36:28.4940402Z ./gradlew test\n"
+            "2026-12-03T13:36:28.4940402Z ========================== Starting Command Output"
+            " ===========================\n"
+            "2026-12-03T13:36:28.4940402Z [command]/usr/bin/bash --noprofile --norc"
+            " /home/vsts/work/_temp/0b6f.sh\n"
+            "2026-12-03T13:36:28.4940402Z error: cannot find symbol\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.azure_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run tests", "/usr/bin/bash --noprofile --norc {0}", "./gradlew test"
+                )
+            ],
+        )
+        # A script that bash does not run has no shell.
+        windows = log.replace(
+            "[command]/usr/bin/bash --noprofile --norc /home/vsts/work/_temp/0b6f.sh",
+            "D:\\a\\_temp\\0b6f.cmd",
+        )
+        self.assertEqual(
+            rerun_failed_ci.azure_failed_steps(windows),
+            [rerun_failed_ci.FailedStep("Run tests", None, None)],
+        )
+        # A task that is not a script has no script, even if another task has one.
+        gradle = "2026-12-03T13:36:28.4940402Z ##[section]Starting: Gradle\nBUILD FAILED\n"
+        self.assertEqual(
+            rerun_failed_ci.azure_failed_steps(gradle + log),
+            [
+                rerun_failed_ci.FailedStep("Gradle", None, None),
+                rerun_failed_ci.FailedStep(
+                    "Run tests", "/usr/bin/bash --noprofile --norc {0}", "./gradlew test"
+                ),
+            ],
+        )
+        # A task that ran longer than its time limit has no script, and it timed out.
+        self.assertEqual(
+            rerun_failed_ci.azure_failed_steps(
+                log + "2026-12-03T13:36:28.4940402Z ##[error]The task has timed out.\n"
+            ),
+            [rerun_failed_ci.FailedStep("Run tests", None, None, timed_out=True)],
+        )
+        # A log that shows no task has no failed step.
+        self.assertEqual(rerun_failed_ci.azure_failed_steps("error: cannot find symbol"), [])
+        # A job that ran longer than its time limit has a timed-out step.
+        self.assertEqual(
+            rerun_failed_ci.azure_failed_steps(
+                log + "The job running on agent Azure Pipelines 3 ran longer than the maximum"
+                " time of 60 minutes."
+            ),
+            [rerun_failed_ci.TIMED_OUT_STEP],
+        )
+
+    def test_circleci(self) -> None:
+        """A failed step's "#!" line gives its shell."""
+        step = rerun_failed_ci.circleci_failed_step
+        self.assertEqual(
+            step("test", {"status": "failed", "bash_command": "#!/bin/bash -eo pipefail\nmake"}),
+            rerun_failed_ci.FailedStep("test", "/bin/bash -eo pipefail {0}", "make"),
+        )
+        self.assertEqual(
+            step("test", {"status": "failed", "bash_command": "make"}),
+            rerun_failed_ci.FailedStep("test", rerun_failed_ci.CIRCLECI_DEFAULT_SHELL, "make"),
+        )
+        # A step that ran no script has no script.
+        self.assertEqual(
+            step("checkout", {"status": "failed"}),
+            rerun_failed_ci.FailedStep("checkout", None, None),
+        )
+        # A step that ran longer than its time limit has no script, and it timed out.
+        self.assertEqual(
+            step("test", {"status": "timedout", "bash_command": "make"}),
+            rerun_failed_ci.FailedStep("test", None, None, timed_out=True),
+        )
+        # A step that has no name has None as its name.
+        self.assertEqual(
+            rerun_failed_ci.circleci_failed_steps(
+                {"steps": [{"actions": [{"status": "failed", "bash_command": "make"}]}]}
+            ),
+            [rerun_failed_ci.FailedStep(None, rerun_failed_ci.CIRCLECI_DEFAULT_SHELL, "make")],
+        )
+
+
+class GhaJobLogTest(unittest.TestCase):
+    """Tests for gha_job_log."""
+
+    def test_carriage_return(self) -> None:
+        """The text before a carriage return is a line of the log, which can be examined."""
+        log = "build\tTest\tCould not resolve host: github.com\rRetrying...\n"
+        self.assertEqual(
+            rerun_failed_ci.gha_job_log(log, None).text,
+            "Could not resolve host: github.com\nRetrying...",
+        )
+
+
 class ExamineLogTest(unittest.TestCase):
     """Tests for examine_log."""
 
@@ -3452,6 +4052,47 @@ class GithubActionsTest(RerunTestCase):
         self.assert_reruns([], f"{self.RUN}/job/103")
         # A job that the latest attempt does not include has been rerun.
         self.assert_reruns([], f"{self.RUN}/job/999")
+
+    def test_failed_steps_file(self) -> None:
+        """--failed-steps-file records the failed steps of the jobs that need a fix."""
+        s = self.server
+        s.gha_job(103, "")
+        # `gh` labels each line with the name of its step.
+        s.gh_logs[103] = "".join(
+            f"c\tBuild\t2026-10-31T13:39:57.3265176Z {line}\n"
+            for line in [
+                "##[group]Run ./gradlew build",
+                "^[[36;1m./gradlew build^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "error: cannot find symbol",
+                "##[error]Process completed with exit code 1.",
+            ]
+        )
+        job = {"job": "c", "url": f"{self.RUN}/job/103"}
+        self.assertEqual(
+            failed_steps(self, [], "--only-if-all-transient", self.RUN),
+            [
+                {
+                    **job,
+                    "step": "Build",
+                    "shell": "/usr/bin/bash -e {0}",
+                    "script": "./gradlew build",
+                    "timed_out": False,
+                }
+            ],
+        )
+        # A job whose log shows no failed step has one whose step and script are unknown.
+        s.gh_logs[103] = "c\tUNKNOWN STEP\t2026-10-31T13:39:57.3265176Z Test failed\n"
+        unknown = {**job, "step": None, "shell": None, "script": None, "timed_out": False}
+        self.assertEqual(
+            failed_steps(self, ["gh run rerun --repo org/repo --job 101"], self.RUN), [unknown]
+        )
+        # A run whose failed jobs all failed transiently has no failed step to record.
+        s.gha_job(103, "Connection reset")
+        self.assertEqual(
+            failed_steps(self, ["gh run rerun --repo org/repo --failed 100"], self.RUN), []
+        )
 
     def test_exit_3_if_reran(self) -> None:
         """With --exit-3-if-reran, the exit status is 3 if and only if a job was rerun."""
@@ -4416,6 +5057,20 @@ Cleaning up orphan processes
         self.assertNotIn("b:", output)
         # Without the option, the exit status does not show it.
         self.assert_reruns([], self.RUN)
+        # The failed steps that the job ran too long in are not recorded, but the timeout is.
+        self.assertEqual(
+            failed_steps(self, [], self.RUN),
+            [
+                {
+                    "job": "c",
+                    "url": f"{self.RUN}/job/103",
+                    "step": None,
+                    "shell": None,
+                    "script": None,
+                    "timed_out": True,
+                }
+            ],
+        )
 
     def test_in_progress_failed_steps_log(self) -> None:
         """A finished job of a run that is in progress is examined by its failed steps.
