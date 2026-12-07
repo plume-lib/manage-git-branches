@@ -1692,7 +1692,7 @@ esac
 pat_merge_rerun="## Finish the merge in progress (git-push-to, 2026-11-11 09:00:00)
 
 The merge of commit ${pat_second} is in progress in ${pat_dir}.
-claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to.
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to.
 Finish it (resolve its conflicts and commit it), or abort it with \`git merge --abort\`; then delete this entry."
 pat_merge_help="## Finish the merge in progress (git-push-to, 2026-11-11 09:01:00)
 
@@ -1702,11 +1702,11 @@ Finish it (resolve its conflicts and commit it), or abort it with \`git merge --
 pat_build_rerun="## Fix the build after merging branch 'main' (git-push-to, 2026-11-11 09:02:00)
 
 The build failed in ${pat_dir}.
-claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
 pat_build_rerun_other="## Fix the build after merging branch 'main' (git-push-to, 2026-11-11 09:03:00)
 
 The build failed in /elsewhere.
-claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
 printf '%s\n' "${pat_second}" > "${pat_merge_head}"
 write_todo "${pat_preamble}" "${pat_merge_rerun}" "${pat_merge_help}" "${pat_build_rerun}" "${pat_build_rerun_other}"
 prune_todo 0

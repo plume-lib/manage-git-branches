@@ -12,11 +12,18 @@
 ## ready to run (see `agent_ready`).  Otherwise prints a diagnostic and
 ## returns 1, after setting ${agent_unavailable_reason} to a sentence for an
 ## entry of AGENT-TODO.md that says why, such as "claude, an AI agent, did
-## not run, because it was not ready to run, as when it is not logged in.",
-## or to the empty string if AGENT is not on the PATH, as when the user does
-## not use it.  Skips the check of `agent_ready` if an earlier check in the
-## same run of the script succeeded (see `agent_ready_record`), because each
-## check costs a request to the agent's service.
+## not run, because it was not ready to run:  it exited with status 1 and
+## said "Not logged in".", or to the empty string if AGENT is not on the
+## PATH, as when the user does not use it.  Skips the check of `agent_ready`
+## if an earlier check in the same run of the script succeeded (see
+## `agent_ready_record`), because each check costs a request to the agent's
+## service.
+##
+## A check that fails is made again, up to ${agent_retries} more times, each
+## after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE} seconds, 60 by
+## default, as `run_agent` runs an agent again:  a check can fail because the
+## agent's service was briefly unavailable, or because a busy machine kept
+## the agent from replying in time.
 agent_available() {
   agent_unavailable_reason=''
   if ! command -v "$1" > /dev/null 2>&1; then
@@ -27,11 +34,26 @@ agent_available() {
     && [ "$(cat -- "${agent_available_record}" 2> /dev/null)" = "$$ $1" ]; then
     return 0
   fi
-  if ! agent_ready "$1"; then
-    # shellcheck disable=SC2034 # set for the caller
-    agent_unavailable_reason="$1, an AI agent, did not run, because it was not ready to run, as when it is not logged in."
-    return 1
-  fi
+  agent_available_retries_left="${agent_retries}"
+  while ! agent_ready "$1"; do
+    # The pause is checked only when it is needed, so that a malformed value
+    # stops no check that succeeds at once.
+    agent_available_pause="${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE:-60}"
+    case "${agent_available_pause}" in
+      "" | *[!0-9]*)
+        echo "${SCRIPT_NAME}: MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE is not a number of seconds, so whether $1 is ready to run is not checked again: ${agent_available_pause}" >&2
+        agent_available_retries_left=0
+        ;;
+    esac
+    if [ "${agent_available_retries_left}" -eq 0 ]; then
+      # shellcheck disable=SC2034 # set for the caller
+      agent_unavailable_reason="$1, an AI agent, did not run, because it was not ready to run:  ${agent_ready_message}."
+      return 1
+    fi
+    agent_available_retries_left=$((agent_available_retries_left - 1))
+    echo "${SCRIPT_NAME}: checking again in ${agent_available_pause} seconds whether $1 is ready to run" >&2
+    sleep "${agent_available_pause}"
+  done
   return 0
 }
 
@@ -73,9 +95,10 @@ agent_rerun_advice() {
 ## Usage: agent_unchanged_reason AGENT
 ## Prints a sentence for an entry of AGENT-TODO.md that says that the AI
 ## agent AGENT failed without changing anything and is not ready to run, as
-## `run_agent` reports with status 3.
+## `run_agent` reports with status 3, and why the last check of `agent_ready`
+## failed, as ${agent_ready_message} says.
 agent_unchanged_reason() {
-  printf '%s, an AI agent, failed before changing anything, and it is not ready to run, as when it cannot reach its service.\n' "$1"
+  printf '%s, an AI agent, failed before changing anything, and it is not ready to run:  %s.\n' "$1" "${agent_ready_message}"
 }
 
 ## Usage: agent_ready AGENT
@@ -88,23 +111,27 @@ agent_unchanged_reason() {
 ## directory, so that no file of a working tree configures the agent, with
 ## no tools for Claude and a read-only sandbox for Codex, and without
 ## keeping a session.  Otherwise prints a diagnostic, which includes the
-## agent's own message, and returns 1.  Writes the file that
-## `agent_ready_record` names after a success, and removes it after a
-## failure.
+## agent's own message, and returns 1, after setting ${agent_ready_message}
+## to a phrase for an entry of AGENT-TODO.md that says how the request
+## failed, such as "it exited with status 1 and said "Not logged in"" (see
+## `agent_ready_summary`).  Writes the file that `agent_ready_record` names
+## after a success, and removes it after a failure.
 agent_ready_prompt='Reply with the single word OK.'
+## The number of seconds that `agent_ready` waits for the agent's reply.
+agent_ready_time_limit=120
 agent_ready() {
   case "$1" in
     claude)
       agent_ready_login='claude auth login'
       agent_ready_output="$(cd / && printf '%s\n' "${agent_ready_prompt}" \
-        | run_with_time_limit 120 claude -p --restricted --strict-mcp-config \
-          --no-session-persistence --tools '' 2>&1)"
+        | run_with_time_limit "${agent_ready_time_limit}" claude -p --restricted \
+          --strict-mcp-config --no-session-persistence --tools '' 2>&1)"
       ;;
     codex)
       agent_ready_login='codex login'
       agent_ready_output="$(cd / && printf '%s\n' "${agent_ready_prompt}" \
-        | run_with_time_limit 120 codex exec --skip-git-repo-check --ephemeral \
-          --sandbox read-only - 2>&1)"
+        | run_with_time_limit "${agent_ready_time_limit}" codex exec \
+          --skip-git-repo-check --ephemeral --sandbox read-only - 2>&1)"
       ;;
     *)
       echo "${SCRIPT_NAME}: unknown AI agent: $1" >&2
@@ -123,6 +150,7 @@ agent_ready() {
   if [ -n "${agent_ready_file}" ]; then
     rm -f -- "${agent_ready_file}"
   fi
+  agent_ready_message="$(agent_ready_summary "${agent_ready_status}" "${agent_ready_output}")"
   # The message gives the login command last:  checkbashisms takes a closing
   # backquote followed by text such as ".  It said" for a `.` command with
   # arguments.
@@ -130,8 +158,34 @@ agent_ready() {
   return 1
 }
 
+## Usage: agent_ready_summary STATUS OUTPUT
+## Prints a phrase that says how the request of `agent_ready` failed, given
+## its exit status STATUS, such as 1, and the agent's output OUTPUT, such as
+## "Not logged in":  for example, "it exited with status 1 and said "Not
+## logged in"", or "it was ended by signal 15, as when it does not reply
+## within 120 seconds" for a STATUS above 128, which `run_with_time_limit`
+## causes when the agent runs too long.  The phrase is one line:  it gives
+## OUTPUT with each run of whitespace, including newlines, replaced by one
+## space, and with only the first 300 characters of a longer result.
+agent_ready_summary() {
+  if [ "$1" -gt 128 ]; then
+    printf 'it was ended by signal %s, as when it does not reply within %s seconds' "$(($1 - 128))" "${agent_ready_time_limit}"
+  else
+    printf 'it exited with status %s' "$1"
+  fi
+  agent_ready_summary_output="$(printf '%s\n' "$2" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
+  if [ "${#agent_ready_summary_output}" -gt 300 ]; then
+    agent_ready_summary_output="$(printf '%s\n' "${agent_ready_summary_output}" | cut -c 1-300)..."
+  fi
+  if [ -n "${agent_ready_summary_output}" ]; then
+    printf ' and said "%s"' "${agent_ready_summary_output}"
+  fi
+  printf '\n'
+}
+
 ## The number of times that `run_agent` runs an agent again after it fails
-## without changing anything.
+## without changing anything, and that `agent_available` checks again whether
+## an agent is ready to run.
 agent_retries=2
 
 ## Usage: index_digest
