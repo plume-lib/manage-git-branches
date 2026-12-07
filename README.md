@@ -164,8 +164,10 @@ The commands are:
   briefly unavailable, `git-push-to` runs it again, up to 2 more times (see
   `MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE` and `MANAGE_GIT_BRANCHES_LLM_TIMEOUT`).
   Before it first runs the agent, `git-push-to` checks that the agent is
-  ready to run, as it is not when it is not logged in; it makes a check that
-  fails again, up to 2 more times, after the same pause.
+  ready to run, as it is not when it is not logged in.  If a check fails in
+  a way that might not last, as when the agent's service is briefly
+  unavailable, `git-push-to` makes the check again, up to 2 more times, each
+  after the same pause.
 
   If the agent fails, or if `git-push-to` rejects its work, `git-push-to`
   prints a command that continues

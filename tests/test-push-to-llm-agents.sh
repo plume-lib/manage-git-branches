@@ -735,6 +735,11 @@ case "${push_output}" in
   *"claude is not ready to run (status 1)"*"It said: Not logged in"*) ;;
   *) fail "agent that is not ready: wrong diagnostic: ${push_output}" ;;
 esac
+## A later check would find that the agent is not logged in too, so
+## git-push-to makes no other check.
+if [ "$(cat "${STUB_LOG}.ready")" != claude ]; then
+  fail "agent that is not ready: expected 1 check that claude is ready, but got: $(cat "${STUB_LOG}.ready" 2> /dev/null)"
+fi
 todo="${feature_dir}/AGENT-TODO.md"
 if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${todo}" \
   || grep -q 'Ask a person' "${todo}"; then
@@ -746,10 +751,11 @@ if [ -e "${todo}" ]; then
   fail "rerun after an agent that was not ready: AGENT-TODO.md remains: $(cat "${todo}")"
 fi
 
-## A check that the agent is ready to run is made 3 times in all before
-## git-push-to gives up.
+## A check that the agent is ready to run, which fails as when the agent's
+## service is unavailable, is made 3 times in all before git-push-to gives
+## up.
 setup_case not-ready-checks
-push_to STUB_READY=fail good --llm
+push_to STUB_READY=unavailable good --llm
 check_not_resolved "agent that is never ready"
 if [ "$(cat "${STUB_LOG}.ready")" != "$(printf '%s\n' claude claude claude)" ]; then
   fail "agent that is never ready: expected 3 checks that claude is ready, but got: $(cat "${STUB_LOG}.ready" 2> /dev/null)"
@@ -758,6 +764,9 @@ case "${push_output}" in
   *"checking again in 0 seconds whether claude is ready to run"*) ;;
   *) fail "agent that is never ready: wrong diagnostic: ${push_output}" ;;
 esac
+if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${feature_dir}/AGENT-TODO.md"; then
+  fail "agent that is never ready: wrong AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+fi
 
 ## An agent whose check fails once, as when its service is briefly
 ## unavailable, passes the next check and resolves the conflicts.
@@ -776,7 +785,7 @@ fi
 setup_case not-ready-bad-pause
 MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE=1m
 export MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE
-push_to STUB_READY=fail good --llm
+push_to STUB_READY=unavailable good --llm
 MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE=0
 check_not_resolved "agent that is not ready, with a malformed pause"
 if [ "$(cat "${STUB_LOG}.ready")" != claude ]; then

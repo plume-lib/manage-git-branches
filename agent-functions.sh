@@ -19,11 +19,14 @@
 ## `agent_ready_record`), because each check costs a request to the agent's
 ## service.
 ##
-## A check that fails is made again, up to ${agent_retries} more times, each
-## after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE} seconds, 60 by
-## default, as `run_agent` runs an agent again:  a check can fail because the
-## agent's service was briefly unavailable, or because a busy machine kept
-## the agent from replying in time.
+## A check can fail because the agent's service was briefly unavailable, or
+## because a busy machine kept the agent from replying in time.  So
+## `agent_available` makes a failed check again, up to ${agent_retries} more
+## times, each after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE}
+## seconds, 60 by default, as `run_agent` runs an agent again.  It does not
+## make the check again after a failure that a later check would soon find
+## too, as when the agent is not logged in or has reached a usage limit (see
+## `agent_ready`).
 agent_available() {
   agent_unavailable_reason=''
   if ! command -v "$1" > /dev/null 2>&1; then
@@ -35,16 +38,22 @@ agent_available() {
     return 0
   fi
   agent_available_retries_left="${agent_retries}"
-  while ! agent_ready "$1"; do
-    # The pause is checked only when it is needed, so that a malformed value
-    # stops no check that succeeds at once.
-    agent_available_pause="${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE:-60}"
-    case "${agent_available_pause}" in
-      "" | *[!0-9]*)
-        echo "${SCRIPT_NAME}: MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE is not a number of seconds, so whether $1 is ready to run is not checked again: ${agent_available_pause}" >&2
-        agent_available_retries_left=0
-        ;;
-    esac
+  while true; do
+    if agent_ready "$1"; then
+      return 0
+    elif [ $? -eq 2 ]; then
+      agent_available_retries_left=0
+    else
+      # The pause is checked only when it is needed, so that a malformed
+      # value stops no check that succeeds at once.
+      agent_available_pause="${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE:-60}"
+      case "${agent_available_pause}" in
+        "" | *[!0-9]*)
+          echo "${SCRIPT_NAME}: MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE is not a number of seconds, so whether $1 is ready to run is not checked again: ${agent_available_pause}" >&2
+          agent_available_retries_left=0
+          ;;
+      esac
+    fi
     if [ "${agent_available_retries_left}" -eq 0 ]; then
       # shellcheck disable=SC2034 # set for the caller
       agent_unavailable_reason="$1, an AI agent, did not run, because it was not ready to run:  ${agent_ready_message}."
@@ -54,7 +63,6 @@ agent_available() {
     echo "${SCRIPT_NAME}: checking again in ${agent_available_pause} seconds whether $1 is ready to run" >&2
     sleep "${agent_available_pause}"
   done
-  return 0
 }
 
 ## Usage: agent_ready_record
@@ -111,14 +119,26 @@ agent_unchanged_reason() {
 ## directory, so that no file of a working tree configures the agent, with
 ## no tools for Claude and a read-only sandbox for Codex, and without
 ## keeping a session.  Otherwise prints a diagnostic, which includes the
-## agent's own message, and returns 1, after setting ${agent_ready_message}
-## to a phrase for an entry of AGENT-TODO.md that says how the request
-## failed, such as "it exited with status 1 and said "Not logged in"" (see
-## `agent_ready_summary`).  Writes the file that `agent_ready_record` names
-## after a success, and removes it after a failure.
+## agent's own message, after setting ${agent_ready_message} to a phrase for
+## an entry of AGENT-TODO.md that says how the request failed, such as "it
+## exited with status 1 and said "Not logged in"" (see
+## `agent_ready_summary`).  Then returns 2 if a request made soon would fail
+## too:  if the agent's output says that it is not logged in, that it has
+## reached a usage limit, or that it has no credit (see
+## ${agent_lasting_failure_RE}), or if AGENT is neither "claude" nor "codex".
+## Otherwise returns 1, as when the agent's service was briefly unavailable or
+## the agent did not reply in time.  Writes the file that `agent_ready_record`
+## names after a success, and removes it after a failure.
 agent_ready_prompt='Reply with the single word OK.'
 ## The number of seconds that `agent_ready` waits for the agent's reply.
 agent_ready_time_limit=120
+## Matches, with case ignored, output of an AI agent that says that a request
+## failed for a reason that lasts, such as "Not logged in · Please run
+## /login", "Invalid API key", "OAuth token has expired", "401
+## Unauthorized", "Claude AI usage limit reached", "You've hit your usage
+## limit", or "Credit balance is too low", but not "Service unavailable" or
+## "Rate limit exceeded", which a later request can avoid.
+agent_lasting_failure_RE='log ?in|logged|api key|auth|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|limit reached|credit balance'
 agent_ready() {
   case "$1" in
     claude)
@@ -134,8 +154,9 @@ agent_ready() {
           --skip-git-repo-check --ephemeral --sandbox read-only - 2>&1)"
       ;;
     *)
+      agent_ready_message='it is neither claude nor codex'
       echo "${SCRIPT_NAME}: unknown AI agent: $1" >&2
-      return 1
+      return 2
       ;;
   esac
   agent_ready_status=$?
@@ -155,6 +176,10 @@ agent_ready() {
   # backquote followed by text such as ".  It said" for a `.` command with
   # arguments.
   echo "${SCRIPT_NAME}: $1 is not ready to run (status ${agent_ready_status}).  It said: ${agent_ready_output}  If it is not logged in, log in with \`${agent_ready_login}\`" >&2
+  if [ "${agent_ready_status}" -le 128 ] \
+    && printf '%s\n' "${agent_ready_output}" | grep -q -i -E -e "${agent_lasting_failure_RE}"; then
+    return 2
+  fi
   return 1
 }
 
@@ -164,18 +189,25 @@ agent_ready() {
 ## "Not logged in":  for example, "it exited with status 1 and said "Not
 ## logged in"", or "it was ended by signal 15, as when it does not reply
 ## within 120 seconds" for a STATUS above 128, which `run_with_time_limit`
-## causes when the agent runs too long.  The phrase is one line:  it gives
-## OUTPUT with each run of whitespace, including newlines, replaced by one
-## space, and with only the first 300 characters of a longer result.
+## causes when the agent runs too long.  The phrase omits each line of OUTPUT
+## up to and including the last line that is the request
+## ${agent_ready_prompt}:  Codex begins its output with a header, such as
+## "OpenAI Codex v0.50.0", "workdir: /", and "session id: ...", that ends
+## with the request, and any error message follows it.  The phrase is one
+## line:  it gives the rest of OUTPUT with each run of whitespace, including
+## newlines, replaced by one space, and with only the last 300 characters of
+## a longer result, where an agent's final error message is.
 agent_ready_summary() {
   if [ "$1" -gt 128 ]; then
     printf 'it was ended by signal %s, as when it does not reply within %s seconds' "$(($1 - 128))" "${agent_ready_time_limit}"
   else
     printf 'it exited with status %s' "$1"
   fi
-  agent_ready_summary_output="$(printf '%s\n' "$2" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
+  agent_ready_summary_output="$(printf '%s\n' "$2" \
+    | awk -v prompt="${agent_ready_prompt}" '$0 == prompt { n = 0; next } { line[++n] = $0 } END { for (i = 1; i <= n; i++) print line[i] }' \
+    | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
   if [ "${#agent_ready_summary_output}" -gt 300 ]; then
-    agent_ready_summary_output="$(printf '%s\n' "${agent_ready_summary_output}" | cut -c 1-300)..."
+    agent_ready_summary_output="...$(printf '%s' "${agent_ready_summary_output}" | tail -c 300)"
   fi
   if [ -n "${agent_ready_summary_output}" ]; then
     printf ' and said "%s"' "${agent_ready_summary_output}"
