@@ -3619,6 +3619,54 @@ class FailedStepsTest(unittest.TestCase):
             ],
         )
 
+    def test_gha_caret_in_script(self) -> None:
+        """A script's text that looks like a color code in caret notation is kept."""
+        log = gha_log(
+            "##[group]Run grep -q '^[[:space:]]*$' f",
+            "^[[36;1mgrep -q '^[[:space:]]*$' f^[[0m",
+            "^[[36;1m[[ $x =~ ^[[:digit:]]+$ ]]^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run grep -q '^[[:space:]]*$' f",
+                    "/usr/bin/bash -e {0}",
+                    "grep -q '^[[:space:]]*$' f\n[[ $x =~ ^[[:digit:]]+$ ]]",
+                )
+            ],
+        )
+
+    def test_gha_empty_local_action_group(self) -> None:
+        """An empty group that a script opens with the name of a local action is not a step."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "^[[36;1m./ci.sh^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run ./scripts/lint.sh",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+        )
+        expected = rerun_failed_ci.FailedStep("Run ./ci.sh", "/usr/bin/bash -e {0}", "./ci.sh")
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(log), [expected])
+        labeled = "".join(f"build\tCI\t{line}\n" for line in log.splitlines())
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(labeled), [expected._replace(step="CI")])
+
+    def test_gha_labeled_timed_out_without_header(self) -> None:
+        """A labeled step with no header that ran longer than its time limit timed out."""
+        log = (
+            "build\tTest\tTesting\n"
+            "build\tTest\t##[error]The action 'Test' has timed out after 30 minutes.\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Test", None, None, timed_out=True)],
+        )
+
     def test_gha_labeled_carriage_return(self) -> None:
         """A carriage return in a step's output does not hide the label of the step."""
         log = (
@@ -3754,6 +3802,18 @@ class FailedStepsTest(unittest.TestCase):
         self.assertEqual(
             step("test", {"status": "timedout", "bash_command": "make"}),
             rerun_failed_ci.FailedStep("test", None, None, timed_out=True),
+        )
+
+
+class GhaJobLogTest(unittest.TestCase):
+    """Tests for gha_job_log."""
+
+    def test_carriage_return(self) -> None:
+        """The text before a carriage return is a line of the log, which can be examined."""
+        log = "build\tTest\tCould not resolve host: github.com\rRetrying...\n"
+        self.assertEqual(
+            rerun_failed_ci.gha_job_log(log, None).text,
+            "Could not resolve host: github.com\nRetrying...",
         )
 
 

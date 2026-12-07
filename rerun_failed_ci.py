@@ -790,12 +790,12 @@ JVM_FATAL_ERROR_VERSION_RE = re.compile(r"\s*#\s*(JRE version|Java VM):")
 # before running the step, such as "##[group]Run ./gradlew build", which gives the first
 # line of the step's script, or "##[group]Run actions/checkout@v4".
 GHA_STEP_START_RE = re.compile(r"##\[group\]Run ")
-# Matches the line with which GitHub Actions starts a step that runs an action, such as
-# "##[group]Run actions/checkout@v4", "##[group]Run ./.github/actions/setup", or
-# "##[group]Run docker://alpine:3".
-GHA_ACTION_STEP_START_RE = re.compile(
-    r"##\[group\]Run (?:[\w.-]+/[\w./-]+@\S+|\./\S+|docker://\S+)\s*$"
-)
+# Matches the line with which GitHub Actions starts a step that runs an action of a
+# repository or a Docker image, such as "##[group]Run actions/checkout@v4" or
+# "##[group]Run docker://alpine:3".  It does not match the start of a step that runs a
+# local action, such as "##[group]Run ./.github/actions/setup", because a group that a
+# script opens can have such a name, as with "::group::Run ./scripts/lint.sh".
+GHA_ACTION_STEP_START_RE = re.compile(r"##\[group\]Run (?:[\w.-]+/[\w./-]+@\S+|docker://\S+)\s*$")
 # Matches the line with which GitHub Actions ends the script that it echoes before running
 # a step.
 GHA_SCRIPT_END_RE = re.compile(r"##\[endgroup\]")
@@ -804,12 +804,14 @@ GHA_SCRIPT_END_RE = re.compile(r"##\[endgroup\]")
 # "actions/checkout@v4", has no such line.  The group is the command that runs the script,
 # in which "{0}" stands for the file that holds the script.
 GHA_SHELL_RE = re.compile(r"\s*shell: (.*\{0\}.*)")
-# Matches a control sequence, such as the color code "^[[36;1m", that `gh run view`
-# prints in caret notation:  "^[" (a caret and a bracket) stands for the escape
-# character.  GitHub Actions colors each line of the script that it echoes before running
-# a step, and `normalize-log` removes only the escape sequences that start with the
-# escape character itself.
-CARET_CONTROL_SEQUENCE_RE = re.compile(r"\^\[\[[0-?]*[ -/]*[@-~]")
+# Matches a line of the script that GitHub Actions echoes before running a step, colored
+# as `gh run view` prints it, such as "^[[36;1m./gradlew build^[[0m".  `gh` prints the
+# escape character in caret notation, "^[" (a caret and a bracket), and `normalize-log`
+# removes only the escape sequences that start with the escape character itself.  The
+# group is the line of the script, such as "./gradlew build".  A script can hold text
+# that looks like an escape sequence in caret notation, such as "^[[:space:]]", so only
+# the color codes at the start and the end of the line are removed.
+GHA_COLORED_SCRIPT_LINE_RE = re.compile(r"\^\[\[[0-9;]*m(.*)\^\[\[0m")
 # Matches a line with which GitHub Actions reports an error, such as "##[error]Process
 # completed with exit code 1." or "##[error]checker found 2 problems".  A step that
 # succeeded can report an error too, as with an "::error::" annotation.
@@ -823,7 +825,7 @@ GHA_SCRIPT_FAILED_RE = re.compile(r"##\[error\]Process completed with exit code 
 GHA_ACTION_INPUTS_RE = re.compile(r"(?:with|env):\s*$")
 # The step name with which `gh run view --log-failed` labels each line of a job's log
 # when it cannot find the log of each step.
-GHA_UNKNOWN_STEP = "UNKNOWN STEP"
+GHA_UNKNOWN_STEP_LABEL = "UNKNOWN STEP"
 # Matches the line with which Azure Pipelines starts the script that it echoes before
 # running a step.
 AZURE_SCRIPT_START_RE = re.compile(r"Script contents:")
@@ -2158,7 +2160,7 @@ def gha_step_header_end(lines: list[str], start: int) -> int | None:
     A group that a step's script opens, as with "::group::Run unit tests", also starts
     with "##[group]Run ", but it holds the script's output, so it is not a header.  Such
     a group can be empty, so an empty group is a header only if its first line names an
-    action.
+    action, as GHA_ACTION_STEP_START_RE describes.
 
     Args:
         lines: the lines of a GitHub Actions job's log, as normalize_log returns it.
@@ -2222,7 +2224,10 @@ def gha_failed_step(lines: list[str], header_end: int, name: str | None) -> Fail
         return FailedStep(step, None, None)
     shell = GHA_SHELL_RE.match(lines[shell_line])
     assert shell is not None
-    script = "\n".join(CARET_CONTROL_SEQUENCE_RE.sub("", line) for line in lines[1:shell_line])
+    script = "\n".join(
+        colored[1] if (colored := GHA_COLORED_SCRIPT_LINE_RE.fullmatch(line)) else line
+        for line in lines[1:shell_line]
+    )
     return FailedStep(step, shell[1].strip(), script)
 
 
@@ -2262,14 +2267,15 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
     if (
         fields
         and all(len(f) == 3 for f in fields)
-        and any(f[1] != GHA_UNKNOWN_STEP for f in fields)
+        and any(f[1] != GHA_UNKNOWN_STEP_LABEL for f in fields)
     ):
         result = []
         for name, step_fields in itertools.groupby(fields, key=operator.itemgetter(1)):
             lines = normalize_log("\n".join(f[2] for f in step_fields)).splitlines()
             headers = gha_step_headers(lines)
             if not headers:
-                result.append(FailedStep(name, None, None))
+                timed_out = any(STEP_TIMEOUT_RE.match(line) for line in lines)
+                result.append(FailedStep(name, None, None, timed_out=timed_out))
                 continue
             after_header = range(headers[0][1], len(lines))
             failure = next(
@@ -5032,9 +5038,8 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     Returns:
         The log and the failure annotations.
     """
-    # Each line starts with the job name and the step name, each followed by a tab.  Only
-    # "\n" ends a line of `gh`'s output; a step's output can hold "\r".
-    fields = [line.split("\t", 2) for line in log.split("\n") if line]
+    # Each line starts with the job name and the step name, each followed by a tab.
+    fields = [line.split("\t", 2) for line in log.splitlines()]
     parts = [line_fields[-1] for line_fields in fields]
     read = any(part.strip() for part in parts)
     # When `gh` cannot find the log of each step, it prints the whole log of the job,
@@ -5042,7 +5047,7 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     # and "Complete job" steps, which show no failure if the runner set up the job.  This
     # function does not trim the log of a step, because a step can print lines that look
     # like the runner's, as when it prints a downloaded job log.
-    if fields and all(len(f) == 3 and f[1] == GHA_UNKNOWN_STEP for f in fields):
+    if fields and all(len(f) == 3 and f[1] == GHA_UNKNOWN_STEP_LABEL for f in fields):
         set_up_end = next((i for i, part in enumerate(parts) if GHA_SET_UP_END_RE.match(part)), -1)
         parts = parts[set_up_end + 1 :]
         complete_start = next(
