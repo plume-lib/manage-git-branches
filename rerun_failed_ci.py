@@ -315,10 +315,11 @@ the scripts of the failed steps.  A script can depend on the CI service's enviro
 such as an environment variable or a file that an earlier step made, so it can fail on
 another machine even where the job's failure does not recur.  This command removes FILE
 when it starts, and it writes FILE only after it examines every PR, BRANCH, or URL, so
-FILE does not exist if this command stops early because of an error.  With
-`--stop-if-not-transient`, though, this command writes FILE when it stops examining
-jobs, and then FILE holds only the failed steps of the job that stopped it.  If FILE
-cannot be removed or written, this command exits with status 1.
+FILE does not exist if this command stops early because of an error.
+`--stop-if-not-transient` stops the examination of the jobs of a PR, BRANCH, or URL at
+the first job that did not fail transiently, so then FILE holds, for each PR, BRANCH, or
+URL, only the failed steps of that job.  If FILE cannot be removed or written, this
+command exits with status 1.
 
 With `--classify`, this command reruns nothing and contacts no server other than the
 public repositories, such as Maven Central, where Gradle or Maven searched for an
@@ -984,6 +985,10 @@ GHA_SET_UP_END_RE = re.compile(r"(?:\S+Z )?Complete job name: ")
 GHA_COMPLETE_JOB_START_RE = re.compile(
     r"(?:\S+Z )?(?:Cleaning up orphan processes|Evaluate and set job outputs)$"
 )
+# Matches the first line of a step that GitHub Actions runs after a job's steps to clean
+# up after an action, such as the step "Post Run actions/checkout@v4", with the timestamp
+# that `gh run view --log-failed` prints or without it:  "Post job cleanup.".
+GHA_POST_STEP_START_RE = re.compile(r"(?:\S+Z )?Post job cleanup\.$")
 # Matches the error that `gh` reports when the file in which it caches the logs of a GitHub
 # Actions run is not a valid zip file, such as "failed to get run log: zip: not a valid
 # zip file".
@@ -2148,10 +2153,12 @@ def gha_step_header_end(lines: list[str], start: int) -> int | None:
     {0}", then the step's environment, then "##[endgroup]".  The header of a step that
     runs an action, such as "##[group]Run actions/checkout@v4", holds the action's
     inputs and environment, such as "with:" and "  fetch-depth: 1", instead of a script
-    and a shell, and it is empty if the action has neither.  A group that a step's script
-    opens, as with "::group::Run unit tests", also starts with "##[group]Run ", but it
-    holds the script's output, so it is not a header.  Such a group can be empty, so an
-    empty group is a header only if its first line names an action.
+    and a shell, and it is empty if the action has neither.  The continuation lines of a
+    multi-line input, such as the "script" of actions/github-script, are not indented.
+    A group that a step's script opens, as with "::group::Run unit tests", also starts
+    with "##[group]Run ", but it holds the script's output, so it is not a header.  Such
+    a group can be empty, so an empty group is a header only if its first line names an
+    action.
 
     Args:
         lines: the lines of a GitHub Actions job's log, as normalize_log returns it.
@@ -2171,11 +2178,7 @@ def gha_step_header_end(lines: list[str], start: int) -> int | None:
         return end
     if not body:
         return end if GHA_ACTION_STEP_START_RE.match(lines[start]) else None
-    if GHA_ACTION_INPUTS_RE.match(body[0]) and all(
-        GHA_ACTION_INPUTS_RE.match(line) or line[:1].isspace() for line in body
-    ):
-        return end
-    return None
+    return end if GHA_ACTION_INPUTS_RE.match(body[0]) else None
 
 
 def gha_step_headers(lines: list[str]) -> list[tuple[int, int]]:
@@ -2230,10 +2233,15 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
     labels failed, and its script is in its header, as gha_step_header_end describes it.
     The lines that `log` labels with a step's name can start with the last lines of the
     step before, as gha_api_log_failed describes, so the step's header is the last
-    header before the first line that reports an error, such as "##[error]Process
-    completed with exit code 1.".  If `gh` cannot find the log of each step, it prints the
+    header before the first line that reports that a step failed:  "##[error]Process
+    completed with exit code N." or a line that reports that the step ran longer than
+    its time limit, or if there is no such line, any line that starts with "##[error]",
+    as for a step that runs an action.  A step that succeeded can report an error too,
+    as with an "::error::" annotation.  If `gh` cannot find the log of each step, it prints the
     whole log of the job and labels each line "UNKNOWN STEP".  Then this procedure
-    divides the log at the headers of the steps, and a step failed if, after its header,
+    omits the lines of the steps that clean up after the job's steps, which start with
+    "Post job cleanup." or with the first line of the "Complete job" step, divides the
+    rest at the headers of the steps, and a step failed if, after its header,
     a line reports that it failed:  "##[error]Process completed with exit code N." for a
     step that runs a script, any line that starts with "##[error]" for a step that runs
     an action, and for any step a line that reports that it ran longer than its time
@@ -2263,14 +2271,32 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
             if not headers:
                 result.append(FailedStep(name, None, None))
                 continue
-            first_error = next(
-                (i for i in range(headers[0][1], len(lines)) if GHA_ERROR_RE.match(lines[i])),
-                len(lines),
+            after_header = range(headers[0][1], len(lines))
+            failure = next(
+                (
+                    i
+                    for i in after_header
+                    if GHA_SCRIPT_FAILED_RE.match(lines[i]) or STEP_TIMEOUT_RE.match(lines[i])
+                ),
+                None,
             )
-            start, end = [h for h in headers if h[0] < first_error][-1]
+            if failure is None:
+                failure = next(
+                    (i for i in after_header if GHA_ERROR_RE.match(lines[i])), len(lines)
+                )
+            start, end = [h for h in headers if h[0] < failure][-1]
             result.append(gha_failed_step(lines[start:], end - start, name))
         return result
     lines = normalize_log("\n".join(f[-1] for f in fields)).splitlines()
+    cleanup = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if GHA_POST_STEP_START_RE.match(line) or GHA_COMPLETE_JOB_START_RE.match(line)
+        ),
+        len(lines),
+    )
+    lines = lines[:cleanup]
     headers = gha_step_headers(lines)
     result = []
     for k, (start, end) in enumerate(headers):

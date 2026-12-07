@@ -3547,6 +3547,78 @@ class FailedStepsTest(unittest.TestCase):
             [rerun_failed_ci.FailedStep("Build", "/usr/bin/bash -e {0}", "./gradlew build")],
         )
 
+    def test_gha_multiline_input(self) -> None:
+        """A step whose action has a multi-line input, which is not indented, is a step."""
+        lines = [
+            "##[group]Run ./gradlew assemble",
+            "^[[36;1m./gradlew assemble^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run actions/github-script@v7",
+            "with:",
+            "  script: const x = 1;",
+            "console.log(x);",
+            "",
+            "  github-token: ***",
+            "##[endgroup]",
+            "##[error]Unhandled error",
+        ]
+        expected = rerun_failed_ci.FailedStep("Script", None, None)
+        labeled = "".join(f"build\tScript\t{line}\n" for line in lines)
+        self.assertEqual(rerun_failed_ci.gha_failed_steps(labeled), [expected])
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(gha_log(*lines)),
+            [expected._replace(step="Run actions/github-script@v7")],
+        )
+
+    def test_gha_labeled_earlier_annotation(self) -> None:
+        """An "::error::" of the step before does not name a failed step's script."""
+        log = "".join(
+            f"build\tTest\t{line}\n"
+            for line in [
+                "##[group]Run ./lint",
+                "^[[36;1m./lint^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[error]style problem",
+                "##[group]Run ./gradlew test",
+                "^[[36;1m./gradlew test^[[0m",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                "##[error]Process completed with exit code 1.",
+            ]
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [rerun_failed_ci.FailedStep("Test", "/usr/bin/bash -e {0}", "./gradlew test")],
+        )
+
+    def test_gha_cleanup(self) -> None:
+        """An error in the steps that clean up after a job's steps fails no step."""
+        log = gha_log(
+            "##[group]Run ./gradlew build",
+            "^[[36;1m./gradlew build^[[0m",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[error]Process completed with exit code 1.",
+            "##[group]Run actions/upload-artifact@v4",
+            "with:",
+            "  path: build/reports",
+            "##[endgroup]",
+            "Artifact uploaded",
+            "Post job cleanup.",
+            "##[error]cannot remove the cache",
+            "Cleaning up orphan processes",
+        )
+        self.assertEqual(
+            rerun_failed_ci.gha_failed_steps(log),
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run ./gradlew build", "/usr/bin/bash -e {0}", "./gradlew build"
+                )
+            ],
+        )
+
     def test_gha_labeled_carriage_return(self) -> None:
         """A carriage return in a step's output does not hide the label of the step."""
         log = (
