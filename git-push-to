@@ -1564,9 +1564,14 @@ if [ "$#" -eq 1 ] && [ "${no_pull_first}" -eq 1 ]; then
   exit 1
 fi
 
+# A temporary directory holds the copy of a failed build's output that an AI
+# agent reads (see `fix_failed_build`).
+make_temp_dir
 # This script locks each directory before it first examines it; see "Other
-# scripts in the same directory".
-if ! init_working_tree_locks; then
+# scripts in the same directory".  The traps that this installs remove
+# ${temp_dir}, as those of `make_temp_dir` did.
+# shellcheck disable=SC2016 # The trap expands ${temp_dir}.
+if ! init_working_tree_locks 'rm -rf -- "${temp_dir}"'; then
   exit 1
 fi
 

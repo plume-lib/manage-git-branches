@@ -1288,6 +1288,9 @@ build_logged() {
 ## output in the file LOG, without building; then builds again with
 ## `compile-project`, writing the output to LOG.  The agent reads a copy of
 ## LOG, in a temporary directory that it can read (see ${agent_read_dir}),
+## which this function creates in ${temp_dir} if the script set it (see
+## `make_temp_dir`), so that the script's traps remove it if a signal ends
+## the script, and otherwise in ${TMPDIR}.  The agent reads the copy
 ## because its sandbox can keep it from reading LOG itself:  LOG is in the
 ## git directory, which is outside the working tree of a linked worktree,
 ## such as one that `git worktree add` made.  It makes up to
@@ -1318,7 +1321,7 @@ fix_failed_build() {
   fix_built=''
   # No session is reported if this function fails before the agent runs.
   agent_session_ids=''
-  if ! fix_log_dir="$(mktemp -d "${TMPDIR:-/tmp}/${SCRIPT_NAME}-build-log.XXXXXX")" \
+  if ! fix_log_dir="$(mktemp -d "${temp_dir:-${TMPDIR:-/tmp}}/${SCRIPT_NAME}-build-log.XXXXXX")" \
     || [ -z "${fix_log_dir}" ]; then
     echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
     return 1
@@ -1353,6 +1356,14 @@ fix_failed_build_attempts() {
   fix_attempt=1
   fix_earlier=''
   while :; do
+    # Each build rewrites LOG, so each attempt reads a fresh copy.  This loop
+    # copies LOG before it lists the untracked files:  if ${TMPDIR} is
+    # relative or is inside the working tree, so is the copy, which the loop
+    # must not mistake for a file that the agent created and commit.
+    if ! cp -- "${fix_log}" "${fix_log_copy}"; then
+      echo "${SCRIPT_NAME}: cannot copy ${fix_log} to ${fix_log_dir}" >&2
+      return 1
+    fi
     if ! fix_untracked="$(untracked_files)"; then
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
@@ -1362,11 +1373,6 @@ fix_failed_build_attempts() {
       fix_earlier="
 
 Earlier attempts to fix the build changed files, but the build still failed.  Their changes are staged; \`git diff --cached\` shows them."
-    fi
-    # Each build rewrites LOG, so each attempt reads a fresh copy.
-    if ! cp -- "${fix_log}" "${fix_log_copy}"; then
-      echo "${SCRIPT_NAME}: cannot copy ${fix_log} to ${fix_log_dir}" >&2
-      return 1
     fi
     fix_prompt="You are fixing a failed build in the git working tree $(pwd).
 $4  A script then built the project, which failed.  The end of the build output is below; the full output is in ${fix_log_copy}.${fix_earlier}
