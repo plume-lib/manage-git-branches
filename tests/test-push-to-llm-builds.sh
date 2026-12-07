@@ -32,6 +32,23 @@ fi
 if ! grep -q 'other.txt is broken' "${STUB_PROMPT}"; then
   fail "build fix: the instructions do not contain the build output"
 fi
+# The instructions name a copy of the build's full output, in a directory
+# that Claude can read because `--add-dir` names it, and that is removed
+# afterward.
+if ! grep -q 'other.txt is broken' "${STUB_LOG}.build-log" 2> /dev/null; then
+  fail "build fix: the file that the instructions name does not hold the build output: $(cat "${STUB_PROMPT}")"
+fi
+add_dir="$(sed -n -e '/^--add-dir$/{n;p;}' "${STUB_ARGS}")"
+if [ -z "${add_dir}" ]; then
+  fail "build fix: claude was not given --add-dir: $(cat "${STUB_ARGS}")"
+fi
+case "$(sed -n -e 's/.*; the full output is in \(.*\)\.$/\1/p' "${STUB_PROMPT}")" in
+  "${add_dir}"/?*) ;;
+  *) fail "build fix: the build output is not in the directory \"${add_dir}\" that --add-dir names: $(cat "${STUB_ARGS}")" ;;
+esac
+if [ -e "${add_dir}" ]; then
+  fail "build fix: the directory ${add_dir} that held the copy of the build output remains"
+fi
 message="$(git -C "${remote}" log -1 --format=%B refs/heads/feature)"
 if [ "${message}" != "Fix the build after merging branch 'main'" ]; then
   fail "build fix: wrong message for the fix: ${message}"
@@ -39,6 +56,20 @@ fi
 if [ "$(git -C "${remote}" rev-parse refs/heads/feature^1^2)" != "$(git -C "${main_dir}" rev-parse HEAD)" ] \
   || [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "fine" ]; then
   fail "build fix: the fix is not on top of the merge"
+fi
+
+## Codex's permission profile lets it read the copy of the build's output.
+setup_case build-fix-codex build
+push_to STUB_BUILD=fix good --codex
+if [ "${push_status}" -ne 0 ]; then
+  fail "build fix with codex: git-push-to failed: ${push_output}"
+fi
+if ! grep -q 'other.txt is broken' "${STUB_LOG}.build-log" 2> /dev/null; then
+  fail "build fix with codex: the file that the instructions name does not hold the build output: $(cat "${STUB_PROMPT}")"
+fi
+codex_log_dir="$(dirname -- "$(sed -n -e 's/.*; the full output is in \(.*\)\.$/\1/p' "${STUB_PROMPT}")")"
+if ! grep -q -F -e "\"${codex_log_dir}\" = \"read\"" "${STUB_ARGS}"; then
+  fail "build fix with codex: the directory ${codex_log_dir} of the build output is not readable: $(cat "${STUB_ARGS}")"
 fi
 
 ## AGENT-TODO.md, which another script that runs in the same working tree can

@@ -56,6 +56,12 @@
 # deleted after they started, as by an upgrade of the JDK, this command stops
 # those daemons, which cannot start processes, and runs the Gradle command once
 # more.  It recognizes such daemons only where /proc exists, as on Linux.
+# If a Gradle command fails because a process of Gradle's was killed, as by
+# the out-of-memory killer or by another program -- that is, if it writes
+# "Gradle build daemon disappeared unexpectedly" or "Process '...' finished
+# with non-zero exit value 137" (SIGKILL) or "143" (SIGTERM) to standard
+# error -- and the command itself was not stopped by a signal, this command
+# runs the Gradle command once more.
 # If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw compile` or `mvn compile`.
 # If variable MAKE_FLAGS is defined, it is passed to `make`.
 # If variable ERR_IF_NO_BUILDFILE is non-empty, the script fails if no buildfile is found.
@@ -224,6 +230,15 @@ stop_stale_gradle_daemons() {
   done
 }
 
+# Matches a line with which Gradle reports that one of its processes was
+# killed, rather than that the build failed:  "Gradle build daemon
+# disappeared unexpectedly (it may have been killed or may have crashed)", or
+# "Process 'Gradle Worker Daemon 5' finished with non-zero exit value 143
+# (this value may indicate that the process was terminated with the SIGTERM
+# signal)", or the same with exit value 137, for SIGKILL, which the
+# out-of-memory killer sends.
+gradle_killed_regex="Gradle build daemon disappeared unexpectedly|Process '[^']*' finished with non-zero exit value (137|143)([^0-9]|\$)"
+
 # Runs the command given by the arguments, with standard input from /dev/null,
 # and copies its standard error to file $gradle_errors as well as to standard
 # error.  Returns the exit status of the command.
@@ -248,11 +263,13 @@ run_copying_errors() {
 
 # Runs the Gradle command $1, such as `gradle` or `DIR/gradlew`, for the
 # project in directory $2, with the arguments after the second, such as
-# `assemble -q`, and with standard input from /dev/null.  If the command fails,
-# writing "Failed to exec spawn helper" to standard error, and was not stopped
-# by a signal, and stale Gradle daemons can be stopped (see
-# `stop_stale_gradle_daemons`), runs it once more.  Returns the exit status of
-# the last run.
+# `assemble -q`, and with standard input from /dev/null.  If the command fails
+# and was not stopped by a signal, runs it once more, after printing a notice
+# to standard error, if either
+#  * it wrote "Failed to exec spawn helper" to standard error, and stale
+#    Gradle daemons can be stopped (see `stop_stale_gradle_daemons`), or
+#  * it wrote a line that ${gradle_killed_regex} matches to standard error.
+# Returns the exit status of the last run.
 run_gradle() {
   run_gradle_command="$1"
   run_gradle_dir="$2"
@@ -264,9 +281,15 @@ run_gradle() {
   fi
   # A status above 128 means that the command was stopped by a signal, as by a
   # Ctrl-C, which a second run would ignore.
-  if [ "${run_gradle_status}" -gt 128 ] \
-    || ! grep -q 'Failed to exec spawn helper' "${gradle_errors}" \
-    || ! stop_stale_gradle_daemons "${run_gradle_command}" "${run_gradle_dir}"; then
+  if [ "${run_gradle_status}" -gt 128 ]; then
+    return "${run_gradle_status}"
+  fi
+  if grep -q 'Failed to exec spawn helper' "${gradle_errors}" \
+    && stop_stale_gradle_daemons "${run_gradle_command}" "${run_gradle_dir}"; then
+    :
+  elif grep -q -E -e "${gradle_killed_regex}" "${gradle_errors}"; then
+    printf '%s: a Gradle process was killed, as by the out-of-memory killer or by another program; building again\n' "${SCRIPT_NAME}" >&2
+  else
     return "${run_gradle_status}"
   fi
   "${run_gradle_command}" --project-dir "${run_gradle_dir}" "$@" < /dev/null

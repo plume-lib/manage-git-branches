@@ -354,6 +354,63 @@ EOF
   fi
 fi
 
+# A Gradle build that fails because a process of Gradle's was killed is run
+# once more.  The fake `gradlew` fails so on its first run only.
+killed="${tmpdir}/killed"
+mkdir -p "${killed}"
+cat > "${killed}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${killed}/attempts"
+if [ "\$(grep -c . "${killed}/attempts")" -eq 1 ]; then
+  echo "   > Process 'Gradle Worker Daemon 5' finished with non-zero exit value 143 (this value may indicate that the process was terminated with the SIGTERM signal)" >&2
+  exit 1
+fi
+EOF
+chmod +x "${killed}/gradlew"
+killed_output="$("${COMPILE_PROJECT}" "${killed}" 2>&1)"
+killed_status=$?
+if [ "${killed_status}" != 0 ]; then
+  fail "a Gradle build whose worker was killed was not run again: ${killed_output}"
+fi
+if [ "$(grep -c . "${killed}/attempts")" -ne 2 ]; then
+  fail "a Gradle build whose worker was killed once was not run exactly twice: $(cat "${killed}/attempts")"
+fi
+case "${killed_output}" in
+  *"a Gradle process was killed"*"building again"*) ;;
+  *) fail "no notice about building again after a Gradle process was killed: ${killed_output}" ;;
+esac
+
+# A Gradle build whose daemon disappears every time is run only twice.
+rm -f "${killed}/attempts"
+cat > "${killed}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${killed}/attempts"
+echo "Gradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)" >&2
+exit 1
+EOF
+if "${COMPILE_PROJECT}" "${killed}" > /dev/null 2>&1; then
+  fail "zero exit status from a Gradle build whose daemon always disappears"
+fi
+if [ "$(grep -c . "${killed}/attempts")" -ne 2 ]; then
+  fail "a Gradle build whose daemon always disappears was not run exactly twice: $(cat "${killed}/attempts")"
+fi
+
+# A Gradle build that fails with an exit value other than 137 or 143 is not
+# run again.
+rm -f "${killed}/attempts"
+cat > "${killed}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${killed}/attempts"
+echo "   > Process 'command 'javac'' finished with non-zero exit value 1" >&2
+exit 1
+EOF
+if "${COMPILE_PROJECT}" "${killed}" > /dev/null 2>&1; then
+  fail "zero exit status from a failing Gradle build in ${killed}"
+fi
+if [ "$(cat "${killed}/attempts")" != "attempt" ]; then
+  fail "a Gradle build that failed with exit value 1 was run more than once: $(cat "${killed}/attempts")"
+fi
+
 # `compile-project` gets a temporary directory of its own, so that the checks
 # below can tell whether it removes its temporary files.
 quiet_tmp="${tmpdir}/quiet-tmp"

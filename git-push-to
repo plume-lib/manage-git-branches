@@ -310,7 +310,9 @@
 # `permissions.blockReadsOutsideWorkingDirectories`, or Codex with permission
 # profiles (the setting `default_permissions`).  Claude Code 2.1.316 and
 # Codex 0.165.0 work.  The sandbox lets the agent read every file of the
-# working tree, including ignored files such as `.env`, and the repository.
+# working tree, including ignored files such as `.env`, and the repository;
+# and when the agent fixes a build, it lets the agent read a copy of the
+# build's output, in a temporary directory.
 #
 # When a merge has conflicts that `git rerere` does not resolve, the agent
 # resolves them, and this script checks its resolution as described above.
