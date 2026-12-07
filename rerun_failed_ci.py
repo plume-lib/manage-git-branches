@@ -315,8 +315,10 @@ the scripts of the failed steps.  A script can depend on the CI service's enviro
 such as an environment variable or a file that an earlier step made, so it can fail on
 another machine even where the job's failure does not recur.  This command removes FILE
 when it starts, and it writes FILE only after it examines every PR, BRANCH, or URL, so
-FILE does not exist if this command stops early.  If FILE cannot be removed or written,
-this command exits with status 1.
+FILE does not exist if this command stops early because of an error.  With
+`--stop-if-not-transient`, though, this command writes FILE when it stops examining
+jobs, and then FILE holds only the failed steps of the job that stopped it.  If FILE
+cannot be removed or written, this command exits with status 1.
 
 With `--classify`, this command reruns nothing and contacts no server other than the
 public repositories, such as Maven Central, where Gradle or Maven searched for an
@@ -787,6 +789,12 @@ JVM_FATAL_ERROR_VERSION_RE = re.compile(r"\s*#\s*(JRE version|Java VM):")
 # before running the step, such as "##[group]Run ./gradlew build", which gives the first
 # line of the step's script, or "##[group]Run actions/checkout@v4".
 GHA_STEP_START_RE = re.compile(r"##\[group\]Run ")
+# Matches the line with which GitHub Actions starts a step that runs an action, such as
+# "##[group]Run actions/checkout@v4", "##[group]Run ./.github/actions/setup", or
+# "##[group]Run docker://alpine:3".
+GHA_ACTION_STEP_START_RE = re.compile(
+    r"##\[group\]Run (?:[\w.-]+/[\w./-]+@\S+|\./\S+|docker://\S+)\s*$"
+)
 # Matches the line with which GitHub Actions ends the script that it echoes before running
 # a step.
 GHA_SCRIPT_END_RE = re.compile(r"##\[endgroup\]")
@@ -987,6 +995,13 @@ GHA_INVALID_ZIP_RE = re.compile(r"zip: not a valid zip file")
 # maximum execution time of 360 minutes." (GitHub Actions).
 JOB_TIMEOUT_RE = re.compile(
     r"ran longer than the maximum time of|has exceeded the maximum execution time of"
+)
+# Matches the line with which GitHub Actions or Azure Pipelines reports that a step ran
+# longer than its own time limit, such as "##[error]The action 'Run tests' has timed out
+# after 30 minutes." (GitHub Actions, for a step's "timeout-minutes") or "##[error]The
+# task has timed out." (Azure Pipelines, for a task's "timeoutInMinutes").
+STEP_TIMEOUT_RE = re.compile(
+    r"##\[error\](?:The action '.*' has timed out after \d+ minutes|The task has timed out)"
 )
 
 
@@ -2133,9 +2148,10 @@ def gha_step_header_end(lines: list[str], start: int) -> int | None:
     {0}", then the step's environment, then "##[endgroup]".  The header of a step that
     runs an action, such as "##[group]Run actions/checkout@v4", holds the action's
     inputs and environment, such as "with:" and "  fetch-depth: 1", instead of a script
-    and a shell.  A group that a step's script opens, as with "::group::Run unit tests",
-    also starts with "##[group]Run ", but it holds the script's output, so it is not a
-    header.
+    and a shell, and it is empty if the action has neither.  A group that a step's script
+    opens, as with "::group::Run unit tests", also starts with "##[group]Run ", but it
+    holds the script's output, so it is not a header.  Such a group can be empty, so an
+    empty group is a header only if its first line names an action.
 
     Args:
         lines: the lines of a GitHub Actions job's log, as normalize_log returns it.
@@ -2153,12 +2169,30 @@ def gha_step_header_end(lines: list[str], start: int) -> int | None:
     body = lines[start + 1 : end]
     if any(GHA_SHELL_RE.match(line) for line in body):
         return end
-    if not body or (
-        GHA_ACTION_INPUTS_RE.match(body[0])
-        and all(GHA_ACTION_INPUTS_RE.match(line) or line[:1].isspace() for line in body)
+    if not body:
+        return end if GHA_ACTION_STEP_START_RE.match(lines[start]) else None
+    if GHA_ACTION_INPUTS_RE.match(body[0]) and all(
+        GHA_ACTION_INPUTS_RE.match(line) or line[:1].isspace() for line in body
     ):
         return end
     return None
+
+
+def gha_step_headers(lines: list[str]) -> list[tuple[int, int]]:
+    """Return the headers of the GitHub Actions steps in `lines`, in order.
+
+    Args:
+        lines: the lines of a GitHub Actions job's log, as normalize_log returns it.
+
+    Returns:
+        For each header, the index of its first line and of its "##[endgroup]" line, as
+        gha_step_header_end describes them.
+    """
+    return [
+        (start, end)
+        for start in range(len(lines))
+        if (end := gha_step_header_end(lines, start)) is not None
+    ]
 
 
 def gha_failed_step(lines: list[str], header_end: int, name: str | None) -> FailedStep:
@@ -2173,9 +2207,13 @@ def gha_failed_step(lines: list[str], header_end: int, name: str | None) -> Fail
             without "##[group]", such as "Run ./gradlew build".
 
     Returns:
-        The step, with its script if it ran one.
+        The step, with its script if it ran one.  If a line of `lines` after the header
+        reports that the step ran longer than its time limit, the step has no script and
+        it timed out.
     """
     step = name or lines[0].strip().removeprefix("##[group]")
+    if any(STEP_TIMEOUT_RE.match(line) for line in lines[header_end:]):
+        return FailedStep(step, None, None, timed_out=True)
     shell_line = next((i for i in range(1, header_end) if GHA_SHELL_RE.match(lines[i])), None)
     if shell_line is None:
         return FailedStep(step, None, None)
@@ -2190,11 +2228,16 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
 
     `gh` labels each line of the log with the name of its step.  Each step that `log`
     labels failed, and its script is in its header, as gha_step_header_end describes it.
-    If `gh` cannot find the log of each step, it prints the whole log of the job and
-    labels each line "UNKNOWN STEP".  Then this procedure divides the log at the headers
-    of the steps, and a step failed if, after its header, a line reports that it failed:
-    "##[error]Process completed with exit code N." for a step that runs a script, and
-    any line that starts with "##[error]" for a step that runs an action.
+    The lines that `log` labels with a step's name can start with the last lines of the
+    step before, as gha_api_log_failed describes, so the step's header is the last
+    header before the first line that reports an error, such as "##[error]Process
+    completed with exit code 1.".  If `gh` cannot find the log of each step, it prints the
+    whole log of the job and labels each line "UNKNOWN STEP".  Then this procedure
+    divides the log at the headers of the steps, and a step failed if, after its header,
+    a line reports that it failed:  "##[error]Process completed with exit code N." for a
+    step that runs a script, any line that starts with "##[error]" for a step that runs
+    an action, and for any step a line that reports that it ran longer than its time
+    limit.
 
     Args:
         log: the log of the failed steps of a GitHub Actions job, as gha_log_failed
@@ -2206,7 +2249,8 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
         `gh` labels its lines, or for an "UNKNOWN STEP" its header's first line without
         "##[group]", such as "Run ./gradlew build".
     """
-    fields = [line.split("\t", 2) for line in log.splitlines()]
+    # Only "\n" ends a line of `gh`'s output; a step's output can hold "\r".
+    fields = [line.split("\t", 2) for line in log.split("\n") if line]
     if (
         fields
         and all(len(f) == 3 for f in fields)
@@ -2215,32 +2259,25 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
         result = []
         for name, step_fields in itertools.groupby(fields, key=operator.itemgetter(1)):
             lines = normalize_log("\n".join(f[2] for f in step_fields)).splitlines()
-            header = next(
-                (
-                    (start, end)
-                    for start in range(len(lines))
-                    if (end := gha_step_header_end(lines, start)) is not None
-                ),
-                None,
-            )
-            if header is None:
+            headers = gha_step_headers(lines)
+            if not headers:
                 result.append(FailedStep(name, None, None))
-            else:
-                start, end = header
-                result.append(gha_failed_step(lines[start:], end - start, name))
+                continue
+            first_error = next(
+                (i for i in range(headers[0][1], len(lines)) if GHA_ERROR_RE.match(lines[i])),
+                len(lines),
+            )
+            start, end = [h for h in headers if h[0] < first_error][-1]
+            result.append(gha_failed_step(lines[start:], end - start, name))
         return result
     lines = normalize_log("\n".join(f[-1] for f in fields)).splitlines()
-    headers = [
-        (start, end)
-        for start in range(len(lines))
-        if (end := gha_step_header_end(lines, start)) is not None
-    ]
+    headers = gha_step_headers(lines)
     result = []
     for k, (start, end) in enumerate(headers):
         section = lines[start : headers[k + 1][0] if k + 1 < len(headers) else len(lines)]
         step = gha_failed_step(section, end - start, None)
         failed_re = GHA_ERROR_RE if step.shell is None else GHA_SCRIPT_FAILED_RE
-        if any(failed_re.match(line) for line in section[end - start :]):
+        if step.timed_out or any(failed_re.match(line) for line in section[end - start :]):
             result.append(step)
     return result
 
@@ -2253,7 +2290,8 @@ def azure_failed_steps(log: str) -> list[FailedStep]:
     "Starting Command Output", and then it prints the command that runs the file that
     holds the script, such as "/usr/bin/bash /home/vsts/work/_temp/0b6f.sh".  A task that
     is not a script, or whose script bash does not run, as on Windows, has no shell in
-    the result.
+    the result.  A task whose log reports that it ran longer than its time limit has no
+    shell in the result, and it timed out.
 
     Args:
         log: the logs of the failed tasks of an Azure Pipelines job, as azure_job_log
@@ -2267,34 +2305,37 @@ def azure_failed_steps(log: str) -> list[FailedStep]:
     """
     if JOB_TIMEOUT_RE.search(log):
         return [TIMED_OUT_STEP]
-    lines = normalize_log(log).splitlines()
+    # The name of each task, or None for the lines before the first task, and its lines.
+    tasks: list[tuple[str | None, list[str]]] = [(None, [])]
+    for line in normalize_log(log).splitlines():
+        if task_start := AZURE_TASK_START_RE.match(line):
+            tasks.append((task_start[1].strip(), []))
+        tasks[-1][1].append(line)
     result = []
-    # The name of the task whose log this examines, or None before the first task.
-    task = None
-    # True if the result holds a FailedStep for the task.
-    recorded = True
-    i = 0
-    while i < len(lines):
-        if task_start := AZURE_TASK_START_RE.match(lines[i]):
-            if not recorded:
-                result.append(FailedStep(task, None, None))
-            task, recorded = task_start[1].strip(), False
-        if not AZURE_SCRIPT_START_RE.match(lines[i]):
-            i += 1
+    for task, lines in tasks:
+        if any(STEP_TIMEOUT_RE.match(line) for line in lines):
+            result.append(FailedStep(task, None, None, timed_out=True))
             continue
-        end = next(
-            (j for j in range(i + 1, len(lines)) if AZURE_SCRIPT_END_RE.match(lines[j])),
-            len(lines),
-        )
-        bash = AZURE_BASH_RE.match(lines[end + 1].strip()) if end + 1 < len(lines) else None
-        if bash is None:
+        # The number of FailedSteps in the result before this task's.
+        before = len(result)
+        i = 0
+        while i < len(lines):
+            if not AZURE_SCRIPT_START_RE.match(lines[i]):
+                i += 1
+                continue
+            end = next(
+                (j for j in range(i + 1, len(lines)) if AZURE_SCRIPT_END_RE.match(lines[j])),
+                len(lines),
+            )
+            bash = AZURE_BASH_RE.match(lines[end + 1].strip()) if end + 1 < len(lines) else None
+            if bash is None:
+                result.append(FailedStep(task, None, None))
+            else:
+                script = "\n".join(lines[i + 1 : end])
+                result.append(FailedStep(task, f"{bash[1]} {{0}}", script))
+            i = end + 1
+        if task is not None and len(result) == before:
             result.append(FailedStep(task, None, None))
-        else:
-            result.append(FailedStep(task, f"{bash[1]} {{0}}", "\n".join(lines[i + 1 : end])))
-        recorded = True
-        i = end + 1
-    if not recorded:
-        result.append(FailedStep(task, None, None))
     return result
 
 
@@ -2725,7 +2766,7 @@ class Rerunner:
         max_attempts: int,
         only_if_all_transient: bool,
         stop_if_not_transient: bool = False,
-        record_failed_steps: bool = False,
+        records_failed_steps: bool = False,
     ) -> None:
         """Create a Rerunner.
 
@@ -2735,7 +2776,7 @@ class Rerunner:
             only_if_all_transient: as the attribute.
             stop_if_not_transient: as the attribute, but it has effect only if
                 only_if_all_transient is True.
-            record_failed_steps: True if this should record failed_steps.
+            records_failed_steps: True if this should record failed_steps.
         """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
@@ -2753,7 +2794,7 @@ class Rerunner:
         self.unexamined = False
         self.stopped = False
         self.prefetcher = Prefetcher()
-        self.failed_steps: list[JobStep] | None = [] if record_failed_steps else None
+        self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -3769,7 +3810,7 @@ class Rerunner:
                 job["conclusion"] == GITHUB_CANCELLED and bool(JOB_TIMEOUT_RE.search(log.text))
             )
             # Records the job's failed steps.  It is called if the job did not fail transiently.
-            record_failed_steps = functools.partial(
+            record_job_failed_steps = functools.partial(
                 self.record_failed_steps,
                 job["name"],
                 f"https://github.com/{repo}/actions/runs/{run}/job/{job['id']}",
@@ -3873,7 +3914,7 @@ class Rerunner:
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
                     self.report_real_failure(job["name"], examination.formatting, timed_out)
-                    record_failed_steps()
+                    record_job_failed_steps()
                     if self.stopped:
                         return
                     real_failure = real_failure or job["name"]
@@ -3898,7 +3939,7 @@ class Rerunner:
                     attempts,
                 )
             ):
-                record_failed_steps()
+                record_job_failed_steps()
                 if self.stopped:
                     return
                 real_failure = real_failure or job["name"]
@@ -4965,8 +5006,9 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     Returns:
         The log and the failure annotations.
     """
-    # Each line starts with the job name and the step name, each followed by a tab.
-    fields = [line.split("\t", 2) for line in log.splitlines()]
+    # Each line starts with the job name and the step name, each followed by a tab.  Only
+    # "\n" ends a line of `gh`'s output; a step's output can hold "\r".
+    fields = [line.split("\t", 2) for line in log.split("\n") if line]
     parts = [line_fields[-1] for line_fields in fields]
     read = any(part.strip() for part in parts)
     # When `gh` cannot find the log of each step, it prints the whole log of the job,
@@ -5315,6 +5357,14 @@ def main() -> int:
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
     args = parser.parse_args()
+    if args.failed_steps_file is not None:
+        # A caller that finds no file knows that this command stopped before writing it,
+        # and it does not read the failed steps of an earlier invocation.  This removes
+        # the file before any other check can stop this command.
+        try:
+            Path(args.failed_steps_file).unlink(missing_ok=True)
+        except OSError as e:
+            sys.exit(f"{PROGRAM}: cannot remove {args.failed_steps_file}: {e}")
     if args.stop_if_not_transient and not args.only_if_all_transient:
         parser.error("--stop-if-not-transient requires --only-if-all-transient")
     if args.classify and args.failed_steps_file is not None:
@@ -5325,19 +5375,12 @@ def main() -> int:
 
     if shutil.which("gh") is None:
         sys.exit(f"{PROGRAM}: requires the gh command")
-    if args.failed_steps_file is not None:
-        # A caller that finds no file knows that this command stopped before writing it,
-        # and it does not read the failed steps of an earlier invocation.
-        try:
-            Path(args.failed_steps_file).unlink(missing_ok=True)
-        except OSError as e:
-            sys.exit(f"{PROGRAM}: cannot remove {args.failed_steps_file}: {e}")
     rerunner = Rerunner(
         args.dry_run,
         args.max_attempts,
         args.only_if_all_transient,
         args.stop_if_not_transient,
-        record_failed_steps=args.failed_steps_file is not None,
+        records_failed_steps=args.failed_steps_file is not None,
     )
     try:
         if not args.args:

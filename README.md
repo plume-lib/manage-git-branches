@@ -590,8 +590,9 @@ The commands are:
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
   shows it, so that a caller can run the scripts again, as on a newer
-  commit.  It removes FILE when it starts, so FILE does not exist if it
-  stops before examining every pull request.
+  commit.  It removes FILE when it starts, so FILE does not exist if an
+  error stops it early.  With `--stop-if-not-transient`, FILE holds only the
+  failed steps of the job that stopped it.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  This command needs Python 3.9 or later and
   `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or
