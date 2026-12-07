@@ -142,10 +142,10 @@ index_digest() {
   git ls-files --stage -z | cksum
 }
 
-## A directory, such as /tmp/git-push-to-build-log.Ab12Cd, that the agent
-## that `run_agent` runs can read, besides the working tree and the
-## repository, or the empty string for none.  A caller sets it to give the
-## agent a file that the agent's sandbox would otherwise keep it from
+## A directory, such as /tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd,
+## that the agent that `run_agent` runs can read, besides the working tree and
+## the repository, or the empty string for none.  A caller sets it to give
+## the agent a file that the agent's sandbox would otherwise keep it from
 ## reading.  Claude can also write files in the directory, so the directory
 ## must hold nothing else that matters.
 agent_read_dir=''
