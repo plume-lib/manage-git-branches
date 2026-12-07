@@ -7,7 +7,7 @@ Usage:
   rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
                   [--stop-if-not-transient] [--exit-3-if-reran]
                   [--exit-4-if-not-transient] [--exit-5-if-blocked]
-                  [PR | BRANCH | URL]...
+                  [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -292,6 +292,25 @@ that option lists for rerunning no job, such as a job that did not fail transien
 prevents status 5, even without `--exit-4-if-not-transient`.  A caller can use it to
 tell that the pull request's failed and cancelled jobs are not to be fixed or rerun
 until its prerequisites land.
+
+With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps of
+each job that did not fail transiently (each job that `--exit-4-if-not-transient`
+counts), and the script that each step ran, so that a caller can run the scripts on
+another commit to learn whether the failures recur.  FILE holds a list with one object
+for each failed step, such as {"job": "build", "step": "Run ./gradlew build", "shell":
+"/usr/bin/bash -e {0}", "script": "./gradlew build"}.  "shell" is the command that runs
+the script, in which "{0}" stands for a file that holds the script.  "shell" and
+"script" are null if the step ran no script, as a GitHub Actions step that runs an
+action does; if the log does not show the script, as for an Azure Pipelines task that
+is not a script or a script on Windows; or if the job ran longer than its time limit,
+because the script would probably hang again.  A job whose log shows no failed step
+has one object, whose "step", "shell", and "script" are null.  This command finds the
+scripts that GitHub Actions and Azure Pipelines echo in the job's log before running a
+step, and it asks CircleCI for the scripts of the failed steps.  A script can depend on
+the CI service's environment, such as an environment variable or a file that an earlier
+step made, so it can fail on another machine even where the job's failure does not
+recur.  If the file cannot be written, this command exits with status 1.  The file is
+written only after every PR, BRANCH, or URL is examined.
 
 With `--classify`, this command reruns nothing and contacts no server other than the
 public repositories, such as Maven Central, where Gradle or Maven searched for an
@@ -764,10 +783,42 @@ GHA_STEP_START_RE = re.compile(r"##\[group\]Run ")
 # Matches the line with which GitHub Actions ends the script that it echoes before running
 # a step.
 GHA_SCRIPT_END_RE = re.compile(r"##\[endgroup\]")
+# Matches the line with which GitHub Actions follows the script of a step that runs a
+# script, such as "shell: /usr/bin/bash -e {0}".  A step that runs an action, such as
+# "actions/checkout@v4", has no such line.  The group is the command that runs the script,
+# in which "{0}" stands for the file that holds the script.
+GHA_SHELL_RE = re.compile(r"\s*shell: (.*\{0\}.*)")
+# Matches a control sequence, such as the color code "^[[36;1m", that `gh run view`
+# prints in caret notation:  "^[" (a caret and a bracket) stands for the escape
+# character.  GitHub Actions colors each line of the script that it echoes before running
+# a step, and `normalize-log` removes only the escape sequences that start with the
+# escape character itself.
+CARET_CONTROL_SEQUENCE_RE = re.compile(r"\^\[\[[0-?]*[ -/]*[@-~]")
+# Matches a line with which GitHub Actions reports that a step failed, such as
+# "##[error]Process completed with exit code 1.".
+GHA_ERROR_RE = re.compile(r"##\[error\]")
+# Matches the line with which Azure Pipelines starts the script that it echoes before
+# running a step.
+AZURE_SCRIPT_START_RE = re.compile(r"Script contents:")
+# Matches the line with which Azure Pipelines ends the script that it echoes before
+# running a step, such as
+# "========================== Starting Command Output ===========================".
+AZURE_SCRIPT_END_RE = re.compile(r".*Starting Command Output")
+# Matches the line with which Azure Pipelines starts a task, such as
+# "##[section]Starting: Bash".  The group is the task's name.
+AZURE_TASK_START_RE = re.compile(r"##\[section\]Starting: (.*)")
+# Matches the line with which Azure Pipelines runs the file that holds a step's script
+# with bash, such as "/usr/bin/bash /home/vsts/work/_temp/0b6f.sh" or
+# "[command]/usr/bin/bash --noprofile --norc /home/vsts/work/_temp/0b6f.sh".  The group is
+# the command without the file, such as "/usr/bin/bash --noprofile --norc".
+AZURE_BASH_RE = re.compile(r"(?:\[command\])?(\S*\bbash\b.*?)\s+\S+\.sh")
+# The command that runs a script of a CircleCI step whose script has no "#!" line, in
+# which "{0}" stands for the file that holds the script.
+CIRCLECI_DEFAULT_SHELL = "/bin/bash -eo pipefail {0}"
 # For Azure Pipelines and for GitHub Actions, regular expressions that match the start
 # and the end of the script that the CI service echoes before running a step.
 ECHOED_SCRIPTS = [
-    (re.compile(r"Script contents:"), re.compile(r".*Starting Command Output")),
+    (AZURE_SCRIPT_START_RE, AZURE_SCRIPT_END_RE),
     (GHA_STEP_START_RE, GHA_SCRIPT_END_RE),
 ]
 
@@ -2008,6 +2059,142 @@ def gha_only_exit_status(log: str) -> bool:
     )
 
 
+class FailedStep(NamedTuple):
+    """A failed step of a CI job, and the script that the step ran.
+
+    Attributes:
+        step: the step's name, such as "Run ./gradlew build" or "Bash", or None if the
+            log of the job shows no failed step.
+        shell: the command that runs the script, in which "{0}" stands for the file that
+            holds the script, such as "/usr/bin/bash -e {0}"; or None if the step ran no
+            script, as a GitHub Actions step that runs an action does, or if the log does
+            not show the script or how the CI service ran it.
+        script: the script, such as "./gradlew build", or None if shell is None.
+    """
+
+    step: str | None
+    shell: str | None
+    script: str | None
+
+
+# The FailedStep of a job whose failed step, or whose script, is unknown.
+UNKNOWN_STEP = FailedStep(None, None, None)
+
+
+def gha_failed_steps(log: str) -> list[FailedStep]:
+    """Return the failed steps of a GitHub Actions job, and the scripts that they ran.
+
+    GitHub Actions starts each step with a line such as "##[group]Run ./gradlew build",
+    then echoes the step's script, then a line such as "shell: /usr/bin/bash -e {0}",
+    then the step's environment, then "##[endgroup]".  A step that runs an action, such
+    as "##[group]Run actions/checkout@v4", echoes the action's inputs instead of a script
+    and a shell, so its FailedStep has no script.  A step failed if, after its group, a
+    line reports an error, such as "##[error]Process completed with exit code 1.".  If
+    the log shows that the job ran longer than its time limit, the result is empty,
+    because the job's script would probably hang again.
+
+    Args:
+        log: the log of the failed steps of a GitHub Actions job, as gha_job_log returns
+            it.  It can hold the whole log of the job, including the steps that
+            succeeded.
+
+    Returns:
+        The failed steps, in the order of the log.  Each one's step is its first line
+        without "##[group]", such as "Run ./gradlew build".
+    """
+    if JOB_TIMEOUT_RE.search(log):
+        return []
+    lines = normalize_log(log).splitlines()
+    starts = [i for i, line in enumerate(lines) if GHA_STEP_START_RE.match(line)]
+    result = []
+    for k, start in enumerate(starts):
+        section = lines[start : starts[k + 1] if k + 1 < len(starts) else len(lines)]
+        group_end = next(
+            (i for i, line in enumerate(section) if GHA_SCRIPT_END_RE.match(line)), len(section)
+        )
+        if not any(GHA_ERROR_RE.match(line) for line in section[group_end:]):
+            continue
+        step = section[0].strip().removeprefix("##[group]")
+        shell_line = next((i for i in range(1, group_end) if GHA_SHELL_RE.match(section[i])), None)
+        if shell_line is None:
+            result.append(FailedStep(step, None, None))
+        else:
+            shell = GHA_SHELL_RE.match(section[shell_line])
+            assert shell is not None
+            script = "\n".join(
+                CARET_CONTROL_SEQUENCE_RE.sub("", line) for line in section[1:shell_line]
+            )
+            result.append(FailedStep(step, shell[1].strip(), script))
+    return result
+
+
+def azure_failed_steps(log: str) -> list[FailedStep]:
+    """Return the scripts that the failed tasks of an Azure Pipelines job ran.
+
+    Azure Pipelines echoes a task's script between "Script contents:" and a line that
+    ends with "Starting Command Output", and then it prints the command that runs the
+    file that holds the script, such as "/usr/bin/bash /home/vsts/work/_temp/0b6f.sh".  A
+    script that bash does not run, as on Windows, has no shell in the result.  If the log
+    shows that the job ran longer than its time limit, the result is empty, because the
+    job's script would probably hang again.
+
+    Args:
+        log: the logs of the failed tasks of an Azure Pipelines job, as azure_job_log
+            returns them.
+
+    Returns:
+        The scripts, in the order of the log.  Each one's step is the name of the task,
+        such as "Bash", or None if the log does not show it.
+    """
+    if JOB_TIMEOUT_RE.search(log):
+        return []
+    lines = normalize_log(log).splitlines()
+    result = []
+    task = None
+    i = 0
+    while i < len(lines):
+        if task_start := AZURE_TASK_START_RE.match(lines[i]):
+            task = task_start[1].strip()
+        if not AZURE_SCRIPT_START_RE.match(lines[i]):
+            i += 1
+            continue
+        end = next(
+            (j for j in range(i + 1, len(lines)) if AZURE_SCRIPT_END_RE.match(lines[j])),
+            len(lines),
+        )
+        bash = AZURE_BASH_RE.match(lines[end + 1].strip()) if end + 1 < len(lines) else None
+        if bash is None:
+            result.append(FailedStep(task, None, None))
+        else:
+            result.append(FailedStep(task, f"{bash[1]} {{0}}", "\n".join(lines[i + 1 : end])))
+        i = end + 1
+    return result
+
+
+def circleci_failed_step(name: str, action: dict[str, Any]) -> FailedStep:
+    r"""Return the failed step of a CircleCI job that the given action of a step ran.
+
+    Args:
+        name: the step's name, such as "Run tests".
+        action: an action of the step, as a dict parsed from the CircleCI API's JSON,
+            with keys such as "status" and "bash_command", whose value is the step's
+            script, such as "#!/bin/bash -eo pipefail\n./gradlew build".
+
+    Returns:
+        The step.  Its shell is the script's "#!" line, without "#!", followed by " {0}",
+        or else CIRCLECI_DEFAULT_SHELL.  It has no script if the step ran none, as a
+        "checkout" step does, or if it ran longer than its time limit, because the script
+        would probably hang again.
+    """
+    command = action.get("bash_command")
+    if not command or action.get("status") != "failed":
+        return FailedStep(name, None, None)
+    first, _, rest = command.partition("\n")
+    if first.startswith("#!"):
+        return FailedStep(name, f"{first[2:].strip()} {{0}}", rest)
+    return FailedStep(name, CIRCLECI_DEFAULT_SHELL, command)
+
+
 def rerun_label(reason: str | Cancelled) -> str:
     """Return the text that describes the given reason to rerun the job that it names.
 
@@ -2399,6 +2586,9 @@ class Rerunner:
             this examines no more jobs until the next call to rerun_deferred.
         prefetcher: the Prefetcher that reads the jobs and logs of builds before this
             examines them.
+        failed_steps: for each job that did not fail transiently, its name and each of
+            its failed steps, in the order in which this examined the jobs; or None if
+            this does not record failed steps.
     """
 
     def __init__(
@@ -2407,8 +2597,18 @@ class Rerunner:
         max_attempts: int,
         only_if_all_transient: bool,
         stop_if_not_transient: bool = False,
+        record_failed_steps: bool = False,
     ) -> None:
-        """Create a Rerunner."""
+        """Create a Rerunner.
+
+        Args:
+            dry_run: as the attribute.
+            max_attempts: as the attribute.
+            only_if_all_transient: as the attribute.
+            stop_if_not_transient: as the attribute, but it has effect only if
+                only_if_all_transient is True.
+            record_failed_steps: True if this should record failed_steps.
+        """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
         self.only_if_all_transient = only_if_all_transient
@@ -2425,6 +2625,7 @@ class Rerunner:
         self.unexamined = False
         self.stopped = False
         self.prefetcher = Prefetcher()
+        self.failed_steps: list[tuple[str, FailedStep]] | None = [] if record_failed_steps else None
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -2472,6 +2673,26 @@ class Rerunner:
         if self.stop_if_not_transient:
             print(f"Examining no more jobs:  {job} did not fail transiently.")
             self.stopped = True
+
+    def record_failed_steps(self, job: str, steps: Callable[[], list[FailedStep]]) -> None:
+        """Record the failed steps of job `job`, which did not fail transiently.
+
+        This does nothing if failed_steps is None.  If `steps` returns no step, or if it
+        raises one of request_util.REQUEST_ERRORS, this records UNKNOWN_STEP.
+
+        Args:
+            job: the name of a job, such as "build".
+            steps: a function of no arguments that returns the job's failed steps.  This
+                calls it only if failed_steps is not None, because it can read a log or
+                ask the CI service.
+        """
+        if self.failed_steps is None:
+            return
+        try:
+            found = steps()
+        except request_util.REQUEST_ERRORS:
+            found = []
+        self.failed_steps.extend((job, step) for step in found or [UNKNOWN_STEP])
 
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
@@ -2764,6 +2985,9 @@ class Rerunner:
                     attempts,
                 )
             ):
+                self.record_failed_steps(
+                    job["name"], functools.partial(azure_failed_steps, log.text)
+                )
                 if self.stopped:
                     return
                 result = "not transient"
@@ -2776,6 +3000,9 @@ class Rerunner:
                     transient_jobs.setdefault(name, []).append((job, reason))
             elif log.read:
                 self.report_real_failure(job["name"], formatting)
+                self.record_failed_steps(
+                    job["name"], functools.partial(azure_failed_steps, log.text)
+                )
                 if self.stopped:
                     return
                 result = "not transient"
@@ -3084,6 +3311,12 @@ class Rerunner:
                 reason, formatting = examine_log(log)
                 if reason is None:
                     self.report_real_failure(job["name"], formatting)
+                    self.record_failed_steps(
+                        job["name"],
+                        functools.partial(
+                            circleci_failed_steps, wf["project_slug"], job["job_number"]
+                        ),
+                    )
                     if self.stopped:
                         return
                     all_transient = False
@@ -3099,6 +3332,10 @@ class Rerunner:
                     attempts,
                 )
             ):
+                self.record_failed_steps(
+                    job["name"],
+                    functools.partial(circleci_failed_steps, wf["project_slug"], job["job_number"]),
+                )
                 if self.stopped:
                     return
                 all_transient = False
@@ -3490,6 +3727,12 @@ class Rerunner:
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
                     self.report_real_failure(job["name"], examination.formatting, timed_out)
+                    # A script that ran longer than its time limit would probably hang
+                    # again, so it is not recorded.
+                    self.record_failed_steps(
+                        job["name"],
+                        functools.partial(gha_failed_steps, "" if timed_out else log.text),
+                    )
                     if self.stopped:
                         return
                     real_failure = real_failure or job["name"]
@@ -3514,6 +3757,7 @@ class Rerunner:
                     attempts,
                 )
             ):
+                self.record_failed_steps(job["name"], functools.partial(gha_failed_steps, log.text))
                 if self.stopped:
                     return
                 real_failure = real_failure or job["name"]
@@ -4230,6 +4474,47 @@ def azure_earlier_runs(
     return [earlier_run(a) for a in (attempts[-1:] if latest_only else attempts)]
 
 
+def circleci_job_details(slug: str, job: int) -> dict[str, Any]:
+    """Return the details of the given CircleCI job, from version 1.1 of the CircleCI API.
+
+    Args:
+        slug: the job's project slug, such as "gh/ORG/REPO".
+        job: a job's number, an integer such as 230602 in ".../jobs/230602".
+
+    Returns:
+        The details, as a dict parsed from the CircleCI API's JSON, with keys such as
+        "steps", each of which has a "name" and "actions".
+    """
+    vcs, _, project = slug.partition("/")
+    v1_vcs = ci_build.CIRCLECI_VCS_NAMES.get(vcs)
+    if v1_vcs is None:
+        msg = f"cannot read the log of a job of CircleCI project {slug}"
+        raise ValueError(msg)
+    return request_util.request_object(
+        "GET",
+        f"{ci_build.CIRCLECI_API}/v1.1/project/{v1_vcs}/{project}/{job}",
+        ci_build.circleci_headers(),
+    )
+
+
+def circleci_failed_steps(slug: str, job: int) -> list[FailedStep]:
+    """Return the failed steps of the given CircleCI job, and the scripts that they ran.
+
+    Args:
+        slug: the job's project slug, such as "gh/ORG/REPO".
+        job: a job's number, an integer such as 230602 in ".../jobs/230602".
+
+    Returns:
+        The failed steps, in order, as circleci_failed_step returns each one.
+    """
+    return [
+        circleci_failed_step(step.get("name") or "", action)
+        for step in circleci_job_details(slug, job)["steps"]
+        for action in step["actions"]
+        if action.get("status") in {"failed", "timedout"}
+    ]
+
+
 def circleci_job_log(slug: str, job: int) -> str:
     """Return the output of the failed steps of the given CircleCI job.
 
@@ -4240,16 +4525,7 @@ def circleci_job_log(slug: str, job: int) -> str:
     Returns:
         The output.
     """
-    vcs, _, project = slug.partition("/")
-    v1_vcs = ci_build.CIRCLECI_VCS_NAMES.get(vcs)
-    if v1_vcs is None:
-        msg = f"cannot read the log of a job of CircleCI project {slug}"
-        raise ValueError(msg)
-    details = request_util.request_object(
-        "GET",
-        f"{ci_build.CIRCLECI_API}/v1.1/project/{v1_vcs}/{project}/{job}",
-        ci_build.circleci_headers(),
-    )
+    details = circleci_job_details(slug, job)
     output = []
     for step in details["steps"]:
         for action in step["actions"]:
@@ -4816,6 +5092,30 @@ def positive_integer(text: str) -> int:
     return value
 
 
+def write_failed_steps(file: str, failed_steps: list[tuple[str, FailedStep]]) -> None:
+    """Write the given failed steps to `file`, as JSON.
+
+    The JSON is a list with one object for each failed step, with keys "job", "step",
+    "shell", and "script", as in {"job": "build", "step": "Run ./gradlew build", "shell":
+    "/usr/bin/bash -e {0}", "script": "./gradlew build"}.  The value of each key but
+    "job" is as for the attribute of FailedStep, with null for None.  If the file cannot
+    be written, this exits the program.
+
+    Args:
+        file: the name of a file.
+        failed_steps: the name of each job and each of its failed steps, as
+            Rerunner.failed_steps holds them.
+    """
+    try:
+        Path(file).write_text(
+            json.dumps([{"job": job, **step._asdict()} for job, step in failed_steps], indent=2)
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError as e:
+        sys.exit(f"{PROGRAM}: cannot write {file}: {e}")
+
+
 def main() -> int:
     """Rerun, or with --classify classify, according to the command line.
 
@@ -4855,12 +5155,20 @@ def main() -> int:
         help="exit with status 5 if a job was not rerun because its pull request is blocked",
     )
     parser.add_argument(
+        "--failed-steps-file",
+        metavar="FILE",
+        help="write to FILE, as JSON, the failed steps of each job that did not fail"
+        " transiently, and the scripts that they ran",
+    )
+    parser.add_argument(
         "--classify", action="store_true", help="classify log files; contact no CI server"
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
     args = parser.parse_args()
     if args.stop_if_not_transient and not args.only_if_all_transient:
         parser.error("--stop-if-not-transient requires --only-if-all-transient")
+    if args.classify and args.failed_steps_file is not None:
+        parser.error("--failed-steps-file cannot be used with --classify")
 
     if args.classify:
         return classify(args.args)
@@ -4868,7 +5176,11 @@ def main() -> int:
     if shutil.which("gh") is None:
         sys.exit(f"{PROGRAM}: requires the gh command")
     rerunner = Rerunner(
-        args.dry_run, args.max_attempts, args.only_if_all_transient, args.stop_if_not_transient
+        args.dry_run,
+        args.max_attempts,
+        args.only_if_all_transient,
+        args.stop_if_not_transient,
+        record_failed_steps=args.failed_steps_file is not None,
     )
     try:
         if not args.args:
@@ -4880,6 +5192,8 @@ def main() -> int:
             rerunner.rerun_deferred()
     finally:
         rerunner.prefetcher.close()
+    if args.failed_steps_file is not None:
+        write_failed_steps(args.failed_steps_file, rerunner.failed_steps or [])
     if args.exit_3_if_reran and rerunner.reran:
         return 3
     if args.exit_4_if_not_transient and rerunner.real_failure:
