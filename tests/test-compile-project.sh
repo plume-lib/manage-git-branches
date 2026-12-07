@@ -395,6 +395,24 @@ if [ "$(grep -c . "${killed}/attempts")" -ne 2 ]; then
   fail "a Gradle build whose daemon always disappears was not run exactly twice: $(cat "${killed}/attempts")"
 fi
 
+# A Gradle build whose forked compiler, whose process name contains quotes,
+# is killed is run once more.
+rm -f "${killed}/attempts"
+cat > "${killed}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${killed}/attempts"
+if [ "\$(grep -c . "${killed}/attempts")" -eq 1 ]; then
+  echo "   > Process 'command '/usr/bin/java'' finished with non-zero exit value 137" >&2
+  exit 1
+fi
+EOF
+if ! "${COMPILE_PROJECT}" "${killed}" > /dev/null 2>&1; then
+  fail "a Gradle build whose forked compiler was killed was not run again"
+fi
+if [ "$(grep -c . "${killed}/attempts")" -ne 2 ]; then
+  fail "a Gradle build whose forked compiler was killed once was not run exactly twice: $(cat "${killed}/attempts")"
+fi
+
 # A Gradle build that fails with an exit value other than 137 or 143 is not
 # run again.
 rm -f "${killed}/attempts"
