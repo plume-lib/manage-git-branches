@@ -277,6 +277,8 @@ fi
 mkdir -p "${work}/dot-project/p-repo/.git/refs/heads/r-branch-ref"
 touch "${work}/dot-project/p-repo/.git/refs/heads/r-branch-ref/other"
 git init -q --bare -b main "${work}/dot-project/p-branch-bare.git"
+mkdir -p "${work}/dot-project/p-branch-bare.git/refs/heads/b-branch-ref"
+touch "${work}/dot-project/p-branch-bare.git/refs/heads/b-branch-ref/other"
 
 # A linked worktree whose main working tree was moved.  Its `.git` file names
 # a git directory that no longer exists, so git cannot use it, but it is a
@@ -395,6 +397,28 @@ if grep -q -F -- '-home-me-repo-branch-feature' "${work}/dot-project.stderr" \
   status=1
 fi
 check_warned "p-plain-projects/projects/-home-me-repo-branch-other" "warned"
+# The walk examines nothing below a `.git` directory or a bare repository,
+# such as `.git/refs/heads/r-branch-ref` in p-repo,
+# `.git/worktrees/p-branch-broken-worktree` in p-main-moved, or
+# `refs/heads/b-branch-ref` in p-branch-bare.git.  With `DEBUG` set,
+# `git-orphaned-branches` prints each `*-branch-*` directory that it checks, so
+# each probe below is named `*-branch-*`.  The script's exit status does not
+# matter here, because a warning about some other directory makes it nonzero.
+for d in p-repo/.git/refs/heads/r-branch-ref \
+  p-main-moved/.git/worktrees/p-branch-broken-worktree \
+  p-branch-bare.git/refs/heads/b-branch-ref; do
+  if [ ! -d "${work}/dot-project/$d" ]; then
+    echo "FAIL: test setup: ${work}/dot-project/$d does not exist"
+    status=1
+  fi
+done
+debug_output="$(cd "${work}/dot-project" && DEBUG=1 "${GIT_ORPHANED_BRANCHES}" 2> "${work}/debug.stderr")" || true
+if printf '%s\n' "${debug_output}" | grep -q -F -- '.git/'; then
+  echo "FAIL: git-orphaned-branches examined a directory below .git or a bare repository:"
+  printf '%s\n' "${debug_output}"
+  cat "${work}/debug.stderr"
+  status=1
+fi
 if grep -q -e 'c-branch-cached' -e 'c-branch-claude' "${work}/dot-project.stderr" \
   || printf '%s\n' "${output}" | grep -q -e 'c-branch-cached' -e 'c-branch-claude'; then
   echo "FAIL: git-orphaned-branches examined a directory below .cache or .claude"
@@ -1423,6 +1447,34 @@ if [ -n "${output}" ]; then
 fi
 if [ ! -d "${work}/removal-empty/unrelated-directory" ]; then
   fail "--remove removed a directory that it does not list"
+fi
+
+# A map that cannot be built, as when the file system of TMPDIR rejects a
+# name that the scanned tree holds, makes the scan examine every directory,
+# so it still finds each directory that it lists.  A fake `mkdir` makes each
+# `mkdir -p` fail, as the `mkdir` that creates the map does on such a file
+# system.
+mkdir -p "${work}/map-fallback/sub/p-branch-only-project" "${work}/fake-mkdir"
+touch "${work}/map-fallback/sub/p-branch-only-project/.project"
+real_mkdir="$(command -v mkdir)"
+cat > "${work}/fake-mkdir/mkdir" << FAKE_MKDIR_END
+#!/bin/sh
+if [ "\$1" = -p ]; then
+  echo "mkdir: fake failure" >&2
+  exit 1
+fi
+exec '${real_mkdir}' "\$@"
+FAKE_MKDIR_END
+chmod +x "${work}/fake-mkdir/mkdir"
+if ! output="$(cd "${work}/map-fallback" && PATH="${work}/fake-mkdir:${PATH}" \
+  "${GIT_ORPHANED_BRANCHES}" 2> "${work}/map-fallback.stderr")"; then
+  fail "git-orphaned-branches exited with a failure status when it could not build its map: $(cat "${work}/map-fallback.stderr")"
+fi
+if [ "${output}" != "${work}/map-fallback/sub/p-branch-only-project" ]; then
+  fail "without its map, git-orphaned-branches printed [${output}], expected [${work}/map-fallback/sub/p-branch-only-project]"
+fi
+if ! grep -q -F -- 'so examining every directory' "${work}/map-fallback.stderr"; then
+  fail "git-orphaned-branches did not say that it could not build its map: $(cat "${work}/map-fallback.stderr")"
 fi
 
 # Too old a git is refused before anything happens.

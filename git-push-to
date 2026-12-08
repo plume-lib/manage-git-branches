@@ -307,13 +307,24 @@
 # ready to run:  before it first asks the agent to resolve a merge's
 # conflicts or to fix a build, this script asks the agent for a one-word
 # reply, which fails if the agent is not logged in, has reached a usage
-# limit, or cannot reach its service.
+# limit, or cannot reach its service.  A failed request might succeed later,
+# as when the agent's service was briefly unavailable, or when a busy
+# machine kept the agent from replying within 120 seconds, so this script
+# makes it again, up to 2 more times, each after a pause of
+# $MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE seconds, 60 by default.  This script
+# does not make it again if the agent said that it is not logged in or has
+# reached a usage limit.  After all those requests fail, this script makes
+# only one request for each later directory that needs the agent.  The
+# entry of AGENT-TODO.md about an agent that was not ready to run (see
+# below) gives the exit status and the output of the last request.
 # The agent runs in a sandbox, which requires a recent version of it:
 # Claude Code with the `--restricted` option and the setting
 # `permissions.blockReadsOutsideWorkingDirectories`, or Codex with permission
 # profiles (the setting `default_permissions`).  Claude Code 2.1.316 and
 # Codex 0.165.0 work.  The sandbox lets the agent read every file of the
-# working tree, including ignored files such as `.env`, and the repository.
+# working tree, including ignored files such as `.env`, and the repository;
+# and when the agent fixes a build, it lets the agent read a copy of the
+# build's output, in a temporary directory.
 #
 # When a merge has conflicts that `git rerere` does not resolve, the agent
 # resolves them, and this script checks its resolution as described above.
@@ -1565,9 +1576,14 @@ if [ "$#" -eq 1 ] && [ "${no_pull_first}" -eq 1 ]; then
   exit 1
 fi
 
+# A temporary directory holds the copy of a failed build's output that an AI
+# agent reads (see `fix_failed_build`).
+make_temp_dir
 # This script locks each directory before it first examines it; see "Other
-# scripts in the same directory".
-if ! init_working_tree_locks; then
+# scripts in the same directory".  The traps that this installs remove
+# ${temp_dir}, as those of `make_temp_dir` did.
+# shellcheck disable=SC2016 # The trap expands ${temp_dir}.
+if ! init_working_tree_locks 'rm -rf -- "${temp_dir}"'; then
   exit 1
 fi
 

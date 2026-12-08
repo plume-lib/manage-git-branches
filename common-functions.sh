@@ -503,15 +503,16 @@ review_notice() {
 }
 
 ## Usage: append_merge_note_summary NOTE
-## Appends to the summary (see `append_summary`) NOTE, a paragraph that
-## `merge_in_progress_note` printed, as one line, without its last line, which
+## Appends to the summary (see `append_summary`) NOTE, a paragraph such as
+## `merge_in_progress_note` prints, as one line, without its last line, which
 ## says what to do, as in "The merge of commit 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b
 ## is in progress in /home/me/myrepo-branch-feature.  No conflicted file
-## remains."
+## remains."  Appends nothing if NOTE has only one line.
 append_merge_note_summary() {
-  if [ -n "$1" ]; then
-    append_summary "$(printf '%s\n' "$1" | sed -e '$d' \
-      | awk 'NR > 1 { printf "  " } { printf "%s", $0 } END { print "" }')"
+  append_merge_summary="$(printf '%s\n' "$1" | sed -e '$d' \
+    | awk 'NR > 1 { printf "  " } { printf "%s", $0 }')"
+  if [ -n "${append_merge_summary}" ]; then
+    append_summary "${append_merge_summary}"
   fi
 }
 
