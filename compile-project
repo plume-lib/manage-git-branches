@@ -236,10 +236,14 @@ stop_stale_gradle_daemons() {
 # "Process 'Gradle Worker Daemon 5' finished with non-zero exit value 143
 # (this value may indicate that the process was terminated with the SIGTERM
 # signal)", or the same with exit value 137, for SIGKILL, which the
-# out-of-memory killer sends.  The process's name can contain quotes, as in
-# "Process 'command '/usr/bin/java'' finished with non-zero exit value 137",
-# for a compiler that Gradle forked.
-gradle_killed_regex="Gradle build daemon disappeared unexpectedly|Process '.*' finished with non-zero exit value (137|143)([^0-9]|\$)"
+# out-of-memory killer sends.  The process is one of Gradle's own, such as
+# "Gradle Worker Daemon 5" or "Gradle Test Executor 3", or a Java compiler that
+# Gradle forked, as in "Process 'command '/usr/bin/java'' finished with
+# non-zero exit value 137".  A command that the build itself runs, as in
+# "Process 'command 'timeout''", does not match:  it might exit with 137 or 143
+# on purpose, as when its own timeout stops it, and building again would only
+# repeat that.
+gradle_killed_regex="Gradle build daemon disappeared unexpectedly|Process '(Gradle [A-Za-z ]+ [0-9]+|command '([^']*/)?java')' finished with non-zero exit value (137|143)([^0-9]|\$)"
 
 # Runs the command given by the arguments, with standard input from /dev/null,
 # and copies its standard error to file $gradle_errors as well as to standard

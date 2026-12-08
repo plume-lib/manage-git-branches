@@ -161,6 +161,8 @@ fail() {
 ## output, which its instructions name, to ${STUB_LOG}.build-log, and it
 ## acts according to ${STUB_BUILD}:
 ##   fix:    removes the lines of other.txt that break the build
+##   fix-note: as "fix", but also creates notes.md in the directory of the
+##           file of the build's full output
 ##   bad:    creates or changes notes.txt, which does not fix the build
 ##   once:   as "bad" the first time, and as "none" afterward
 ##   once-fail: as "bad" the first time, and as "fail" afterward
@@ -217,6 +219,11 @@ if ! grep -q '^<<<<<<< ' file.txt; then
     fix)
       sed -e '/BROKEN/d' other.txt > other.txt.new
       mv other.txt.new other.txt
+      ;;
+    fix-note)
+      sed -e '/BROKEN/d' other.txt > other.txt.new
+      mv other.txt.new other.txt
+      echo "a note" > "$(dirname -- "${stub_build_log}")/notes.md"
       ;;
     bad) echo "an attempt" >> notes.txt ;;
     once)

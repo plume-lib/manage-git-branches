@@ -48,6 +48,11 @@ BEGIN {
   # The start of the line that `merge_build_note` writes to name the working
   # tree whose build failed:  "The build failed in DIRECTORY."
   build_start = "The build failed in "
+  # The start of the line that `merge_build_push` passes to
+  # `report_agent_session` to name the saved output of a build that an agent
+  # failed to fix:  "The copy of the build's output that the instructions of
+  # claude name no longer exists; the output of the failed build is in FILE."
+  build_log_start = "The copy of the build's output that "
   # Matches the heading of an entry that a script of manage-git-branches
   # wrote, which ends with the script's name and a time, as in
   # "## Fix the build after merges (git-push-to, 2026-11-10 07:51:59)".
@@ -112,10 +117,10 @@ function is_working_tree(directory, i) {
 # paragraphs that start as `merge_in_progress_note` starts its paragraph,
 # lines that name the working tree whose build failed and lines that say
 # that running the script again suffices, as `merge_build_note` writes them,
-# lines that introduce the command of one of several sessions, and code
-# blocks that start with "```sh".  A line that a person added to the
-# paragraph of `merge_in_progress_note`, before its last line, is not
-# recognized.
+# lines that name the saved output of a failed build, lines that introduce
+# the command of one of several sessions, and code blocks that start with
+# "```sh".  A line that a person added to the paragraph of
+# `merge_in_progress_note`, before its last line, is not recognized.
 function has_added_text(i, line, in_note, in_code) {
   in_note = 0
   in_code = 0
@@ -135,7 +140,8 @@ function has_added_text(i, line, in_note, in_code) {
       in_note = 1
     } else if (line == "```sh") {
       in_code = 1
-    } else if (starts_with(line, build_start) || is_rerun_advice(line)) {
+    } else if (starts_with(line, build_start) || starts_with(line, build_log_start) \
+      || is_rerun_advice(line)) {
       continue
     } else if (line !~ session_re) {
       return 1

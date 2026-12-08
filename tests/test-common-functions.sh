@@ -1582,6 +1582,8 @@ ${pat_cd} 5e495947-c99d-4688-804f-00834cce9aaa
 \`\`\`"
 pat_build="## Fix the build after merging branch 'main' (git-pull-upstream, 2026-11-10 07:47:29)
 
+The copy of the build's output that the instructions of claude name no longer exists; the output of the failed build is in ${pat_dir}/.git/manage-git-branches-build-failed-1a2b3c4.log.
+
 \`\`\`sh
 ${pat_cd} a10375ce-87e0-4104-a154-335948d32056
 \`\`\`"

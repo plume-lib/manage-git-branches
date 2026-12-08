@@ -478,11 +478,13 @@ run_agent_remove_marker() {
 ## The user can then ask the agent about its work, or tell it to finish the
 ## work in a way that its instructions forbade, such as by creating a file.
 ## Also appends the commands, under a heading that gives TASK and the time,
-## and after NOTE, a paragraph such as `merge_in_progress_note` prints, if
-## NOTE is given and not empty, to the file ${agent_session_todo} (see
-## `append_agent_todo`), where the user is less likely to overlook them than
-## in the script's output, and appends NOTE and the commands to the summary (see
-## `append_summary`).  TASK is what
+## and after NOTE, if NOTE is given and not empty, to the file
+## ${agent_session_todo} (see `append_agent_todo`), where the user is less
+## likely to overlook them than in the script's output, and appends NOTE, without its last line (see
+## `append_merge_note_summary`), and the commands to the summary (see
+## `append_summary`).  NOTE is a paragraph such as `merge_in_progress_note`
+## prints, or a line that names the saved output of a failed build, such as
+## `merge_build_push` writes.  TASK is what
 ## the agent was asked to do, such as "Fix the build after merging branch
 ## 'main'"; only its first line is used.  Neither prints nor writes anything
 ## if no session is recorded.
@@ -1331,6 +1333,19 @@ fix_failed_build() {
     /*) ;;
     *) fix_log_dir="$(pwd)/${fix_log_dir}" ;;
   esac
+  # If ${TMPDIR} is relative or is inside the working tree, so is
+  # ${fix_log_dir}, and git lists the files in it:  the copy of LOG, and any
+  # file that the agent writes there.  ${fix_log_prefix} is the directory's
+  # path relative to the top level of the working tree, followed by "/",
+  # such as "tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd/", or the
+  # empty string if the directory is outside the working tree.  Neither
+  # pathname is a symbolic link once `pwd -P` resolves it.
+  fix_log_top="$(pwd -P)"
+  fix_log_real="$(cd -- "${fix_log_dir}" && pwd -P)" || fix_log_real="${fix_log_dir}"
+  case "${fix_log_real}/" in
+    "${fix_log_top}"/*) fix_log_prefix="${fix_log_real#"${fix_log_top}"/}/" ;;
+    *) fix_log_prefix='' ;;
+  esac
   agent_read_dir="${fix_log_dir}"
   fix_failed_build_attempts "$@"
   fix_status=$?
@@ -1339,9 +1354,20 @@ fix_failed_build() {
   return "${fix_status}"
 }
 
+## Usage: without_fix_log_dir
+## Copies standard input to standard output, one pathname relative to the
+## top level of the working tree per line, without each line that names a
+## file in ${fix_log_dir} (see ${fix_log_prefix} in `fix_failed_build`).
+without_fix_log_dir() {
+  # `awk -v` would interpret a backslash in the prefix, but ENVIRON does not.
+  FIX_LOG_PREFIX="${fix_log_prefix}" awk '
+    ENVIRON["FIX_LOG_PREFIX"] == "" || index($0, ENVIRON["FIX_LOG_PREFIX"]) != 1'
+}
+
 ## Usage: fix_failed_build_attempts AGENT LOG MESSAGE ACCOUNT
 ## Does the work of `fix_failed_build`, with the same arguments, after that
-## function has set ${fix_log_dir} to a directory that the agent can read.
+## function has set ${fix_log_dir} to a directory that the agent can read
+## and ${fix_log_prefix} to that directory's path in the working tree.
 fix_failed_build_attempts() {
   fix_with="$1"
   fix_log="$2"
@@ -1356,10 +1382,7 @@ fix_failed_build_attempts() {
   fix_attempt=1
   fix_earlier=''
   while :; do
-    # Each build rewrites LOG, so each attempt reads a fresh copy.  This loop
-    # copies LOG before it lists the untracked files:  if ${TMPDIR} is
-    # relative or is inside the working tree, so is the copy, which the loop
-    # must not mistake for a file that the agent created and commit.
+    # Each build rewrites LOG, so each attempt reads a fresh copy.
     if ! cp -- "${fix_log}" "${fix_log_copy}"; then
       echo "${SCRIPT_NAME}: cannot copy ${fix_log} to ${fix_log_dir}" >&2
       return 1
@@ -1437,12 +1460,13 @@ $(tail -n 100 "${fix_log}")"
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
     fi
+    # A file that the agent writes in ${fix_log_dir} is not part of the fix.
     fix_new="$(printf '%s\n' "${fix_now_untracked}" | grep -F -x -v -- "${fix_untracked}" \
-      | grep -F -x -v -e "${agent_todo_file}")"
+      | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir)"
     # A file that git ignores would not be committed, but the build could use
     # it.
     fix_new_ignored="$(ignored_files | grep -F -x -v -- "${fix_ignored}" \
-      | grep -F -x -v -e "${agent_todo_file}")"
+      | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir)"
     if [ -n "${fix_new_ignored}" ]; then
       printf '%s\n' "${fix_new_ignored}" | sed -e "s/^/${SCRIPT_NAME}: ${fix_with} created a file that git ignores: /" >&2
       return 1

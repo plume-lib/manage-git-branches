@@ -58,6 +58,19 @@ if [ "$(git -C "${remote}" rev-parse refs/heads/feature^1^2)" != "$(git -C "${ma
   fail "build fix: the fix is not on top of the merge"
 fi
 
+## When ${TMPDIR} is inside the working tree, so is the copy of the build's
+## output, but neither the copy nor a file that the agent writes beside it is
+## committed.
+setup_case build-fix-tmpdir build
+push_to STUB_BUILD=fix-note TMPDIR="${feature_dir}" good --llm
+if [ "${push_status}" -ne 0 ]; then
+  fail "build fix with TMPDIR in the working tree: git-push-to failed: ${push_output}"
+fi
+fix_files="$(git -C "${remote}" diff --name-only refs/heads/feature^1 refs/heads/feature)"
+if [ "${fix_files}" != other.txt ]; then
+  fail "build fix with TMPDIR in the working tree: the fix changed files other than other.txt: ${fix_files}"
+fi
+
 ## Codex's permission profile lets it read the copy of the build's output.
 setup_case build-fix-codex build
 push_to STUB_BUILD=fix good --codex
@@ -180,6 +193,16 @@ case "${push_output}" in
 esac
 if ! grep -q -x "## Fix the build after merging branch 'main' (git-push-to, .*)" "${feature_dir}/AGENT-TODO.md"; then
   fail "build not fixed: AGENT-TODO.md lacks the entry: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+fi
+# The copy of the build's output that the agent read is gone, so the entry
+# names the saved output, for a session that continues the agent's work.
+saved_log="$(sed -n -e 's/.*; the output of the failed build is in \(.*\)\.$/\1/p' "${feature_dir}/AGENT-TODO.md")"
+case "${saved_log}" in
+  */manage-git-branches-build-failed-*.log) ;;
+  *) fail "build not fixed: AGENT-TODO.md does not name the saved build output: $(cat "${feature_dir}/AGENT-TODO.md")" ;;
+esac
+if ! grep -q 'other.txt is broken' "${saved_log}" 2> /dev/null; then
+  fail "build not fixed: the file ${saved_log} that AGENT-TODO.md names does not hold the build output"
 fi
 if [ "$(wc -l < "${STUB_LOG}")" -ne 2 ]; then
   fail "build not fixed: expected claude to run twice, but ran: $(cat "${STUB_LOG}")"

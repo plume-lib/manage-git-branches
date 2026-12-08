@@ -413,6 +413,23 @@ if [ "$(grep -c . "${killed}/attempts")" -ne 2 ]; then
   fail "a Gradle build whose forked compiler was killed once was not run exactly twice: $(cat "${killed}/attempts")"
 fi
 
+# A Gradle build in which a command that the build runs, not one of Gradle's
+# own processes, exits with 143 is not run again:  the build might have
+# stopped the command on purpose, as with a timeout.
+rm -f "${killed}/attempts"
+cat > "${killed}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${killed}/attempts"
+echo "   > Process 'command 'timeout'' finished with non-zero exit value 143" >&2
+exit 1
+EOF
+if "${COMPILE_PROJECT}" "${killed}" > /dev/null 2>&1; then
+  fail "zero exit status from a failing Gradle build in ${killed}"
+fi
+if [ "$(cat "${killed}/attempts")" != "attempt" ]; then
+  fail "a Gradle build whose own command exited with 143 was run more than once: $(cat "${killed}/attempts")"
+fi
+
 # A Gradle build that fails with an exit value other than 137 or 143 is not
 # run again.
 rm -f "${killed}/attempts"
