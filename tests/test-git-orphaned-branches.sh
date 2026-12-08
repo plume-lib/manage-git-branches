@@ -277,6 +277,8 @@ fi
 mkdir -p "${work}/dot-project/p-repo/.git/refs/heads/r-branch-ref"
 touch "${work}/dot-project/p-repo/.git/refs/heads/r-branch-ref/other"
 git init -q --bare -b main "${work}/dot-project/p-branch-bare.git"
+mkdir -p "${work}/dot-project/p-branch-bare.git/refs/heads/b-branch-ref"
+touch "${work}/dot-project/p-branch-bare.git/refs/heads/b-branch-ref/other"
 
 # A linked worktree whose main working tree was moved.  Its `.git` file names
 # a git directory that no longer exists, so git cannot use it, but it is a
@@ -395,6 +397,28 @@ if grep -q -F -- '-home-me-repo-branch-feature' "${work}/dot-project.stderr" \
   status=1
 fi
 check_warned "p-plain-projects/projects/-home-me-repo-branch-other" "warned"
+# The walk examines nothing below a `.git` directory or a bare repository,
+# such as `.git/refs/heads/r-branch-ref` in p-repo,
+# `.git/worktrees/p-branch-broken-worktree` in p-main-moved, or
+# `refs/heads/b-branch-ref` in p-branch-bare.git.  With `DEBUG` set,
+# `git-orphaned-branches` prints each `*-branch-*` directory that it checks, so
+# each probe below is named `*-branch-*`.  The script's exit status does not
+# matter here, because a warning about some other directory makes it nonzero.
+for d in p-repo/.git/refs/heads/r-branch-ref \
+  p-main-moved/.git/worktrees/p-branch-broken-worktree \
+  p-branch-bare.git/refs/heads/b-branch-ref; do
+  if [ ! -d "${work}/dot-project/$d" ]; then
+    echo "FAIL: test setup: ${work}/dot-project/$d does not exist"
+    status=1
+  fi
+done
+debug_output="$(cd "${work}/dot-project" && DEBUG=1 "${GIT_ORPHANED_BRANCHES}" 2> "${work}/debug.stderr")" || true
+if printf '%s\n' "${debug_output}" | grep -q -F -- '.git/'; then
+  echo "FAIL: git-orphaned-branches examined a directory below .git or a bare repository:"
+  printf '%s\n' "${debug_output}"
+  cat "${work}/debug.stderr"
+  status=1
+fi
 if grep -q -e 'c-branch-cached' -e 'c-branch-claude' "${work}/dot-project.stderr" \
   || printf '%s\n' "${output}" | grep -q -e 'c-branch-cached' -e 'c-branch-claude'; then
   echo "FAIL: git-orphaned-branches examined a directory below .cache or .claude"

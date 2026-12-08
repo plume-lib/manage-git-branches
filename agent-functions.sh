@@ -12,37 +12,81 @@
 ## ready to run (see `agent_ready`).  Otherwise prints a diagnostic and
 ## returns 1, after setting ${agent_unavailable_reason} to a sentence for an
 ## entry of AGENT-TODO.md that says why, such as "claude, an AI agent, did
-## not run, because it was not ready to run, as when it is not logged in.",
-## or to the empty string if AGENT is not on the PATH, as when the user does
-## not use it.  Skips the check of `agent_ready` if an earlier check in the
-## same run of the script succeeded (see `agent_ready_record`), because each
-## check costs a request to the agent's service.
+## not run, because it was not ready to run:  it exited with status 1 and
+## said "Not logged in".", or to the empty string if AGENT is not on the
+## PATH, as when the user does not use it.  Skips the check of `agent_ready`
+## if an earlier check in the same run of the script succeeded (see
+## `agent_ready_record`), because each check costs a request to the agent's
+## service.
+##
+## A check can fail because the agent's service was briefly unavailable, or
+## because a busy machine kept the agent from replying in time.  So
+## `agent_available` makes a failed check again, up to ${agent_retries} more
+## times, each after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE}
+## seconds, 60 by default, as `run_agent` runs an agent again.  It does not
+## make the check again after a failure that a later check would soon find
+## too, as when the agent is not logged in or has reached a usage limit (see
+## `agent_ready`).  After every check of a call fails, it records that in the
+## file that `agent_ready_record` names, so that each later call in the same
+## run of the script makes only one check:  if the agent's service is down
+## for the whole run, then the pauses delay the script once, not once for
+## each working tree that needs the agent.
 agent_available() {
   agent_unavailable_reason=''
   if ! command -v "$1" > /dev/null 2>&1; then
     echo "${SCRIPT_NAME}: cannot run $1, which is not on the PATH" >&2
     return 1
   fi
-  if agent_available_record="$(agent_ready_record)" \
-    && [ "$(cat -- "${agent_available_record}" 2> /dev/null)" = "$$ $1" ]; then
-    return 0
+  agent_available_retries_left="${agent_retries}"
+  if agent_available_record="$(agent_ready_record)"; then
+    case "$(cat -- "${agent_available_record}" 2> /dev/null)" in
+      "$$ $1") return 0 ;;
+      "$$ $1 unready") agent_available_retries_left=0 ;;
+    esac
+  else
+    agent_available_record=''
   fi
-  if ! agent_ready "$1"; then
-    # shellcheck disable=SC2034 # set for the caller
-    agent_unavailable_reason="$1, an AI agent, did not run, because it was not ready to run, as when it is not logged in."
-    return 1
-  fi
-  return 0
+  while true; do
+    if agent_ready "$1"; then
+      return 0
+    elif [ $? -eq 2 ]; then
+      agent_available_retries_left=0
+    else
+      # The pause is checked only when it is needed, so that a malformed
+      # value stops no check that succeeds at once.
+      agent_available_pause="${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE:-60}"
+      case "${agent_available_pause}" in
+        "" | *[!0-9]*)
+          echo "${SCRIPT_NAME}: MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE is not a number of seconds, so whether $1 is ready to run is not checked again: ${agent_available_pause}" >&2
+          agent_available_retries_left=0
+          ;;
+      esac
+    fi
+    if [ "${agent_available_retries_left}" -eq 0 ]; then
+      # A failure to write the record costs only more checks.
+      if [ -n "${agent_available_record}" ]; then
+        printf '%s %s unready\n' "$$" "$1" > "${agent_available_record}" 2> /dev/null || true
+      fi
+      # shellcheck disable=SC2034 # set for the caller
+      agent_unavailable_reason="$1, an AI agent, did not run, because it was not ready to run:  ${agent_ready_message}."
+      return 1
+    fi
+    agent_available_retries_left=$((agent_available_retries_left - 1))
+    echo "${SCRIPT_NAME}: checking again in ${agent_available_pause} seconds whether $1 is ready to run" >&2
+    sleep "${agent_available_pause}"
+  done
 }
 
 ## Usage: agent_ready_record
 ## Prints the pathname of the file in which `agent_ready` records that an AI
-## agent was ready to run:  manage-git-branches-agent-ready in the common git
+## agent was ready to run, and in which `agent_available` records that every
+## check of a call failed:  manage-git-branches-agent-ready in the common git
 ## directory of the current directory, such as
 ## "/home/me/myrepo/.git/manage-git-branches-agent-ready".  The file holds
 ## the process id of the script, which every subshell shares as `$$`, and the
-## agent, as in "12345 claude", so that a later run of the script, which has
-## another process id, checks again.  Neither agent can write the git
+## agent, as in "12345 claude", followed by " unready" after the failures, as
+## in "12345 claude unready".  A later run of the script, which has another
+## process id, ignores the file.  Neither agent can write the git
 ## directory.  Prints nothing, and returns 1, if the current directory is not
 ## in a working tree.
 agent_ready_record() {
@@ -73,9 +117,10 @@ agent_rerun_advice() {
 ## Usage: agent_unchanged_reason AGENT
 ## Prints a sentence for an entry of AGENT-TODO.md that says that the AI
 ## agent AGENT failed without changing anything and is not ready to run, as
-## `run_agent` reports with status 3.
+## `run_agent` reports with status 3, and why the last check of `agent_ready`
+## failed, as ${agent_ready_message} says.
 agent_unchanged_reason() {
-  printf '%s, an AI agent, failed before changing anything, and it is not ready to run, as when it cannot reach its service.\n' "$1"
+  printf '%s, an AI agent, failed before changing anything, and it is not ready to run:  %s.\n' "$1" "${agent_ready_message}"
 }
 
 ## Usage: agent_ready AGENT
@@ -88,27 +133,46 @@ agent_unchanged_reason() {
 ## directory, so that no file of a working tree configures the agent, with
 ## no tools for Claude and a read-only sandbox for Codex, and without
 ## keeping a session.  Otherwise prints a diagnostic, which includes the
-## agent's own message, and returns 1.  Writes the file that
-## `agent_ready_record` names after a success, and removes it after a
-## failure.
+## agent's own message, after setting ${agent_ready_message} to a phrase for
+## an entry of AGENT-TODO.md that says how the request failed, such as "it
+## exited with status 1 and said "Not logged in"" (see
+## `agent_ready_summary`).  Then returns 2 if a request made soon would fail
+## too:  if the agent's output says that it is not logged in, that it has
+## reached a usage limit, or that it has no credit (see
+## ${agent_lasting_failure_RE}), or if AGENT is neither "claude" nor "codex".
+## Otherwise returns 1, as when the agent's service was briefly unavailable or
+## the agent did not reply in time.  Writes the file that `agent_ready_record`
+## names after a success, and removes it after a failure.
 agent_ready_prompt='Reply with the single word OK.'
+## The number of seconds that `agent_ready` waits for the agent's reply.
+agent_ready_time_limit=120
+## Matches, with case ignored, output of an AI agent that says that a request
+## failed for a reason that lasts, such as "Not logged in · Please run
+## /login", "Invalid API key", "OAuth token has expired", "401
+## Unauthorized", "Claude AI usage limit reached", "You've hit your usage
+## limit", or "Credit balance is too low", but not "Service unavailable",
+## "Authentication service temporarily unavailable", "Rate limit exceeded",
+## or "Rate limit reached for gpt-5 in organization org-abc on tokens per
+## min", which a later request can avoid.
+agent_lasting_failure_RE='log ?in|logged (in|out)|api key|oauth token|token (has )?expired|authentication[_ ](error|failed)|not authenticated|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|credit balance'
 agent_ready() {
   case "$1" in
     claude)
       agent_ready_login='claude auth login'
       agent_ready_output="$(cd / && printf '%s\n' "${agent_ready_prompt}" \
-        | run_with_time_limit 120 claude -p --restricted --strict-mcp-config \
-          --no-session-persistence --tools '' 2>&1)"
+        | run_with_time_limit "${agent_ready_time_limit}" claude -p --restricted \
+          --strict-mcp-config --no-session-persistence --tools '' 2>&1)"
       ;;
     codex)
       agent_ready_login='codex login'
       agent_ready_output="$(cd / && printf '%s\n' "${agent_ready_prompt}" \
-        | run_with_time_limit 120 codex exec --skip-git-repo-check --ephemeral \
-          --sandbox read-only - 2>&1)"
+        | run_with_time_limit "${agent_ready_time_limit}" codex exec \
+          --skip-git-repo-check --ephemeral --sandbox read-only - 2>&1)"
       ;;
     *)
+      agent_ready_message='it is neither claude nor codex'
       echo "${SCRIPT_NAME}: unknown AI agent: $1" >&2
-      return 1
+      return 2
       ;;
   esac
   agent_ready_status=$?
@@ -123,15 +187,69 @@ agent_ready() {
   if [ -n "${agent_ready_file}" ]; then
     rm -f -- "${agent_ready_file}"
   fi
+  agent_ready_message="$(agent_ready_summary "${agent_ready_status}" "${agent_ready_output}")"
   # The message gives the login command last:  checkbashisms takes a closing
   # backquote followed by text such as ".  It said" for a `.` command with
   # arguments.
   echo "${SCRIPT_NAME}: $1 is not ready to run (status ${agent_ready_status}).  It said: ${agent_ready_output}  If it is not logged in, log in with \`${agent_ready_login}\`" >&2
+  if [ "${agent_ready_status}" -le 128 ] \
+    && printf '%s\n' "${agent_ready_output}" | grep -q -i -E -e "${agent_lasting_failure_RE}"; then
+    return 2
+  fi
   return 1
 }
 
+## Usage: agent_ready_summary STATUS OUTPUT
+## Prints a phrase that says how the request of `agent_ready` failed, given
+## its exit status STATUS, such as 1, and the agent's output OUTPUT, such as
+## "Not logged in":  for example, "it exited with status 1 and said "Not
+## logged in"", or "it was ended by signal 15, as when it does not reply
+## within 120 seconds" for a STATUS above 128, which `run_with_time_limit`
+## causes when the agent runs too long.  The phrase omits each line of OUTPUT
+## up to and including the last line that is the request
+## ${agent_ready_prompt}:  Codex begins its output with a header, such as
+## "OpenAI Codex v0.50.0", "workdir: /", and "session id: ...", that ends
+## with the request, and any error message follows it.  The phrase is one
+## line:  it gives the rest of OUTPUT with each run of whitespace, including
+## newlines, replaced by one space, and with only the last 300 characters of
+## a longer result, where an agent's final error message is.
+agent_ready_summary() {
+  if [ "$1" -gt 128 ]; then
+    printf 'it was ended by signal %s, as when it does not reply within %s seconds' "$(($1 - 128))" "${agent_ready_time_limit}"
+  else
+    printf 'it exited with status %s' "$1"
+  fi
+  agent_ready_summary_output="$(printf '%s\n' "$2" \
+    | awk -v prompt="${agent_ready_prompt}" '$0 == prompt { n = 0; next } { line[++n] = $0 } END { for (i = 1; i <= n; i++) print line[i] }' \
+    | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
+  # Counts UTF-8 characters, not bytes, from the end:  each byte that is not
+  # a continuation byte, \200 through \277, begins a character.  The C locale
+  # makes awk see bytes, whatever the user's locale.
+  agent_ready_summary_output="$(printf '%s\n' "${agent_ready_summary_output}" \
+    | LC_ALL=C awk '{ s = s (NR > 1 ? "\n" : "") $0 }
+        END {
+          # start is where the last character counted so far begins.
+          chars = 0
+          for (i = length(s); i >= 1; i--) {
+            if (substr(s, i, 1) !~ /^[\200-\277]$/) {
+              if (++chars > 300) {
+                printf "...%s", substr(s, start)
+                exit
+              }
+              start = i
+            }
+          }
+          printf "%s", s
+        }')"
+  if [ -n "${agent_ready_summary_output}" ]; then
+    printf ' and said "%s"' "${agent_ready_summary_output}"
+  fi
+  printf '\n'
+}
+
 ## The number of times that `run_agent` runs an agent again after it fails
-## without changing anything.
+## without changing anything, and that `agent_available` checks again whether
+## an agent is ready to run.
 agent_retries=2
 
 ## Usage: index_digest
@@ -142,11 +260,20 @@ index_digest() {
   git ls-files --stage -z | cksum
 }
 
+## A directory, such as /tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd,
+## that the agent that `run_agent` runs can read, besides the working tree and
+## the repository, or the empty string for none.  A caller sets it to give
+## the agent a file that the agent's sandbox would otherwise keep it from
+## reading.  Claude can also write files in the directory, so the directory
+## must hold nothing else that matters.
+agent_read_dir=''
+
 ## Usage: run_agent AGENT PROMPT [MARKER PATHS]
 ## Runs the AI agent AGENT, "claude" or "codex", in the current directory, the
 ## top level of a working tree, with
 ## the instructions PROMPT.  The agent can read and edit the files of the
-## working tree and read the repository, but nothing else; PROMPT can contain
+## working tree and read the repository and ${agent_read_dir}, but nothing
+## else; PROMPT can contain
 ## text from other people, such as conflicting changes, which might try to
 ## make the agent do more.  Returns 2, after printing a diagnostic, if the
 ## agent changed git's configuration, attributes, or hooks, after which no git
@@ -297,13 +424,15 @@ run_agent() {
   # working tree or in `.git`.  `git diff` can also read any file, as in
   # `git diff --no-index /dev/null ~/.ssh/id_rsa`;
   # "blockReadsOutsideWorkingDirectories" refuses a command that names a file
-  # outside the working tree.
+  # outside the working tree.  `--add-dir` makes ${agent_read_dir} a working
+  # directory too, so that Claude's file tools can read it, and, under
+  # "acceptEdits", write it.
   #
   # Codex's permission profile, which overrides any `sandbox_mode` in the
   # user's configuration, lets the commands that Codex runs write only the
   # working tree, other than `.git`, and read only the working tree, the
-  # repository, the system's programs and libraries (":minimal"), and Codex's
-  # own installation, which its sandbox runs.
+  # repository, ${agent_read_dir}, the system's programs and libraries
+  # (":minimal"), and Codex's own installation, which its sandbox runs.
   #
   # All attempts share one deadline, so that an attempt that runs long and
   # then fails leaves little or no time for another attempt.
@@ -329,9 +458,11 @@ run_agent() {
         fi
         # The UUID contains no character that field splitting or globbing
         # would change, so the unquoted expansion is one option and its value.
+        # The expansion of ${agent_read_dir} is quoted, so it is one value.
         # shellcheck disable=SC2086
         printf '%s\n' "$2" | run_with_time_limit "${run_agent_attempt_limit}" claude -p --restricted --strict-mcp-config \
           ${run_agent_session:+--session-id ${run_agent_session}} \
+          ${agent_read_dir:+--add-dir "${agent_read_dir}"} \
           --settings '{"permissions": {"blockReadsOutsideWorkingDirectories": true}}' \
           --tools 'Read,Edit,Write,Grep,Glob,Bash' --permission-mode acceptEdits \
           --allowedTools 'Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git ls-files:*),Bash(git merge-base:*)' \
@@ -349,10 +480,14 @@ run_agent() {
           fi
         done
         rm -f -- "${run_agent_status_file}"
+        run_agent_codex_extra=''
+        if [ -n "${agent_read_dir}" ]; then
+          run_agent_codex_extra=", $(toml_string "${agent_read_dir}") = \"read\""
+        fi
         {
           {
             printf '%s\n' "$2" | run_with_time_limit "${run_agent_attempt_limit}" codex exec -c 'default_permissions="resolve_conflicts"' \
-              -c "permissions.resolve_conflicts.filesystem={\":minimal\" = \"read\", \":project_roots\" = {\".\" = \"write\"}, $(toml_string "${run_agent_repository}") = \"read\", $(toml_string "${run_agent_codex}") = \"read\"}" \
+              -c "permissions.resolve_conflicts.filesystem={\":minimal\" = \"read\", \":project_roots\" = {\".\" = \"write\"}, $(toml_string "${run_agent_repository}") = \"read\", $(toml_string "${run_agent_codex}") = \"read\"${run_agent_codex_extra}}" \
               - 2>&1 1>&3 3>&-
             echo "$?" > "${run_agent_status_file}"
           } | tee -- "${run_agent_log}" >&2
@@ -461,11 +596,13 @@ run_agent_remove_marker() {
 ## The user can then ask the agent about its work, or tell it to finish the
 ## work in a way that its instructions forbade, such as by creating a file.
 ## Also appends the commands, under a heading that gives TASK and the time,
-## and after NOTE, a paragraph such as `merge_in_progress_note` prints, if
-## NOTE is given and not empty, to the file ${agent_session_todo} (see
-## `append_agent_todo`), where the user is less likely to overlook them than
-## in the script's output, and appends NOTE and the commands to the summary (see
-## `append_summary`).  TASK is what
+## and after NOTE, if NOTE is given and not empty, to the file
+## ${agent_session_todo} (see `append_agent_todo`), where the user is less
+## likely to overlook them than in the script's output, and appends NOTE, without its last line (see
+## `append_merge_note_summary`), and the commands to the summary (see
+## `append_summary`).  NOTE is a paragraph such as `merge_in_progress_note`
+## prints, or a line that names the saved output of a failed build, such as
+## `merge_build_push` writes.  TASK is what
 ## the agent was asked to do, such as "Fix the build after merging branch
 ## 'main'"; only its first line is used.  Neither prints nor writes anything
 ## if no session is recorded.
@@ -1269,7 +1406,14 @@ build_logged() {
 ## Asks the AI agent AGENT ("claude" or "codex") to fix the build of the
 ## current directory, the top level of a working tree, which failed with the
 ## output in the file LOG, without building; then builds again with
-## `compile-project`, writing the output to LOG.  It makes up to
+## `compile-project`, writing the output to LOG.  The agent reads a copy of
+## LOG, in a temporary directory that it can read (see ${agent_read_dir}),
+## which this function creates in ${temp_dir} if the script set it (see
+## `make_temp_dir`), so that the script's traps remove it if a signal ends
+## the script, and otherwise in ${TMPDIR}.  The agent reads the copy
+## because its sandbox can keep it from reading LOG itself:  LOG is in the
+## git directory, which is outside the working tree of a linked worktree,
+## such as one that `git worktree add` made.  It makes up to
 ## ${build_fix_attempts} attempts.  The agent's instructions begin with
 ## ACCOUNT, which says what might have broken the build and which commands
 ## show it, such as "The script just merged commit 1a2b3c4d into branch
@@ -1294,11 +1438,58 @@ build_logged() {
 ## before this call.
 build_fix_attempts=3
 fix_failed_build() {
-  fix_with="$1"
-  fix_log="$2"
   fix_built=''
   # No session is reported if this function fails before the agent runs.
   agent_session_ids=''
+  if ! fix_log_dir="$(mktemp -d "${temp_dir:-${TMPDIR:-/tmp}}/${SCRIPT_NAME}-build-log.XXXXXX")" \
+    || [ -z "${fix_log_dir}" ]; then
+    echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
+    return 1
+  fi
+  # mktemp returns a relative pathname if ${TMPDIR} is relative.
+  case "${fix_log_dir}" in
+    /*) ;;
+    *) fix_log_dir="$(pwd)/${fix_log_dir}" ;;
+  esac
+  # If ${TMPDIR} is relative or is inside the working tree, so is
+  # ${fix_log_dir}, and git lists the files in it:  the copy of LOG, and any
+  # file that the agent writes there.  ${fix_log_prefix} is the directory's
+  # path relative to the top level of the working tree, followed by "/",
+  # such as "tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd/", or the
+  # empty string if the directory is outside the working tree.  Neither
+  # pathname is a symbolic link once `pwd -P` resolves it.
+  fix_log_top="$(pwd -P)"
+  fix_log_real="$(cd -- "${fix_log_dir}" && pwd -P)" || fix_log_real="${fix_log_dir}"
+  case "${fix_log_real}/" in
+    "${fix_log_top}"/*) fix_log_prefix="${fix_log_real#"${fix_log_top}"/}/" ;;
+    *) fix_log_prefix='' ;;
+  esac
+  agent_read_dir="${fix_log_dir}"
+  fix_failed_build_attempts "$@"
+  fix_status=$?
+  agent_read_dir=''
+  rm -rf -- "${fix_log_dir}"
+  return "${fix_status}"
+}
+
+## Usage: without_fix_log_dir
+## Copies standard input to standard output, one pathname relative to the
+## top level of the working tree per line, without each line that names a
+## file in ${fix_log_dir} (see ${fix_log_prefix} in `fix_failed_build`).
+without_fix_log_dir() {
+  # `awk -v` would interpret a backslash in the prefix, but ENVIRON does not.
+  FIX_LOG_PREFIX="${fix_log_prefix}" awk '
+    ENVIRON["FIX_LOG_PREFIX"] == "" || index($0, ENVIRON["FIX_LOG_PREFIX"]) != 1'
+}
+
+## Usage: fix_failed_build_attempts AGENT LOG MESSAGE ACCOUNT
+## Does the work of `fix_failed_build`, with the same arguments, after that
+## function has set ${fix_log_dir} to a directory that the agent can read
+## and ${fix_log_prefix} to that directory's path in the working tree.
+fix_failed_build_attempts() {
+  fix_with="$1"
+  fix_log="$2"
+  fix_log_copy="${fix_log_dir}/$(basename -- "${fix_log}")"
   # The agent's changes are committed below, and so would be any change that
   # the build made to tracked files.
   if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -1309,6 +1500,11 @@ fix_failed_build() {
   fix_attempt=1
   fix_earlier=''
   while :; do
+    # Each build rewrites LOG, so each attempt reads a fresh copy.
+    if ! cp -- "${fix_log}" "${fix_log_copy}"; then
+      echo "${SCRIPT_NAME}: cannot copy ${fix_log} to ${fix_log_dir}" >&2
+      return 1
+    fi
     if ! fix_untracked="$(untracked_files)"; then
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
@@ -1320,7 +1516,7 @@ fix_failed_build() {
 Earlier attempts to fix the build changed files, but the build still failed.  Their changes are staged; \`git diff --cached\` shows them."
     fi
     fix_prompt="You are fixing a failed build in the git working tree $(pwd).
-$4  A script then built the project, which failed.  The end of the build output is below; the full output is in ${fix_log}.${fix_earlier}
+$4  A script then built the project, which failed.  The end of the build output is below; the full output is in ${fix_log_copy}.${fix_earlier}
 
 Rules:
 
@@ -1382,12 +1578,13 @@ $(tail -n 100 "${fix_log}")"
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
     fi
+    # A file that the agent writes in ${fix_log_dir} is not part of the fix.
     fix_new="$(printf '%s\n' "${fix_now_untracked}" | grep -F -x -v -- "${fix_untracked}" \
-      | grep -F -x -v -e "${agent_todo_file}")"
+      | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir)"
     # A file that git ignores would not be committed, but the build could use
     # it.
     fix_new_ignored="$(ignored_files | grep -F -x -v -- "${fix_ignored}" \
-      | grep -F -x -v -e "${agent_todo_file}")"
+      | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir)"
     if [ -n "${fix_new_ignored}" ]; then
       printf '%s\n' "${fix_new_ignored}" | sed -e "s/^/${SCRIPT_NAME}: ${fix_with} created a file that git ignores: /" >&2
       return 1
