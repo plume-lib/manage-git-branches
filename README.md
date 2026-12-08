@@ -567,6 +567,10 @@ The commands are:
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.
+  A job whose log shows that a formatting check failed or that a compiler
+  reported an error did not fail transiently, even if its log also shows a
+  transient failure, because a rerun would fail the same way; fixing the
+  code and pushing the fix starts a new CI run.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
@@ -601,9 +605,12 @@ The commands are:
   pull request, only the failed steps of the job that stopped its
   examination.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
-  shows a transient failure.  This command needs Python 3.9 or later and
-  `gh`; to tell whether a pull request is blocked, it needs Python 3.11 or
-  later.
+  shows a transient failure.  For each log that shows no transient failure
+  but shows that a formatting check failed or that a compiler reported an
+  error, it prints "not transient" and the line that shows it, as in
+  "not transient; error: src/A.java:12: error: cannot find symbol".
+  This command needs Python 3.9 or later and `gh`; to tell whether a pull
+  request is blocked, it needs Python 3.11 or later.
 * [`rerun-failed-ci-all`](rerun-failed-ci-all)
   `[-n | --dry-run] [--max-attempts N] [-C DIR]`:
   Runs `rerun-failed-ci` for each open pull request that a working copy
