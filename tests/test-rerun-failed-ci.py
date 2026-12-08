@@ -4292,6 +4292,37 @@ class ExamineLogTest(unittest.TestCase):
                 "/Users/runner/work/1/s/a.c:3:5: error: unknown type name 'foo'",
                 "a.c:3:5: error: unknown type name 'foo'",
             ),
+            # CircleCI, in its own image, in Docker images whose users are root and gradle,
+            # on macOS, and on Windows.
+            (
+                "/home/circleci/project/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                f"/root/project/{nullness}",
+                nullness,
+            ),
+            (
+                "/home/gradle/project/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "/Users/distiller/project/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "C:\\Users\\circleci\\project\\src\\A.java:12: error: cannot find symbol",
+                "src\\A.java:12: error: cannot find symbol",
+            ),
+            # A directory whose name merely starts with "project" keeps its prefix.
+            (
+                "/root/projects/x/A.java:3: error: ';' expected",
+                "/root/projects/x/A.java:3: error: ';' expected",
+            ),
+            (
+                "/home/circleci/project-other/A.java:3: error: ';' expected",
+                "/home/circleci/project-other/A.java:3: error: ';' expected",
+            ),
             (
                 "a.c:1:10: fatal error: a.h: No such file or directory",
                 "a.c:1:10: fatal error: a.h: No such file or directory",

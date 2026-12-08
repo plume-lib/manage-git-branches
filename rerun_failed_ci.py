@@ -586,8 +586,13 @@ DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*{_SOURCE_FILE}:\d+: [\w-]+:")
 # "/home/USER/actions-runner/_work/REPO/REPO/" or "C:\actions-runner\_work\REPO\REPO\" (a
 # self-hosted GitHub Actions runner), "/home/vsts/work/1/s/" (Azure Pipelines on Linux; on
 # macOS and Windows, Azure Pipelines uses "/Users/runner/work/1/s/" and "D:\a\1\s\"), or
-# "/home/circleci/project/" (CircleCI).  It does not match the directory of another
-# repository that a job clones beside its own, such as "/__w/REPO/OTHER-REPO/".
+# the directory "project" in the home directory of any user (CircleCI's default directory
+# "~/project"), such as "/home/circleci/project/" (CircleCI's own images and its Linux
+# machine executor), "/root/project/" (a Docker image whose user is root),
+# "/Users/distiller/project/" (CircleCI on macOS), or "C:\Users\circleci\project\"
+# (CircleCI on Windows).  It does not match the directory of another repository that a job
+# clones beside its own, such as "/__w/REPO/OTHER-REPO/", nor a directory whose name merely
+# starts with "project", such as "/root/projects/".
 CI_WORKSPACE_RE = re.compile(
     r"(?:file://)?(?:"
     r"(?:/home/runner/work|/Users/runner/work|/__w|/(?:[^\s:]*/)?_work)"
@@ -596,7 +601,8 @@ CI_WORKSPACE_RE = re.compile(
     r"[\\/](?P<windows_repo>[^\\/]+)[\\/](?P=windows_repo)[\\/]"
     r"|(?:/home/vsts/work|/Users/runner/work)/\d+/s/"
     r"|/?[A-Za-z]:[\\/]a[\\/]\d+[\\/]s[\\/]"
-    r"|/home/circleci/project/"
+    r"|/(?:home/[^/\s:]+|Users/[^/\s:]+|root)/project/"
+    r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
     r")"
 )
 
