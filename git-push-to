@@ -81,7 +81,10 @@
 # that it pulls (every directory, except the first with "--no-pull-first")
 # has uncommitted changes to tracked files, as when someone is editing it:  a
 # pull would change the files under that person or AI agent, and a build
-# would build the uncommitted changes.  A directory in which a merge is in
+# would build the uncommitted changes.  Its diagnostic lists the files with
+# uncommitted changes and how long ago each was last modified, and the
+# processes whose current directory is in the directory, to help you decide
+# whether somebody is still editing it.  A directory in which a merge is in
 # progress, whose files are uncommitted until the merge is finished, is
 # checked once this script finishes the merge (see "Conflicts").
 #
@@ -247,10 +250,10 @@
 #    "claude" or "codex") is working in the directory, as when you are
 #    resolving the conflicts in a session that this script printed a command
 #    to resume.  This script also stops if it cannot read the current
-#    directory of such a process.  On a system that has neither /proc nor
-#    `lsof`, this script
-#    cannot tell whether such a process is working in the directory; it says
-#    so, and finishes the merge.
+#    directory of such a process.  On a system that has neither /proc with a
+#    `find` that supports "-printf", such as GNU `find`, nor `lsof`, this
+#    script cannot tell whether such a process is working in the directory;
+#    it says so, and finishes the merge.
 #  * No conflicted file remains, as when you have resolved and staged the
 #    conflicts but not committed the merge.
 #  * A conflicted file changed after git, `git rerere`, and this script left

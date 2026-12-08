@@ -122,79 +122,169 @@ pull_resolving() {
 ## Prints, one per line, the process id and command name, such as
 ## "4242 claude", of each process of the current user that runs an AI agent
 ## and whose current directory is in the working tree whose top level is
-## DIRECTORY, an absolute pathname with symbolic links resolved.  A process
-## runs an AI agent if its command name is "claude" or "codex", as for Claude
-## Code and Codex installed as native executables.  A process whose current
-## directory is in another working tree nested in DIRECTORY, such as one in
-## DIRECTORY/.claude/worktrees/NAME, is not printed.  Neither is a process
-## that is the running script or an ancestor of it, such as a Claude Code
-## session that ran the script.  Returns 1, after printing a diagnostic, if
-## the system has neither /proc nor `lsof`, so that the current directories
-## of processes cannot be read.  Returns 2, after printing a diagnostic for
-## each, if the current directory of some such process that is still running
-## cannot be read, so that whether it works in DIRECTORY is unknown; it still
-## prints the processes that it found in DIRECTORY.
-## It runs git in the current directories of those processes, so the script
+## DIRECTORY, an absolute pathname with symbolic links resolved (see
+## `processes_in`).  A process runs an AI agent if its command name is
+## "claude" or "codex", as for Claude Code and Codex installed as native
+## executables.  Returns 1, after printing a diagnostic, if `processes_in`
+## cannot read the current directories of processes at all.  Returns 2,
+## after printing a diagnostic for each, if the current directory of some
+## running AI agent cannot be read, so that whether it works in DIRECTORY is
+## unknown; it still prints the processes that it found in DIRECTORY.
+## It runs git in the current directories of other processes, so the script
 ## must first run `unset_git_location_variables`.
 agent_processes_in() {
-  if [ -d /proc/self ]; then
-    agent_processes_via=proc
-  elif command -v lsof > /dev/null 2>&1; then
-    agent_processes_via=lsof
-  else
-    echo "${SCRIPT_NAME}: cannot tell whether an AI agent is working in $1, because this system has neither /proc nor lsof" >&2
+  if ! agent_processes_found="$(processes_in "$1" claude codex)"; then
+    echo "${SCRIPT_NAME}: cannot tell whether an AI agent is working in $1, because this system has neither /proc with a \`find\` that supports \"-printf\" nor lsof" >&2
     return 1
   fi
-  # The process ids of this shell and its ancestors, each followed by a blank.
-  agent_processes_ancestors=' '
-  agent_processes_pid=$$
-  while [ -n "${agent_processes_pid}" ] && [ "${agent_processes_pid}" -gt 1 ]; do
-    agent_processes_ancestors="${agent_processes_ancestors}${agent_processes_pid} "
-    agent_processes_pid="$(ps -o ppid= -p "${agent_processes_pid}" 2> /dev/null | tr -d ' ')"
+  printf '%s\n' "${agent_processes_found}" | sed -n -e 's/^in //p'
+  agent_processes_unreadable="$(printf '%s\n' "${agent_processes_found}" | sed -n -e 's/^unreadable //p')"
+  if [ -n "${agent_processes_unreadable}" ]; then
+    printf '%s\n' "${agent_processes_unreadable}" \
+      | sed -e "s/^\([0-9]*\) \(.*\)/${SCRIPT_NAME}: cannot read the current directory of \2 (process \1)/" >&2
+    return 2
+  fi
+  return 0
+}
+
+## Usage: processes_in DIRECTORY [COMMAND...]
+## Prints, one line per process in increasing order of process id, each
+## process of the current user whose current directory is in the working
+## tree whose top level is DIRECTORY, an absolute pathname with symbolic
+## links resolved, and each running process of the current user whose current
+## directory it cannot read, so that the process might be working in
+## DIRECTORY.  A process whose current directory cannot be read is one that
+## forbids reading it, such as `ssh-agent`.  Each line is "in" or
+## "unreadable", a blank, the process id, a blank, and the command name, as
+## in "in 4242 bash" or "unreadable 977 ssh-agent".  With COMMANDs, such as
+## "claude", it considers only the processes whose command name is one of
+## them.  It does not print a process whose current directory is in another
+## working tree nested in DIRECTORY, such as DIRECTORY/.claude/worktrees/NAME,
+## nor this shell, its ancestors, or its descendants, such as the subshells
+## that run this function.  Returns 1, printing nothing, if the system offers
+## no way to read the current directories of processes:  neither /proc with a
+## `find` that supports "-printf", such as GNU `find`, as on Linux, nor
+## `lsof`, as on macOS.
+## It reads every current directory with a single command, because a command
+## per process takes seconds on a busy machine.  It runs git in the current
+## directory of every process whose current directory is in DIRECTORY, so the
+## script must first run `unset_git_location_variables`.
+processes_in() {
+  pi_uid="$(id -u)"
+  # `find` supports "-printf" if it prints the current directory of itself.
+  if [ -n "$(find /proc/self/cwd -maxdepth 0 -printf '%l' 2> /dev/null)" ]; then
+    pi_via='find'
+  elif command -v lsof > /dev/null 2>&1; then
+    pi_via='lsof'
+  else
+    return 1
+  fi
+  pi_directory="$1"
+  shift
+  # Each line of pi_ps is a process's id, its user id, its parent's id, and
+  # its command name.  On macOS, `ps` prints a command name as the
+  # executable's full pathname, which can contain blanks.  `ps` runs before
+  # the command that reads the current directories, so that every process
+  # that it lists either is running when that command runs or has exited.
+  pi_ps="$(ps -A -o pid= -o uid= -o ppid= -o comm=)"
+  if [ -z "${pi_ps}" ]; then
+    return 1
+  fi
+  # Each line of pi_cwds is a process id, a blank, and the process's current
+  # directory, or nothing after the blank if it cannot be read.  `find`
+  # prints "/proc/PID CWD"; the awk program below strips "/proc/".  `find`
+  # omits a process that forbids reading its current directory, because
+  # /proc/PID/cwd of such a process belongs to root.  "set +f" expands the
+  # pattern even in a script that runs "set -f", such as resolve-conflicts;
+  # the command substitution runs it in a subshell, which leaves the
+  # script's setting unchanged.
+  if [ "${pi_via}" = find ]; then
+    pi_cwds="$(
+      set +f
+      find /proc/[0-9]*/cwd -maxdepth 0 -user "${pi_uid}" -printf '%h %l\n' 2> /dev/null
+    )"
+  else
+    # `lsof -F` prints a line "pPID" for each process, followed by a line
+    # "nCWD", among others, for its current directory.
+    pi_cwds="$(lsof -a -u "${pi_uid}" -d cwd -Fpn 2> /dev/null \
+      | awk '/^p/ { pid = substr($0, 2) } /^n/ { print pid " " substr($0, 2) }')"
+    if [ -z "${pi_cwds}" ]; then
+      return 1
+    fi
+  fi
+  # The awk program reads pi_ps, then a line "#", then pi_cwds.  For each
+  # process that it keeps, it prints "in" or "unreadable", the process id,
+  # the command name, and the current directory, separated by tabs.
+  {
+    printf '%s\n#\n' "${pi_ps}"
+    printf '%s\n' "${pi_cwds}"
+  } | PI_DIRECTORY="${pi_directory}" PI_SELF="$$" PI_UID="${pi_uid}" PI_COMMANDS="$*" awk '
+    reading_cwds == 0 && $0 == "#" { reading_cwds = 1; next }
+    reading_cwds == 0 {
+      uid[$1] = $2
+      parent[$1] = $3
+      command = $0
+      sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
+      sub(/.*\//, "", command)
+      name[$1] = command
+      next
+    }
+    {
+      pid = $1
+      sub(/^\/proc\//, "", pid)
+      cwd = substr($0, length($1) + 2)
+      if (cwd != "") {
+        cwds[pid] = cwd
+      }
+    }
+    END {
+      self = ENVIRON["PI_SELF"]
+      dir = ENVIRON["PI_DIRECTORY"]
+      commands = ENVIRON["PI_COMMANDS"]
+      # This shell and its ancestors.
+      for (p = self; (p in parent) && !(p in related); p = parent[p]) {
+        related[p] = 1
+      }
+      for (pid in uid) {
+        if (uid[pid] != ENVIRON["PI_UID"] || (pid in related)) {
+          continue
+        }
+        if (commands != "" && index(" " commands " ", " " name[pid] " ") == 0) {
+          continue
+        }
+        # Walks up from the process, to find whether this shell is an
+        # ancestor of it.  The bound on steps guards against a cycle, which
+        # the reuse of a process id while `ps` runs can create.
+        p = pid
+        steps = 0
+        while ((p in parent) && p != self && steps < 1000) {
+          p = parent[p]
+          steps++
+        }
+        if (p == self) {
+          continue
+        }
+        if (!(pid in cwds)) {
+          print "unreadable\t" pid "\t" name[pid] "\t"
+        } else if (cwds[pid] == dir || substr(cwds[pid], 1, length(dir) + 1) == dir "/") {
+          print "in\t" pid "\t" name[pid] "\t" cwds[pid]
+        }
+      }
+    }' | sort -t '	' -k 2,2n | while IFS='	' read -r pi_kind pi_pid pi_command pi_cwd; do
+    if [ "${pi_kind}" = unreadable ]; then
+      # A process that has exited since `ps` listed it, or a zombie, has no
+      # current directory and works nowhere.
+      case "$(ps -o stat= -p "${pi_pid}" 2> /dev/null | tr -d ' ')" in
+        '' | Z*) ;;
+        *) printf 'unreadable %s %s\n' "${pi_pid}" "${pi_command}" ;;
+      esac
+    # The test in the awk program is cheap; this one excludes a nested
+    # working tree.
+    elif pi_top="$(git -C "${pi_cwd}" rev-parse --show-toplevel 2> /dev/null)" \
+      && [ "$(physical_path "${pi_top}" 2> /dev/null)" = "${pi_directory}" ]; then
+      printf 'in %s %s\n' "${pi_pid}" "${pi_command}"
+    fi
   done
-  # On macOS, `ps` prints a command name as the executable's full pathname,
-  # which can contain blanks.
-  # The loop runs in an explicit subshell, so that its exit status is the
-  # pipeline's even in a shell that runs a pipeline's last command in the
-  # current shell.
-  ps -U "$(id -u)" -o pid= -o comm= | (
-    agent_processes_status=0
-    while read -r agent_processes_pid agent_processes_command; do
-      case "${agent_processes_command##*/}" in
-        claude | codex) ;;
-        *) continue ;;
-      esac
-      case "${agent_processes_ancestors}" in
-        *" ${agent_processes_pid} "*) continue ;;
-      esac
-      if [ "${agent_processes_via}" = proc ]; then
-        agent_processes_cwd="$(readlink "/proc/${agent_processes_pid}/cwd" 2> /dev/null)"
-      else
-        agent_processes_cwd="$(lsof -a -p "${agent_processes_pid}" -d cwd -Fn 2> /dev/null | sed -n -e 's/^n//p')"
-      fi
-      if [ -z "${agent_processes_cwd}" ]; then
-        # A process that has exited since `ps` listed it, or a zombie, has no
-        # current directory and works nowhere.  For any other process, the
-        # lookup failed, and the process might be working in the directory.
-        case "$(ps -o stat= -p "${agent_processes_pid}" 2> /dev/null | tr -d ' ')" in
-          '' | Z*) continue ;;
-        esac
-        echo "${SCRIPT_NAME}: cannot read the current directory of ${agent_processes_command##*/} (process ${agent_processes_pid})" >&2
-        agent_processes_status=2
-        continue
-      fi
-      case "${agent_processes_cwd}" in
-        "$1" | "$1"/*) ;;
-        *) continue ;;
-      esac
-      # The test above is cheap; this one excludes a nested working tree.
-      if agent_processes_top="$(git -C "${agent_processes_cwd}" rev-parse --show-toplevel 2> /dev/null)" \
-        && [ "$(physical_path "${agent_processes_top}" 2> /dev/null)" = "$1" ]; then
-        printf '%s %s\n' "${agent_processes_pid}" "${agent_processes_command##*/}"
-      fi
-    done
-    exit "${agent_processes_status}"
-  )
 }
 
 ## Usage: merge_sides_in COMMIT MERGE-HEADS
@@ -315,8 +405,8 @@ merge_work() {
 ## leaves the merge in progress, and notes it in AGENT-TODO.md with REASON,
 ## which is empty or ends with a sentence, and with UPSTREAM (see
 ## `stop_at_merge`).  Returns 0 otherwise.  If `agent_processes_in` cannot
-## tell at all whether an AI agent is working in DIRECTORY, because the
-## system has neither /proc nor `lsof`, this function returns 0, after
+## tell at all whether an AI agent is working in DIRECTORY (see
+## `processes_in`), this function returns 0, after
 ## printing a diagnostic that says that it proceeds as if none is.
 stop_for_agents() {
   # `agent_processes_in` has said why it cannot tell.
