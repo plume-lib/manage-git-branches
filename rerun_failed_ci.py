@@ -301,6 +301,17 @@ diagnostic that a test did not find, as in "1 expected diagnostic was not found:
 error in a file that autoconf's configure script compiles to probe the compiler, such as
 "conftest.c".
 
+If the log of a job that did not fail transiently shows Gradle's report of why the build
+failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
+task TASK failed" and the first compiler error message in the report, or if there is
+none, the first of the report's details, as in "  typecheck: not transient; Gradle task
+:framework:checkInterning failed: /src/CFAbstractStore.java:1220: error:
+[interning:not.interned] attempting to use a non-@Interned comparison operand".  If the
+report names no task, the suffix is "; Gradle build failed: " and the report's first
+line.  This suffix follows any "; formatting check failed: " and "; error: " suffixes.
+A caller can use it to learn which task to run to reproduce the failure, and which error
+to fix first.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -345,9 +356,10 @@ With `--classify`, this command reruns nothing and contacts no server other than
 public repositories, such as Maven Central, where Gradle or Maven searched for an
 artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
 one that shows a transient failure, it prints the line that shows it.  For each one that
-shows no transient failure but shows that a formatting check failed or that a compiler
-reported an error, it prints "not transient" and the suffixes "; formatting check failed:
-" and "; error: " that are described above, as in "not transient; error: src/A.java:12:
+shows no transient failure but shows that a formatting check failed, that a compiler
+reported an error, or that a Gradle build failed, it prints "not transient" and the
+suffixes "; formatting check failed: ", "; error: ", and "; Gradle task " (or "; Gradle
+build failed: ") that are described above, as in "not transient; error: src/A.java:12:
 error: cannot find symbol".  It does not recognize a run that its concurrency group
 cancelled, because that requires asking GitHub about newer runs.  The exit status is 0 if
 every LOG-FILE shows a transient failure, and 1 otherwise.
@@ -487,6 +499,14 @@ FORMATTER_HOOK_RE = re.compile(
 )
 # Matches the line in which pre-commit or prek names a hook, as in "- hook id: ruff".
 HOOK_ID_RE = re.compile(r"\s*- hook id: ")
+
+# Matches the line in which Gradle names the task that failed, as in "Execution failed
+# for task ':framework:checkInterning' (registered in build file 'build.gradle').".
+# Group 1 is the task's path, as in ":framework:checkInterning".
+GRADLE_FAILED_TASK_RE = re.compile(r"Execution failed for task '([^']+)'")
+# Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
+# from javac or "src/a.c:3:5: error: expected ';'" from a C compiler, but not a warning.
+COMPILER_ERROR_RE = re.compile(r":\d+(?::\d+)?: error: ")
 
 # Matches the name of a source file in a compiler's diagnostic, such as "src/A.java",
 # "/home/runner/work/REPO/REPO/src/A.java", "D:\a\REPO\REPO\src\A.java", or, after the
@@ -702,12 +722,22 @@ PROBED_LOCATION_RE = re.compile(
     r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
     r"/\S+\.(?:jar|module|pom)"
 )
+# Matches the line that starts Gradle's report of the failures of a run, as in "FAILURE:
+# Build failed with an exception." or "FAILURE: Build completed with 2 failures.".
+GRADLE_REPORT_RE = re.compile(r"FAILURE: Build (?:failed|completed)\b")
 # Matches the line that starts Gradle's description of a failure, "* What went wrong:".
 # With `--continue`, Gradle describes each failure this way.
 WHAT_WENT_WRONG_RE = re.compile(r"\* What went wrong:")
 # Matches a line that starts a section of Gradle's report of a failure, such as "* What
-# went wrong:" or "* Try:".
-GRADLE_SECTION_RE = re.compile(r"\s*\* [A-Z]")
+# went wrong:", "* Try:", or "* Get more help at https://help.gradle.org.".  It does not
+# match a line of a Javadoc comment, such as " * Returns the thing." or " * Try to
+# reconnect.", which a compiler echoes in its messages.
+GRADLE_SECTION_RE = re.compile(
+    r"\s*\* (?:(?:What went wrong|Where|Try|Exception is):|Get more help\b)"
+)
+# Matches the line with which Gradle reports that a run succeeded, such as "BUILD
+# SUCCESSFUL in 1m 23s".
+GRADLE_SUCCESS_RE = re.compile(r"\s*BUILD SUCCESSFUL\b")
 # Matches a line in which Gradle gives a cause of a failure, such as "> Could not find
 # org.slf4j:slf4j-api:1.7.36." or "   > Could not GET '...'. Received status code 401
 # from server: Unauthorized".
@@ -2066,6 +2096,24 @@ def is_class_name_listing(lines: list[str], i: int) -> bool:
     return is_class_name_line(i) and (is_class_name_line(i - 1) or is_class_name_line(i + 1))
 
 
+def last_gradle_run(lines: list[str]) -> list[str]:
+    """Return the suffix of `lines` that is the log of the last run of Gradle by `gradlew-retry`.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The lines after the last line in which `gradlew-retry` says that it will run Gradle
+        again, as in "gradlew-retry: Gradle could not resolve a dependency; retrying in 60
+        seconds.", or all of `lines` if there is no such line.
+    """
+    last_retry = max(
+        (i for i, line in enumerate(lines) if GRADLEW_RETRY_RETRYING_RE.search(line)), default=-1
+    )
+    return lines[last_retry + 1 :]
+
+
 def transient_reason(lines: list[str]) -> str | None:
     """Return the line that shows that the failure in a log is transient.
 
@@ -2088,10 +2136,7 @@ def transient_reason(lines: list[str]) -> str | None:
         leading whitespace and truncated to 200 characters, or None if the log shows no
         transient failure.
     """
-    last_retry = max(
-        (i for i, line in enumerate(lines) if GRADLEW_RETRY_RETRYING_RE.search(line)), default=-1
-    )
-    last_run = lines[last_retry + 1 :]
+    last_run = last_gradle_run(lines)
     for i, line in enumerate(last_run):
         if (
             TRANSIENT_RE.search(line)
@@ -2137,6 +2182,55 @@ def formatting_failure(lines: list[str]) -> str | None:
         elif formatter_hook and HOOK_MODIFIED_FILES_RE.match(line):
             return f"hook {formatter_hook} modified files"[:200]
     return None
+
+
+def gradle_failure(lines: list[str]) -> str | None:
+    """Return why Gradle reports that the build in `lines` failed.
+
+    This procedure examines only the first block that failure_blocks returns for the
+    last report of failures (the lines from the last line that GRADLE_REPORT_RE matches)
+    in the last run of Gradle by `gradlew-retry`, as last_gradle_run returns it.  An
+    earlier report did not cause the failure of the step, because Gradle ran again after
+    it, whether `gradlew-retry` or the step's script ran Gradle again.  The block's first
+    line usually names the task that failed, as in "Execution failed for task
+    ':framework:checkInterning'".  The block's later lines give details, such as the
+    compiler's error messages, which Gradle repeats there after the compiler's other
+    output, such as its warnings.  A later line that FORMATTING_RE matches is not a
+    detail, because formatting_failure reports it.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Gradle task TASK failed", as in "Gradle task :framework:checkInterning failed",
+        or if the block names no task, "Gradle build failed: " and the block's first
+        line, as in "Gradle build failed: Could not determine the dependencies of task
+        ':test'."; then, without any period or colon at the end of the text so far, ": " and the
+        block's first detail line that COMPILER_ERROR_RE matches,
+        or if none does, the block's first detail line that starts with "> ", without the "> ",
+        as in "Gradle task :checker:test failed: There were failing tests."; truncated
+        to 300 characters.  None if there is no such block, if the block has only
+        blank lines, or if a later run of Gradle succeeded, as shown by a line after the
+        report that GRADLE_SUCCESS_RE matches.
+    """
+    last_run = last_gradle_run(lines)
+    report_start = max(
+        (i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)), default=0
+    )
+    if any(GRADLE_SUCCESS_RE.match(line) for line in last_run[report_start:]):
+        return None
+    blocks = failure_blocks(last_run[report_start:])
+    block = [line.strip() for line in blocks[0] if line.strip()] if blocks else []
+    if not block:
+        return None
+    task = GRADLE_FAILED_TASK_RE.match(block[0])
+    summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
+    details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
+    detail = next((line for line in details if COMPILER_ERROR_RE.search(line)), None) or next(
+        (line.removeprefix(">").strip() for line in details if line.startswith(">")), None
+    )
+    return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 
 
 def compiler_error(lines: list[str]) -> str | None:
@@ -2201,24 +2295,36 @@ class LogExamination(NamedTuple):
             formatting_failure returns it, or None if the log shows no such failure.
         error: the line in which a compiler reports an error, as compiler_error returns
             it, or None if the log shows no such error.
+        gradle: why Gradle reports that the job's build failed, as gradle_failure returns
+            it, or None if the log shows no such report.
     """
 
     transient: str | None
     formatting: str | None
     error: str | None
+    gradle: str | None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
 
         Returns:
-            "; formatting check failed: " and formatting, if formatting is not None,
-            followed by "; error: " and error, if error is not None, as in "; formatting
-            check failed: The following files had format violations:; error:
-            src/A.java:12: error: cannot find symbol"; or "" if both are None.
+            "; formatting check failed: " and formatting, if formatting is not None
+            (without a colon at its end if gradle is not None), followed by "; error: "
+            and error, if error is not None, followed by "; " and gradle, if gradle is not
+            None, as in "; formatting check failed: The following files had format
+            violations:; error: src/A.java:12: error: cannot find symbol" or "; Gradle task
+            :framework:checkInterning failed: A.java:3: error: not.interned"; or "" if all
+            three are None.
         """
-        formatting = f"; formatting check failed: {self.formatting}" if self.formatting else ""
+        if not self.formatting:
+            formatting = ""
+        elif self.gradle:
+            formatting = f"; formatting check failed: {self.formatting.rstrip(':')}"
+        else:
+            formatting = f"; formatting check failed: {self.formatting}"
         error = f"; error: {self.error}" if self.error else ""
-        return formatting + error
+        gradle = f"; {self.gradle}" if self.gradle else ""
+        return formatting + error + gradle
 
 
 def examine_log(log: str) -> LogExamination:
@@ -2239,7 +2345,7 @@ def examine_log(log: str) -> LogExamination:
     formatting = formatting_failure(lines)
     error = compiler_error(lines)
     transient = None if formatting or error else transient_reason(lines)
-    return LogExamination(transient, formatting, error)
+    return LogExamination(transient, formatting, error, gradle_failure(lines))
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -2862,11 +2968,11 @@ def classify(files: list[str]) -> int:
 
     For a log that shows a transient failure, the printed line is "FILE: " and the line
     that shows it.  For a log that shows no transient failure but shows a failed
-    formatting check or a compiler's error, the printed line is "FILE: not transient"
-    followed by the suffix that LogExamination.not_transient_suffix returns, as in "FILE:
-    not transient; formatting check failed: The following files had format violations:"
-    or "FILE: not transient; error: src/A.java:12: error: cannot find symbol".  For any
-    other log, this prints nothing.
+    formatting check, a compiler's error, or a failed Gradle build, the printed line is
+    "FILE: not transient" followed by the suffix that LogExamination.not_transient_suffix
+    returns, as in "FILE: not transient; formatting check failed: The following files had
+    format violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
+    symbol".  For any other log, this prints nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
@@ -3420,7 +3526,7 @@ class Rerunner:
             reason: str | Cancelled | None
             # What the job's log shows, or an empty examination if this does not examine
             # the log.
-            examination = LogExamination(None, None, None)
+            examination = LogExamination(None, None, None, None)
             if (
                 job["result"] == AZURE_CANCELLED
                 and not JOB_TIMEOUT_RE.search(log.text)
