@@ -1026,8 +1026,13 @@ inp_remove() {
 # pathname intact, even one that contains a newline; the output of `find` is
 # newline-separated text, which cannot.  The `sh` that `find` starts cannot
 # set this shell's variables, which is why it records the pathnames as
-# directories instead.  If it fails to create one, it removes the file
-# `$1.ok`, which this function creates first, and so it tells this function.
+# directories instead.  It creates a whole batch of them with one `mkdir`,
+# in $1, because each pathname has the form `./A/B`:  a run of `mkdir` for
+# each one would cost more than the walk that `find` replaces, in a tree that
+# holds thousands of `*-branch-*` directories, such as the test reports that
+# Gradle names for the path of a branch directory.  If `mkdir` fails, `sh`
+# removes the file `$1.ok`, which this function creates first, and so it
+# tells this function.
 #
 # `find` writes a diagnostic about each directory that the user cannot read
 # or cannot enter.  Such a directory is no error here:  `find` still reports
@@ -1043,12 +1048,10 @@ build_branch_dir_map() {
       exec 2>&3
       map="$1"
       shift
-      for found in "$@"; do
-        if ! mkdir -p -- "${map}/${found#./}"; then
-          rm -f -- "${map}.ok"
-          exit 1
-        fi
-      done' sh "$1" {} + 3>&2 2> /dev/null
+      if ! (cd -- "${map}" && mkdir -p -- "$@"); then
+        rm -f -- "${map}.ok"
+        exit 1
+      fi' sh "$1" {} + 3>&2 2> /dev/null
   [ -f "$1.ok" ]
 }
 
