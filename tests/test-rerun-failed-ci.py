@@ -4240,7 +4240,7 @@ class ExamineLogTest(unittest.TestCase):
                 self.assertEqual(rerun_failed_ci.examine_log(log).gradle, expected)
 
     def test_failed_test_classes(self) -> None:
-        """The classes of the tests that failed in a failed Gradle build are named."""
+        """examine_log names the classes of the tests that failed in a failed Gradle build."""
         report = (
             "> Task :framework:test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
             "* What went wrong:\nExecution failed for task ':framework:test'.\n"
@@ -4251,7 +4251,7 @@ class ExamineLogTest(unittest.TestCase):
             " file:///r/index.html"
         )
         for log, expected in [
-            # Each class is named once, in the order of its first failure.
+            # examine_log names each class once, in the order of its first failure.
             (
                 (
                     "ValueTest > [/src/tests/value] > run[/src/tests/value] FAILED\n"
@@ -4263,7 +4263,7 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 "failed test classes: ValueTest, org.example.FooTest",
             ),
-            # At most MAX_FAILED_TEST_CLASSES classes are named.
+            # examine_log names at most MAX_FAILED_TEST_CLASSES classes.
             (
                 "".join(f"T{i}Test > t() FAILED\n" for i in range(12)) + report,
                 (
@@ -4271,9 +4271,33 @@ class ExamineLogTest(unittest.TestCase):
                     " T6Test, T7Test, T8Test, T9Test, and 2 more"
                 ),
             ),
-            # A test that failed in an earlier run of Gradle by gradlew-retry is not named.
+            # examine_log names only as many classes as fit in 300 characters.
+            (
+                "".join(f"{'x' * 70}{i}Test > t() FAILED\n" for i in range(6)) + report,
+                (
+                    "failed test classes: "
+                    + ", ".join(f"{'x' * 70}{i}Test" for i in range(3))
+                    + ", and 3 more"
+                ),
+            ),
+            # examine_log omits a class whose failed test passed when the build retried it.
+            (
+                "ATest > t() FAILED\nBTest > t() FAILED\nATest > t() PASSED\n" + report,
+                "failed test classes: BTest",
+            ),
+            # examine_log omits a test that failed in an earlier run of Gradle by
+            # gradlew-retry.
             (f"ATest > t() FAILED\n{GRADLEW_RETRYING}\n{report}", None),
-            # A failed test is not named if Gradle reports no failure.
+            # examine_log omits a test that failed in an earlier build that reported its
+            # failure, such as a build that the step's script ran before running Gradle
+            # again, as in "./gradlew test || ./gradlew test".
+            (
+                f"ATest > t() FAILED\n{report}\nBTest > t() FAILED\n{report}",
+                "failed test classes: BTest",
+            ),
+            # examine_log omits a test that failed in an earlier build that succeeded.
+            (f"ATest > t() FAILED\nBUILD SUCCESSFUL in 3s\n{report}", None),
+            # examine_log omits a failed test if Gradle reports no failure.
             ("ATest > t() FAILED\nBUILD SUCCESSFUL in 3s", None),
         ]:
             with self.subTest(log=log):
