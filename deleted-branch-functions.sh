@@ -447,15 +447,18 @@ remote_heads() {
   return "${remote_heads_status}"
 }
 
-## Usage: is_build_output_name NAME
-## Returns 0 (true) if NAME, the last component of a directory's pathname, is
-## the name of a directory of Python build output:  `.venv`, a virtual
+## Usage: is_build_output_name DIRECTORY
+## Returns 0 (true) if the last component of DIRECTORY, a directory's
+## pathname such as `./project/.venv` or a directory's name such as `.venv`,
+## is the name of a directory of Python build output:  `.venv`, a virtual
 ## environment, or a name that ends in `.egg-info`, such as
 ## `myproject.egg-info`, which holds package metadata.  Such a directory holds
 ## no branch directory and no work, except as `holds_no_checkout` tests.
+## This function does not extract the last component of DIRECTORY, which is
+## slow in `dash`; see `examine_directory` in git-orphaned-branches.
 is_build_output_name() {
   case "$1" in
-    '.venv' | *.egg-info) return 0 ;;
+    '.venv' | */.venv | *.egg-info) return 0 ;;
   esac
   return 1
 }
@@ -548,7 +551,7 @@ only_leftovers() {
     esac
     # A *file* with the name of a directory of build output can hold anything,
     # so leave it to the test below, which treats it as content.
-    if is_build_output_name "${1##*/}" && [ -d "$1" ] && [ ! -L "$1" ]; then
+    if is_build_output_name "$1" && [ -d "$1" ] && [ ! -L "$1" ]; then
       if ! holds_no_checkout "$1"; then
         return 1
       fi
