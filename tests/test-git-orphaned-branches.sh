@@ -1449,6 +1449,34 @@ if [ ! -d "${work}/removal-empty/unrelated-directory" ]; then
   fail "--remove removed a directory that it does not list"
 fi
 
+# A map that cannot be built, as when the file system of TMPDIR rejects a
+# name that the scanned tree holds, makes the scan examine every directory,
+# so it still finds each directory that it lists.  A fake `mkdir` makes each
+# `mkdir -p` fail, as the `mkdir` that creates the map does on such a file
+# system.
+mkdir -p "${work}/map-fallback/sub/p-branch-only-project" "${work}/fake-mkdir"
+touch "${work}/map-fallback/sub/p-branch-only-project/.project"
+real_mkdir="$(command -v mkdir)"
+cat > "${work}/fake-mkdir/mkdir" << FAKE_MKDIR_END
+#!/bin/sh
+if [ "\$1" = -p ]; then
+  echo "mkdir: fake failure" >&2
+  exit 1
+fi
+exec '${real_mkdir}' "\$@"
+FAKE_MKDIR_END
+chmod +x "${work}/fake-mkdir/mkdir"
+if ! output="$(cd "${work}/map-fallback" && PATH="${work}/fake-mkdir:${PATH}" \
+  "${GIT_ORPHANED_BRANCHES}" 2> "${work}/map-fallback.stderr")"; then
+  fail "git-orphaned-branches exited with a failure status when it could not build its map: $(cat "${work}/map-fallback.stderr")"
+fi
+if [ "${output}" != "${work}/map-fallback/sub/p-branch-only-project" ]; then
+  fail "without its map, git-orphaned-branches printed [${output}], expected [${work}/map-fallback/sub/p-branch-only-project]"
+fi
+if ! grep -q -F -- 'so examining every directory' "${work}/map-fallback.stderr"; then
+  fail "git-orphaned-branches did not say that it could not build its map: $(cat "${work}/map-fallback.stderr")"
+fi
+
 # Too old a git is refused before anything happens.
 make_fake_git "${work}/oldgit" version 0 'git version 2.30.0'
 mkdir -p "${work}/oldgit-scan"
