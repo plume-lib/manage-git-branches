@@ -1581,13 +1581,8 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Likewise, after a network problem in an earlier run of Gradle.
             f"{GRADLE_429}\n{GRADLEW_RETRYING}\nerror: cannot find symbol",
-            # The Checker Framework took long to type-check a method, but javac also
-            # reported an error.
-            (
-                f"{SLOW_TYPECHECKING}\nBar.java:5: error: cannot find symbol\n1 error\n"
-                "1 warning\nerror: warnings found and -Werror specified"
-            ),
-            # Likewise, with another warning, which also fails a build under -Werror.
+            # The Checker Framework took long to type-check a method, and another warning
+            # also fails a build under -Werror.
             (
                 f"{SLOW_TYPECHECKING}\nwarning: [options] source value 8 is obsolete\n"
                 "error: warnings found and -Werror specified"
@@ -2200,7 +2195,7 @@ class ClassifyTest(unittest.TestCase):
                     f"{CLEAN_PLUGIN_ERRORS}"
                 ),
                 (CLEAN_PLUGIN_JAR,),
-                (1, ""),
+                (1, "not transient; error: [ERROR] /a/App.java:[5,13] cannot find symbol"),
             ),
             # Maven also failed to transfer an artifact from a private repository.
             (
@@ -2371,6 +2366,31 @@ class ClassifyTest(unittest.TestCase):
             self.classify(f"Connection reset by peer\n{violations}"),
             (1, f"not transient; formatting check failed: {violations}"),
         )
+
+    def test_compiler_error(self) -> None:
+        """A log of a compiler's error is not transient, and the output shows the error."""
+        error = "src/A.java:12: error: cannot find symbol"
+        violations = "The following files had format violations:"
+        for log, expected in [
+            (f"/home/runner/work/repo/repo/{error}", (1, f"not transient; error: {error}")),
+            (
+                f"{violations}\n{error}",
+                (1, f"not transient; formatting check failed: {violations}; error: {error}"),
+            ),
+            # The error hides a transient failure, because a rerun fails the same way.
+            (f"{error}\nConnection reset by peer", (1, f"not transient; error: {error}")),
+            # The Checker Framework took long to type-check a method, but javac also
+            # reported an error.
+            (
+                (
+                    f"{SLOW_TYPECHECKING}\nBar.java:5: error: cannot find symbol\n1 error\n"
+                    "1 warning\nerror: warnings found and -Werror specified"
+                ),
+                (1, "not transient; error: Bar.java:5: error: cannot find symbol"),
+            ),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(self.classify(log), expected)
 
     def test_standard_input(self) -> None:
         """--classify reads standard input when no file is given."""
@@ -3436,6 +3456,33 @@ class CircleciTest(RerunTestCase):
         )
         self.assertIn("job42: not transient\n", output)
 
+    def test_compiler_error(self) -> None:
+        """A job whose log shows a compiler's error is reported with the error."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(4)}"
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed"), (42, "failed")])
+        s.circleci_job(
+            41,
+            "> Task :compileJava FAILED\n"
+            "/home/circleci/project/src/A.java:12: error: cannot find symbol\n"
+            "/home/circleci/project/src/B.java:3: error: ';' expected",
+        )
+        s.circleci_job(
+            42,
+            "  The following files had format violations:\n"
+            "/home/circleci/project/src/A.java:12: error: cannot find symbol",
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "job41: not transient; error: src/A.java:12: error: cannot find symbol\n", output
+        )
+        self.assertIn(
+            "job42: not transient; formatting check failed: The following files had format"
+            " violations:; error: src/A.java:12: error: cannot find symbol\n",
+            output,
+        )
+
 
 class FailedStepsTest(unittest.TestCase):
     """Tests for gha_failed_steps, azure_failed_steps, and circleci_failed_step."""
@@ -4011,7 +4058,151 @@ class ExamineLogTest(unittest.TestCase):
         )
         self.assertEqual(
             examination,
-            rerun_failed_ci.LogExamination(None, "The following files had format violations:"),
+            rerun_failed_ci.LogExamination(
+                None, "The following files had format violations:", None
+            ),
+        )
+
+    def test_compiler_error(self) -> None:
+        """A compiler's error is found, but not a warning or an error in a shell command."""
+        nullness = (
+            "framework/src/main/java/org/checkerframework/framework/flow/CFAbstractTransfer.java"
+            ":1442: error: [nullness:argument] incompatible argument for parameter value2 of"
+            " CFAbstractTransfer.moreSpecificValue."
+        )
+        for log, expected in [
+            # javac, in a container of GitHub Actions, followed by the error's context.
+            (
+                (
+                    f"/__w/checker-framework/checker-framework/{nullness}\n"
+                    "          moreSpecificValue(selectorValue);\n"
+                    "                            ^\n"
+                    "  found   : V extends @Initialized @Nullable CFAbstractValue<V>"
+                ),
+                nullness,
+            ),
+            # The first error is the one that is reported.
+            (
+                (
+                    "/home/runner/work/repo/repo/src/A.java:12: warning: [deprecation] f()\n"
+                    "/home/runner/work/repo/repo/src/A.java:13: error: cannot find symbol\n"
+                    "/home/runner/work/repo/repo/src/B.java:3: error: ';' expected"
+                ),
+                "src/A.java:13: error: cannot find symbol",
+            ),
+            # A file of another repository keeps its directory.
+            (
+                "/__w/checker-framework/jdk/src/A.java:3: error: ';' expected",
+                "/__w/checker-framework/jdk/src/A.java:3: error: ';' expected",
+            ),
+            ("  src/A.java:3: error: ';' expected", "src/A.java:3: error: ';' expected"),
+            (
+                "/home/vsts/work/1/s/a.c:3:5: error: unknown type name 'foo'",
+                "a.c:3:5: error: unknown type name 'foo'",
+            ),
+            (
+                "/Users/runner/work/1/s/a.c:3:5: error: unknown type name 'foo'",
+                "a.c:3:5: error: unknown type name 'foo'",
+            ),
+            (
+                "a.c:1:10: fatal error: a.h: No such file or directory",
+                "a.c:1:10: fatal error: a.h: No such file or directory",
+            ),
+            (
+                "D:\\a\\repo\\repo\\src\\A.java:12: error: cannot find symbol",
+                "src\\A.java:12: error: cannot find symbol",
+            ),
+            (
+                "D:\\a\\1\\s\\a.c:3:5: error: unknown type name 'foo'",
+                "a.c:3:5: error: unknown type name 'foo'",
+            ),
+            (
+                "e: file:///home/runner/work/repo/repo/src/A.kt:3:5 Unresolved reference: foo",
+                "e: src/A.kt:3:5 Unresolved reference: foo",
+            ),
+            (
+                "e: /home/runner/work/repo/repo/build.gradle.kts:12:5: Unresolved reference: f",
+                "e: build.gradle.kts:12:5: Unresolved reference: f",
+            ),
+            (
+                "e: src/A.kt: (3, 5): Unresolved reference: foo",
+                "e: src/A.kt: (3, 5): Unresolved reference: foo",
+            ),
+            (
+                "[ERROR] /home/runner/work/repo/repo/src/A.java:[12,5] cannot find symbol",
+                "[ERROR] src/A.java:[12,5] cannot find symbol",
+            ),
+            # GitHub Actions' annotation prefix is omitted.
+            ("##[error]src/A.java:12: error: x", "src/A.java:12: error: x"),
+            (
+                "##[error]/home/runner/work/repo/repo/src/A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            # The Kotlin compiler on Windows.
+            (
+                "e: file:///D:/a/repo/repo/src/A.kt:3:5 Unresolved reference: foo",
+                "e: src/A.kt:3:5 Unresolved reference: foo",
+            ),
+            # Self-hosted GitHub Actions runners.
+            (
+                "/home/u/actions-runner/_work/repo/repo/src/A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            (
+                "C:\\actions-runner\\_work\\repo\\repo\\src\\A.java:12: error: x",
+                "src\\A.java:12: error: x",
+            ),
+            # An autoconf probe's error, which config.log records, is not reported.
+            ("conftest.c:12:10: fatal error: foo.h: No such file or directory", None),
+            # mypy checks a file of pytest that has a similar name.
+            (
+                "conftest.py:3: error: Name 'x' is not defined",
+                "conftest.py:3: error: Name 'x' is not defined",
+            ),
+            # A test harness lists diagnostics that the compiler did not issue.
+            ("1 expected diagnostic was not found:\n  MyTest.java:16: error: (assignment)", None),
+            (
+                (
+                    "    2 expected diagnostics were not found:\n"
+                    "      MyTest.java:16: error: (assignment)\n"
+                    "      MyTest.java:20: warning: (cast.unsafe)\n"
+                    "src/A.java:3: error: ';' expected"
+                ),
+                "src/A.java:3: error: ';' expected",
+            ),
+            # A test harness lists diagnostics that the compiler issued unexpectedly.
+            (
+                "1 unexpected diagnostic was found:\n  MyTest.java:16: error: (assignment)",
+                "MyTest.java:16: error: (assignment)",
+            ),
+            # The line is truncated.
+            (f"src/A.java:12: error: {'x' * 300}", f"src/A.java:12: error: {'x' * 300}"[:200]),
+            # Warnings, notes, and messages that do not start with a file's name.
+            ("src/A.java:12: warning: [deprecation] f() in A has been deprecated", None),
+            ("Note: src/A.java uses unchecked or unsafe operations.", None),
+            ("error: warnings found and -Werror specified", None),
+            ("make: *** [Makefile:12: all] Error 2", None),
+            ("[ERROR] Failed to execute goal on project foo", None),
+            ("e: Daemon compilation failed", None),
+            # clang-format's message is a formatting failure.
+            ("a.c:3:5: error: code should be clang-formatted [-Wclang-format-violations]", None),
+            # A shell trace line, and an echoed script.
+            ("+ echo 'src/A.java:12: error: x'", None),
+            (
+                "##[group]Run echo 'src/A.java:12: error: x'\n##[endgroup]\nTest failed",
+                None,
+            ),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).error, expected)
+
+    def test_compiler_error_transient(self) -> None:
+        """A compiler's error makes a failure not transient."""
+        self.assertEqual(
+            rerun_failed_ci.examine_log(
+                "src/A.java:12: error: cannot find symbol\nConnection reset by peer"
+            ),
+            rerun_failed_ci.LogExamination(None, None, "src/A.java:12: error: cannot find symbol"),
         )
 
 
