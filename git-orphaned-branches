@@ -873,7 +873,10 @@ check_directory() {
 # a working tree.  $1 has the form PARENT/NAME, as `examine_entry` receives
 # it.
 is_claude_projects_dir() {
-  [ "${1##*/}" = projects ] && [ -f "${1%/*}/history.jsonl" ]
+  case "$1" in
+    */projects) [ -f "${1%/*}/history.jsonl" ] ;;
+    *) return 1 ;;
+  esac
 }
 
 # Returns 0 (true) if directory $1 is a bare repository, such as one that
@@ -925,7 +928,8 @@ is_bare_repository() {
 # its symbolic links resolved.  The ancestors of $1 are those of each
 # spelling.
 is_named_for_path() {
-  inp_name="${1##*/}"
+  # Not `${1##*/}`, which is slow; see `examine_directory`.
+  inp_name="${1#"${1%/*}"/}"
   inp_path1="${2%/}/${1#./}"
   inp_path2=
   if [ "$#" -ge 3 ]; then
@@ -1052,16 +1056,18 @@ build_branch_dir_map() {
   if ! mkdir -- "$1" || ! : > "$1.ok"; then
     return 1
   fi
-  find . \( -path "$2" -o \( -name .cache -o -name .claude -o -name .git \) \
-    -type d \) -prune \
-    -o -type d -name '*-branch-*' -exec sh -c '
+  # `-type d` comes first because most entries are files, and it rejects a
+  # file without comparing its name to any pattern, which makes `find` take
+  # about two thirds as long.
+  find . -type d \( \( -path "$2" -o -name .cache -o -name .claude -o -name .git \) -prune \
+    -o -name '*-branch-*' -exec sh -c '
       exec 2>&3
       map="$1"
       shift
       if [ -f "${map}.ok" ] && ! (cd -- "${map}" && mkdir -p -- "$@"); then
         rm -f -- "${map}.ok"
         exit 1
-      fi' sh "$1" {} + 3>&2 2> /dev/null
+      fi' sh "$1" {} + \) 3>&2 2> /dev/null
   [ -f "$1.ok" ]
 }
 
@@ -1112,11 +1118,19 @@ quote_path_pattern() {
 # parameters, which a shell makes local to a function call:  the recursive
 # call gets positional parameters of its own, and this call's are intact when
 # it returns, so the recursion needs no variable that it could clobber.
+#
+# This function and the ones that it calls on every entry do not take the
+# last component of a pathname as `${1##*/}`.  `dash` takes time quadratic in
+# the length of the pathname for that, about 0.1 ms for a pathname of 300
+# characters, such as one of a test report that Gradle names for the path of
+# a branch directory.  A `case` pattern that begins with `*/`, such as
+# `*/.git`, matches the last component instead, and `${1#"${1%/*}"/}` takes
+# about a fifth as long as `${1##*/}`.
 examine_directory() {
   set -- "$1"/* "$1"/.*
   while [ "$#" -gt 0 ]; do
-    case "${1##*/}" in
-      '.' | '..' | .cache | .claude | .git) ;;
+    case "$1" in
+      */. | */.. | */.cache | */.claude | */.git) ;;
       *)
         # A pattern that matched nothing, which the shell leaves unexpanded,
         # names no directory, so the test of `-d` skips it.
@@ -1135,7 +1149,9 @@ examine_directory() {
 # below it that the map in ${branch_dir_map} holds:  calls `check_directory`
 # on each whose name matches `*-branch-*`.
 examine_entry() {
-  case "${1##*/}" in
+  # Used only before the recursive call, which can change it.
+  examine_entry_name="${1#"${1%/*}"/}"
+  case "${examine_entry_name}" in
     *-branch-*)
       # A directory that holds a `.git` is checked even if its name embeds a
       # path, because it can be a working tree whose branch was deleted.
@@ -1159,7 +1175,7 @@ examine_entry() {
   # `worktrees/REPO-branch-NAME` for a linked worktree, but they are part of a
   # repository, not working trees.
   if ! is_claude_projects_dir "$1" && ! is_bare_repository "$1" \
-    && { ! is_build_output_name "${1##*/}" || ! holds_no_checkout "$1"; }; then
+    && { ! is_build_output_name "${examine_entry_name}" || ! holds_no_checkout "$1"; }; then
     examine_directory "$1"
   fi
 }
