@@ -185,6 +185,12 @@ touch "${work}/dot-project/.claude-alt/history.jsonl" \
 mkdir -p "${work}/dot-project/p-plain-projects/projects/-home-me-repo-branch-other"
 touch "${work}/dot-project/p-plain-projects/projects/-home-me-repo-branch-other/a.jsonl"
 
+# A directory with a name such as `bin` that often holds a great many
+# directories is examined like any other if it holds a `*-branch-*`
+# directory.  This one is a leftover, so it is listed.
+mkdir -p "${work}/dot-project/bin/b-branch-leftover"
+touch "${work}/dot-project/bin/b-branch-leftover/.project"
+
 # A `*-branch-*` directory behind a symbolic link to a directory.  The walk
 # does not follow such a link, which is what keeps a link to an ancestor from
 # sending it around forever.
@@ -329,6 +335,7 @@ check "p-branch-python" "listed"
 check "p-branch-python/.venv/lib/x-branch-y" "unlisted"
 check "p-branch-python-checkout" "unlisted"
 check "p-plain-python/.venv/src/mylib-branch-fix" "unlisted"
+check "bin/b-branch-leftover" "listed"
 check "p-repo/r-branch-tracked-python" "unlisted"
 check "p-repo/r-branch-untracked-python" "listed"
 if printf '%s\n' "${output}" | grep -q -F -- 'p-branch-behind-link'; then
@@ -395,6 +402,25 @@ if grep -q -F -- '-home-me-repo-branch-feature' "${work}/dot-project.stderr" \
   status=1
 fi
 check_warned "p-plain-projects/projects/-home-me-repo-branch-other" "warned"
+# The walk examines nothing below a `.git` directory, such as
+# `.git/refs/heads/r-branch-ref` in p-repo or
+# `.git/worktrees/p-branch-broken-worktree` in p-main-moved.  With `DEBUG`
+# set, `git-orphaned-branches` prints each directory that it examines.
+for d in p-repo/.git/refs/heads/r-branch-ref \
+  p-main-moved/.git/worktrees/p-branch-broken-worktree; do
+  if [ ! -d "${work}/dot-project/$d" ]; then
+    echo "FAIL: test setup: ${work}/dot-project/$d does not exist"
+    status=1
+  fi
+done
+for d in p-repo p-main-moved; do
+  if debug_output="$(cd "${work}/dot-project/$d" && DEBUG=1 "${GIT_ORPHANED_BRANCHES}" 2> /dev/null)" \
+    && printf '%s\n' "${debug_output}" | grep -q -F -- '/.git/'; then
+    echo "FAIL: git-orphaned-branches examined a directory below .git in $d:"
+    printf '%s\n' "${debug_output}"
+    status=1
+  fi
+done
 if grep -q -e 'c-branch-cached' -e 'c-branch-claude' "${work}/dot-project.stderr" \
   || printf '%s\n' "${output}" | grep -q -e 'c-branch-cached' -e 'c-branch-claude'; then
   echo "FAIL: git-orphaned-branches examined a directory below .cache or .claude"

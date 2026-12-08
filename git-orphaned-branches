@@ -37,9 +37,10 @@
 # So is a directory in a working tree that git cannot use, such
 # as a linked worktree whose main working tree was moved.
 #
-# A directory named `.cache` or `.claude`, such as `~/.cache` or a
-# repository's `.claude`, is not examined, nor is anything below it.  It holds
-# caches or Claude Code's state, not the user's branch directories.
+# A directory named `.cache`, `.claude`, or `.git`, such as `~/.cache`, a
+# repository's `.claude`, or a repository's git directory, is not examined,
+# nor is anything below it.  It holds caches, Claude Code's state, or a
+# repository, not the user's branch directories.
 # Likewise, the `projects` directory of a Claude Code configuration directory
 # that has some other name, such as the directory that `CLAUDE_CONFIG_DIR`
 # names, is not examined.  It holds a directory for each directory that
@@ -1011,6 +1012,35 @@ inp_remove() {
   inp_name="${inp_done}${inp_rest}"
 }
 
+# Returns 0 (true) if NAME, the last component of a directory's pathname, is
+# the name of a directory that often holds a great many directories but rarely
+# a branch directory:  `build`, `bin`, `target`, `.gradle`, or `node_modules`.
+# Such a directory is not skipped for its name alone:  a user can keep branch
+# directories in `~/bin`, for example.
+is_bulky_dir_name() {
+  case "$1" in
+    build | bin | target | .gradle | node_modules) return 0 ;;
+  esac
+  return 1
+}
+
+# Returns 0 (true) if directory $1 holds no directory, at any depth, whose name
+# matches `*-branch-*`, so that `examine_directory` would examine nothing in
+# it.  Returns 1 (false) if the user cannot read some directory in $1, which
+# might hold one.
+#
+# `find` visits directories many times faster than `examine_directory` does,
+# because `examine_directory` is a shell function.  `find` does not follow a
+# symbolic link, and neither does `examine_directory`.  `find` writes
+# newline-separated text, which cannot represent a file name that contains a
+# newline, but this function needs only whether `find` wrote anything, which
+# such a name does not obscure.
+holds_no_branch_dir() {
+  holds_no_branch_dir_found="$(find "$1" -type d -name '*-branch-*' -print 2> /dev/null)" \
+    || return 1
+  [ -z "${holds_no_branch_dir_found}" ]
+}
+
 # Examines directory $1 and every directory below it.
 #
 # The entries that remain to be examined are held in the positional
@@ -1058,14 +1088,18 @@ examine_directory() {
       # branch directory unless it holds a version-control checkout, such as
       # one that `pip install -e git+URL#egg=NAME` makes in `.venv/src/`.  So
       # skip the entries of one that holds none, which can number in the
-      # thousands.  Also skip the entries of a `.cache` or `.claude`
+      # thousands.  Also skip the entries of a `.cache`, `.claude`, or `.git`
       # directory and of a Claude Code configuration directory's `projects`
-      # directory, which hold no branch directory of the user's.
+      # directory, which hold no branch directory of the user's.  A `.git`
+      # directory does hold directories whose names match `*-branch-*`, such
+      # as `.git/worktrees/REPO-branch-NAME` for a linked worktree, but they
+      # are part of a repository, not working trees.
       case "${1##*/}" in
-        .cache | .claude) ;;
+        .cache | .claude | .git) ;;
         *)
           if ! is_claude_projects_dir "$1" \
-            && { ! is_build_output_name "${1##*/}" || ! holds_no_checkout "$1"; }; then
+            && { ! is_build_output_name "${1##*/}" || ! holds_no_checkout "$1"; } \
+            && { ! is_bulky_dir_name "${1##*/}" || ! holds_no_branch_dir "$1"; }; then
             examine_directory "$1"
           fi
           ;;
