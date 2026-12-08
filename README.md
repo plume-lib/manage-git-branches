@@ -458,6 +458,14 @@ The commands are:
   Lists directories named `*-branch-*`, below the current directory, that are
   working trees for branches that were deleted in the remote repository, or
   that hold nothing but leftovers, as for `is-deleted-branch`.
+  Also lists a directory whose branch was never pushed from its clone, if a
+  GitHub pull request from a branch of the same name landed with exactly the
+  directory's HEAD, as either the pull request's last commit or its merge
+  commit, and the directory has no uncommitted change and no untracked file
+  that git does not ignore.  Checking out a branch, or the commit that landed
+  it, after its pull request has landed leaves such a directory.  A directory
+  at the merge commit is not listed while the merge commit is the tip of the
+  default branch, because a new branch that reuses the name starts there.
   With `--remove`, removes each of them instead of printing them.
 
   Typical usage is `git-orphaned-branches --remove` or `rmgob` (see

@@ -656,12 +656,19 @@ warn_cannot_list_branches() {
 ## string otherwise.  The variable lets a caller learn the commit that the
 ## remote branch names without asking the remote again.
 ##
+## Also sets the variable `is_deleted_branch_unpushed` to a nonempty value
+## (true) if this returns status 3 because the branch has no upstream
+## configuration and the clone shows no sign that it was pushed, and to the
+## empty string (false) otherwise.  The variable lets a caller ask some other
+## source, such as GitHub, about such a branch.
+##
 ## The body lives here rather than in the command so that the other commands
 ## of this package can ask the question directly.
 is_deleted_branch() {
   is_deleted_branch_dir="$1"
   is_deleted_branch_no_usable_repository=
   is_deleted_branch_heads=
+  is_deleted_branch_unpushed=
 
   # A path that does not exist -- or that exists but is not a directory -- is
   # certainly not a working tree.  Reject it here rather than leaving it to
@@ -828,6 +835,8 @@ is_deleted_branch() {
     # branch both look like.  Answering without the network also keeps a scan
     # of many never-pushed branches, such as `git-orphaned-branches` performs,
     # from making one network request per branch.
+    # shellcheck disable=SC2034 # Callers read it; see the documentation above.
+    is_deleted_branch_unpushed=1
     return 3
   fi
 

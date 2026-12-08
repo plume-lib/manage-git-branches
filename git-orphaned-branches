@@ -22,6 +22,24 @@
 # supersedes the first one, counts only if the first pull request's author,
 # or an owner, a member, or a collaborator of the repository, wrote it.
 # `superseded_pulls` in clone-functions.sh gives the details.
+# Also lists a directory whose branch was never pushed from its clone, if a
+# GitHub pull request from a branch of the same name landed with exactly the
+# directory's HEAD.  Such a directory is what checking out a branch, or the
+# commit that landed it, leaves behind after the pull request has landed:
+# `is-deleted-branch` cannot tell it from a new branch that is not yet pushed.
+# The branch was never pushed if it has no upstream configuration and the
+# clone shows no sign of a push, as `is_deleted_branch` decides.  The pull
+# request landed with HEAD if it was merged and HEAD is either its last
+# commit or its merge commit, the commit that GitHub records as the result of
+# landing it, such as the commit that squash-merging it creates.  HEAD counts
+# as the merge commit only once the base repository's default branch has moved
+# past it:  just after the pull request lands, the default branch is at the
+# merge commit, and a new branch that reuses the name starts there.  The pull
+# request must be from the repository that `git push` in the directory
+# pushes the branch to, as for the warning above.  The directory must also
+# have no uncommitted change to a tracked file and no untracked file that git
+# does not ignore, and the remote must have no branch of that name.  (This
+# needs the `gh` command, too.)
 # Also lists directories that hold nothing but leftovers, such as Eclipse
 # `.project` files and Python `.venv` directories, which is what a branch
 # directory leaves behind when its working tree is gone; `is-deleted-branch`
@@ -192,16 +210,56 @@ print_dir() {
 }
 
 # Reports directory $1:  prints it, or, with --remove, records it for the
-# removal phase that follows the scan.
+# removal phase that follows the scan.  $2, if it is given and nonempty, is the
+# position, such as 3, that `note_landed_candidate` reserved for $1 during the
+# scan, so that the removal phase takes $1 in its order of discovery even
+# though it is reported after the scan.
 report_dir() {
   if [ -z "${remove}" ]; then
     print_dir "$1"
     return 0
   fi
-  collected=$((collected + 1))
+  if [ -n "${2-}" ]; then
+    report_dir_position="$2"
+  else
+    collected=$((collected + 1))
+    report_dir_position="${collected}"
+  fi
   # Write the pathname with no terminator, so that the reader gets back
   # exactly these bytes even for a name that ends in a newline.
-  printf '%s' "$1" > "${collect_dir}/${collected}"
+  printf '%s' "$1" > "${collect_dir}/${report_dir_position}"
+}
+
+# Reports directory $1, whose branch is gone, as `report_dir` does, unless
+# another live working tree depends on it; in that case, says why on standard
+# error instead.  $2 is as for `report_dir`.  Sets ${status} to 1 if the
+# absolute path of $1 cannot be determined.
+report_branch_dir() {
+  if ! rbd_absolute="$(absolute_path "$1")"; then
+    status=1
+    return 0
+  fi
+  # A directory that holds nothing but leftovers is no repository, so these
+  # two queries find nothing in one and cost two `git` invocations that answer
+  # "no".  That is a scan of the leftovers of deleted branches, not of every
+  # directory examined, and asking unconditionally is what keeps the guard
+  # from depending on how the directory came to be reported.
+  rbd_worktree="$(live_dependent_worktree "$1")"
+  rbd_superproject="$(live_superproject "$1")"
+  # In each of these two cases, say why rather than saying nothing:  the
+  # branch really is gone, and the user is entitled to know why this command
+  # is not offering the directory for deletion.
+  if [ -n "${rbd_worktree}" ]; then
+    # Removing this directory would remove the repository that the other
+    # worktree's `.git` file points into.
+    echo "${SCRIPT_NAME}: not listing ${rbd_absolute}, which hosts the worktree ${rbd_worktree}" >&2
+  elif [ -n "${rbd_superproject}" ]; then
+    # Removing this directory would delete part of the superproject's working
+    # tree.
+    echo "${SCRIPT_NAME}: not listing ${rbd_absolute}, which is a submodule of the working tree ${rbd_superproject}" >&2
+  else
+    report_dir "${rbd_absolute}" "${2-}"
+  fi
 }
 
 # Prints the absolute path of directory $1, with symbolic links resolved.
@@ -505,6 +563,156 @@ next_pr_candidate() {
   wacpi_dir="${npc_line#*	}"
 }
 
+# Records directory $1, whose branch `is_deleted_branch` found never to have
+# been pushed, so that `report_landed_unpushed` asks GitHub about it after the
+# scan.  With --remove, also reserves the directory's position in the removal
+# order.
+#
+# Nothing is recorded unless $1 is clean -- it has no uncommitted change to a
+# tracked file and no untracked file that git does not ignore -- because
+# `git-remove-branch-directory` does not protect untracked files, and the
+# evidence that the branch is done comes from GitHub, not from the clone.  Nor
+# is anything recorded where `pr_repositories` fails, as for
+# `note_pr_candidate`; nor if the remote that `git push` uses has a branch of
+# that name or cannot be asked, because then the branch might be someone
+# else's work in progress; nor for a directory whose pathname contains a
+# newline, which ${landed_candidates} cannot represent.
+note_landed_candidate() {
+  nlc_branch="$(current_branch "$1")" || return 0
+  # `--no-optional-locks` keeps `git status` from taking the index lock to
+  # refresh the index, which would make a concurrent `git add` or
+  # `git commit` in this directory fail.
+  nlc_changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=normal 2> /dev/null)" \
+    || return 0
+  [ -z "${nlc_changes}" ] || return 0
+  nlc_commit="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
+  pr_repositories "$1" "${nlc_branch}" || return 0
+  nlc_key="$(remote_heads_key "$1" "${pr_head_remote}")"
+  remote_heads "$1" "${pr_head_remote}" "${nlc_key}" || return 0
+  # Each line of the listing is "SHA<TAB>refname".
+  if printf '%s\n' "${remote_heads_output}" | cut -f 2 \
+    | grep -q -x -F -- "refs/heads/${pr_head_branch}"; then
+    return 0
+  fi
+  nlc_dir="$(absolute_path "$1")" || return 0
+  case "${nlc_dir}" in
+    *'
+'*) return 0 ;;
+  esac
+  nlc_position=''
+  if [ -n "${remove}" ]; then
+    collected=$((collected + 1))
+    nlc_position="${collected}"
+  fi
+  landed_candidates="${landed_candidates}${pr_base_repo}	${pr_head_repo}	${pr_head_branch}	${nlc_commit}	${nlc_position}	${nlc_dir}
+"
+}
+
+# The directories that `note_landed_candidate` has recorded, one per line,
+# each line "BASE<TAB>HEAD<TAB>BRANCH<TAB>COMMIT<TAB>POSITION<TAB>DIRECTORY",
+# where BASE and HEAD are the GitHub slugs, such as "ORG/REPO", of the base
+# and head repositories of the pull requests; BRANCH is their head branch;
+# COMMIT is the directory's HEAD, such as "3f2a9c..."; and POSITION is the
+# position, such as 3, that the directory holds in the removal order, or
+# empty without --remove.
+landed_candidates=''
+
+# Reports each directory that `note_landed_candidate` recorded whose HEAD is
+# the last commit of a merged pull request from its branch in its head
+# repository, or the merge commit of such a pull request but not the tip of
+# the base repository's default branch.  As in `warn_about_closed_prs`, one
+# GraphQL query asks about up to 50 branches of one base repository, and the
+# head repositories are filtered here.  A query asks about the 100 most
+# recently created merged pull requests of a branch, which is many more than
+# any branch name that a branch directory uses has; a directory whose pull
+# request is not among them is not reported.  If GitHub cannot be asked,
+# nothing is reported.
+report_landed_unpushed() {
+  [ -n "${landed_candidates}" ] || return 0
+  for rlu_base in $(printf '%s' "${landed_candidates}" | cut -f 1 | sort -u); do
+    rlu_entries="$(printf '%s' "${landed_candidates}" | awk -F '\t' -v base="${rlu_base}" '$1 == base')"
+    while [ -n "${rlu_entries}" ]; do
+      report_landed_unpushed_in "${rlu_base}" "$(printf '%s\n' "${rlu_entries}" | sed -n -e '1,50p')"
+      rlu_entries="$(printf '%s\n' "${rlu_entries}" | sed -e '1,50d')"
+    done
+  done
+}
+
+# Usage: report_landed_unpushed_in BASE ENTRIES
+# Does the work of `report_landed_unpushed` for ENTRIES, at most 50 lines of
+# ${landed_candidates} whose base repository is BASE.
+report_landed_unpushed_in() {
+  rlui_base="$1"
+  rlui_entries="$2"
+  # shellcheck disable=SC2016 # GraphQL variables, not shell ones.
+  rlui_decl='$owner: String!, $name: String!'
+  rlui_fields=''
+  set -- -f "owner=${rlui_base%%/*}" -f "name=${rlui_base#*/}"
+  rlui_index=0
+  rlui_rest="${rlui_entries}
+"
+  while [ -n "${rlui_rest}" ]; do
+    next_landed_candidate
+    rlui_decl="${rlui_decl}, \$b${rlui_index}: String!"
+    rlui_fields="${rlui_fields} b${rlui_index}: pullRequests(headRefName: \$b${rlui_index}, states: [MERGED], first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { headRefOid mergeCommit { oid } headRepository { nameWithOwner } } }"
+    set -- "$@" -f "b${rlui_index}=${rlui_branch}"
+    rlui_index=$((rlui_index + 1))
+  done
+  # The first line is "tip TIP", where TIP is the commit at the tip of the
+  # base repository's default branch, or "-" if it has none.  Each other line
+  # is "ALIAS HEAD LAST MERGE" for one merged pull request, where HEAD is its
+  # head repository, LAST is its last commit, and MERGE is its merge commit;
+  # HEAD and MERGE are "-" when GitHub records none.
+  # shellcheck disable=SC2016 # jq variables, not shell ones.
+  rlui_results="$(gh api graphql \
+    -f query="query(${rlui_decl}) { repository(owner: \$owner, name: \$name) { defaultBranchRef { target { oid } }${rlui_fields} } }" \
+    "$@" --hostname github.com --jq '.data.repository
+      | "tip \(.defaultBranchRef.target.oid // "-")",
+        (del(.defaultBranchRef) | to_entries[] | .key as $k
+          | .value.nodes[] | "\($k) \(.headRepository.nameWithOwner // "-") \(.headRefOid) \(.mergeCommit.oid // "-")")' \
+    < /dev/null 2> /dev/null)" || return 0
+  rlui_index=0
+  rlui_rest="${rlui_entries}
+"
+  while [ -n "${rlui_rest}" ]; do
+    next_landed_candidate
+    # GitHub ignores the case of a repository's name, so a remote URL can
+    # spell it differently than GitHub's answer does.  A merge commit at the
+    # tip of the default branch is also where a new branch that reuses the
+    # name starts, so it does not count.  GitHub's merge, squash, and rebase
+    # all create a new commit, so a last commit is never that tip.
+    if printf '%s\n' "${rlui_results}" | awk -v alias="b${rlui_index}" \
+      -v head="${rlui_head_repo}" -v commit="${rlui_commit}" \
+      '$1 == "tip" { tip = $2; next }
+       $1 == alias && tolower($2) == tolower(head) { if ($3 == commit) last = 1; else if ($4 == commit) merge = 1 }
+       END { exit !(last || (merge && commit != tip)) }'; then
+      report_branch_dir "${rlui_dir}" "${rlui_position}"
+    fi
+    rlui_index=$((rlui_index + 1))
+  done
+}
+
+# Usage: next_landed_candidate
+# A helper for `report_landed_unpushed_in`:  removes the first line from
+# ${rlui_rest}, which holds lines of ${landed_candidates}, each followed by a
+# newline, and sets ${rlui_head_repo}, ${rlui_branch}, ${rlui_commit},
+# ${rlui_position}, and ${rlui_dir} to its fields.
+next_landed_candidate() {
+  nlc_line="${rlui_rest%%
+*}"
+  rlui_rest="${rlui_rest#*
+}"
+  nlc_line="${nlc_line#*	}"
+  rlui_head_repo="${nlc_line%%	*}"
+  nlc_line="${nlc_line#*	}"
+  rlui_branch="${nlc_line%%	*}"
+  nlc_line="${nlc_line#*	}"
+  rlui_commit="${nlc_line%%	*}"
+  nlc_line="${nlc_line#*	}"
+  rlui_position="${nlc_line%%	*}"
+  rlui_dir="${nlc_line#*	}"
+}
+
 # Usage: removal_commands DIRECTORY REMOTE BRANCH COMMIT
 # Prints the commands that delete the branch BRANCH from a remote REMOTE, such
 # as "origin", of the working tree DIRECTORY, and then remove DIRECTORY, one
@@ -543,7 +751,7 @@ removal_commands() {
   [ -n "$4" ] || return 0
   rc_head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
   [ "${rc_head}" = "$4" ] || return 0
-  rc_changes="$(git -C "$1" status --porcelain --untracked-files=no 2> /dev/null)" \
+  rc_changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=no 2> /dev/null)" \
     || return 0
   [ -z "${rc_changes}" ] || return 0
   [ -z "$(live_dependent_worktree "$1")" ] || return 0
@@ -823,37 +1031,14 @@ check_directory() {
   is_deleted_status=$?
   case "${is_deleted_status}" in
     # `cd` prints its own diagnostic on failure.
-    0)
-      if ! dir_absolute="$(absolute_path "$dir")"; then
-        status=1
-      else
-        # A directory that holds nothing but leftovers is no
-        # repository, so these two queries find nothing in one and cost two
-        # `git` invocations that answer "no".  That is a scan of the leftovers
-        # of deleted branches, not of every directory examined, and asking
-        # unconditionally is what keeps the guard from depending on how the
-        # directory came to be reported.
-        dependent_worktree="$(live_dependent_worktree "$dir")"
-        dependent_superproject="$(live_superproject "$dir")"
-        # In each of these two cases, say why rather than saying nothing:
-        # the branch really was deleted, and the user is entitled to know
-        # why this command is not offering the directory for deletion.
-        if [ -n "${dependent_worktree}" ]; then
-          # Removing this directory would remove the repository that the
-          # other worktree's `.git` file points into.
-          echo "${SCRIPT_NAME}: not listing ${dir_absolute}, which hosts the worktree ${dependent_worktree}" >&2
-        elif [ -n "${dependent_superproject}" ]; then
-          # Removing this directory would delete part of the superproject's
-          # working tree.
-          echo "${SCRIPT_NAME}: not listing ${dir_absolute}, which is a submodule of the working tree ${dependent_superproject}" >&2
-        else
-          report_dir "${dir_absolute}"
-        fi
-      fi
-      ;;
+    0) report_branch_dir "$dir" ;;
     1) note_pr_candidate "$dir" < /dev/null ;;
     2) warn_if_not_in_working_tree "$dir" ;;
-    3) ;;
+    3)
+      if [ -n "${is_deleted_branch_unpushed}" ]; then
+        note_landed_candidate "$dir" < /dev/null
+      fi
+      ;;
     *)
       echo "${SCRIPT_NAME}: is_deleted_branch returned status ${is_deleted_status} on: $dir" >&2
       status=1
@@ -1216,6 +1401,7 @@ if ! build_branch_dir_map "${branch_dir_map}" "${path_pattern}"; then
 fi
 examine_directory .
 warn_about_closed_prs
+report_landed_unpushed
 
 # Prints the pathname collected as $1, followed by an `x`.  The caller strips
 # the `x`:  a command substitution removes trailing newlines, and this is what
@@ -1270,6 +1456,9 @@ if [ -n "${remove}" ]; then
   removed_index=$((collected + 1))
   while [ "${removed_index}" -gt 1 ]; do
     removed_index=$((removed_index - 1))
+    # A position that `note_landed_candidate` reserved for a directory that
+    # GitHub did not confirm holds no file.
+    [ -e "${collect_dir}/${removed_index}" ] || continue
     removed_dir="$(collected_dir "${removed_index}")"
     removed_dir="${removed_dir%x}"
     if holds_kept_dir "${removed_dir}"; then
