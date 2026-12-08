@@ -1071,6 +1071,53 @@ class ClassifyTest(unittest.TestCase):
             status = rerun_failed_ci.main()
         return status, output.getvalue().removeprefix(f"{f.name}: ").rstrip("\n")
 
+    def classify_transience(self, log: str, existing: tuple[str, ...] = ()) -> tuple[int, str]:
+        """Run rerun-failed-ci --classify as classify does, but omit why a failure is not transient.
+
+        A test of whether a failure is transient uses this procedure, so that the test does
+        not depend on the suffix that says why a failure is not transient, such as the
+        Gradle task that failed.
+
+        Args:
+            log: the text of a log.
+            existing: the URLs that serve a file; no other URL serves one.
+
+        Returns:
+            The exit status, and the output after the file name, or the empty string if
+            that output starts with "not transient".
+        """
+        status, output = self.classify(log, existing)
+        return status, "" if output.startswith("not transient") else output
+
+    def test_gradle_failure(self) -> None:
+        """A log of a failed Gradle build yields the task that failed and the first error."""
+        log = (
+            "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+            "> Compilation failed; see the compiler error output for details.\n"
+            "  /src/A.java:3: error: cannot find symbol\n* Try:"
+        )
+        self.assertEqual(
+            self.classify(log),
+            (
+                1,
+                (
+                    "not transient; Gradle task :compileJava failed: /src/A.java:3: error: cannot"
+                    " find symbol"
+                ),
+            ),
+        )
+        self.assertEqual(
+            self.classify(f"The following files had format violations:\n{log}"),
+            (
+                1,
+                (
+                    "not transient; formatting check failed: The following files had format"
+                    " violations:; Gradle task :compileJava failed: /src/A.java:3: error: cannot"
+                    " find symbol"
+                ),
+            ),
+        )
+
     def test_transient(self) -> None:
         """A log that shows a transient failure yields the line that shows it."""
         for log, reason in [
@@ -1440,7 +1487,7 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(self.classify(log), (0, reason or log.splitlines()[-1]))
 
     def test_not_transient(self) -> None:
-        """A log that does not show a transient failure yields nothing."""
+        """A log that does not show a transient failure yields no transient failure."""
         for log in [
             "Execution failed for task ':spotlessJavaCheck'.\nBUILD FAILED in 28s",
             # A test's listing of the classes of the JDK names exceptions that no code threw.
@@ -1721,7 +1768,7 @@ class ClassifyTest(unittest.TestCase):
             ),
         ]:
             with self.subTest(log=log):
-                self.assertEqual(self.classify(log), (1, ""))
+                self.assertEqual(self.classify_transience(log), (1, ""))
 
     def test_missing_artifact_exists(self) -> None:
         """A log in which Gradle did not find artifacts that exist now is transient."""
@@ -1950,7 +1997,7 @@ class ClassifyTest(unittest.TestCase):
             ),
         ]:
             with self.subTest(log=log, existing=existing):
-                self.assertEqual(self.classify(log, existing), expected)
+                self.assertEqual(self.classify_transience(log, existing), expected)
 
     def test_missing_plugin_exists(self) -> None:
         """A log in which Gradle did not find a plugin that exists now is transient."""
@@ -2064,7 +2111,7 @@ class ClassifyTest(unittest.TestCase):
             ),
         ]:
             with self.subTest(log=log, existing=existing):
-                self.assertEqual(self.classify(log, existing), expected)
+                self.assertEqual(self.classify_transience(log, existing), expected)
 
     def test_maven_missing_artifact_exists(self) -> None:
         """A log in which Maven did not find artifacts that exist now is transient."""
@@ -2281,7 +2328,7 @@ class ClassifyTest(unittest.TestCase):
             (f"{foo_not_found}\nBUILD FAILED in 3s", (foo_jar,), (1, "")),
         ]:
             with self.subTest(log=log, existing=existing):
-                self.assertEqual(self.classify(log, existing), expected)
+                self.assertEqual(self.classify_transience(log, existing), expected)
 
     def test_maven_unreadable_project(self) -> None:
         """A log in which Maven could not read a POM because of a missing artifact."""
@@ -3996,6 +4043,85 @@ class ExamineLogTest(unittest.TestCase):
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).formatting, expected)
 
+    def test_gradle_failure(self) -> None:
+        """Gradle's report of why the last run of Gradle failed is summarized."""
+        compiler_error = (
+            "/src/CFAbstractStore.java:1220: error: [interning:not.interned] attempting to use"
+            " a non-@Interned comparison operand"
+        )
+        for log, expected in [
+            # The compiler error, not the warning or the "> " line, is the detail.
+            (
+                (
+                    "/src/A.java:3: warning: [deprecation] f() is deprecated\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':framework:checkInterning' (registered in build"
+                    " file 'build.gradle').\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /src/A.java:3: warning: [deprecation] f() is deprecated\n"
+                    f"  {compiler_error}\n  2 errors\n\n* Try:\n> Run with --scan."
+                ),
+                f"Gradle task :framework:checkInterning failed: {compiler_error}",
+            ),
+            # Without a compiler error, the first "> " line is the detail.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':checker:test'.\n"
+                    "> There were failing tests. See the report at: file:///r/index.html\n"
+                    "* Try:"
+                ),
+                (
+                    "Gradle task :checker:test failed: There were failing tests. See the report"
+                    " at: file:///r/index.html"
+                ),
+            ),
+            # A report that names no task.
+            (
+                (
+                    "* What went wrong:\nA problem occurred evaluating root project 'x'.\n"
+                    "> Could not find method foo().\n* Try:"
+                ),
+                (
+                    "Gradle build failed: A problem occurred evaluating root project 'x': Could not"
+                    " find method foo()."
+                ),
+            ),
+            # A period or colon at the end of the first line is omitted before the detail.
+            (
+                (
+                    "* What went wrong:\nPlugin [id: 'x'] was not found in any of the following"
+                    " sources:\n\n- Gradle Core Plugins\n> Some other problem."
+                ),
+                (
+                    "Gradle build failed: Plugin [id: 'x'] was not found in any of the following"
+                    " sources: Some other problem."
+                ),
+            ),
+            # A report with no details.
+            ("* What went wrong:\nExecution failed for task ':jar'.", "Gradle task :jar failed"),
+            # Only the first failure is summarized.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':a'.\n* Try:\n"
+                    "* What went wrong:\nExecution failed for task ':b'.\n* Try:"
+                ),
+                "Gradle task :a failed",
+            ),
+            # Only the last run of Gradle by gradlew-retry is examined.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                    "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                    f"{GRADLEW_RETRYING}\nerror: cannot find symbol"
+                ),
+                None,
+            ),
+            ("* What went wrong:\n\n* Try:", None),
+            ("BUILD FAILED in 3s", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).gradle, expected)
+
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
         examination = rerun_failed_ci.examine_log(
@@ -4003,7 +4129,9 @@ class ExamineLogTest(unittest.TestCase):
         )
         self.assertEqual(
             examination,
-            rerun_failed_ci.LogExamination(None, "The following files had format violations:"),
+            rerun_failed_ci.LogExamination(
+                None, "The following files had format violations:", None
+            ),
         )
 
 
