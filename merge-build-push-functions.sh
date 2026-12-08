@@ -1295,18 +1295,23 @@ merge_build_push() {
         merge_build_failed "commit ${merge_failed_commit}" ''
         return 1
       elif [ "${merge_fix_status}" -ne 0 ]; then
-        report_agent_session "${merge_fix_message}"
+        # The log holds the output of the last build, which might have been
+        # of the agent's changes.  The agent might have changed HEAD, so the
+        # diagnostics below name the commit that failed to build.
+        # shellcheck disable=SC2154 # set by `fix_failed_build`, in agent-functions.sh
+        if [ "${fix_built}" = failed ]; then
+          save_failed_build_log "${merge_log}" "${merge_failed_commit}-$6"
+        fi
+        # `fix_failed_build` removed the copy of the build's output that the
+        # agent read, so a session that continues the agent's work needs the
+        # saved output instead.  prune-agent-todo.awk recognizes this line.
+        report_agent_session "${merge_fix_message}" "The copy of the build's output that the instructions of $6 name no longer exists; the output of the failed build is in ${merge_failed_log}."
         # Like the other diagnostics about the build, this one names the
         # directory in which the build ran, not the top level of the working
         # tree.
         cd -- "${merge_dir}" || true
-        # The log holds the output of the last build, which might have been
-        # of the agent's changes.  The agent might have changed HEAD, so the
-        # diagnostic names the commit that failed to build.
-        # shellcheck disable=SC2154 # set by `fix_failed_build`, in agent-functions.sh
         case "${fix_built}" in
           failed)
-            save_failed_build_log "${merge_log}" "${merge_failed_commit}-$6"
             merge_build_failed "commit ${merge_failed_commit} with the changes that $6 staged to fix its build" ''
             ;;
           succeeded)
