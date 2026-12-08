@@ -306,7 +306,7 @@ if [ "$(cat "${STUB_LOG}")" != "$(printf '%s\n' claude claude claude claude)" ];
   fail "build-fixing agent that fails without changing any file: expected claude to run 4 times, but ran: $(cat "${STUB_LOG}")"
 fi
 todo="${feature_dir}/AGENT-TODO.md"
-if ! grep -q -x -F "claude, an AI agent, failed before changing anything, and it is not ready to run, as when it cannot reach its service.  Once claude can run, running the same command again asks it to fix the build, so no person needs to." "${todo}" \
+if ! grep -q -x -F "claude, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to." "${todo}" \
   || grep -q 'claude --resume ' "${todo}"; then
   fail "build-fixing agent that fails without changing any file: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
@@ -317,7 +317,7 @@ check_not_pushed "build fix while the agent is not ready"
 if [ -s "${STUB_LOG}" ]; then
   fail "build fix while the agent is not ready: an agent ran: $(cat "${STUB_LOG}")"
 fi
-if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to fix the build, so no person needs to." "${todo}" \
+if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to." "${todo}" \
   || grep -q 'failed before changing anything' "${todo}" \
   || [ "$(grep -c '^## Fix the build' "${todo}")" -ne 1 ]; then
   fail "build fix while the agent is not ready: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
@@ -346,7 +346,7 @@ git -C "${feature_dir}" commit -q -a -m "Change feature as main does"
 git -C "${feature_dir}" push -q
 feature_head="$(git -C "${feature_dir}" rev-parse HEAD)"
 todo="${feature_dir}/AGENT-TODO.md"
-not_ready_line="claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
+not_ready_line="claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
 ## The directory is a physical path, as on macOS, where the temporary
 ## directory is under a symbolic link.
 build_failed_line="The build failed in $(cd "${feature_dir}" && pwd -P)."

@@ -15,10 +15,12 @@
 # Stub `claude` and `codex` commands stand in for the agents.  Environment
 # variables STUB_MODE and STUB_BUILD say what the stubs do, the `codex`
 # stub prints no session id if STUB_NO_SESSION is set, and the check that an
-# agent is ready to run fails if STUB_READY is "fail".  A stub that fails
-# without changing anything acts as if its service were unavailable:  the
-# next check that it is ready to run fails, unless STUB_READY is "ok".  Each
-# check that an agent is ready to run appends a line to ${STUB_LOG}.ready.
+# agent is ready to run fails, as for an agent that is not logged in, if
+# STUB_READY is "fail", and as for an agent whose service is unavailable, if
+# STUB_READY is "unavailable".  A stub that fails without changing anything
+# acts as if its service were unavailable:  the next check that it is ready
+# to run fails, unless STUB_READY is "ok".  Each check that an agent is
+# ready to run appends a line to ${STUB_LOG}.ready.
 #
 # Each test creates its repositories under a temporary directory, which it
 # removes when it exits.
@@ -175,8 +177,9 @@ fail() {
 mkdir "${WORK_DIR}/test-bin"
 cat > "${WORK_DIR}/test-bin/claude" << 'EOF'
 #!/bin/sh
-# `agent_ready` checks that the agent can run; ${STUB_READY} "fail" makes
-# the check fail.  So does an outage that `stub_outage` recorded, once.
+# `agent_ready` checks that the agent can run; ${STUB_READY} "fail" or
+# "unavailable" makes the check fail.  So does an outage that `stub_outage`
+# recorded, once.
 case "$(basename -- "$0") $*" in
   "codex exec --skip-git-repo-check "* | "claude "*--no-session-persistence*)
     basename -- "$0" >> "${STUB_LOG}.ready"
@@ -184,7 +187,7 @@ case "$(basename -- "$0") $*" in
       echo "Not logged in"
       exit 1
     fi
-    if [ -e "${STUB_LOG}.outage" ]; then
+    if [ "${STUB_READY:-}" = unavailable ] || [ -e "${STUB_LOG}.outage" ]; then
       rm -f -- "${STUB_LOG}.outage"
       echo "Service unavailable"
       exit 1

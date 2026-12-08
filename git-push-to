@@ -304,7 +304,16 @@
 # ready to run:  before it first asks the agent to resolve a merge's
 # conflicts or to fix a build, this script asks the agent for a one-word
 # reply, which fails if the agent is not logged in, has reached a usage
-# limit, or cannot reach its service.
+# limit, or cannot reach its service.  A failed request might succeed later,
+# as when the agent's service was briefly unavailable, or when a busy
+# machine kept the agent from replying within 120 seconds, so this script
+# makes it again, up to 2 more times, each after a pause of
+# $MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE seconds, 60 by default.  This script
+# does not make it again if the agent said that it is not logged in or has
+# reached a usage limit.  After all those requests fail, this script makes
+# only one request for each later directory that needs the agent.  The
+# entry of AGENT-TODO.md about an agent that was not ready to run (see
+# below) gives the exit status and the output of the last request.
 # The agent runs in a sandbox, which requires a recent version of it:
 # Claude Code with the `--restricted` option and the setting
 # `permissions.blockReadsOutsideWorkingDirectories`, or Codex with permission

@@ -163,6 +163,12 @@ The commands are:
   If the agent fails without changing anything, as when its service is
   briefly unavailable, `git-push-to` runs it again, up to 2 more times (see
   `MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE` and `MANAGE_GIT_BRANCHES_LLM_TIMEOUT`).
+  Before it first runs the agent, `git-push-to` checks that the agent is
+  ready to run, as it is not when it is not logged in.  If a check fails in
+  a way that might not last, as when the agent's service is briefly
+  unavailable, `git-push-to` makes the check again, up to 2 more times, each
+  after the same pause.  After all those checks fail, `git-push-to` checks
+  only once for each later directory that needs the agent.
 
   If the agent fails, or if `git-push-to` rejects its work, `git-push-to`
   prints a command that continues
@@ -669,7 +675,10 @@ takes effect when it is set to a non-empty value.
 * `MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE`: the number of seconds that
   `git-push-to`, `git-pull-from`, `git-pull-upstream`, and `git-rebase-to`
   wait before running an AI agent again after it failed without changing any
-  file, as when its service was briefly unavailable.  The default is 60.
+  file, as when its service was briefly unavailable, and before checking
+  again whether an AI agent is ready to run; `fix-renovate-prs` waits as
+  long before checking again whether Claude Code is ready to run.  The
+  default is 60.
 * `MANAGE_GIT_BRANCHES_RENOVATE_TIMEOUT`: the number of seconds that
   `fix-renovate-prs` lets Claude Code run on one pull request.  A session
   that runs longer is stopped, and nothing is pushed.  The default is 7200

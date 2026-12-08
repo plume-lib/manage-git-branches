@@ -1694,7 +1694,7 @@ esac
 pat_merge_rerun="## Finish the merge in progress (git-push-to, 2026-11-11 09:00:00)
 
 The merge of commit ${pat_second} is in progress in ${pat_dir}.
-claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to.
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to.
 Finish it (resolve its conflicts and commit it), or abort it with \`git merge --abort\`; then delete this entry."
 pat_merge_help="## Finish the merge in progress (git-push-to, 2026-11-11 09:01:00)
 
@@ -1704,11 +1704,11 @@ Finish it (resolve its conflicts and commit it), or abort it with \`git merge --
 pat_build_rerun="## Fix the build after merging branch 'main' (git-push-to, 2026-11-11 09:02:00)
 
 The build failed in ${pat_dir}.
-claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
 pat_build_rerun_other="## Fix the build after merging branch 'main' (git-push-to, 2026-11-11 09:03:00)
 
 The build failed in /elsewhere.
-claude, an AI agent, did not run, because it was not ready to run, as when it is not logged in.  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
 printf '%s\n' "${pat_second}" > "${pat_merge_head}"
 write_todo "${pat_preamble}" "${pat_merge_rerun}" "${pat_merge_help}" "${pat_build_rerun}" "${pat_build_rerun_other}"
 prune_todo 0
@@ -1859,7 +1859,7 @@ exec '${pat_awk}' "\$@"
 EOF
 chmod +x "${pat_bin}/awk"
 write_todo "${pat_preamble}" "${pat_person}" "${pat_build}"
-# shellcheck disable=SC2031
+# shellcheck disable=SC2030,SC2031
 pat_output="$(cd "${pat_dir}" && PATH="${pat_bin}:${PATH}" && prune_agent_todo 1 2>&1)" \
   || fail "prune_agent_todo, concurrent append: returned a nonzero status: ${pat_output}"
 check_todo "concurrent append" "${pat_preamble}" "${pat_person}" "${pat_build}" "${pat_other_tree}"
@@ -2015,5 +2015,123 @@ check_other_program "AGENT-TODO.md" no 'changed a file: AGENT-TODO.md'
 check_other_program "name with spaces" no 'created a file: x.  Commit the merge now'
 check_other_program "name with a backquote" no 'created a file: a`b'
 check_other_program "line of another form" no 'commit the merge now'
+
+## Usage: check_agent_ready_summary DESCRIPTION STATUS OUTPUT EXPECTED
+## Calls `fail`, which exits the test with a diagnostic, unless
+## `agent_ready_summary STATUS OUTPUT` prints EXPECTED.
+check_agent_ready_summary() {
+  cars_actual="$(agent_ready_summary "$2" "$3")"
+  [ "${cars_actual}" = "$4" ] \
+    || fail "agent_ready_summary, $1: printed [${cars_actual}], not [$4]"
+}
+check_agent_ready_summary "one line" 1 'Not logged in' \
+  'it exited with status 1 and said "Not logged in"'
+check_agent_ready_summary "no output" 1 '' 'it exited with status 1'
+check_agent_ready_summary "time limit" 143 '' \
+  'it was ended by signal 15, as when it does not reply within 120 seconds'
+check_agent_ready_summary "several lines" 1 "$(printf '%s\n' '  Error:' '' '	Service   unavailable  ')" \
+  'it exited with status 1 and said "Error: Service unavailable"'
+## Codex's header ends with the request, which the summary omits with the
+## header; the error message follows.
+check_agent_ready_summary "Codex header" 1 "$(printf '%s\n' 'OpenAI Codex v0.50.0 (research preview)' '--------' 'workdir: /' 'model: gpt-5-codex' 'provider: openai' 'approval: never' 'sandbox: read-only' 'reasoning effort: high' 'reasoning summaries: auto' 'session id: 0199a213-81c0-7800-8aa1-bbab2a035a53' '--------' 'user' "${agent_ready_prompt}" 'ERROR: stream disconnected before completion')" \
+  'it exited with status 1 and said "ERROR: stream disconnected before completion"'
+## A long output keeps its last 300 characters:  here, 148 copies of " a"
+## and " END".
+cars_long="$(
+  i=0
+  while [ "${i}" -lt 200 ]; do
+    echo a
+    i=$((i + 1))
+  done
+  echo END
+)"
+cars_tail="$(
+  i=0
+  while [ "${i}" -lt 148 ]; do
+    printf ' a'
+    i=$((i + 1))
+  done
+) END"
+check_agent_ready_summary "long output" 1 "${cars_long}" \
+  "it exited with status 1 and said \"...${cars_tail}\""
+## The limit counts characters, not bytes:  "é" is two bytes in UTF-8.
+cars_as="$(
+  i=0
+  while [ "${i}" -lt 299 ]; do
+    printf 'a'
+    i=$((i + 1))
+  done
+)"
+check_agent_ready_summary "multibyte characters, kept" 1 "é${cars_as}" \
+  "it exited with status 1 and said \"é${cars_as}\""
+check_agent_ready_summary "multibyte characters, truncated" 1 "Xé${cars_as}" \
+  "it exited with status 1 and said \"...é${cars_as}\""
+## The cut falls between characters when the first character that it drops
+## is multibyte.
+check_agent_ready_summary "multibyte character, dropped" 1 "éé${cars_as}" \
+  "it exited with status 1 and said \"...é${cars_as}\""
+
+## A stub `claude` prints ${AR_OUTPUT} and exits with status 1.
+mkdir "${WORK_DIR}/ar-bin"
+cat > "${WORK_DIR}/ar-bin/claude" << 'EOF'
+#!/bin/sh
+printf '%s\n' "${AR_OUTPUT}"
+exit 1
+EOF
+chmod +x "${WORK_DIR}/ar-bin/claude"
+## Usage: check_agent_ready DESCRIPTION OUTPUT EXPECTED_STATUS
+## Calls `fail`, which exits the test with a diagnostic, unless
+## `agent_ready claude`, for a `claude` that prints OUTPUT and fails, returns
+## EXPECTED_STATUS:  2 for a failure that lasts, and 1 for one that might
+## not.
+check_agent_ready() {
+  car_status=0
+  # shellcheck disable=SC2030,SC2031
+  (cd "${WORK_DIR}" && PATH="${WORK_DIR}/ar-bin:${PATH}" && AR_OUTPUT="$2" && export AR_OUTPUT && agent_ready claude) > /dev/null 2>&1 \
+    || car_status=$?
+  [ "${car_status}" -eq "$3" ] \
+    || fail "agent_ready, $1: returned ${car_status}, not $3"
+}
+check_agent_ready "not logged in" 'Not logged in · Please run /login' 2
+check_agent_ready "invalid API key" 'Invalid API key · Please run /login' 2
+check_agent_ready "expired token" 'OAuth token has expired. Please obtain a new token or refresh your existing token.' 2
+check_agent_ready "unauthorized" 'ERROR: unexpected status 401 Unauthorized: Missing bearer authentication in header' 2
+check_agent_ready "Claude usage limit" 'Claude AI usage limit reached|1764000000' 2
+check_agent_ready "Codex usage limit" 'ERROR: You have hit your usage limit. Try again in 3 hours.' 2
+check_agent_ready "credit" 'Credit balance is too low' 2
+check_agent_ready "authentication error" 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}' 2
+check_agent_ready "service unavailable" 'Service unavailable' 1
+check_agent_ready "authentication service unavailable" 'Authentication service temporarily unavailable' 1
+check_agent_ready "overloaded" 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' 1
+check_agent_ready "rate limit" 'Rate limit exceeded' 1
+check_agent_ready "rate limit reached" 'Rate limit reached for gpt-5 in organization org-abc on tokens per min' 1
+check_agent_ready "error logged" 'Error logged to /tmp/claude.log: Service unavailable' 1
+check_agent_ready "no output" '' 1
+
+## After every check of one call of `agent_available` fails, a later call
+## in the same run makes only one check.
+# shellcheck disable=SC2031
+car_output="$( (MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE=0 && cd "${WORK_DIR}/working-tree" \
+  && PATH="${WORK_DIR}/ar-bin:${PATH}" && AR_OUTPUT='Service unavailable' \
+  && export AR_OUTPUT \
+  && { agent_available claude || echo "first call failed"; } \
+  && { agent_available claude || echo "second call failed"; }) 2>&1)"
+car_checks="$(printf '%s\n' "${car_output}" | grep -c 'checking again')"
+case "${car_output}" in
+  *"first call failed"*"second call failed"*) ;;
+  *) fail "agent_available, two calls: wrong output: ${car_output}" ;;
+esac
+[ "${car_checks}" -eq "${agent_retries}" ] \
+  || fail "agent_available, two calls: checked again ${car_checks} times, not ${agent_retries}: ${car_output}"
+
+## An unknown agent is not checked again, and the reason says why it did not
+## run.
+car_output="$(MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE=0 && cd "${WORK_DIR}" \
+  && { agent_available true || echo "reason: ${agent_unavailable_reason}"; } 2>&1)"
+case "${car_output}" in
+  *"checking again"*) fail "agent_available, unknown agent: checked again: ${car_output}" ;;
+  *"reason: true, an AI agent, did not run, because it was not ready to run:  it is neither claude nor codex.") ;;
+  *) fail "agent_available, unknown agent: wrong output: ${car_output}" ;;
+esac
 
 echo "${SCRIPT_NAME}: OK"
