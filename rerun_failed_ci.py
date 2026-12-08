@@ -562,8 +562,10 @@ DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*{_SOURCE_FILE}:\d+: [\w-]+:")
 # "/home/USER/actions-runner/_work/REPO/REPO/" or "C:\actions-runner\_work\REPO\REPO\" (a
 # self-hosted GitHub Actions runner), "/home/vsts/work/1/s/" (Azure Pipelines on Linux; on
 # macOS and Windows, Azure Pipelines uses "/Users/runner/work/1/s/" and "D:\a\1\s\"), or
-# "/home/circleci/project/" (CircleCI).  It does not match the directory of another
-# repository that a job clones beside its own, such as "/__w/REPO/OTHER-REPO/".
+# "/home/circleci/project/" or "/root/project/" (CircleCI's default directory "~/project",
+# in CircleCI's own image or in a Docker image whose user is root).  It does not match the
+# directory of another repository that a job clones beside its own, such as
+# "/__w/REPO/OTHER-REPO/".
 CI_WORKSPACE_RE = re.compile(
     r"(?:file://)?(?:"
     r"(?:/home/runner/work|/Users/runner/work|/__w|/(?:[^\s:]*/)?_work)"
@@ -572,7 +574,7 @@ CI_WORKSPACE_RE = re.compile(
     r"[\\/](?P<windows_repo>[^\\/]+)[\\/](?P=windows_repo)[\\/]"
     r"|(?:/home/vsts/work|/Users/runner/work)/\d+/s/"
     r"|/?[A-Za-z]:[\\/]a[\\/]\d+[\\/]s[\\/]"
-    r"|/home/circleci/project/"
+    r"|/home/circleci/project/|/root/project/"
     r")"
 )
 

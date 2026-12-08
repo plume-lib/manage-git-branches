@@ -4292,6 +4292,15 @@ class ExamineLogTest(unittest.TestCase):
                 "/Users/runner/work/1/s/a.c:3:5: error: unknown type name 'foo'",
                 "a.c:3:5: error: unknown type name 'foo'",
             ),
+            # CircleCI, in its own image and in a Docker image whose user is root.
+            (
+                "/home/circleci/project/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                f"/root/project/{nullness}",
+                nullness,
+            ),
             (
                 "a.c:1:10: fatal error: a.h: No such file or directory",
                 "a.c:1:10: fatal error: a.h: No such file or directory",
