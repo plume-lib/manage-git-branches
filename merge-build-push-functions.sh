@@ -1093,7 +1093,7 @@ refuse_uncommitted_changes() {
       if [ "${ruc_count}" -gt 5 ]; then
         ruc_list="${ruc_list}, and $((ruc_count - 5)) more"
       fi
-      echo "${SCRIPT_NAME}: processes whose current directory is in ${ruc_top}, so that somebody might be working there:  ${ruc_list}" >&2
+      echo "${SCRIPT_NAME}: processes whose current directory is in ${ruc_top}, which suggests that somebody is working there:  ${ruc_list}" >&2
     fi
   fi
   return 1
