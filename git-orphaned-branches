@@ -667,8 +667,8 @@ wnwt_newline='
 warn_if_not_in_working_tree() {
   # Resolve the parent rather than $1, which the user might be unable to
   # enter, such as a directory that only another user can search.
-  # `build_branch_dir_map` records no symbolic link, so the last component of
-  # $1 needs no resolving.  `cd` prints its own diagnostic on failure.
+  # `examine_directory` skips each symbolic link, so the last component of $1
+  # needs no resolving.  `cd` prints its own diagnostic on failure.
   if ! wnwt_parent="$(absolute_path "${1%/*}")"; then
     status=1
     return 0
@@ -1024,9 +1024,11 @@ inp_remove() {
 # directory for each of them and for each directory that holds one.  For
 # example, for `./a/b-branch-c` it creates `$1/a` and `$1/a/b-branch-c`.  The
 # map omits each directory below a directory named `.cache`, `.claude`, or
-# `.git`, and each directory behind a symbolic link.  Returns 0 if it created
-# the whole map, and 1 otherwise, after `mkdir` has said why on standard
-# error.
+# `.git`, each directory behind a symbolic link, and each directory that `find`
+# reaches through a pathname that matches the pattern $2, such as the escaped
+# relative pathname of the directory that holds $1, with everything below it.
+# Returns 0 if it created the whole map, and 1 otherwise, after `mkdir` has
+# said why on standard error.
 #
 # `find` visits directories many times faster than a shell function can.
 # It passes the pathnames that it finds to `sh` as arguments, which hold any
@@ -1035,11 +1037,11 @@ inp_remove() {
 # set this shell's variables, which is why it records the pathnames as
 # directories instead.  It creates a whole batch of them with one `mkdir`,
 # in $1, because each pathname has the form `./A/B`:  a run of `mkdir` for
-# each one would cost more than the walk that `find` replaces, in a tree that
-# holds thousands of `*-branch-*` directories, such as the test reports that
-# Gradle names for the path of a branch directory.  If `mkdir` fails, `sh`
-# removes the file `$1.ok`, which this function creates first, and so it
-# tells this function.
+# each one would cost more than a walk of the whole tree by a shell function,
+# in a tree that holds thousands of `*-branch-*` directories, such as the test
+# reports that Gradle names for the path of a branch directory.  If `mkdir`
+# fails, `sh` removes the file `$1.ok`, which this function creates first, and
+# so it tells this function and each later batch, which then creates nothing.
 #
 # `find` writes a diagnostic about each directory that the user cannot read
 # or cannot enter.  Such a directory is no error here:  `find` still reports
@@ -1050,45 +1052,78 @@ build_branch_dir_map() {
   if ! mkdir -- "$1" || ! : > "$1.ok"; then
     return 1
   fi
-  find . \( -name .cache -o -name .claude -o -name .git \) -type d -prune \
+  find . \( -path "$2" -o \( -name .cache -o -name .claude -o -name .git \) \
+    -type d \) -prune \
     -o -type d -name '*-branch-*' -exec sh -c '
       exec 2>&3
       map="$1"
       shift
-      if ! (cd -- "${map}" && mkdir -p -- "$@"); then
+      if [ -f "${map}.ok" ] && ! (cd -- "${map}" && mkdir -p -- "$@"); then
         rm -f -- "${map}.ok"
         exit 1
       fi' sh "$1" {} + 3>&2 2> /dev/null
   [ -f "$1.ok" ]
 }
 
+# Sets ${path_pattern} to $1 with a backslash before each character that is
+# special in a pattern of `find -path`:  `*`, `?`, `[`, `]`, and `\`.  For
+# example, for `./a[1]` it sets `./a\[1\]`.
+quote_path_pattern() {
+  qpp_rest="$1"
+  path_pattern=
+  while :; do
+    case "${qpp_rest}" in
+      *[][*?\\]*) ;;
+      *) break ;;
+    esac
+    qpp_before="${qpp_rest%%[][*?\\]*}"
+    qpp_rest="${qpp_rest#"${qpp_before}"}"
+    path_pattern="${path_pattern}${qpp_before}\\${qpp_rest%"${qpp_rest#?}"}"
+    qpp_rest="${qpp_rest#?}"
+  done
+  path_pattern="${path_pattern}${qpp_rest}"
+}
+
 # Examines each directory below directory $1 that the map in
-# ${branch_dir_map} holds, as `examine_entry` does.  $1 is `.` or has the
-# form `./A/B`.
+# ${branch_dir_map} holds, as `examine_entry` does, or, if ${branch_dir_map}
+# is empty, each directory below $1.  $1 is `.` or has the form `./A/B`.
 #
 # The map, which `build_branch_dir_map` makes, holds only the directories
-# that are or that hold a `*-branch-*` directory, so this function visits
-# them and no others.  It lists the entries of the map rather than letting
-# `find` give the order, because a shell glob sorts the entries of a
-# directory, whereas `find` lists them in whatever order the file system
-# returns them.  So the directories are examined in the same order in every
-# run, and the directories in a directory are examined before any directory
-# that follows it.
+# that are or that hold a `*-branch-*` directory, so this function descends
+# into them and no others.  It lists the entries of the directory itself, not
+# those of the map, and asks the map only whether an entry is in it.  The map
+# lives on the file system that holds the temporary directory, which can
+# fold names together that the scanned tree keeps apart, such as `Foo` and
+# `foo` on a file system that ignores case:  then the map answers yes for
+# both, and this function examines a directory more than it has to, but never
+# misses or misnames one.  It lists the entries rather than letting `find`
+# give the order, because a shell glob sorts the entries of a directory,
+# whereas `find` lists them in whatever order the file system returns them.
+# So the directories are examined in the same order in every run, and the
+# directories in a directory are examined before any directory that follows
+# it.
+#
+# Like `build_branch_dir_map`, this function skips each symbolic link, each
+# directory named `.cache`, `.claude`, or `.git`, and the directory
+# ${temp_dir_relative}, so that it examines the same directories whether or
+# not it has a map.
 #
 # The entries that remain to be examined are held in the positional
 # parameters, which a shell makes local to a function call:  the recursive
 # call gets positional parameters of its own, and this call's are intact when
 # it returns, so the recursion needs no variable that it could clobber.
 examine_directory() {
-  set -- "${branch_dir_map}${1#.}"/* "${branch_dir_map}${1#.}"/.*
+  set -- "$1"/* "$1"/.*
   while [ "$#" -gt 0 ]; do
     case "${1##*/}" in
-      '.' | '..') ;;
+      '.' | '..' | .cache | .claude | .git) ;;
       *)
         # A pattern that matched nothing, which the shell leaves unexpanded,
-        # names no directory, so this test skips it.
-        if [ -d "$1" ]; then
-          examine_entry ".${1#"${branch_dir_map}"}"
+        # names no directory, so the test of `-d` skips it.
+        if [ "$1" != "${temp_dir_relative}" ] \
+          && { [ -z "${branch_dir_map}" ] || [ -d "${branch_dir_map}${1#.}" ]; } \
+          && [ -d "$1" ] && [ ! -L "$1" ]; then
+          examine_entry "$1"
         fi
         ;;
     esac
@@ -1117,11 +1152,12 @@ examine_entry() {
   # `pip install -e git+URL#egg=NAME` makes in `.venv/src/`.  So skip the
   # entries of one that holds none.  Also skip the entries of a bare
   # repository and of a Claude Code configuration directory's `projects`
-  # directory, which hold no branch directory of the user's.  The map omits
-  # the entries of a `.cache`, `.claude`, or `.git` directory, for the same
-  # reason.  A `.git` directory or a bare repository does hold directories
-  # whose names match `*-branch-*`, such as `worktrees/REPO-branch-NAME` for a
-  # linked worktree, but they are part of a repository, not working trees.
+  # directory, which hold no branch directory of the user's.
+  # `examine_directory` skips a `.cache`, `.claude`, or `.git` directory, for
+  # the same reason.  A `.git` directory or a bare repository does hold
+  # directories whose names match `*-branch-*`, such as
+  # `worktrees/REPO-branch-NAME` for a linked worktree, but they are part of a
+  # repository, not working trees.
   if ! is_claude_projects_dir "$1" && ! is_bare_repository "$1" \
     && { ! is_build_output_name "${1##*/}" || ! holds_no_checkout "$1"; }; then
     examine_directory "$1"
@@ -1140,10 +1176,27 @@ case "${PWD}" in
   "${examine_root}" | '' | [!/]*) examine_root_logical= ;;
   *) examine_root_logical="${PWD}" ;;
 esac
+# The temporary directory's pathname relative to the current directory, as
+# `examine_directory` spells it, if it lies below the current directory, as
+# it does when TMPDIR is `~/tmp` and the current directory is `~`, and empty
+# otherwise.  The walk skips it, because the map in it holds a copy of each
+# `*-branch-*` directory.
+temp_dir_relative=
+if temp_dir_physical="$(absolute_path "${temp_dir}")"; then
+  case "${temp_dir_physical}" in
+    "${examine_root%/}"/*) temp_dir_relative=".${temp_dir_physical#"${examine_root%/}"}" ;;
+  esac
+fi
+# A `find -path` pattern that matches ${temp_dir_relative} and nothing else;
+# an empty pattern matches no pathname.
+path_pattern=
+if [ -n "${temp_dir_relative}" ]; then
+  quote_path_pattern "${temp_dir_relative}"
+fi
 branch_dir_map="${temp_dir}/map"
-if ! build_branch_dir_map "${branch_dir_map}"; then
-  echo "${SCRIPT_NAME}: cannot record the directories named *-branch-* in ${temp_dir}" >&2
-  exit 1
+if ! build_branch_dir_map "${branch_dir_map}" "${path_pattern}"; then
+  echo "${SCRIPT_NAME}: warning: cannot record the directories named *-branch-* in ${temp_dir}, so examining every directory" >&2
+  branch_dir_map=
 fi
 examine_directory .
 warn_about_closed_prs
