@@ -457,10 +457,11 @@ FORMATTING_RE = re.compile("|".join(f"(?:{p})" for p in FORMATTING_PATTERNS), re
 # `ruff --fix` or `end-of-file-fixer`, can change files too.
 HOOK_MODIFIED_FILES_RE = re.compile(r"\s*- files were modified by this hook\s*$")
 # Matches the line in which pre-commit or prek names a hook that formats code, such as
-# "- hook id: ruff-format", "- hook id: gofmt", or "- hook id: black".  Group 1 is the
-# hook's id.  pre-commit prints that line before HOOK_MODIFIED_FILES_RE's line.
+# "- hook id: ruff-format", "- hook id: gofmt", "- hook id: gradle-spotless", or "- hook
+# id: black".  Group 1 is the hook's id.  pre-commit prints that line before
+# HOOK_MODIFIED_FILES_RE's line.
 FORMATTER_HOOK_RE = re.compile(
-    r"\s*- hook id: (\S*(?:format|fmt)\S*|autopep8|black|isort|prettier|yapf)\s*$"
+    r"\s*- hook id: (\S*(?:format|fmt|spotless)\S*|autopep8|black|isort|prettier|yapf)\s*$"
 )
 # Matches the line in which pre-commit or prek names a hook, as in "- hook id: ruff".
 HOOK_ID_RE = re.compile(r"\s*- hook id: ")

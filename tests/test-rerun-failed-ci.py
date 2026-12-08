@@ -3975,6 +3975,14 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 "hook ruff-format modified files",
             ),
+            # Spotless, run by Gradle from a local hook, as in typetools/checker-framework.
+            (
+                (
+                    "spotless formatting.......Failed\n\x1b[2m- hook id: gradle-spotless\x1b[0m\n"
+                    "\x1b[2m- files were modified by this hook\x1b[0m\n"
+                ),
+                "hook gradle-spotless modified files",
+            ),
             # A hook that is not a formatter.
             (
                 (
