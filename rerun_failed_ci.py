@@ -281,6 +281,22 @@ job's line ends with "; formatting check failed: hook HOOK-ID modified files", a
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
 
+If the log of a job that did not fail transiently contains a line in which a compiler
+reports an error in a source file, such as javac's "src/A.java:12: error: cannot find
+symbol", then the job's line ends with "; error: " and the first such line of the log,
+as in "  build: not transient; error: src/A.java:12: error: cannot find symbol", so that
+a reader learns what failed without reading the log.  If the job's line also reports
+that a formatting check failed, then "; error: " follows that report.  The suffix omits
+the directory that holds the repository's working tree on the CI service's runner, such
+as "/home/runner/work/REPO/REPO/" on GitHub Actions, so that the file's name is relative
+to the repository.  COMPILER_ERROR_PATTERNS below lists the forms of diagnostic that
+this command recognizes, which include those of javac (and of a checker that runs in
+javac), gcc, clang, the Kotlin compiler, and Maven's compiler plugin.  A compiler's
+warning, such as "src/A.java:12: warning: [deprecation] ...", is not an error.  Unlike
+a failed formatting check, a compiler's error does not prevent this command from
+reporting that a job failed transiently, if another line of the job's log shows a
+transient failure.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -325,8 +341,10 @@ With `--classify`, this command reruns nothing and contacts no server other than
 public repositories, such as Maven Central, where Gradle or Maven searched for an
 artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
 one that shows a transient failure, it prints the line that shows it.  For each one that
-shows that a formatting check failed, it prints "not transient; formatting check failed: "
-and the line that shows it.  It does not recognize a run that its concurrency group
+shows no transient failure but shows that a formatting check failed or that a compiler
+reported an error, it prints "not transient" and the suffixes "; formatting check failed:
+" and "; error: " that are described above, as in "not transient; error: src/A.java:12:
+error: cannot find symbol".  It does not recognize a run that its concurrency group
 cancelled, because that requires asking GitHub about newer runs.  The exit status is 0 if
 every LOG-FILE shows a transient failure, and 1 otherwise.
 
@@ -464,6 +482,50 @@ FORMATTER_HOOK_RE = re.compile(
 )
 # Matches the line in which pre-commit or prek names a hook, as in "- hook id: ruff".
 HOOK_ID_RE = re.compile(r"\s*- hook id: ")
+
+# Matches the name of a source file in a compiler's diagnostic, such as "src/A.java",
+# "/home/runner/work/REPO/REPO/src/A.java", or "D:\a\REPO\REPO\src\A.java".  The name
+# contains no whitespace and, except for a Windows drive letter, no colon.
+_SOURCE_FILE = r"(?:[A-Za-z]:)?[^\s:]+"
+# Each matches the start of a line in which a compiler reports an error in a source file,
+# after the line's leading whitespace and after the "##[error]" with which GitHub Actions
+# shows an error annotation.  The group "file" is the name of the source file.
+COMPILER_ERROR_PATTERNS = [
+    # javac, a checker that runs in javac (such as a checker of the Checker Framework or
+    # Error Prone), or javadoc, which give a line number, as in "src/A.java:12: error:
+    # cannot find symbol"; or gcc, clang, or another compiler that also gives a column
+    # number, as in "a.c:3:5: error: unknown type name 'foo'" or "a.c:1:10: fatal error:
+    # a.h: No such file or directory".  A warning, as in "src/A.java:12: warning:
+    # [deprecation] ...", does not match.
+    rf"(?P<file>{_SOURCE_FILE}):\d+:(?:\d+:)? (?:fatal )?error:",
+    # The Kotlin compiler, as in "e: file:///home/runner/work/REPO/REPO/src/A.kt:3:5
+    # Unresolved reference: foo", "e: /home/runner/work/REPO/REPO/build.gradle.kts:12:5:
+    # Unresolved reference: foo", or, from older versions, "e: src/A.kt: (3, 5):
+    # Unresolved reference: foo".
+    rf"e: (?P<file>(?:file://)?{_SOURCE_FILE})(?::\d+:\d+\b|: \(\d+, \d+\): )",
+    # Maven's compiler plugin, as in "[ERROR] /home/runner/work/REPO/REPO/src/A.java:[12,5]
+    # cannot find symbol".
+    rf"\[ERROR\] (?P<file>{_SOURCE_FILE}):\[\d+,\d+\] ",
+]
+COMPILER_ERROR_RES = [re.compile(rf"\s*(?:##\[error\])?{p}") for p in COMPILER_ERROR_PATTERNS]
+# Matches the start of the name of a file in the working tree of a CI job's repository:
+# a "file://" prefix, if any, and the directory that holds the working tree on the CI
+# service's runner, such as "/home/runner/work/REPO/REPO/" (GitHub Actions on Linux),
+# "/Users/runner/work/REPO/REPO/" (GitHub Actions on macOS), "D:\a\REPO\REPO\" (GitHub
+# Actions on Windows), "/__w/REPO/REPO/" (a GitHub Actions job that runs in a container),
+# "/home/vsts/work/1/s/" (Azure Pipelines on Linux; on macOS and Windows, Azure Pipelines
+# uses "/Users/runner/work/1/s/" and "D:\a\1\s\"), or "/home/circleci/project/"
+# (CircleCI).  It does not match the directory of another repository that a job clones
+# beside its own, such as "/__w/REPO/OTHER-REPO/".
+CI_WORKSPACE_RE = re.compile(
+    r"(?:file://)?(?:"
+    r"(?:/home/runner/work|/Users/runner/work|/__w)/(?P<repo>[^/]+)/(?P=repo)/"
+    r"|[A-Za-z]:\\a\\(?P<windows_repo>[^\\]+)\\(?P=windows_repo)\\"
+    r"|(?:/home/vsts/work|/Users/runner/work)/\d+/s/"
+    r"|[A-Za-z]:\\a\\\d+\\s\\"
+    r"|/home/circleci/project/"
+    r")"
+)
 
 # Matches a line in which git shows a message from the server, such as the server's
 # explanation of why it refused a request:  "remote: Permission to ORG/REPO.git denied to
@@ -2048,6 +2110,36 @@ def formatting_failure(lines: list[str]) -> str | None:
     return None
 
 
+def compiler_error(lines: list[str]) -> str | None:
+    """Return the first line of a log in which a compiler reports an error.
+
+    A line reports it if a regular expression of COMPILER_ERROR_RES matches the line and
+    FORMATTING_RE does not.  FORMATTING_RE matches clang-format's "a.c:3:5: error: code
+    should be clang-formatted [-Wclang-format-violations]", which formatting_failure
+    reports instead.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.  They omit shell trace lines and a script that the CI service
+            echoes before running it, so a diagnostic in such a line is ignored.
+
+    Returns:
+        The first line that reports an error, without leading whitespace, without the
+        prefix of the source file's name that CI_WORKSPACE_RE matches, and truncated to
+        200 characters, as in "src/A.java:12: error: cannot find symbol" for
+        "/home/runner/work/REPO/REPO/src/A.java:12: error: cannot find symbol"; or None
+        if no line reports an error.
+    """
+    for line in lines:
+        match = next((m for regex in COMPILER_ERROR_RES if (m := regex.match(line))), None)
+        if match and not FORMATTING_RE.search(line):
+            start = match.start("file")
+            workspace = CI_WORKSPACE_RE.match(line, start)
+            relative = line[:start] + line[workspace.end() :] if workspace else line
+            return relative.lstrip()[:200]
+    return None
+
+
 class LogExamination(NamedTuple):
     """What the log of a failed CI job shows about the job's failure.
 
@@ -2057,10 +2149,26 @@ class LogExamination(NamedTuple):
             shows that a formatting check failed.
         formatting: the line that shows that a formatting check of the job failed, as
             formatting_failure returns it, or None if the log shows no such failure.
+        error: the line in which a compiler reports an error, as compiler_error returns
+            it, or None if the log shows no such error.
     """
 
     transient: str | None
     formatting: str | None
+    error: str | None
+
+    def not_transient_suffix(self) -> str:
+        """Return the text that follows "not transient" in a report of the job's failure.
+
+        Returns:
+            "; formatting check failed: " and formatting, if formatting is not None,
+            followed by "; error: " and error, if error is not None, as in "; formatting
+            check failed: The following files had format violations:; error:
+            src/A.java:12: error: cannot find symbol"; or "" if both are None.
+        """
+        formatting = f"; formatting check failed: {self.formatting}" if self.formatting else ""
+        error = f"; error: {self.error}" if self.error else ""
+        return formatting + error
 
 
 def examine_log(log: str) -> LogExamination:
@@ -2068,7 +2176,8 @@ def examine_log(log: str) -> LogExamination:
 
     A log that shows that a formatting check failed shows no transient failure, even if
     some line of it matches TRANSIENT_RE, because the formatting check fails the same way
-    when the job is rerun.  The lines that `examined_lines` omits are ignored.
+    when the job is rerun.  A compiler's error, by contrast, does not change whether the
+    log shows a transient failure.  The lines that `examined_lines` omits are ignored.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -2078,7 +2187,9 @@ def examine_log(log: str) -> LogExamination:
     """
     lines = examined_lines(log)
     formatting = formatting_failure(lines)
-    return LogExamination(None if formatting else transient_reason(lines), formatting)
+    return LogExamination(
+        None if formatting else transient_reason(lines), formatting, compiler_error(lines)
+    )
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -2560,12 +2671,7 @@ class JobRun(NamedTuple):
         if examination.transient is not None:
             return cls.transiently_failed(examination.transient)
         if log.read:
-            suffix = (
-                f"; formatting check failed: {examination.formatting}"
-                if examination.formatting
-                else ""
-            )
-            return cls(f"not transient{suffix}", None, examined=True)
+            return cls(f"not transient{examination.not_transient_suffix()}", None, examined=True)
         return cls.unexamined("log cannot be read")
 
     @classmethod
@@ -2702,10 +2808,15 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
 
 
 def classify(files: list[str]) -> int:
-    """Print the line of each log file that shows a transient or formatting failure.
+    """Print what each log file shows about the failure of its job.
 
-    For a log that shows a failed formatting check, the printed line is "FILE: not
-    transient; formatting check failed: " and the line that shows it.
+    For a log that shows a transient failure, the printed line is "FILE: " and the line
+    that shows it.  For a log that shows no transient failure but shows a failed
+    formatting check or a compiler's error, the printed line is "FILE: not transient"
+    followed by the suffix that LogExamination.not_transient_suffix returns, as in "FILE:
+    not transient; formatting check failed: The following files had format violations:"
+    or "FILE: not transient; error: src/A.java:12: error: cannot find symbol".  For any
+    other log, this prints nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
@@ -2729,8 +2840,9 @@ def classify(files: list[str]) -> int:
             print(f"{name}: {examination.transient}")
             continue
         status = 1
-        if examination.formatting is not None:
-            print(f"{name}: not transient; formatting check failed: {examination.formatting}")
+        suffix = examination.not_transient_suffix()
+        if suffix:
+            print(f"{name}: not transient{suffix}")
     return status
 
 
@@ -2940,26 +3052,25 @@ class Rerunner:
             self.not_all_transient = reason
 
     def report_real_failure(
-        self, job: str, formatting: str | None, timed_out: bool = False
+        self, job: str, examination: LogExamination, timed_out: bool = False
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
         The printed line is "  JOB: not transient", or "  JOB: timed out, not transient" if
-        timed_out.  If formatting is not None, the printed line ends with "; formatting
-        check failed: " and formatting, as in "  build: not transient; formatting check
-        failed: The following files had format violations:".
+        timed_out, followed by the suffix that examination.not_transient_suffix returns, as
+        in "  build: not transient; formatting check failed: The following files had format
+        violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
+        symbol".
 
         With stop_if_not_transient, this also prints "Examining no more jobs:  JOB did not
         fail transiently." and sets stopped.
 
         Args:
             job: the name of a job, such as "build".
-            formatting: the line that shows that a formatting check of the job failed, as
-                formatting_failure returns it, or None if the job's log shows no such
-                failure.
+            examination: what the job's log shows, as examine_log returns it.
             timed_out: True if the job ran longer than its time limit.
         """
-        suffix = f"; formatting check failed: {formatting}" if formatting else ""
+        suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
@@ -3257,8 +3368,9 @@ class Rerunner:
             stage_attempts[name] = max(stage_attempts.get(name, 0), attempts)
             log = logs[job["id"]].result()
             reason: str | Cancelled | None
-            # The line that shows that a formatting check of the job failed, or None.
-            formatting: str | None = None
+            # What the job's log shows, or an empty examination if this does not examine
+            # the log.
+            examination = LogExamination(None, None, None)
             if (
                 job["result"] == AZURE_CANCELLED
                 and not JOB_TIMEOUT_RE.search(log.text)
@@ -3270,7 +3382,8 @@ class Rerunner:
                 # A job that ran longer than its time limit, or that has a failed task, is
                 # examined like a failed one, because the hang or the task's failure is
                 # usually a problem with the code.
-                reason, formatting = examine_log(log.text)
+                examination = examine_log(log.text)
+                reason = examination.transient
             if (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
@@ -3297,7 +3410,7 @@ class Rerunner:
                 if reason is not CANCELLED:
                     transient_jobs.setdefault(name, []).append((job, reason))
             elif log.read:
-                self.report_real_failure(job["name"], formatting)
+                self.report_real_failure(job["name"], examination)
                 self.record_failed_steps(
                     job["name"],
                     f"{build_url}&view=logs&j={job['id']}",
@@ -3610,9 +3723,10 @@ class Rerunner:
                     )
                     all_transient = False
                     continue
-                reason, formatting = examine_log(log)
+                examination = examine_log(log)
+                reason = examination.transient
                 if reason is None:
-                    self.report_real_failure(job["name"], formatting)
+                    self.report_real_failure(job["name"], examination)
                     self.record_failed_steps(
                         job["name"],
                         f"{pipeline}/workflows/{workflow}/jobs/{job['job_number']}",
@@ -4039,7 +4153,7 @@ class Rerunner:
                     continue
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
-                    self.report_real_failure(job["name"], examination.formatting, timed_out)
+                    self.report_real_failure(job["name"], examination, timed_out)
                     record_job_failed_steps()
                     if self.stopped:
                         return
