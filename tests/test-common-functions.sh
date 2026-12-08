@@ -2051,6 +2051,18 @@ cars_tail="$(
 ) END"
 check_agent_ready_summary "long output" 1 "${cars_long}" \
   "it exited with status 1 and said \"...${cars_tail}\""
+## The limit counts characters, not bytes:  "é" is two bytes in UTF-8.
+cars_as="$(
+  i=0
+  while [ "${i}" -lt 299 ]; do
+    printf 'a'
+    i=$((i + 1))
+  done
+)"
+check_agent_ready_summary "multibyte characters, kept" 1 "é${cars_as}" \
+  "it exited with status 1 and said \"é${cars_as}\""
+check_agent_ready_summary "multibyte characters, truncated" 1 "Xé${cars_as}" \
+  "it exited with status 1 and said \"...é${cars_as}\""
 
 ## A stub `claude` prints ${AR_OUTPUT} and exits with status 1.
 mkdir "${WORK_DIR}/ar-bin"
@@ -2079,7 +2091,9 @@ check_agent_ready "unauthorized" 'ERROR: unexpected status 401 Unauthorized: Mis
 check_agent_ready "Claude usage limit" 'Claude AI usage limit reached|1764000000' 2
 check_agent_ready "Codex usage limit" 'ERROR: You have hit your usage limit. Try again in 3 hours.' 2
 check_agent_ready "credit" 'Credit balance is too low' 2
+check_agent_ready "authentication error" 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}' 2
 check_agent_ready "service unavailable" 'Service unavailable' 1
+check_agent_ready "authentication service unavailable" 'Authentication service temporarily unavailable' 1
 check_agent_ready "overloaded" 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' 1
 check_agent_ready "rate limit" 'Rate limit exceeded' 1
 check_agent_ready "no output" '' 1

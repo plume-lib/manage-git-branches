@@ -136,9 +136,10 @@ agent_ready_time_limit=120
 ## failed for a reason that lasts, such as "Not logged in · Please run
 ## /login", "Invalid API key", "OAuth token has expired", "401
 ## Unauthorized", "Claude AI usage limit reached", "You've hit your usage
-## limit", or "Credit balance is too low", but not "Service unavailable" or
-## "Rate limit exceeded", which a later request can avoid.
-agent_lasting_failure_RE='log ?in|logged|api key|auth|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|limit reached|credit balance'
+## limit", or "Credit balance is too low", but not "Service unavailable",
+## "Authentication service temporarily unavailable", or "Rate limit
+## exceeded", which a later request can avoid.
+agent_lasting_failure_RE='log ?in|logged|api key|oauth token|token (has )?expired|authentication[_ ](error|failed)|not authenticated|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|limit reached|credit balance'
 agent_ready() {
   case "$1" in
     claude)
@@ -206,9 +207,21 @@ agent_ready_summary() {
   agent_ready_summary_output="$(printf '%s\n' "$2" \
     | awk -v prompt="${agent_ready_prompt}" '$0 == prompt { n = 0; next } { line[++n] = $0 } END { for (i = 1; i <= n; i++) print line[i] }' \
     | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')"
-  if [ "${#agent_ready_summary_output}" -gt 300 ]; then
-    agent_ready_summary_output="...$(printf '%s' "${agent_ready_summary_output}" | tail -c 300)"
-  fi
+  # Counts UTF-8 characters, not bytes, from the end:  each byte that is not
+  # a continuation byte, \200 through \277, begins a character.  The C locale
+  # makes awk see bytes, whatever the user's locale.
+  agent_ready_summary_output="$(printf '%s\n' "${agent_ready_summary_output}" \
+    | LC_ALL=C awk '{ s = s (NR > 1 ? "\n" : "") $0 }
+        END {
+          chars = 0
+          for (i = length(s); i >= 1; i--) {
+            if (substr(s, i, 1) !~ /^[\200-\277]$/ && ++chars > 300) {
+              printf "...%s", substr(s, i + 1)
+              exit
+            }
+          }
+          printf "%s", s
+        }')"
   if [ -n "${agent_ready_summary_output}" ]; then
     printf ' and said "%s"' "${agent_ready_summary_output}"
   fi
