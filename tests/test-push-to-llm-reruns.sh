@@ -562,24 +562,22 @@ else
   stop_agent
 
   ## A rerun leaves the merge in progress if the current directory of a
-  ## running agent cannot be read, here because a stand-in `readlink` fails
-  ## for it.  The stand-in matters only where /proc is read.
-  if [ -d /proc/self ]; then
-    mkdir "${WORK_DIR}/readlink-bin"
-    cat > "${WORK_DIR}/readlink-bin/readlink" << READLINK_EOF
+  ## running agent cannot be read, here because a stand-in `find` omits it,
+  ## as `find` omits a process that forbids reading its current directory.
+  ## The stand-in matters only where `find` reads /proc (see `processes_in`).
+  if [ -n "$(find /proc/self/cwd -maxdepth 0 -printf '%l' 2> /dev/null)" ]; then
+    mkdir "${WORK_DIR}/find-bin"
+    cat > "${WORK_DIR}/find-bin/find" << FIND_EOF
 #!/bin/sh
-if [ "\$#" -eq 1 ] && [ "\$1" = "/proc/\${UNREADABLE_CWD_PID}/cwd" ]; then
-  exit 1
-fi
-exec '$(command -v readlink)' "\$@"
-READLINK_EOF
-    chmod +x "${WORK_DIR}/readlink-bin/readlink"
+'$(command -v find)' "\$@" | grep -v "^/proc/\${UNREADABLE_CWD_PID} "
+FIND_EOF
+    chmod +x "${WORK_DIR}/find-bin/find"
     setup_case rerun-agent-unreadable
     push_to none --llm
     : > "${STUB_LOG}"
     start_agent "${feature_dir}" || fail "the stand-in agent did not start"
     saved_path="${PATH}"
-    PATH="${WORK_DIR}/readlink-bin:${PATH}"
+    PATH="${WORK_DIR}/find-bin:${PATH}"
     UNREADABLE_CWD_PID="${agent_pid}"
     export UNREADABLE_CWD_PID
     push_to good --llm

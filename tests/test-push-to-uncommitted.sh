@@ -20,12 +20,14 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")"
 # The signal handlers re-raise the signal with the handler removed, so that
 # the script dies of the signal rather than resuming where it was
 # interrupted, and so that the caller sees that it was killed by a signal.
-# The process id of a process that the test runs in a directory, as when
-# someone works there, or empty.
-WORKER=''
+# The process ids, separated by blanks, of the processes that the test runs
+# in a directory, as when someone works there.
+WORKERS=''
 cleanup() {
-  if [ -n "${WORKER}" ]; then
-    kill "${WORKER}" 2> /dev/null || true
+  if [ -n "${WORKERS}" ]; then
+    # Splitting at blanks yields the process ids.
+    # shellcheck disable=SC2086
+    kill ${WORKERS} 2> /dev/null || true
   fi
   rm -rf "${WORK_DIR}"
 }
@@ -129,21 +131,44 @@ if ! grep -q "^git-push-to:   edited.txt (modified [0-9]* days ago)\$" "${WORK_D
   fail "diagnostic for uncommitted changes does not say when edited.txt was modified: $(cat "${WORK_DIR}/stderr")"
 fi
 if [ "${reads_cwds}" -eq 1 ] \
-  && ! grep -q "no process of this user, other than git-push-to and the processes that started it, has its current directory in ${FEATURE}\$" "${WORK_DIR}/stderr"; then
+  && ! grep -q -E "no process of this user, other than git-push-to and the processes that started it, has its current directory in ${FEATURE}(\$|, unless one of the processes below does\$)" "${WORK_DIR}/stderr"; then
   fail "diagnostic for uncommitted changes does not say that no process works in ${FEATURE}: $(cat "${WORK_DIR}/stderr")"
 fi
+
+## Usage: await_sleep PID
+## Returns once `ps` names process PID "sleep", as it does once the subshell
+## that the test started has changed directory and run `exec sleep`.  On
+## macOS, `ps` names it "/bin/sleep".  Fails the test if `ps` does not name
+## it "sleep" within 10 seconds.
+await_sleep() {
+  as_tries=0
+  while :; do
+    as_command="$(ps -o comm= -p "$1")" || true
+    if [ "${as_command##*/}" = sleep ]; then
+      return 0
+    fi
+    as_tries=$((as_tries + 1))
+    if [ "${as_tries}" -gt 10 ]; then
+      fail "ps names process $1 \"${as_command}\", not \"sleep\""
+    fi
+    sleep 1
+  done
+}
 
 ## The diagnostic says that a file is deleted, and names a process that works
 ## in the directory, but not one that works in another directory.
 rm "${FEATURE}/feature.txt"
 (cd "${FEATURE}" && exec sleep 300) &
-WORKER=$!
+worker_pid=$!
+WORKERS="${worker_pid}"
 (cd "${MAIN}" && exec sleep 300) &
-other_worker=$!
+other_worker_pid=$!
+WORKERS="${WORKERS} ${other_worker_pid}"
+await_sleep "${worker_pid}"
+await_sleep "${other_worker_pid}"
 "${COMMANDS_DIR}/git-push-to" --no-llm "${MAIN}" "${FEATURE}" 2> "${WORK_DIR}/stderr" || true
-worker_pid="${WORKER}"
-kill "${WORKER}" "${other_worker}"
-WORKER=''
+kill "${worker_pid}" "${other_worker_pid}"
+WORKERS=''
 git -C "${FEATURE}" checkout -q -- feature.txt
 if ! grep -q "^git-push-to:   feature.txt (deleted)\$" "${WORK_DIR}/stderr"; then
   fail "diagnostic for uncommitted changes does not say that feature.txt is deleted: $(cat "${WORK_DIR}/stderr")"

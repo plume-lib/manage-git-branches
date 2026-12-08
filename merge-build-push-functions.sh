@@ -1064,9 +1064,9 @@ version of it.  This merge brings the rest of it, from commit ${mlph_short_p}." 
 ## working tree, or those that a failed attempt to fix the build left staged
 ## (see `fix_failed_build`).  The lines of the diagnostic after its first one
 ## help a reader decide whether somebody is still editing:  they list the
-## files and when each was last modified (see `uncommitted_file_ages`), and
-## the processes whose current directory is in the working tree (see
-## `processes_in`).
+## files and when each was last modified (see `uncommitted_file_ages`), the
+## processes whose current directory is in the working tree, and the
+## processes whose current directory it cannot read (see `processes_in`).
 refuse_uncommitted_changes() {
   # core.quotePath=false keeps `git status` from quoting a name that
   # contains a non-ASCII character, which would hide the file from
@@ -1083,20 +1083,36 @@ refuse_uncommitted_changes() {
   echo "${SCRIPT_NAME}: the files with uncommitted changes, most recently modified first:" >&2
   uncommitted_file_ages "${ruc_top}" "${ruc_status}" | sed -e "s/^/${SCRIPT_NAME}:   /" >&2
   if ruc_processes="$(processes_in "${ruc_top}")"; then
-    if [ -z "${ruc_processes}" ]; then
+    ruc_inside="$(printf '%s\n' "${ruc_processes}" | sed -n -e 's/^in //p')"
+    ruc_unreadable="$(printf '%s\n' "${ruc_processes}" | sed -n -e 's/^unreadable //p')"
+    if [ -n "${ruc_inside}" ]; then
+      echo "${SCRIPT_NAME}: processes whose current directory is in ${ruc_top}, which suggests that somebody is working there:  $(process_list_text "${ruc_inside}")" >&2
+    elif [ -z "${ruc_unreadable}" ]; then
       echo "${SCRIPT_NAME}: no process of this user, other than ${SCRIPT_NAME} and the processes that started it, has its current directory in ${ruc_top}" >&2
     else
-      # At most 5 processes, as "bash (process 4242)", separated by commas.
-      ruc_count="$(printf '%s\n' "${ruc_processes}" | wc -l | tr -d ' ')"
-      ruc_list="$(printf '%s\n' "${ruc_processes}" | sed -n -e '1,5s/^\([0-9]*\) \(.*\)/\2 (process \1)/p' \
-        | paste -s -d ',' - | sed -e 's/,/, /g')"
-      if [ "${ruc_count}" -gt 5 ]; then
-        ruc_list="${ruc_list}, and $((ruc_count - 5)) more"
-      fi
-      echo "${SCRIPT_NAME}: processes whose current directory is in ${ruc_top}, which suggests that somebody is working there:  ${ruc_list}" >&2
+      echo "${SCRIPT_NAME}: no process of this user, other than ${SCRIPT_NAME} and the processes that started it, has its current directory in ${ruc_top}, unless one of the processes below does" >&2
+    fi
+    if [ -n "${ruc_unreadable}" ]; then
+      echo "${SCRIPT_NAME}: processes whose current directory ${SCRIPT_NAME} cannot read, so that it might be in ${ruc_top}:  $(process_list_text "${ruc_unreadable}")" >&2
     fi
   fi
   return 1
+}
+
+## Usage: process_list_text PROCESSES
+## Prints, on one line, the first 5 processes of PROCESSES, separated by
+## commas, as in "bash (process 4242), sleep (process 4243)", followed by a
+## count such as ", and 3 more" if PROCESSES lists more.  PROCESSES has one
+## line per process, such as "4242 bash":  a process id, a blank, and a
+## command name.
+process_list_text() {
+  plt_count="$(printf '%s\n' "$1" | wc -l | tr -d ' ')"
+  plt_list="$(printf '%s\n' "$1" | sed -n -e '1,5s/^\([0-9]*\) \(.*\)/\2 (process \1)/p' \
+    | paste -s -d ',' - | sed -e 's/,/, /g')"
+  if [ "${plt_count}" -gt 5 ]; then
+    plt_list="${plt_list}, and $((plt_count - 5)) more"
+  fi
+  printf '%s\n' "${plt_list}"
 }
 
 ## Usage: uncommitted_file_ages DIRECTORY STATUS
@@ -1165,12 +1181,15 @@ uncommitted_file_ages() (
     esac
   done
   # `ls -t` sorts the files by modification time, most recent first, with a
-  # single command for all of them.
+  # single command for all of them.  `ls` prints each name as it is, unless
+  # $QUOTING_STYLE tells GNU `ls` to quote it, or $CLICOLOR_FORCE tells BSD
+  # `ls`, as on macOS, to color it.
   # shellcheck disable=SC2086
   ufa_sorted="$(
     set -- ${ufa_present}
+    unset CLICOLOR_FORCE
     if [ "$#" -gt 0 ] && cd -- "${ufa_top}"; then
-      ls -d -t -- "$@" 2> /dev/null
+      QUOTING_STYLE=literal ls -d -t -- "$@" 2> /dev/null
     fi
   )"
   ufa_shown=0

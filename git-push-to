@@ -250,10 +250,10 @@
 #    "claude" or "codex") is working in the directory, as when you are
 #    resolving the conflicts in a session that this script printed a command
 #    to resume.  This script also stops if it cannot read the current
-#    directory of such a process.  On a system that has neither /proc nor
-#    `lsof`, this script
-#    cannot tell whether such a process is working in the directory; it says
-#    so, and finishes the merge.
+#    directory of such a process.  On a system that has neither /proc with a
+#    `find` that supports "-printf", such as GNU `find`, nor `lsof`, this
+#    script cannot tell whether such a process is working in the directory;
+#    it says so, and finishes the merge.
 #  * No conflicted file remains, as when you have resolved and staged the
 #    conflicts but not committed the merge.
 #  * A conflicted file changed after git, `git rerere`, and this script left
