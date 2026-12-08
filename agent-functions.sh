@@ -26,18 +26,26 @@
 ## seconds, 60 by default, as `run_agent` runs an agent again.  It does not
 ## make the check again after a failure that a later check would soon find
 ## too, as when the agent is not logged in or has reached a usage limit (see
-## `agent_ready`).
+## `agent_ready`).  After every check of a call fails, it records that in the
+## file that `agent_ready_record` names, so that each later call in the same
+## run of the script makes only one check:  if the agent's service is down
+## for the whole run, then the pauses delay the script once, not once for
+## each working tree that needs the agent.
 agent_available() {
   agent_unavailable_reason=''
   if ! command -v "$1" > /dev/null 2>&1; then
     echo "${SCRIPT_NAME}: cannot run $1, which is not on the PATH" >&2
     return 1
   fi
-  if agent_available_record="$(agent_ready_record)" \
-    && [ "$(cat -- "${agent_available_record}" 2> /dev/null)" = "$$ $1" ]; then
-    return 0
-  fi
   agent_available_retries_left="${agent_retries}"
+  if agent_available_record="$(agent_ready_record)"; then
+    case "$(cat -- "${agent_available_record}" 2> /dev/null)" in
+      "$$ $1") return 0 ;;
+      "$$ $1 unready") agent_available_retries_left=0 ;;
+    esac
+  else
+    agent_available_record=''
+  fi
   while true; do
     if agent_ready "$1"; then
       return 0
@@ -55,6 +63,10 @@ agent_available() {
       esac
     fi
     if [ "${agent_available_retries_left}" -eq 0 ]; then
+      # A failure to write the record costs only more checks.
+      if [ -n "${agent_available_record}" ]; then
+        printf '%s %s unready\n' "$$" "$1" > "${agent_available_record}" 2> /dev/null || true
+      fi
       # shellcheck disable=SC2034 # set for the caller
       agent_unavailable_reason="$1, an AI agent, did not run, because it was not ready to run:  ${agent_ready_message}."
       return 1
@@ -67,12 +79,14 @@ agent_available() {
 
 ## Usage: agent_ready_record
 ## Prints the pathname of the file in which `agent_ready` records that an AI
-## agent was ready to run:  manage-git-branches-agent-ready in the common git
+## agent was ready to run, and in which `agent_available` records that every
+## check of a call failed:  manage-git-branches-agent-ready in the common git
 ## directory of the current directory, such as
 ## "/home/me/myrepo/.git/manage-git-branches-agent-ready".  The file holds
 ## the process id of the script, which every subshell shares as `$$`, and the
-## agent, as in "12345 claude", so that a later run of the script, which has
-## another process id, checks again.  Neither agent can write the git
+## agent, as in "12345 claude", followed by " unready" after the failures, as
+## in "12345 claude unready".  A later run of the script, which has another
+## process id, ignores the file.  Neither agent can write the git
 ## directory.  Prints nothing, and returns 1, if the current directory is not
 ## in a working tree.
 agent_ready_record() {
@@ -137,9 +151,10 @@ agent_ready_time_limit=120
 ## /login", "Invalid API key", "OAuth token has expired", "401
 ## Unauthorized", "Claude AI usage limit reached", "You've hit your usage
 ## limit", or "Credit balance is too low", but not "Service unavailable",
-## "Authentication service temporarily unavailable", or "Rate limit
-## exceeded", which a later request can avoid.
-agent_lasting_failure_RE='log ?in|logged|api key|oauth token|token (has )?expired|authentication[_ ](error|failed)|not authenticated|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|limit reached|credit balance'
+## "Authentication service temporarily unavailable", "Rate limit exceeded",
+## or "Rate limit reached for gpt-5 in organization org-abc on tokens per
+## min", which a later request can avoid.
+agent_lasting_failure_RE='log ?in|logged (in|out)|api key|oauth token|token (has )?expired|authentication[_ ](error|failed)|not authenticated|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|credit balance'
 agent_ready() {
   case "$1" in
     claude)
@@ -213,11 +228,15 @@ agent_ready_summary() {
   agent_ready_summary_output="$(printf '%s\n' "${agent_ready_summary_output}" \
     | LC_ALL=C awk '{ s = s (NR > 1 ? "\n" : "") $0 }
         END {
+          # start is where the last character counted so far begins.
           chars = 0
           for (i = length(s); i >= 1; i--) {
-            if (substr(s, i, 1) !~ /^[\200-\277]$/ && ++chars > 300) {
-              printf "...%s", substr(s, i + 1)
-              exit
+            if (substr(s, i, 1) !~ /^[\200-\277]$/) {
+              if (++chars > 300) {
+                printf "...%s", substr(s, start)
+                exit
+              }
+              start = i
             }
           }
           printf "%s", s

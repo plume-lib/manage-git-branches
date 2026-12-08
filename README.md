@@ -167,7 +167,8 @@ The commands are:
   ready to run, as it is not when it is not logged in.  If a check fails in
   a way that might not last, as when the agent's service is briefly
   unavailable, `git-push-to` makes the check again, up to 2 more times, each
-  after the same pause.
+  after the same pause.  After all those checks fail, `git-push-to` checks
+  only once for each later directory that needs the agent.
 
   If the agent fails, or if `git-push-to` rejects its work, `git-push-to`
   prints a command that continues

@@ -2015,7 +2015,8 @@ check_other_program "name with a backquote" no 'created a file: a`b'
 check_other_program "line of another form" no 'commit the merge now'
 
 ## Usage: check_agent_ready_summary DESCRIPTION STATUS OUTPUT EXPECTED
-## Checks that `agent_ready_summary STATUS OUTPUT` prints EXPECTED.
+## Calls `fail`, which exits the test with a diagnostic, unless
+## `agent_ready_summary STATUS OUTPUT` prints EXPECTED.
 check_agent_ready_summary() {
   cars_actual="$(agent_ready_summary "$2" "$3")"
   [ "${cars_actual}" = "$4" ] \
@@ -2063,6 +2064,10 @@ check_agent_ready_summary "multibyte characters, kept" 1 "é${cars_as}" \
   "it exited with status 1 and said \"é${cars_as}\""
 check_agent_ready_summary "multibyte characters, truncated" 1 "Xé${cars_as}" \
   "it exited with status 1 and said \"...é${cars_as}\""
+## The cut falls between characters when the first character that it drops
+## is multibyte.
+check_agent_ready_summary "multibyte character, dropped" 1 "éé${cars_as}" \
+  "it exited with status 1 and said \"...é${cars_as}\""
 
 ## A stub `claude` prints ${AR_OUTPUT} and exits with status 1.
 mkdir "${WORK_DIR}/ar-bin"
@@ -2073,12 +2078,13 @@ exit 1
 EOF
 chmod +x "${WORK_DIR}/ar-bin/claude"
 ## Usage: check_agent_ready DESCRIPTION OUTPUT EXPECTED_STATUS
-## Checks that `agent_ready claude`, for a `claude` that prints OUTPUT and
-## fails, returns EXPECTED_STATUS:  2 for a failure that lasts, and 1 for
-## one that might not.
+## Calls `fail`, which exits the test with a diagnostic, unless
+## `agent_ready claude`, for a `claude` that prints OUTPUT and fails, returns
+## EXPECTED_STATUS:  2 for a failure that lasts, and 1 for one that might
+## not.
 check_agent_ready() {
   car_status=0
-  # shellcheck disable=SC2031
+  # shellcheck disable=SC2030,SC2031
   (cd "${WORK_DIR}" && PATH="${WORK_DIR}/ar-bin:${PATH}" && AR_OUTPUT="$2" && export AR_OUTPUT && agent_ready claude) > /dev/null 2>&1 \
     || car_status=$?
   [ "${car_status}" -eq "$3" ] \
@@ -2096,7 +2102,25 @@ check_agent_ready "service unavailable" 'Service unavailable' 1
 check_agent_ready "authentication service unavailable" 'Authentication service temporarily unavailable' 1
 check_agent_ready "overloaded" 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' 1
 check_agent_ready "rate limit" 'Rate limit exceeded' 1
+check_agent_ready "rate limit reached" 'Rate limit reached for gpt-5 in organization org-abc on tokens per min' 1
+check_agent_ready "error logged" 'Error logged to /tmp/claude.log: Service unavailable' 1
 check_agent_ready "no output" '' 1
+
+## After every check of one call of `agent_available` fails, a later call
+## in the same run makes only one check.
+# shellcheck disable=SC2031
+car_output="$( (MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE=0 && cd "${WORK_DIR}/working-tree" \
+  && PATH="${WORK_DIR}/ar-bin:${PATH}" && AR_OUTPUT='Service unavailable' \
+  && export AR_OUTPUT \
+  && { agent_available claude || echo "first call failed"; } \
+  && { agent_available claude || echo "second call failed"; }) 2>&1)"
+car_checks="$(printf '%s\n' "${car_output}" | grep -c 'checking again')"
+case "${car_output}" in
+  *"first call failed"*"second call failed"*) ;;
+  *) fail "agent_available, two calls: wrong output: ${car_output}" ;;
+esac
+[ "${car_checks}" -eq "${agent_retries}" ] \
+  || fail "agent_available, two calls: checked again ${car_checks} times, not ${agent_retries}: ${car_output}"
 
 ## An unknown agent is not checked again, and the reason says why it did not
 ## run.
