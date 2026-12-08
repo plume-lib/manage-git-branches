@@ -197,6 +197,107 @@ agent_processes_in() {
   )
 }
 
+## Usage: processes_in DIRECTORY
+## Prints, one per line in increasing order of process id, the process id and
+## command name, such as "4242 bash", of each process of the current user
+## whose current directory is in the working tree whose top level is
+## DIRECTORY, an absolute pathname with symbolic links resolved.  Unlike
+## `agent_processes_in`, it prints a process whatever its command.  It does
+## not print a process whose current directory is in another working tree
+## nested in DIRECTORY, such as DIRECTORY/.claude/worktrees/NAME, nor this
+## shell, its ancestors, or its descendants, such as the subshells that run
+## this function.  It does not print a process whose current directory it
+## cannot read, such as `ssh-agent`, which forbids reading it.  Returns 1,
+## printing nothing, if the system offers no way to read the current
+## directories of processes:  neither /proc with GNU `find`, as on Linux, nor
+## `lsof`, as on macOS.
+## It reads every current directory with a single command, because a command
+## per process takes seconds on a busy machine.  It runs git in the current
+## directories of the processes that it prints, so the script must first run
+## `unset_git_location_variables`.
+processes_in() {
+  pi_uid="$(id -u)"
+  # Each line of pi_cwds is a process id, a blank, and the process's current
+  # directory.  GNU `find` prints "/proc/PID CWD"; the awk program below
+  # strips "/proc/".  Another `find`, such as BusyBox's, prints nothing,
+  # because it lacks `-printf`.
+  pi_cwds=''
+  if [ -d /proc/self ]; then
+    pi_cwds="$(find /proc/[0-9]*/cwd -maxdepth 0 -user "${pi_uid}" -printf '%h %l\n' 2> /dev/null)"
+  fi
+  if [ -z "${pi_cwds}" ]; then
+    if ! command -v lsof > /dev/null 2>&1; then
+      return 1
+    fi
+    # `lsof -F` prints a line "pPID" for each process, followed by a line
+    # "nCWD", among others, for its current directory.
+    pi_cwds="$(lsof -a -u "${pi_uid}" -d cwd -Fpn 2> /dev/null \
+      | awk '/^p/ { pid = substr($0, 2) } /^n/ { print pid " " substr($0, 2) }')"
+    if [ -z "${pi_cwds}" ]; then
+      return 1
+    fi
+  fi
+  # The awk program reads pi_cwds, then a line "#", then each process's id,
+  # its parent's id, and its command name.  On macOS, `ps` prints a command
+  # name as the executable's full pathname, which can contain blanks.  A
+  # process that is in pi_cwds but that `ps` does not list, such as `find`
+  # or `lsof` above, has exited.  For each process that the awk program
+  # keeps, it prints the process id, the command name, and the current
+  # directory, separated by tabs.
+  {
+    printf '%s\n#\n' "${pi_cwds}"
+    ps -A -o pid= -o ppid= -o comm=
+  } | PI_DIRECTORY="$1" PI_SELF="$$" awk '
+    reading_ps == 0 && $0 == "#" { reading_ps = 1; next }
+    reading_ps == 0 {
+      pid = $1
+      sub(/^\/proc\//, "", pid)
+      cwd = substr($0, length($1) + 2)
+      dir = ENVIRON["PI_DIRECTORY"]
+      if (cwd == dir || substr(cwd, 1, length(dir) + 1) == dir "/") {
+        inside[pid] = cwd
+      }
+      next
+    }
+    {
+      parent[$1] = $2
+      command = $0
+      sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
+      sub(/.*\//, "", command)
+      name[$1] = command
+    }
+    END {
+      self = ENVIRON["PI_SELF"]
+      # This shell and its ancestors.
+      for (p = self; (p in parent) && !(p in related); p = parent[p]) {
+        related[p] = 1
+      }
+      for (pid in inside) {
+        if (!(pid in parent) || (pid in related)) {
+          continue
+        }
+        # Walks up from the process, to find whether this shell is an
+        # ancestor of it.  The bound on steps guards against a cycle, which
+        # the reuse of a process id while `ps` runs can create.
+        p = pid
+        steps = 0
+        while ((p in parent) && p != self && steps < 1000) {
+          p = parent[p]
+          steps++
+        }
+        if (p != self) {
+          print pid "\t" name[pid] "\t" inside[pid]
+        }
+      }
+    }' | sort -n | while IFS='	' read -r pi_pid pi_command pi_cwd; do
+    # The test above is cheap; this one excludes a nested working tree.
+    if pi_top="$(git -C "${pi_cwd}" rev-parse --show-toplevel 2> /dev/null)" \
+      && [ "$(physical_path "${pi_top}" 2> /dev/null)" = "$1" ]; then
+      printf '%s %s\n' "${pi_pid}" "${pi_command}"
+    fi
+  done
+}
+
 ## Usage: merge_sides_in COMMIT MERGE-HEADS
 ## Returns 0 if COMMIT, a commit or a ref such as "refs/heads/feature",
 ## contains both sides of the merge in progress in the current directory:

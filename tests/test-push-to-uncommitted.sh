@@ -20,9 +20,18 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")"
 # The signal handlers re-raise the signal with the handler removed, so that
 # the script dies of the signal rather than resuming where it was
 # interrupted, and so that the caller sees that it was killed by a signal.
-trap 'rm -rf "${WORK_DIR}"' EXIT
-trap 'rm -rf "${WORK_DIR}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${WORK_DIR}"; trap - TERM; kill -s TERM "$$"' TERM
+# The process id of a process that the test runs in a directory, as when
+# someone works there, or empty.
+WORKER=''
+cleanup() {
+  if [ -n "${WORKER}" ]; then
+    kill "${WORKER}" 2> /dev/null || true
+  fi
+  rm -rf "${WORK_DIR}"
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -s INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -s TERM "$$"' TERM
 # The physical path, because git-push-to's diagnostics name physical paths,
 # and on macOS the temporary directory is reached through a symbolic link.
 WORK_DIR="$(CDPATH='' cd -- "${WORK_DIR}" && pwd -P)" || exit 1
@@ -88,7 +97,17 @@ commit_to_remote feature feature.txt "second line"
 feature_commit="$(git -C "${WORK_DIR}/seed" rev-parse feature)"
 feature_before="$(git -C "${FEATURE}" rev-parse HEAD)"
 echo "an uncommitted line" >> "${FEATURE}/edited.txt"
+# The edit is old, as when somebody abandoned it.
+touch -t 202001010000 "${FEATURE}/edited.txt"
 status_before="$(git -C "${FEATURE}" status --porcelain)"
+# True if git-push-to can read the current directories of processes (see
+# `processes_in`).
+if [ -n "$(find /proc/self/cwd -maxdepth 0 -printf '%l' 2> /dev/null)" ] \
+  || command -v lsof > /dev/null 2>&1; then
+  reads_cwds=1
+else
+  reads_cwds=0
+fi
 
 if "${COMMANDS_DIR}/git-push-to" --no-llm --summary "${WORK_DIR}/summary" \
   "${MAIN}" "${FEATURE}" 2> "${WORK_DIR}/stderr"; then
@@ -105,6 +124,34 @@ if ! grep -q "the working tree of ${FEATURE} has uncommitted changes" "${WORK_DI
 fi
 if ! grep -q "while checking ${FEATURE} for uncommitted changes" "${WORK_DIR}/summary"; then
   fail "wrong summary for uncommitted changes: $(cat "${WORK_DIR}/summary")"
+fi
+if ! grep -q "^git-push-to:   edited.txt (modified [0-9]* days ago)\$" "${WORK_DIR}/stderr"; then
+  fail "diagnostic for uncommitted changes does not say when edited.txt was modified: $(cat "${WORK_DIR}/stderr")"
+fi
+if [ "${reads_cwds}" -eq 1 ] \
+  && ! grep -q "no process of this user, other than git-push-to and the processes that started it, has its current directory in ${FEATURE}\$" "${WORK_DIR}/stderr"; then
+  fail "diagnostic for uncommitted changes does not say that no process works in ${FEATURE}: $(cat "${WORK_DIR}/stderr")"
+fi
+
+## The diagnostic says that a file is deleted, and names a process that works
+## in the directory, but not one that works in another directory.
+rm "${FEATURE}/feature.txt"
+(cd "${FEATURE}" && exec sleep 300) &
+WORKER=$!
+(cd "${MAIN}" && exec sleep 300) &
+other_worker=$!
+"${COMMANDS_DIR}/git-push-to" --no-llm "${MAIN}" "${FEATURE}" 2> "${WORK_DIR}/stderr" || true
+worker_pid="${WORKER}"
+kill "${WORKER}" "${other_worker}"
+WORKER=''
+git -C "${FEATURE}" checkout -q -- feature.txt
+if ! grep -q "^git-push-to:   feature.txt (deleted)\$" "${WORK_DIR}/stderr"; then
+  fail "diagnostic for uncommitted changes does not say that feature.txt is deleted: $(cat "${WORK_DIR}/stderr")"
+fi
+if [ "${reads_cwds}" -eq 1 ]; then
+  if ! grep -q "processes whose current directory is in ${FEATURE}, .*:  sleep (process ${worker_pid})\$" "${WORK_DIR}/stderr"; then
+    fail "diagnostic for uncommitted changes does not name the process in ${FEATURE}: $(cat "${WORK_DIR}/stderr")"
+  fi
 fi
 
 ## With "--nocompile", the merge is not built, but the pull would still change

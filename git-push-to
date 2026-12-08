@@ -81,7 +81,10 @@
 # that it pulls (every directory, except the first with "--no-pull-first")
 # has uncommitted changes to tracked files, as when someone is editing it:  a
 # pull would change the files under that person or AI agent, and a build
-# would build the uncommitted changes.  A directory in which a merge is in
+# would build the uncommitted changes.  Its diagnostic lists the files with
+# uncommitted changes and how long ago each was last modified, and the
+# processes whose current directory is in the directory, to help you decide
+# whether somebody is still editing it.  A directory in which a merge is in
 # progress, whose files are uncommitted until the merge is finished, is
 # checked once this script finishes the merge (see "Conflicts").
 #

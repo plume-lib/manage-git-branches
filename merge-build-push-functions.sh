@@ -1062,13 +1062,175 @@ version of it.  This merge brings the rest of it, from commit ${mlph_short_p}." 
 ## uncommitted changes to tracked files.  Returns 0 otherwise.
 ## Uncommitted changes are those of a person or an AI agent who is editing the
 ## working tree, or those that a failed attempt to fix the build left staged
-## (see `fix_failed_build`).
+## (see `fix_failed_build`).  The lines of the diagnostic after its first one
+## help a reader decide whether somebody is still editing:  they list the
+## files and when each was last modified (see `uncommitted_file_ages`), and
+## the processes whose current directory is in the working tree (see
+## `processes_in`).
 refuse_uncommitted_changes() {
-  if [ -n "$(git -C "$1" status --porcelain --untracked-files=no)" ]; then
-    echo "${SCRIPT_NAME}: the working tree of $1 has uncommitted changes to tracked files, such as a person's or an AI agent's edits, or a failed fix of the build; commit or discard them, or wait until whoever is editing them is done" >&2
+  # core.quotePath=false keeps `git status` from quoting a name that
+  # contains a non-ASCII character, which would hide the file from
+  # `uncommitted_file_ages`.
+  ruc_status="$(git -C "$1" -c core.quotePath=false status --porcelain --untracked-files=no)"
+  if [ -z "${ruc_status}" ]; then
+    return 0
+  fi
+  echo "${SCRIPT_NAME}: the working tree of $1 has uncommitted changes to tracked files, such as a person's or an AI agent's edits, or a failed fix of the build; commit or discard them, or wait until whoever is editing them is done" >&2
+  if ! ruc_top="$(git -C "$1" rev-parse --show-toplevel)" \
+    || ! ruc_top="$(physical_path "${ruc_top}")"; then
     return 1
   fi
-  return 0
+  echo "${SCRIPT_NAME}: the files with uncommitted changes, most recently modified first:" >&2
+  uncommitted_file_ages "${ruc_top}" "${ruc_status}" | sed -e "s/^/${SCRIPT_NAME}:   /" >&2
+  if ruc_processes="$(processes_in "${ruc_top}")"; then
+    if [ -z "${ruc_processes}" ]; then
+      echo "${SCRIPT_NAME}: no process of this user, other than ${SCRIPT_NAME} and the processes that started it, has its current directory in ${ruc_top}" >&2
+    else
+      # At most 5 processes, as "bash (process 4242)", separated by commas.
+      ruc_count="$(printf '%s\n' "${ruc_processes}" | wc -l | tr -d ' ')"
+      ruc_list="$(printf '%s\n' "${ruc_processes}" | sed -n -e '1,5s/^\([0-9]*\) \(.*\)/\2 (process \1)/p' \
+        | paste -s -d ',' - | sed -e 's/,/, /g')"
+      if [ "${ruc_count}" -gt 5 ]; then
+        ruc_list="${ruc_list}, and $((ruc_count - 5)) more"
+      fi
+      echo "${SCRIPT_NAME}: processes whose current directory is in ${ruc_top}, so that somebody might be working there:  ${ruc_list}" >&2
+    fi
+  fi
+  return 1
+}
+
+## Usage: uncommitted_file_ages DIRECTORY STATUS
+## Prints, one per line, each file that STATUS lists, relative to DIRECTORY,
+## followed by how long ago the file was last modified, as in
+## "src/a.txt (modified 22 hours ago)", or by "(deleted)" for a file that
+## the working tree or the index deletes.  STATUS is the output of
+## `git status --porcelain` in the working tree whose top level is
+## DIRECTORY, such as " M src/a.txt".  Prints the most recently modified
+## file first, and each deleted file after every other file.  Prints at most
+## 10 files, followed by a line such as "and 3 more files" if STATUS lists
+## more.  Omits a file that it cannot find, such as one whose name
+## `git status` writes with a backslash escape because the name contains a
+## double quote, but counts it in the line that says how many more files
+## STATUS lists.
+uncommitted_file_ages() (
+  ufa_now="$(date +%s)"
+  ufa_top="$1"
+  # The loops below split lists at newlines only, which leaves the leading
+  # blank of a line such as " M a.txt", and they do not expand a "*" in a
+  # file name.  The function body is a subshell, so these settings do not
+  # affect the caller.
+  set -f
+  IFS='
+'
+  # The files that exist, and the files that the working tree or the index
+  # deletes, one per line.
+  ufa_present=''
+  ufa_deleted=''
+  ufa_count=0
+  # Splitting at newlines yields the lines of STATUS.
+  # shellcheck disable=SC2086
+  for ufa_line in $2; do
+    ufa_count=$((ufa_count + 1))
+    # Each line is two status letters, a blank, and the file's name, or, for
+    # a renamed or copied file, "ORIGINAL -> NAME".  `git status` encloses a
+    # name that contains a blank in double quotes, as in "a b.txt", and
+    # writes a backslash escape in a name that contains a character such as
+    # a double quote or a newline, which this loop does not decode.  So a
+    # name without double quotes contains no blank.
+    ufa_letters="${ufa_line%"${ufa_line#??}"}"
+    ufa_file="${ufa_line#???}"
+    case "${ufa_letters}" in
+      *[RC]*)
+        case "${ufa_file}" in
+          *'"') ufa_file="\"${ufa_file##*' -> "'}" ;;
+          *) ufa_file="${ufa_file##* }" ;;
+        esac
+        ;;
+    esac
+    case "${ufa_file}" in
+      '"'*'"')
+        ufa_unquoted="${ufa_file#'"'}"
+        ufa_unquoted="${ufa_unquoted%'"'}"
+        case "${ufa_unquoted}" in
+          *\\*) ;;
+          *) ufa_file="${ufa_unquoted}" ;;
+        esac
+        ;;
+    esac
+    case "${ufa_letters}" in
+      *D*) ufa_deleted="${ufa_deleted}${ufa_file}
+" ;;
+      *) ufa_present="${ufa_present}${ufa_file}
+" ;;
+    esac
+  done
+  # `ls -t` sorts the files by modification time, most recent first, with a
+  # single command for all of them.
+  # shellcheck disable=SC2086
+  ufa_sorted="$(
+    set -- ${ufa_present}
+    if [ "$#" -gt 0 ] && cd -- "${ufa_top}"; then
+      ls -d -t -- "$@" 2> /dev/null
+    fi
+  )"
+  ufa_shown=0
+  # shellcheck disable=SC2086
+  for ufa_file in ${ufa_sorted} ${ufa_deleted}; do
+    if [ "${ufa_shown}" -ge 10 ]; then
+      break
+    fi
+    ufa_shown=$((ufa_shown + 1))
+    if [ ! -e "${ufa_top}/${ufa_file}" ] && [ ! -L "${ufa_top}/${ufa_file}" ]; then
+      printf '%s (deleted)\n' "${ufa_file}"
+    elif ufa_mtime="$(file_mtime "${ufa_top}/${ufa_file}")"; then
+      printf '%s (modified %s ago)\n' "${ufa_file}" "$(duration_text $((ufa_now - ufa_mtime)))"
+    else
+      printf '%s\n' "${ufa_file}"
+    fi
+  done
+  if [ $((ufa_count - ufa_shown)) -eq 1 ]; then
+    echo "and 1 more file"
+  elif [ "${ufa_count}" -gt "${ufa_shown}" ]; then
+    echo "and $((ufa_count - ufa_shown)) more files"
+  fi
+)
+
+## Usage: file_mtime FILE
+## Prints the time when FILE was last modified, in seconds since the epoch,
+## such as "1765152000".  Returns 1, printing nothing, if FILE does not exist
+## or if neither GNU `stat` nor BSD `stat`, as on macOS, can read the time.
+file_mtime() {
+  # BSD `stat` rejects "-c", and GNU `stat` reads "-f" as "--file-system".
+  if ! fm_time="$(stat -c %Y -- "$1" 2> /dev/null)"; then
+    fm_time="$(stat -f %m -- "$1" 2> /dev/null)" || fm_time=''
+  fi
+  case "${fm_time}" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  printf '%s\n' "${fm_time}"
+}
+
+## Usage: duration_text SECONDS
+## Prints SECONDS, a number of seconds, in the largest unit of which it holds
+## at least 2, as in "45 seconds", "3 minutes", "22 hours", or "9 days",
+## rounded down.  A negative SECONDS, as for a file whose modification time
+## is in the future, prints "0 seconds".
+duration_text() {
+  dt_seconds="$1"
+  if [ "${dt_seconds}" -lt 0 ]; then
+    dt_seconds=0
+  fi
+  if [ "${dt_seconds}" -ge 172800 ]; then
+    echo "$((dt_seconds / 86400)) days"
+  elif [ "${dt_seconds}" -ge 7200 ]; then
+    echo "$((dt_seconds / 3600)) hours"
+  elif [ "${dt_seconds}" -ge 120 ]; then
+    echo "$((dt_seconds / 60)) minutes"
+  elif [ "${dt_seconds}" -eq 1 ]; then
+    echo "1 second"
+  else
+    echo "${dt_seconds} seconds"
+  fi
 }
 
 ## Usage: merge_build_push COMMIT DESCRIPTION SOURCE NOCOMPILE NOFORMAT [RESOLVER [BUILT [DIRECTORY]]]

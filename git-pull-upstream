@@ -32,7 +32,9 @@
 #  * stop if the working tree has uncommitted changes to tracked files, as
 #    when someone is editing it, unless a merge is in progress (see below):
 #    the pull would change the files under that person or AI agent, and a
-#    build would build the uncommitted changes,
+#    build would build the uncommitted changes (the diagnostic lists the
+#    files with uncommitted changes and how long ago each was last modified,
+#    and the processes whose current directory is in the working tree),
 #  * fetch the upstream repository's default branch:  for a remote, update
 #    `REMOTE/HEAD` to name that branch, in case the remote has renamed it
 #    (this replaces a `REMOTE/HEAD` that was set by hand with
