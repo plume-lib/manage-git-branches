@@ -38,16 +38,23 @@ work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 sanitize_git_env "${work}"
 
 # The fake `gh`.  `gh repo view` prints the base repository, "someone/proj",
-# and its default branch, "main"; `gh api graphql` prints ${FAKE_GH_PRS},
-# the lines that the real `gh` would print after applying the `--jq` filter.
-# Both fail if ${FAKE_GH_FAIL} is non-empty.
+# and its default branch, "main"; `gh api graphql` prints the lines that the
+# real `gh` would print after applying the `--jq` filter:  "tip TIP", where
+# TIP is ${FAKE_GH_TIP}, the tip of the default branch, or a commit that
+# appears nowhere else if it is empty, followed by ${FAKE_GH_PRS}.  Both fail
+# if ${FAKE_GH_FAIL} is non-empty; only `gh api graphql` fails if
+# ${FAKE_GH_GRAPHQL_FAIL} is non-empty.
 mkdir -p "${work}/bin"
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
 if [ -n "\${FAKE_GH_FAIL}" ]; then exit 1; fi
 case "\$1 \$2" in
   'repo view') printf '%s\n' 'someone/proj main' ;;
-  'api graphql') if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}"; fi ;;
+  'api graphql')
+    if [ -n "\${FAKE_GH_GRAPHQL_FAIL}" ]; then exit 1; fi
+    printf 'tip %s\n' "\${FAKE_GH_TIP:-ffffffffffffffffffffffffffffffffffffffff}"
+    if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}"; fi
+    ;;
   *) exit 1 ;;
 esac
 EOF
@@ -156,6 +163,10 @@ expect_not_listed "when the pull request is from another repository" \
 expect_not_listed "when the pull request's head repository is gone" \
   FAKE_GH_PRS="b0 - ${last} ${merge}"
 expect_not_listed "when GitHub cannot be asked" FAKE_GH_PRS="${pr_merge}" FAKE_GH_FAIL=1
+expect_not_listed "when the GraphQL query fails" FAKE_GH_PRS="${pr_merge}" \
+  FAKE_GH_GRAPHQL_FAIL=1
+expect_not_listed "at the merge commit, while it is the tip of the default branch" \
+  FAKE_GH_PRS="${pr_merge}" FAKE_GH_TIP="${merge}"
 
 echo "new" > "${dir}/new.txt"
 expect_not_listed "with an untracked file" FAKE_GH_PRS="${pr_merge}"
@@ -170,6 +181,13 @@ git -C "${work}/seed" push -q origin ":refs/heads/feature"
 
 make_dir "${last}"
 expect_listed "at the last commit of a merged pull request" FAKE_GH_PRS="${pr_merge}"
+expect_listed "at the last commit, while the merge commit is the tip of the default branch" \
+  FAKE_GH_PRS="${pr_merge}" FAKE_GH_TIP="${merge}"
+
+# With --remove, a directory at the last commit is removed.
+scan FAKE_GH_PRS="${pr_merge}" --remove
+[ "${scan_status}" -eq 0 ] || fail "status ${scan_status} with --remove at the last commit: [${err}]"
+[ ! -e "${dir}" ] || fail "did not remove ${dir} at the last commit: [${err}]"
 
 make_dir "${merge}"
 echo "more" >> "${dir}/file.txt"

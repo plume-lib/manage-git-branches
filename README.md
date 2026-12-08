@@ -463,7 +463,9 @@ The commands are:
   directory's HEAD, as either the pull request's last commit or its merge
   commit, and the directory has no uncommitted change and no untracked file
   that git does not ignore.  Checking out a branch, or the commit that landed
-  it, after its pull request has landed leaves such a directory.
+  it, after its pull request has landed leaves such a directory.  A directory
+  at the merge commit is not listed while the merge commit is the tip of the
+  default branch, because a new branch that reuses the name starts there.
   With `--remove`, removes each of them instead of printing them.
 
   Typical usage is `git-orphaned-branches --remove` or `rmgob` (see

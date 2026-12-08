@@ -31,7 +31,10 @@
 # clone shows no sign of a push, as `is_deleted_branch` decides.  The pull
 # request landed with HEAD if it was merged and HEAD is either its last
 # commit or its merge commit, the commit that GitHub records as the result of
-# landing it, such as the commit that squash-merging it creates.  The pull
+# landing it, such as the commit that squash-merging it creates.  HEAD counts
+# as the merge commit only once the base repository's default branch has moved
+# past it:  just after the pull request lands, the default branch is at the
+# merge commit, and a new branch that reuses the name starts there.  The pull
 # request must be from the repository that `git push` in the directory
 # pushes the branch to, as for the warning above.  The directory must also
 # have no uncommitted change to a tracked file and no untracked file that git
@@ -576,7 +579,10 @@ next_pr_candidate() {
 # newline, which ${landed_candidates} cannot represent.
 note_landed_candidate() {
   nlc_branch="$(current_branch "$1")" || return 0
-  nlc_changes="$(git -C "$1" status --porcelain --untracked-files=normal 2> /dev/null)" \
+  # `--no-optional-locks` keeps `git status` from taking the index lock to
+  # refresh the index, which would make a concurrent `git add` or
+  # `git commit` in this directory fail.
+  nlc_changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=normal 2> /dev/null)" \
     || return 0
   [ -z "${nlc_changes}" ] || return 0
   nlc_commit="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
@@ -612,13 +618,15 @@ note_landed_candidate() {
 landed_candidates=''
 
 # Reports each directory that `note_landed_candidate` recorded whose HEAD is
-# the last commit or the merge commit of a merged pull request from its
-# branch in its head repository.  As in `warn_about_closed_prs`, one GraphQL
-# query asks about up to 50 branches of one base repository, and the head
-# repositories are filtered here.  A query asks about at most 100 merged pull
-# requests of a branch, which is many more than any branch name that a
-# branch directory uses has; a directory whose pull request is not among them
-# is not reported.  If GitHub cannot be asked, nothing is reported.
+# the last commit of a merged pull request from its branch in its head
+# repository, or the merge commit of such a pull request but not the tip of
+# the base repository's default branch.  As in `warn_about_closed_prs`, one
+# GraphQL query asks about up to 50 branches of one base repository, and the
+# head repositories are filtered here.  A query asks about the 100 most
+# recently created merged pull requests of a branch, which is many more than
+# any branch name that a branch directory uses has; a directory whose pull
+# request is not among them is not reported.  If GitHub cannot be asked,
+# nothing is reported.
 report_landed_unpushed() {
   [ -n "${landed_candidates}" ] || return 0
   for rlu_base in $(printf '%s' "${landed_candidates}" | cut -f 1 | sort -u); do
@@ -646,30 +654,38 @@ report_landed_unpushed_in() {
   while [ -n "${rlui_rest}" ]; do
     next_landed_candidate
     rlui_decl="${rlui_decl}, \$b${rlui_index}: String!"
-    rlui_fields="${rlui_fields} b${rlui_index}: pullRequests(headRefName: \$b${rlui_index}, states: [MERGED], first: 100) { nodes { headRefOid mergeCommit { oid } headRepository { nameWithOwner } } }"
+    rlui_fields="${rlui_fields} b${rlui_index}: pullRequests(headRefName: \$b${rlui_index}, states: [MERGED], first: 100, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { headRefOid mergeCommit { oid } headRepository { nameWithOwner } } }"
     set -- "$@" -f "b${rlui_index}=${rlui_branch}"
     rlui_index=$((rlui_index + 1))
   done
-  # Each line is "ALIAS HEAD LAST MERGE" for one merged pull request, where
-  # HEAD is its head repository, LAST is its last commit, and MERGE is its
-  # merge commit; HEAD and MERGE are "-" when GitHub records none.
+  # The first line is "tip TIP", where TIP is the commit at the tip of the
+  # base repository's default branch, or "-" if it has none.  Each other line
+  # is "ALIAS HEAD LAST MERGE" for one merged pull request, where HEAD is its
+  # head repository, LAST is its last commit, and MERGE is its merge commit;
+  # HEAD and MERGE are "-" when GitHub records none.
   # shellcheck disable=SC2016 # jq variables, not shell ones.
   rlui_results="$(gh api graphql \
-    -f query="query(${rlui_decl}) { repository(owner: \$owner, name: \$name) {${rlui_fields} } }" \
-    "$@" --hostname github.com --jq '.data.repository | to_entries[] | .key as $k
-      | .value.nodes[] | "\($k) \(.headRepository.nameWithOwner // "-") \(.headRefOid) \(.mergeCommit.oid // "-")"' \
+    -f query="query(${rlui_decl}) { repository(owner: \$owner, name: \$name) { defaultBranchRef { target { oid } }${rlui_fields} } }" \
+    "$@" --hostname github.com --jq '.data.repository
+      | "tip \(.defaultBranchRef.target.oid // "-")",
+        (del(.defaultBranchRef) | to_entries[] | .key as $k
+          | .value.nodes[] | "\($k) \(.headRepository.nameWithOwner // "-") \(.headRefOid) \(.mergeCommit.oid // "-")")' \
     < /dev/null 2> /dev/null)" || return 0
   rlui_index=0
   rlui_rest="${rlui_entries}
 "
   while [ -n "${rlui_rest}" ]; do
     next_landed_candidate
-    # GitHub ignores the case of a repository's name, so a remote URL may
-    # spell it differently than GitHub's answer does.
+    # GitHub ignores the case of a repository's name, so a remote URL can
+    # spell it differently than GitHub's answer does.  A merge commit at the
+    # tip of the default branch is also where a new branch that reuses the
+    # name starts, so it does not count.  GitHub's merge, squash, and rebase
+    # all create a new commit, so a last commit is never that tip.
     if printf '%s\n' "${rlui_results}" | awk -v alias="b${rlui_index}" \
       -v head="${rlui_head_repo}" -v commit="${rlui_commit}" \
-      '$1 == alias && tolower($2) == tolower(head) && ($3 == commit || $4 == commit) { found = 1 }
-       END { exit !found }'; then
+      '$1 == "tip" { tip = $2; next }
+       $1 == alias && tolower($2) == tolower(head) { if ($3 == commit) last = 1; else if ($4 == commit) merge = 1 }
+       END { exit !(last || (merge && commit != tip)) }'; then
       report_branch_dir "${rlui_dir}" "${rlui_position}"
     fi
     rlui_index=$((rlui_index + 1))
@@ -735,7 +751,7 @@ removal_commands() {
   [ -n "$4" ] || return 0
   rc_head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
   [ "${rc_head}" = "$4" ] || return 0
-  rc_changes="$(git -C "$1" status --porcelain --untracked-files=no 2> /dev/null)" \
+  rc_changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=no 2> /dev/null)" \
     || return 0
   [ -z "${rc_changes}" ] || return 0
   [ -z "$(live_dependent_worktree "$1")" ] || return 0
