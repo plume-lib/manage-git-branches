@@ -4395,6 +4395,79 @@ class ExamineLogTest(unittest.TestCase):
             ),
         )
 
+    def test_lint_diff(self) -> None:
+        """A compiler's error that follows a trace of ci-lint-diff names its file."""
+        lint_diff = (
+            "+ ./gradlew checkNullness -PnullnessAll --continue\n"
+            "+ true\n"
+            "+ /__w/repo/repo/.plume-scripts/ci-lint-diff /tmp/warnings-checkNullness.txt\n"
+            "+ /__w/repo/repo/.plume-scripts/lint-diff.py --guess-strip /tmp/d.txt"
+            " /tmp/warnings-checkNullness.txt\n"
+        )
+        error = "/__w/repo/repo/src/A.java:12: error: [nullness:argument] x\n"
+        for log, expected in [
+            (lint_diff + error, "/tmp/warnings-checkNullness.txt"),
+            # `--debug` precedes the file.
+            ("+ ci-lint-diff --debug /tmp/w.txt\n" + error, "/tmp/w.txt"),
+            # The trace follows the error, so ci-lint-diff did not report the error.
+            (error + lint_diff, None),
+            # No trace shows ci-lint-diff.
+            ("+ ./gradlew build\n" + error, None),
+            # Another command ran after ci-lint-diff and printed the error.
+            ("+ ci-lint-diff /tmp/w.txt\n+ ./gradlew compileJava\n" + error, None),
+            # ci-lint-diff ran inner commands, whose traces precede its run of lint-diff.py.
+            (
+                "+ ci-lint-diff /tmp/w.txt\n++ dirname -- ci-lint-diff\n"
+                "+ git --no-pager diff --exit-code main...HEAD\n"
+                "+ lint-diff.py --guess-strip /tmp/d.txt /tmp/w.txt\n" + error,
+                "/tmp/w.txt",
+            ),
+            # lint-diff.py read a different file than ci-lint-diff did.
+            (
+                "+ ci-lint-diff /tmp/w.txt\n+ ./gradlew compileJava\n"
+                "+ lint-diff.py --guess-strip /tmp/d.txt /tmp/other.txt\n" + error,
+                None,
+            ),
+            # A script that GitHub Actions echoes before running it is not a trace.
+            (
+                "##[group]Run ci-lint-diff /tmp/w.txt\n+ ci-lint-diff /tmp/w.txt\n"
+                "##[endgroup]\n" + error,
+                None,
+            ),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).lint_diff, expected)
+        self.assertEqual(
+            rerun_failed_ci.examine_log(lint_diff + error).not_transient_suffix(),
+            "; error: src/A.java:12: error: [nullness:argument] x; ci-lint-diff reported it,"
+            " from the diagnostics in /tmp/warnings-checkNullness.txt",
+        )
+
+    def test_lint_diff_warning(self) -> None:
+        """A compiler's warning that ci-lint-diff printed shows a failure that is not transient."""
+        warning = "/__w/repo/repo/src/A.java:12: warning: [nullness:argument] x\n"
+        examination = rerun_failed_ci.examine_log(
+            "+ ./gradlew checkNullness\n" + warning + "Connection reset\n"
+            "+ ci-lint-diff /tmp/w.txt\n" + warning
+        )
+        self.assertIsNone(examination.transient)
+        self.assertEqual(
+            examination.not_transient_suffix(),
+            "; error: src/A.java:12: warning: [nullness:argument] x; ci-lint-diff reported it,"
+            " from the diagnostics in /tmp/w.txt",
+        )
+        # A warning that ci-lint-diff did not print is not an error.
+        examination = rerun_failed_ci.examine_log("+ ./gradlew checkNullness\n" + warning)
+        self.assertIsNone(examination.error)
+        self.assertIsNone(examination.lint_diff)
+        # A compiler's error takes precedence over a warning that ci-lint-diff printed.
+        error = "/__w/repo/repo/src/B.java:3: error: cannot find symbol\n"
+        examination = rerun_failed_ci.examine_log(
+            "+ ci-lint-diff /tmp/w.txt\n" + warning + "+ ./gradlew compileJava\n" + error
+        )
+        self.assertEqual(examination.error, "src/B.java:3: error: cannot find symbol")
+        self.assertIsNone(examination.lint_diff)
+
 
 ###########################################################################
 ### GitHub Actions

@@ -301,6 +301,21 @@ diagnostic that a test did not find, as in "1 expected diagnostic was not found:
 error in a file that autoconf's configure script compiles to probe the compiler, such as
 "conftest.c".
 
+`ci-lint-diff` (from https://github.com/plume-lib/plume-scripts ) reads a file of
+diagnostics, prints only the diagnostics that are on lines that the pull request
+changes, and fails if it prints any.  The file, and the output of the command that wrote
+the file, can hold diagnostics on unchanged lines, which did not cause the failure.  If
+the shell trace (as `set -x` prints it) shows that `ci-lint-diff` printed the line that
+follows "; error: ", then the line is followed by "; ci-lint-diff reported it, from the
+diagnostics in " and the file that the trace names, as in "  typecheck: not transient;
+error: src/A.java:12: error: [nullness:argument] ...; ci-lint-diff reported it, from the
+diagnostics in /tmp/warnings-checkNullness.txt".  `ci-lint-diff` printed a line if the
+last shell trace line before it shows a run of `ci-lint-diff`, or a run of
+`lint-diff.py`, which `ci-lint-diff` runs last, on the same file.  If the log shows no
+compiler's error, then a compiler's warning that `ci-lint-diff` printed, such as
+"src/A.java:12: warning: [nullness:argument] ...", likewise shows that the job did not
+fail transiently, and the warning follows "; error: ".
+
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
@@ -357,12 +372,13 @@ public repositories, such as Maven Central, where Gradle or Maven searched for a
 artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
 one that shows a transient failure, it prints the line that shows it.  For each one that
 shows no transient failure but shows that a formatting check failed, that a compiler
-reported an error, or that a Gradle build failed, it prints "not transient" and the
-suffixes "; formatting check failed: ", "; error: ", and "; Gradle task " (or "; Gradle
-build failed: ") that are described above, as in "not transient; error: src/A.java:12:
-error: cannot find symbol".  It does not recognize a run that its concurrency group
-cancelled, because that requires asking GitHub about newer runs.  The exit status is 0 if
-every LOG-FILE shows a transient failure, and 1 otherwise.
+reported an error, that `ci-lint-diff` printed a compiler's warning, or that a Gradle
+build failed, it prints "not transient" and the suffixes "; formatting check failed: ",
+"; error: ", "; ci-lint-diff reported it, from the diagnostics in ", and "; Gradle task
+" (or "; Gradle build failed: ") that are described above, as in "not transient; error:
+src/A.java:12: error: cannot find symbol".  It does not recognize a run that its
+concurrency group cancelled, because that requires asking GitHub about newer runs.  The
+exit status is 0 if every LOG-FILE shows a transient failure, and 1 otherwise.
 
 This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
@@ -539,6 +555,14 @@ COMPILER_ERROR_PATTERNS = [
 COMPILER_ERROR_RES = [
     re.compile(rf"\s*(?:##\[error\])?(?P<diagnostic>{p})") for p in COMPILER_ERROR_PATTERNS
 ]
+# Matches the start of a line in which javac (or a checker that runs in javac), gcc, or
+# clang reports a warning in a source file, as in "src/A.java:12: warning:
+# [nullness:argument] ..." or "a.c:3:5: warning: unused variable 'x'", after the line's
+# leading whitespace and after the "##[warning]" with which GitHub Actions shows a warning
+# annotation.  The groups "diagnostic" and "file" are as in COMPILER_ERROR_RES.
+COMPILER_WARNING_RE = re.compile(
+    rf"\s*(?:##\[warning\])?(?P<diagnostic>(?P<file>{_SOURCE_FILE}):\d+:(?:\d+:)? warning:)"
+)
 # Matches the name of a file that autoconf's configure script compiles to probe the
 # compiler, such as "conftest.c".  A probe's error, which config.log records, shows that
 # the system lacks a feature, not that the code is wrong.
@@ -882,6 +906,18 @@ GRADLEW_RETRY_EXISTS_RE = re.compile(
 
 # Matches a shell trace line, as `set -x` prints it.
 TRACE_LINE_RE = re.compile(r"\++ ")
+# Matches a shell trace line that shows a run of `ci-lint-diff` (from
+# https://github.com/plume-lib/plume-scripts ), as in "+
+# /__w/REPO/REPO/.plume-scripts/ci-lint-diff /tmp/warnings-checkNullness.txt".  Group
+# "file" is the file of diagnostics that `ci-lint-diff` reads, as in
+# "/tmp/warnings-checkNullness.txt".
+CI_LINT_DIFF_TRACE_RE = re.compile(r"\++ (?:\S*/)?ci-lint-diff(?: --debug)? (?P<file>\S+)\s*$")
+# Matches a shell trace line that shows a run of `lint-diff.py` (from
+# https://github.com/plume-lib/plume-scripts ), which `ci-lint-diff` runs last, as in "+
+# /__w/REPO/REPO/.plume-scripts/lint-diff.py --guess-strip /tmp/ci-lint-diff-AbC123.txt
+# /tmp/warnings-checkNullness.txt".  Group "file" is the file of diagnostics that
+# `lint-diff.py` reads, which is its last argument.
+LINT_DIFF_PY_TRACE_RE = re.compile(r"\++ (?:\S*/)?lint-diff\.py(?: \S+)* (?P<file>\S+)\s*$")
 # Matches a line that starts with "#" followed by whitespace or by the end of the line.
 # Such a line is a shell comment, as `set -o verbose` prints it when a shell reads a
 # script, such as `# calls.  This can avoid "403 rate limit exceeded" failures.`, or a
@@ -1322,23 +1358,26 @@ def omit_warned_responses(lines: list[str]) -> list[str]:
     return result
 
 
-def examined_lines(log: str) -> list[str]:
+def examined_lines(log: str, traces: bool = False) -> list[str]:
     """Return the lines of the given log that are examined for a transient failure.
 
-    Shell trace lines in the log are omitted, as are the scripts that Azure Pipelines
-    (between "Script contents:" and "Starting Command Output") and GitHub Actions
-    (between "##[group]Run" and "##[endgroup]") echo before running a step.  The lines
-    that COMMENT_LINE_RE matches, such as shell comments, are omitted too, except for two
-    kinds of tool output:  the diagnostics that immediately follow a TAP line that reports
-    a failed test ("not ok"), up to the next line that COMMENT_LINE_RE does not match, and
-    a Java virtual machine's fatal error report up to the line that gives the JVM's
-    version, which follows the line that names the signal that crashed the JVM.  Other
-    lines, such as another process's output, can come between the lines of the report.
+    Shell trace lines in the log are omitted unless `traces` is true, and so are the
+    scripts that Azure Pipelines (between "Script contents:" and "Starting Command
+    Output") and GitHub Actions (between "##[group]Run" and "##[endgroup]") echo before
+    running a step.  The lines that COMMENT_LINE_RE matches, such as shell comments, are
+    omitted too, except for two kinds of tool output:  the diagnostics that immediately
+    follow a TAP line that reports a failed test ("not ok"), up to the next line that
+    COMMENT_LINE_RE does not match, and a Java virtual machine's fatal error report up to
+    the line that gives the JVM's version, which follows the line that names the signal
+    that crashed the JVM.  Other lines, such as another process's output, can come
+    between the lines of the report.
     The GitHub API responses that scripts of plume-lib/plume-scripts warn about are
     omitted, as `omit_warned_responses` describes.
 
     Args:
         log: a log of the failed steps of a CI job.
+        traces: True if the result includes the log's shell trace lines, as `set -x`
+            prints them, except those in an omitted script.
 
     Returns:
         The examined lines, as `normalize-log` prints them.
@@ -1366,7 +1405,8 @@ def examined_lines(log: str) -> list[str]:
             in_jvm_report = False
         if TAP_NOT_OK_RE.match(line):
             in_tap_diagnostics = True
-        if not (end_of_echo or TRACE_LINE_RE.match(line) or (is_comment and not is_output)):
+        is_trace = bool(TRACE_LINE_RE.match(line)) and not traces
+        if not (end_of_echo or is_trace or (is_comment and not is_output)):
             result.append(line)
     return result
 
@@ -2233,8 +2273,8 @@ def gradle_failure(lines: list[str]) -> str | None:
     return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 
 
-def compiler_error(lines: list[str]) -> str | None:
-    """Return the first line of `lines` in which a compiler reports an error.
+def compiler_error_index(lines: list[str]) -> int | None:
+    """Return the index of the first line of `lines` in which a compiler reports an error.
 
     A line reports it if a regular expression of COMPILER_ERROR_RES matches the line and
     FORMATTING_RE does not.  FORMATTING_RE matches clang-format's "a.c:3:5: error: code
@@ -2252,17 +2292,13 @@ def compiler_error(lines: list[str]) -> str | None:
             echoes before running it, so a diagnostic in such a line is ignored.
 
     Returns:
-        The first line that reports an error, without leading whitespace, without the
-        "##[error]" with which GitHub Actions shows an error annotation, without the
-        prefix of the source file's name that CI_WORKSPACE_RE matches, and truncated to
-        200 characters, as in "src/A.java:12: error: cannot find symbol" for
-        "##[error]/home/runner/work/REPO/REPO/src/A.java:12: error: cannot find symbol";
-        or None if no line reports an error.
+        The index of the first line that reports an error, or None if no line reports an
+        error.
     """
     # The indentation of the line that starts a list of missing diagnostics, while this
     # loop examines the list; otherwise None.
     list_indentation: int | None = None
-    for line in lines:
+    for i, line in enumerate(lines):
         indentation = len(line) - len(line.lstrip())
         if (
             list_indentation is not None
@@ -2277,11 +2313,63 @@ def compiler_error(lines: list[str]) -> str | None:
             and not FORMATTING_RE.search(line)
             and not AUTOCONF_PROBE_RE.fullmatch(match["file"])
         ):
-            start = match.start("file")
-            workspace = CI_WORKSPACE_RE.match(line, start)
-            rest = line[workspace.end() :] if workspace else line[start:]
-            return (line[match.start("diagnostic") : start] + rest)[:200]
+            return i
     return None
+
+
+def compiler_error(line: str) -> str:
+    """Return `line`, in which a compiler reports a diagnostic, in the form that a report shows.
+
+    Args:
+        line: a line of a log, for which compiler_error_index returns its index, or which
+            COMPILER_WARNING_RE matches.
+
+    Returns:
+        The line without leading whitespace, without the "##[error]" or "##[warning]"
+        with which GitHub Actions shows an annotation, without the prefix of the source
+        file's name that CI_WORKSPACE_RE matches, and truncated to 200 characters, as in
+        "src/A.java:12: error: cannot find symbol" for
+        "##[error]/home/runner/work/REPO/REPO/src/A.java:12: error: cannot find symbol".
+    """
+    match = next(
+        m for regex in [*COMPILER_ERROR_RES, COMPILER_WARNING_RE] if (m := regex.match(line))
+    )
+    start = match.start("file")
+    workspace = CI_WORKSPACE_RE.match(line, start)
+    rest = line[workspace.end() :] if workspace else line[start:]
+    return (line[match.start("diagnostic") : start] + rest)[:200]
+
+
+def lint_diff_files(lines: list[str]) -> list[str | None]:
+    """Return, for each line of `lines`, the file from which `ci-lint-diff` printed it.
+
+    `ci-lint-diff` printed a line if the last shell trace line before the line shows a run
+    of `ci-lint-diff`, or shows a run of `lint-diff.py` on the file that the last run of
+    `ci-lint-diff` before the line reads.  A trace of any other command shows that the
+    lines after it, up to the next trace line, are not output of `ci-lint-diff`.
+
+    Args:
+        lines: lines of a log, including shell trace lines.
+
+    Returns:
+        A list as long as `lines`, whose element for a line that `ci-lint-diff` printed is
+        the file of diagnostics that CI_LINT_DIFF_TRACE_RE's group "file" names, as in
+        "/tmp/warnings-checkNullness.txt", and whose other elements are None.
+    """
+    result: list[str | None] = []
+    # The file of the last run of ci-lint-diff.
+    last_run: str | None = None
+    # The file from which ci-lint-diff printed the current line, if it did.
+    current: str | None = None
+    for line in lines:
+        if match := CI_LINT_DIFF_TRACE_RE.match(line):
+            current = last_run = match["file"]
+        elif match := LINT_DIFF_PY_TRACE_RE.match(line):
+            current = last_run if match["file"] == last_run else None
+        elif TRACE_LINE_RE.match(line):
+            current = None
+        result.append(current)
+    return result
 
 
 class LogExamination(NamedTuple):
@@ -2290,19 +2378,25 @@ class LogExamination(NamedTuple):
     Attributes:
         transient: the line that shows that the job failed transiently, as
             transient_reason returns it, or None if the log shows no transient failure,
-            shows that a formatting check failed, or shows a compiler's error.
+            shows that a formatting check failed, or shows a compiler's error or a
+            compiler's warning that `ci-lint-diff` printed.
         formatting: the line that shows that a formatting check of the job failed, as
             formatting_failure returns it, or None if the log shows no such failure.
-        error: the line in which a compiler reports an error, as compiler_error returns
-            it, or None if the log shows no such error.
+        error: the first line in which a compiler reports an error, or if there is none,
+            the first compiler's warning that `ci-lint-diff` printed, as compiler_error
+            returns it, or None if the log shows neither.
         gradle: why Gradle reports that the job's build failed, as gradle_failure returns
             it, or None if the log shows no such report.
+        lint_diff: the file of diagnostics, as lint_diff_files returns it, from which
+            `ci-lint-diff` printed error, or None if error is None or if the log does
+            not show that `ci-lint-diff` printed error.
     """
 
     transient: str | None
     formatting: str | None
     error: str | None
     gradle: str | None
+    lint_diff: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2310,11 +2404,12 @@ class LogExamination(NamedTuple):
         Returns:
             "; formatting check failed: " and formatting, if formatting is not None
             (without a colon at its end if gradle is not None), followed by "; error: "
-            and error, if error is not None, followed by "; " and gradle, if gradle is not
-            None, as in "; formatting check failed: The following files had format
-            violations:; error: src/A.java:12: error: cannot find symbol" or "; Gradle task
-            :framework:checkInterning failed: A.java:3: error: not.interned"; or "" if all
-            three are None.
+            and error, if error is not None, followed by "; ci-lint-diff reported it, from
+            the diagnostics in " and lint_diff, if lint_diff is not None, followed by "; "
+            and gradle, if gradle is not None, as in "; formatting check failed: The
+            following files had format violations:; error: src/A.java:12: error: cannot
+            find symbol" or "; Gradle task :framework:checkInterning failed: A.java:3:
+            error: not.interned"; or "" if formatting, error, and gradle are None.
         """
         if not self.formatting:
             formatting = ""
@@ -2323,17 +2418,24 @@ class LogExamination(NamedTuple):
         else:
             formatting = f"; formatting check failed: {self.formatting}"
         error = f"; error: {self.error}" if self.error else ""
+        lint_diff = (
+            f"; ci-lint-diff reported it, from the diagnostics in {self.lint_diff}"
+            if self.lint_diff
+            else ""
+        )
         gradle = f"; {self.gradle}" if self.gradle else ""
-        return formatting + error + gradle
+        return formatting + error + lint_diff + gradle
 
 
 def examine_log(log: str) -> LogExamination:
     """Return what `log` shows about the failure of its job.
 
-    A log that shows that a formatting check failed or that a compiler reported an error
-    shows no transient failure, even if some line of it matches TRANSIENT_RE, because the
-    formatting check or the compiler fails the same way when the job is rerun.  The lines
-    that `examined_lines` omits are ignored.
+    A log that shows that a formatting check failed, that a compiler reported an error, or
+    that `ci-lint-diff` printed a compiler's warning shows no transient failure, even if
+    some line of it matches TRANSIENT_RE, because the formatting check, the compiler, or
+    `ci-lint-diff` fails the same way when the job is rerun.  The lines that
+    `examined_lines` omits are ignored, except that shell trace lines show which lines
+    `ci-lint-diff` printed.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -2341,11 +2443,30 @@ def examine_log(log: str) -> LogExamination:
     Returns:
         What the log shows.
     """
-    lines = examined_lines(log)
+    traced_lines = examined_lines(log, traces=True)
+    # The index in traced_lines of each line that is not a shell trace line.
+    untraced = [i for i, line in enumerate(traced_lines) if not TRACE_LINE_RE.match(line)]
+    lines = [traced_lines[i] for i in untraced]
+    traced_lint_diff_files = lint_diff_files(traced_lines)
+    lint_diff_files_of_lines = [traced_lint_diff_files[i] for i in untraced]
     formatting = formatting_failure(lines)
-    error = compiler_error(lines)
+    error_index = compiler_error_index(lines)
+    if error_index is None:
+        error_index = next(
+            (
+                i
+                for i, line in enumerate(lines)
+                if lint_diff_files_of_lines[i] and COMPILER_WARNING_RE.match(line)
+            ),
+            None,
+        )
+    if error_index is None:
+        error = lint_diff = None
+    else:
+        error = compiler_error(lines[error_index])
+        lint_diff = lint_diff_files_of_lines[error_index]
     transient = None if formatting or error else transient_reason(lines)
-    return LogExamination(transient, formatting, error, gradle_failure(lines))
+    return LogExamination(transient, formatting, error, gradle_failure(lines), lint_diff)
 
 
 def gha_only_exit_status(log: str) -> bool:
