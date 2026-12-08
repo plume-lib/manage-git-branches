@@ -729,9 +729,15 @@ GRADLE_REPORT_RE = re.compile(r"FAILURE: Build (?:failed|completed)\b")
 # With `--continue`, Gradle describes each failure this way.
 WHAT_WENT_WRONG_RE = re.compile(r"\* What went wrong:")
 # Matches a line that starts a section of Gradle's report of a failure, such as "* What
-# went wrong:" or "* Try:".  It does not match a line of a Javadoc comment, such as "
-# * Returns the thing.", which a compiler echoes in its messages.
-GRADLE_SECTION_RE = re.compile(r"\s*\* (?:What went wrong|Where|Try|Exception is|Get more help)\b")
+# went wrong:", "* Try:", or "* Get more help at https://help.gradle.org.".  It does not
+# match a line of a Javadoc comment, such as " * Returns the thing." or " * Try to
+# reconnect.", which a compiler echoes in its messages.
+GRADLE_SECTION_RE = re.compile(
+    r"\s*\* (?:(?:What went wrong|Where|Try|Exception is):|Get more help\b)"
+)
+# Matches the line with which Gradle reports that a run succeeded, such as "BUILD
+# SUCCESSFUL in 1m 23s".
+GRADLE_SUCCESS_RE = re.compile(r"\s*BUILD SUCCESSFUL\b")
 # Matches a line in which Gradle gives a cause of a failure, such as "> Could not find
 # org.slf4j:slf4j-api:1.7.36." or "   > Could not GET '...'. Received status code 401
 # from server: Unauthorized".
@@ -2204,13 +2210,16 @@ def gradle_failure(lines: list[str]) -> str | None:
         block's first detail line that COMPILER_ERROR_RE matches,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
-        to 300 characters.  None if there is no such block, or if the block has only
-        blank lines.
+        to 300 characters.  None if there is no such block, if the block has only
+        blank lines, or if a later run of Gradle succeeded, as shown by a line after the
+        report that GRADLE_SUCCESS_RE matches.
     """
     last_run = last_gradle_run(lines)
     report_start = max(
         (i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)), default=0
     )
+    if any(GRADLE_SUCCESS_RE.match(line) for line in last_run[report_start:]):
+        return None
     blocks = failure_blocks(last_run[report_start:])
     block = [line.strip() for line in blocks[0] if line.strip()] if blocks else []
     if not block:

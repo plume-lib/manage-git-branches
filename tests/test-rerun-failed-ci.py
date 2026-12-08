@@ -4185,6 +4185,26 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 f"Gradle task :framework:compileJava failed: {compiler_error}",
             ),
+            # Nor does one that starts with the name of a section.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':framework:compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /src/A.java:5: warning: no @param for x\n"
+                    "       * Try to reconnect.\n"
+                    f"  {compiler_error}\n* Try:"
+                ),
+                f"Gradle task :framework:compileJava failed: {compiler_error}",
+            ),
+            # A report that a later run of Gradle superseded by succeeding.
+            (
+                (
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava'.\n> Could not resolve x.\n"
+                    "* Try:\nBUILD FAILED in 3s\nBUILD SUCCESSFUL in 5s\nerror: oops"
+                ),
+                None,
+            ),
             # Only the last report of a run is summarized, as when a script runs Gradle again.
             (
                 (
