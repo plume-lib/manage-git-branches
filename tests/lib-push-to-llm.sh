@@ -15,10 +15,12 @@
 # Stub `claude` and `codex` commands stand in for the agents.  Environment
 # variables STUB_MODE and STUB_BUILD say what the stubs do, the `codex`
 # stub prints no session id if STUB_NO_SESSION is set, and the check that an
-# agent is ready to run fails if STUB_READY is "fail".  A stub that fails
-# without changing anything acts as if its service were unavailable:  the
-# next check that it is ready to run fails, unless STUB_READY is "ok".  Each
-# check that an agent is ready to run appends a line to ${STUB_LOG}.ready.
+# agent is ready to run fails, as for an agent that is not logged in, if
+# STUB_READY is "fail", and as for an agent whose service is unavailable, if
+# STUB_READY is "unavailable".  A stub that fails without changing anything
+# acts as if its service were unavailable:  the next check that it is ready
+# to run fails, unless STUB_READY is "ok".  Each check that an agent is
+# ready to run appends a line to ${STUB_LOG}.ready.
 #
 # Each test creates its repositories under a temporary directory, which it
 # removes when it exits.
@@ -157,8 +159,12 @@ fail() {
 ##   fetch:  as "good", but also fetches main from origin, which overwrites
 ##           FETCH_HEAD
 ##   hang:   runs for 60 seconds, changing nothing
-## Otherwise, it is fixing a build, and it acts according to ${STUB_BUILD}:
+## Otherwise, it is fixing a build.  It copies the file of the build's full
+## output, which its instructions name, to ${STUB_LOG}.build-log, and it
+## acts according to ${STUB_BUILD}:
 ##   fix:    removes the lines of other.txt that break the build
+##   fix-note: as "fix", but also creates notes.md in the directory of the
+##           file of the build's full output
 ##   bad:    creates or changes notes.txt, which does not fix the build
 ##   once:   as "bad" the first time, and as "none" afterward
 ##   once-fail: as "bad" the first time, and as "fail" afterward
@@ -171,8 +177,9 @@ fail() {
 mkdir "${WORK_DIR}/test-bin"
 cat > "${WORK_DIR}/test-bin/claude" << 'EOF'
 #!/bin/sh
-# `agent_ready` checks that the agent can run; ${STUB_READY} "fail" makes
-# the check fail.  So does an outage that `stub_outage` recorded, once.
+# `agent_ready` checks that the agent can run; ${STUB_READY} "fail" or
+# "unavailable" makes the check fail.  So does an outage that `stub_outage`
+# recorded, once.
 case "$(basename -- "$0") $*" in
   "codex exec --skip-git-repo-check "* | "claude "*--no-session-persistence*)
     basename -- "$0" >> "${STUB_LOG}.ready"
@@ -180,7 +187,7 @@ case "$(basename -- "$0") $*" in
       echo "Not logged in"
       exit 1
     fi
-    if [ -e "${STUB_LOG}.outage" ]; then
+    if [ "${STUB_READY:-}" = unavailable ] || [ -e "${STUB_LOG}.outage" ]; then
       rm -f -- "${STUB_LOG}.outage"
       echo "Service unavailable"
       exit 1
@@ -208,10 +215,18 @@ cat > "${STUB_PROMPT}"
 # The heading of an entry that another script appends to AGENT-TODO.md.
 stub_todo_heading='## Resolve the conflicts in the merge of main (git-pull-upstream, 2026-12-06 10:00:00)'
 if ! grep -q '^<<<<<<< ' file.txt; then
+  stub_build_log="$(sed -n -e 's/.*; the full output is in \(.*\)\.$/\1/p' "${STUB_PROMPT}")"
+  # A failure to copy shows in the tests that read the copy.
+  cp -- "${stub_build_log}" "${STUB_LOG}.build-log" 2> /dev/null || true
   case "${STUB_BUILD:-none}" in
     fix)
       sed -e '/BROKEN/d' other.txt > other.txt.new
       mv other.txt.new other.txt
+      ;;
+    fix-note)
+      sed -e '/BROKEN/d' other.txt > other.txt.new
+      mv other.txt.new other.txt
+      echo "a note" > "$(dirname -- "${stub_build_log}")/notes.md"
       ;;
     bad) echo "an attempt" >> notes.txt ;;
     once)
@@ -420,7 +435,7 @@ setup_case() {
   done
   read -r feature_head < "${case_dir}/feature-head"
   : > "${STUB_LOG}"
-  rm -f -- "${STUB_LOG}.outage" "${STUB_LOG}.ready"
+  rm -f -- "${STUB_LOG}.outage" "${STUB_LOG}.ready" "${STUB_LOG}.build-log"
 }
 
 ## Usage: create_case_repositories DIR KIND
