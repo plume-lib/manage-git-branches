@@ -13,6 +13,7 @@ import http.server
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -162,6 +163,10 @@ BUNDLE_PLUGIN_NOT_FOUND = (
 OPTIONS_EXISTS = f"gradlew-retry: {OPTIONS_POM} exists on a mirror of Maven Central."
 # The line that `gradlew-retry` prints before it runs Gradle again.
 GRADLEW_RETRYING = "gradlew-retry: Gradle could not resolve a dependency; retrying in 60 seconds."
+# Matches the part of the output of `rerun-failed-ci --classify` that says why Gradle reports
+# that the build failed, as in "; Gradle task :compileJava failed: /src/A.java:3: error:
+# cannot find symbol".
+GRADLE_PART_RE = re.compile(r"; Gradle (?:task \S+|build) failed.*")
 # The warning of `set-ci-org-and-branch` that names the HTTP status of a failed GitHub API
 # request.
 SET_CI_STATUS = (
@@ -1072,22 +1077,23 @@ class ClassifyTest(unittest.TestCase):
         return status, output.getvalue().removeprefix(f"{f.name}: ").rstrip("\n")
 
     def classify_transience(self, log: str, existing: tuple[str, ...] = ()) -> tuple[int, str]:
-        """Run rerun-failed-ci --classify as classify does, but omit why a failure is not transient.
+        """Run rerun-failed-ci --classify as classify does, but omit what Gradle reports.
 
         A test of whether a failure is transient uses this procedure, so that the test does
-        not depend on the suffix that says why a failure is not transient, such as the
-        Gradle task that failed.
+        not depend on the part of the output that says which Gradle task failed.
 
         Args:
             log: the text of a log.
             existing: the URLs that serve a file; no other URL serves one.
 
         Returns:
-            The exit status, and the output after the file name, or the empty string if
-            that output starts with "not transient".
+            The exit status, and the output after the file name without the part that
+            GRADLE_PART_RE matches, or the empty string if that leaves only "not
+            transient".
         """
         status, output = self.classify(log, existing)
-        return status, "" if output.startswith("not transient") else output
+        output = GRADLE_PART_RE.sub("", output)
+        return status, "" if output == "not transient" else output
 
     def test_gradle_failure(self) -> None:
         """A log of a failed Gradle build yields the task that failed and the first error."""
@@ -1112,8 +1118,22 @@ class ClassifyTest(unittest.TestCase):
                 1,
                 (
                     "not transient; formatting check failed: The following files had format"
-                    " violations:; Gradle task :compileJava failed: /src/A.java:3: error: cannot"
+                    " violations; Gradle task :compileJava failed: /src/A.java:3: error: cannot"
                     " find symbol"
+                ),
+            ),
+        )
+        # The Gradle part does not repeat the line that shows that a formatting check failed.
+        self.assertEqual(
+            self.classify(
+                "* What went wrong:\nExecution failed for task ':spotlessJavaCheck'.\n"
+                "> The following files had format violations:\n      src/A.java\n* Try:"
+            ),
+            (
+                1,
+                (
+                    "not transient; formatting check failed: > The following files had format"
+                    " violations; Gradle task :spotlessJavaCheck failed"
                 ),
             ),
         )
@@ -4099,6 +4119,28 @@ class ExamineLogTest(unittest.TestCase):
             ),
             # A report with no details.
             ("* What went wrong:\nExecution failed for task ':jar'.", "Gradle task :jar failed"),
+            # A line of a Javadoc comment that the compiler echoes does not end the block.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':framework:compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /src/A.java:5: warning: no @param for x\n"
+                    "       * Returns the thing.\n"
+                    f"  {compiler_error}\n* Try:"
+                ),
+                f"Gradle task :framework:compileJava failed: {compiler_error}",
+            ),
+            # Only the last report of a run is summarized, as when a script runs Gradle again.
+            (
+                (
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava'.\n> Could not resolve x.\n"
+                    "* Try:\nFAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':checker:test'.\n> There were failing tests.\n"
+                    "* Try:"
+                ),
+                "Gradle task :checker:test failed: There were failing tests.",
+            ),
             # Only the first failure is summarized.
             (
                 (

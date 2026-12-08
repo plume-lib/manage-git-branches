@@ -629,12 +629,16 @@ PROBED_LOCATION_RE = re.compile(
     r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
     r"/\S+\.(?:jar|module|pom)"
 )
+# Matches the line that starts Gradle's report of the failures of a run, as in "FAILURE:
+# Build failed with an exception." or "FAILURE: Build completed with 2 failures.".
+GRADLE_REPORT_RE = re.compile(r"FAILURE: Build (?:failed|completed)\b")
 # Matches the line that starts Gradle's description of a failure, "* What went wrong:".
 # With `--continue`, Gradle describes each failure this way.
 WHAT_WENT_WRONG_RE = re.compile(r"\* What went wrong:")
 # Matches a line that starts a section of Gradle's report of a failure, such as "* What
-# went wrong:" or "* Try:".
-GRADLE_SECTION_RE = re.compile(r"\s*\* [A-Z]")
+# went wrong:" or "* Try:".  It does not match a line of a Javadoc comment, such as "
+# * Returns the thing.", which a compiler echoes in its messages.
+GRADLE_SECTION_RE = re.compile(r"\s*\* (?:What went wrong|Where|Try|Exception is|Get more help)\b")
 # Matches a line in which Gradle gives a cause of a failure, such as "> Could not find
 # org.slf4j:slf4j-api:1.7.36." or "   > Could not GET '...'. Received status code 401
 # from server: Unauthorized".
@@ -1994,7 +1998,7 @@ def is_class_name_listing(lines: list[str], i: int) -> bool:
 
 
 def last_gradle_run(lines: list[str]) -> list[str]:
-    """Return the lines of a log from the last run of Gradle by `gradlew-retry`.
+    """Return the suffix of `lines` that is the log of the last run of Gradle by `gradlew-retry`.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2082,14 +2086,18 @@ def formatting_failure(lines: list[str]) -> str | None:
 
 
 def gradle_failure(lines: list[str]) -> str | None:
-    """Return why Gradle reports that a build failed, in a log.
+    """Return why Gradle reports that the build in `lines` failed.
 
     This procedure examines only the first block that failure_blocks returns for the
-    last run of Gradle, as last_gradle_run returns it, because `gradlew-retry` ran Gradle
-    again after an earlier run failed.  The block's first line usually names the task that
-    failed, as in "Execution failed for task ':framework:checkInterning'".  The block's
-    later lines give details, such as the compiler's error messages, which Gradle repeats
-    there after the compiler's other output, such as its warnings.
+    last report of failures (the lines from the last line that GRADLE_REPORT_RE matches)
+    in the last run of Gradle by `gradlew-retry`, as last_gradle_run returns it.  An
+    earlier report did not cause the failure of the step, because Gradle ran again after
+    it, whether `gradlew-retry` or the step's script ran Gradle again.  The block's first
+    line usually names the task that failed, as in "Execution failed for task
+    ':framework:checkInterning'".  The block's later lines give details, such as the
+    compiler's error messages, which Gradle repeats there after the compiler's other
+    output, such as its warnings.  A later line that FORMATTING_RE matches is not a
+    detail, because formatting_failure reports it.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2100,19 +2108,23 @@ def gradle_failure(lines: list[str]) -> str | None:
         or if the block names no task, "Gradle build failed: " and the block's first
         line, as in "Gradle build failed: Could not determine the dependencies of task
         ':test'."; then, without any period or colon at the end of the text so far, ": " and the
-        block's first line that COMPILER_ERROR_RE matches,
-        or if none does, the block's first line that starts with "> ", without the "> ",
+        block's first detail line that COMPILER_ERROR_RE matches,
+        or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
         to 300 characters.  None if there is no such block, or if the block has only
         blank lines.
     """
-    blocks = failure_blocks(last_gradle_run(lines))
+    last_run = last_gradle_run(lines)
+    report_start = max(
+        (i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)), default=0
+    )
+    blocks = failure_blocks(last_run[report_start:])
     block = [line.strip() for line in blocks[0] if line.strip()] if blocks else []
     if not block:
         return None
     task = GRADLE_FAILED_TASK_RE.match(block[0])
     summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
-    details = block[1:]
+    details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
     detail = next((line for line in details if COMPILER_ERROR_RE.search(line)), None) or next(
         (line.removeprefix(">").strip() for line in details if line.startswith(">")), None
     )
@@ -2140,12 +2152,17 @@ class LogExamination(NamedTuple):
         """Return the end of the line that reports that this examination's job failed.
 
         Returns:
-            "; formatting check failed: " and formatting if formatting is not None, then
-            "; " and gradle if gradle is not None, as in "; Gradle task
-            :framework:checkInterning failed: A.java:3: error: not.interned"; or the
-            empty string if both are None.
+            "; formatting check failed: " and formatting if formatting is not None (without
+            a colon at its end if gradle is not None), then "; " and gradle if gradle is
+            not None, as in "; Gradle task :framework:checkInterning failed: A.java:3:
+            error: not.interned"; or the empty string if both are None.
         """
-        suffix = f"; formatting check failed: {self.formatting}" if self.formatting else ""
+        if not self.formatting:
+            suffix = ""
+        elif self.gradle:
+            suffix = f"; formatting check failed: {self.formatting.rstrip(':')}"
+        else:
+            suffix = f"; formatting check failed: {self.formatting}"
         return suffix + (f"; {self.gradle}" if self.gradle else "")
 
 
