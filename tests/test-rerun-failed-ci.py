@@ -4239,6 +4239,50 @@ class ExamineLogTest(unittest.TestCase):
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).gradle, expected)
 
+    def test_failed_test_classes(self) -> None:
+        """The classes of the tests that failed in a failed Gradle build are named."""
+        report = (
+            "> Task :framework:test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':framework:test'.\n"
+            "> There were failing tests. See the report at: file:///r/index.html\n\n* Try:"
+        )
+        failure = (
+            "Gradle task :framework:test failed: There were failing tests. See the report at:"
+            " file:///r/index.html"
+        )
+        for log, expected in [
+            # Each class is named once, in the order of its first failure.
+            (
+                (
+                    "ValueTest > [/src/tests/value] > run[/src/tests/value] FAILED\n"
+                    "    java.lang.AssertionError: 438 out of 439 expected diagnostics were"
+                    " found.\n"
+                    "org.example.FooTest > testBar() FAILED\n"
+                    "ValueTest > testOther() FAILED\n"
+                    f"{report}"
+                ),
+                "failed test classes: ValueTest, org.example.FooTest",
+            ),
+            # At most MAX_FAILED_TEST_CLASSES classes are named.
+            (
+                "".join(f"T{i}Test > t() FAILED\n" for i in range(12)) + report,
+                (
+                    "failed test classes: T0Test, T1Test, T2Test, T3Test, T4Test, T5Test,"
+                    " T6Test, T7Test, T8Test, T9Test, and 2 more"
+                ),
+            ),
+            # A test that failed in an earlier run of Gradle by gradlew-retry is not named.
+            (f"ATest > t() FAILED\n{GRADLEW_RETRYING}\n{report}", None),
+            # A failed test is not named if Gradle reports no failure.
+            ("ATest > t() FAILED\nBUILD SUCCESSFUL in 3s", None),
+        ]:
+            with self.subTest(log=log):
+                examination = rerun_failed_ci.examine_log(log)
+                self.assertEqual(examination.tests, expected)
+                if expected:
+                    self.assertEqual(examination.gradle, failure)
+                    self.assertEqual(examination.not_transient_suffix(), f"; {failure}; {expected}")
+
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
         examination = rerun_failed_ci.examine_log(

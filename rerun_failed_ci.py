@@ -309,8 +309,11 @@ none, the first of the report's details, as in "  typecheck: not transient; Grad
 [interning:not.interned] attempting to use a non-@Interned comparison operand".  If the
 report names no task, the suffix is "; Gradle build failed: " and the report's first
 line.  This suffix follows any "; formatting check failed: " and "; error: " suffixes.
-A caller can use it to learn which task to run to reproduce the failure, and which error
-to fix first.
+If the log also shows that tests failed, in lines such as "ValueTest > testFoo() FAILED",
+then the job's line ends with "; failed test classes: " and the distinct classes of the
+failed tests, at most 10 of them, as in "; failed test classes: ValueTest,
+ValueUncheckedDefaultsTest".  A caller can use these suffixes to learn which task (and
+which tests) to run to reproduce the failure, and which error to fix first.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -358,11 +361,12 @@ artifact that it did not find.  It reads each LOG-FILE (or standard input), and 
 one that shows a transient failure, it prints the line that shows it.  For each one that
 shows no transient failure but shows that a formatting check failed, that a compiler
 reported an error, or that a Gradle build failed, it prints "not transient" and the
-suffixes "; formatting check failed: ", "; error: ", and "; Gradle task " (or "; Gradle
-build failed: ") that are described above, as in "not transient; error: src/A.java:12:
-error: cannot find symbol".  It does not recognize a run that its concurrency group
-cancelled, because that requires asking GitHub about newer runs.  The exit status is 0 if
-every LOG-FILE shows a transient failure, and 1 otherwise.
+suffixes "; formatting check failed: ", "; error: ", "; Gradle task " (or "; Gradle
+build failed: "), and "; failed test classes: " that are described above, as in "not
+transient; error: src/A.java:12: error: cannot find symbol".  It does not recognize a run
+that its concurrency group cancelled, because that requires asking GitHub about newer
+runs.  The exit status is 0 if every LOG-FILE shows a transient failure, and 1
+otherwise.
 
 This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
@@ -504,6 +508,13 @@ HOOK_ID_RE = re.compile(r"\s*- hook id: ")
 # for task ':framework:checkInterning' (registered in build file 'build.gradle').".
 # Group 1 is the task's path, as in ":framework:checkInterning".
 GRADLE_FAILED_TASK_RE = re.compile(r"Execution failed for task '([^']+)'")
+# Matches the line in which Gradle reports that a test failed, as in "FooTest > testBar()
+# FAILED" or "ValueTest > [/src/tests/value] > run[/src/tests/value] FAILED", but not
+# "> Task :framework:test FAILED".  Group 1 is the test's class, by its simple name, as in
+# "ValueTest", or by its fully qualified name, as in "org.example.FooTest".
+GRADLE_FAILED_TEST_RE = re.compile(r"([A-Za-z_$][\w$.]*) > .* FAILED\s*$")
+# The most classes that failed_test_classes names.
+MAX_FAILED_TEST_CLASSES = 10
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
 # from javac or "src/a.c:3:5: error: expected ';'" from a C compiler, but not a warning.
 COMPILER_ERROR_RE = re.compile(r":\d+(?::\d+)?: error: ")
@@ -2233,6 +2244,39 @@ def gradle_failure(lines: list[str]) -> str | None:
     return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 
 
+def failed_test_classes(lines: list[str]) -> str | None:
+    """Return the classes of the tests that failed in the last run of Gradle in `lines`.
+
+    A test failed if Gradle reports it in a line that GRADLE_FAILED_TEST_RE matches.  This
+    procedure examines only the last run of Gradle by `gradlew-retry`, as last_gradle_run
+    returns it.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "failed test classes: " and the distinct classes of the tests that failed, in the
+        order of their first failures, separated by ", ", as in "failed test classes:
+        ValueTest, ValueUncheckedDefaultsTest"; if more than MAX_FAILED_TEST_CLASSES
+        classes have a failed test, only the first MAX_FAILED_TEST_CLASSES of them,
+        followed by ", and N more", as in "failed test classes: ATest, ..., JTest, and 2
+        more"; or None if no test failed.
+    """
+    classes = list(
+        dict.fromkeys(
+            match[1]
+            for line in last_gradle_run(lines)
+            if (match := GRADLE_FAILED_TEST_RE.match(line))
+        )
+    )
+    if not classes:
+        return None
+    named = ", ".join(classes[:MAX_FAILED_TEST_CLASSES])
+    more = len(classes) - MAX_FAILED_TEST_CLASSES
+    return f"failed test classes: {named}{f', and {more} more' if more > 0 else ''}"
+
+
 def compiler_error(lines: list[str]) -> str | None:
     """Return the first line of `lines` in which a compiler reports an error.
 
@@ -2297,12 +2341,15 @@ class LogExamination(NamedTuple):
             it, or None if the log shows no such error.
         gradle: why Gradle reports that the job's build failed, as gradle_failure returns
             it, or None if the log shows no such report.
+        tests: the classes of the tests that failed, as failed_test_classes returns them,
+            or None if gradle is None or if the log shows no failed test.
     """
 
     transient: str | None
     formatting: str | None
     error: str | None
     gradle: str | None
+    tests: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2311,10 +2358,12 @@ class LogExamination(NamedTuple):
             "; formatting check failed: " and formatting, if formatting is not None
             (without a colon at its end if gradle is not None), followed by "; error: "
             and error, if error is not None, followed by "; " and gradle, if gradle is not
-            None, as in "; formatting check failed: The following files had format
-            violations:; error: src/A.java:12: error: cannot find symbol" or "; Gradle task
-            :framework:checkInterning failed: A.java:3: error: not.interned"; or "" if all
-            three are None.
+            None, followed by "; " and tests, if tests is not None, as in "; formatting
+            check failed: The following files had format violations:; error: src/A.java:12:
+            error: cannot find symbol", "; Gradle task :framework:checkInterning failed:
+            A.java:3: error: not.interned", or "; Gradle task :framework:test failed: There
+            were failing tests. See the report at: file:///r/index.html; failed test
+            classes: ValueTest"; or "" if all four are None.
         """
         if not self.formatting:
             formatting = ""
@@ -2324,7 +2373,8 @@ class LogExamination(NamedTuple):
             formatting = f"; formatting check failed: {self.formatting}"
         error = f"; error: {self.error}" if self.error else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
-        return formatting + error + gradle
+        tests = f"; {self.tests}" if self.tests else ""
+        return formatting + error + gradle + tests
 
 
 def examine_log(log: str) -> LogExamination:
@@ -2345,7 +2395,9 @@ def examine_log(log: str) -> LogExamination:
     formatting = formatting_failure(lines)
     error = compiler_error(lines)
     transient = None if formatting or error else transient_reason(lines)
-    return LogExamination(transient, formatting, error, gradle_failure(lines))
+    gradle = gradle_failure(lines)
+    tests = failed_test_classes(lines) if gradle else None
+    return LogExamination(transient, formatting, error, gradle, tests)
 
 
 def gha_only_exit_status(log: str) -> bool:
