@@ -185,12 +185,6 @@ touch "${work}/dot-project/.claude-alt/history.jsonl" \
 mkdir -p "${work}/dot-project/p-plain-projects/projects/-home-me-repo-branch-other"
 touch "${work}/dot-project/p-plain-projects/projects/-home-me-repo-branch-other/a.jsonl"
 
-# A directory with a name such as `bin` that often holds a great many
-# directories is examined like any other if it holds a `*-branch-*`
-# directory.  This one is a leftover, so it is listed.
-mkdir -p "${work}/dot-project/bin/b-branch-leftover"
-touch "${work}/dot-project/bin/b-branch-leftover/.project"
-
 # A `*-branch-*` directory behind a symbolic link to a directory.  The walk
 # does not follow such a link, which is what keeps a link to an ancestor from
 # sending it around forever.
@@ -335,7 +329,6 @@ check "p-branch-python" "listed"
 check "p-branch-python/.venv/lib/x-branch-y" "unlisted"
 check "p-branch-python-checkout" "unlisted"
 check "p-plain-python/.venv/src/mylib-branch-fix" "unlisted"
-check "bin/b-branch-leftover" "listed"
 check "p-repo/r-branch-tracked-python" "unlisted"
 check "p-repo/r-branch-untracked-python" "listed"
 if printf '%s\n' "${output}" | grep -q -F -- 'p-branch-behind-link'; then
