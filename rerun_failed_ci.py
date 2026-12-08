@@ -281,21 +281,25 @@ job's line ends with "; formatting check failed: hook HOOK-ID modified files", a
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
 
-If the log of a job that did not fail transiently contains a line in which a compiler
-reports an error in a source file, such as javac's "src/A.java:12: error: cannot find
-symbol", then the job's line ends with "; error: " and the first such line of the log,
-as in "  build: not transient; error: src/A.java:12: error: cannot find symbol", so that
-a reader learns what failed without reading the log.  If the job's line also reports
-that a formatting check failed, then "; error: " follows that report.  The suffix omits
-the directory that holds the repository's working tree on the CI service's runner, such
-as "/home/runner/work/REPO/REPO/" on GitHub Actions, so that the file's name is relative
+If the log of a failed job contains a line in which a compiler reports an error in a
+source file, such as javac's "src/A.java:12: error: cannot find symbol", then the job
+did not fail transiently, even if another line of its log shows a transient failure,
+because a rerun would fail the same way.  Fixing the code, rather than rerunning the
+job, fixes such a failure, and pushing the fix starts a new CI run.  The job's line ends
+with "; error: " and the first such line of the log, as in "  build: not transient;
+error: src/A.java:12: error: cannot find symbol", so that a reader learns what failed
+without reading the log.  If the job's line also reports that a formatting check
+failed, then "; error: " follows that report.  The suffix omits the directory that holds
+the repository's working tree on the CI service's runner, such as
+"/home/runner/work/REPO/REPO/" on GitHub Actions, so that the file's name is relative
 to the repository.  COMPILER_ERROR_PATTERNS below lists the forms of diagnostic that
 this command recognizes, which include those of javac (and of a checker that runs in
 javac), gcc, clang, the Kotlin compiler, and Maven's compiler plugin.  A compiler's
-warning, such as "src/A.java:12: warning: [deprecation] ...", is not an error.  Unlike
-a failed formatting check, a compiler's error does not prevent this command from
-reporting that a job failed transiently, if another line of the job's log shows a
-transient failure.
+warning, such as "src/A.java:12: warning: [deprecation] ...", is not an error.  Nor is
+an item of a list in which the Checker Framework's test harness reports an expected
+diagnostic that a test did not find, as in "1 expected diagnostic was not found:", nor an
+error in a file that autoconf's configure script compiles to probe the compiler, such as
+"conftest.c".
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -484,12 +488,15 @@ FORMATTER_HOOK_RE = re.compile(
 HOOK_ID_RE = re.compile(r"\s*- hook id: ")
 
 # Matches the name of a source file in a compiler's diagnostic, such as "src/A.java",
-# "/home/runner/work/REPO/REPO/src/A.java", or "D:\a\REPO\REPO\src\A.java".  The name
-# contains no whitespace and, except for a Windows drive letter, no colon.
-_SOURCE_FILE = r"(?:[A-Za-z]:)?[^\s:]+"
+# "/home/runner/work/REPO/REPO/src/A.java", "D:\a\REPO\REPO\src\A.java", or, after the
+# "file://" of a URI, "/D:/a/REPO/REPO/src/A.kt".  The name contains no whitespace and,
+# except for a Windows drive letter, no colon.
+_SOURCE_FILE = r"(?:/?[A-Za-z]:)?[^\s:]+"
 # Each matches the start of a line in which a compiler reports an error in a source file,
 # after the line's leading whitespace and after the "##[error]" with which GitHub Actions
-# shows an error annotation.  The group "file" is the name of the source file.
+# shows an error annotation.  The group "file" is the name of the source file.  An item of
+# a list of expected diagnostics that a test did not find also matches; compiler_error
+# skips such an item.
 COMPILER_ERROR_PATTERNS = [
     # javac, a checker that runs in javac (such as a checker of the Checker Framework or
     # Error Prone), or javadoc, which give a line number, as in "src/A.java:12: error:
@@ -507,22 +514,43 @@ COMPILER_ERROR_PATTERNS = [
     # cannot find symbol".
     rf"\[ERROR\] (?P<file>{_SOURCE_FILE}):\[\d+,\d+\] ",
 ]
-COMPILER_ERROR_RES = [re.compile(rf"\s*(?:##\[error\])?{p}") for p in COMPILER_ERROR_PATTERNS]
+# The group "diagnostic" starts after the leading whitespace and the "##[error]".
+COMPILER_ERROR_RES = [
+    re.compile(rf"\s*(?:##\[error\])?(?P<diagnostic>{p})") for p in COMPILER_ERROR_PATTERNS
+]
+# Matches the name of a file that autoconf's configure script compiles to probe the
+# compiler, such as "conftest.c".  A probe's error, which config.log records, shows that
+# the system lacks a feature, not that the code is wrong.
+AUTOCONF_PROBE_RE = re.compile(r"conftest\.(?:c|cc|cpp|cxx|m|mm|f|F)")
+# Matches the line with which the Checker Framework's test harness starts a list of
+# expected diagnostics that a test did not find, as in "1 expected diagnostic was not
+# found:" or "2 expected diagnostics were not found:".  Each item of the list is a line
+# that DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than this line, such as
+# "  MyTest.java:16: error: (assignment)".
+MISSING_DIAGNOSTICS_RE = re.compile(r"\bexpected diagnostics? (?:was|were) not found:\s*$")
+# Matches an item of a list of diagnostics that the Checker Framework's test harness
+# prints, as in "  MyTest.java:16: error: (assignment)" or "  MyTest.java:20: warning:
+# (cast.unsafe)".
+DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*{_SOURCE_FILE}:\d+: [\w-]+:")
 # Matches the start of the name of a file in the working tree of a CI job's repository:
 # a "file://" prefix, if any, and the directory that holds the working tree on the CI
 # service's runner, such as "/home/runner/work/REPO/REPO/" (GitHub Actions on Linux),
 # "/Users/runner/work/REPO/REPO/" (GitHub Actions on macOS), "D:\a\REPO\REPO\" (GitHub
-# Actions on Windows), "/__w/REPO/REPO/" (a GitHub Actions job that runs in a container),
-# "/home/vsts/work/1/s/" (Azure Pipelines on Linux; on macOS and Windows, Azure Pipelines
-# uses "/Users/runner/work/1/s/" and "D:\a\1\s\"), or "/home/circleci/project/"
-# (CircleCI).  It does not match the directory of another repository that a job clones
-# beside its own, such as "/__w/REPO/OTHER-REPO/".
+# Actions on Windows, which a "file:///" URI writes as "/D:/a/REPO/REPO/"),
+# "/__w/REPO/REPO/" (a GitHub Actions job that runs in a container),
+# "/home/USER/actions-runner/_work/REPO/REPO/" or "C:\actions-runner\_work\REPO\REPO\" (a
+# self-hosted GitHub Actions runner), "/home/vsts/work/1/s/" (Azure Pipelines on Linux; on
+# macOS and Windows, Azure Pipelines uses "/Users/runner/work/1/s/" and "D:\a\1\s\"), or
+# "/home/circleci/project/" (CircleCI).  It does not match the directory of another
+# repository that a job clones beside its own, such as "/__w/REPO/OTHER-REPO/".
 CI_WORKSPACE_RE = re.compile(
     r"(?:file://)?(?:"
-    r"(?:/home/runner/work|/Users/runner/work|/__w)/(?P<repo>[^/]+)/(?P=repo)/"
-    r"|[A-Za-z]:\\a\\(?P<windows_repo>[^\\]+)\\(?P=windows_repo)\\"
+    r"(?:/home/runner/work|/Users/runner/work|/__w|/(?:[^\s:]*/)?_work)"
+    r"/(?P<repo>[^/]+)/(?P=repo)/"
+    r"|/?[A-Za-z]:[\\/](?:a|(?:[^\s:]*[\\/])?_work)"
+    r"[\\/](?P<windows_repo>[^\\/]+)[\\/](?P=windows_repo)[\\/]"
     r"|(?:/home/vsts/work|/Users/runner/work)/\d+/s/"
-    r"|[A-Za-z]:\\a\\\d+\\s\\"
+    r"|/?[A-Za-z]:[\\/]a[\\/]\d+[\\/]s[\\/]"
     r"|/home/circleci/project/"
     r")"
 )
@@ -2111,12 +2139,17 @@ def formatting_failure(lines: list[str]) -> str | None:
 
 
 def compiler_error(lines: list[str]) -> str | None:
-    """Return the first line of a log in which a compiler reports an error.
+    """Return the first line of `lines` in which a compiler reports an error.
 
     A line reports it if a regular expression of COMPILER_ERROR_RES matches the line and
     FORMATTING_RE does not.  FORMATTING_RE matches clang-format's "a.c:3:5: error: code
     should be clang-formatted [-Wclang-format-violations]", which formatting_failure
-    reports instead.
+    reports instead.  A line does not report it if the line names a file that
+    AUTOCONF_PROBE_RE matches, or if the line is an item of a list of expected diagnostics
+    that a test did not find:  the line follows a line that MISSING_DIAGNOSTICS_RE
+    matches, and the line and every line between them is an item that
+    DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than the line that
+    MISSING_DIAGNOSTICS_RE matches.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2125,18 +2158,34 @@ def compiler_error(lines: list[str]) -> str | None:
 
     Returns:
         The first line that reports an error, without leading whitespace, without the
+        "##[error]" with which GitHub Actions shows an error annotation, without the
         prefix of the source file's name that CI_WORKSPACE_RE matches, and truncated to
         200 characters, as in "src/A.java:12: error: cannot find symbol" for
-        "/home/runner/work/REPO/REPO/src/A.java:12: error: cannot find symbol"; or None
-        if no line reports an error.
+        "##[error]/home/runner/work/REPO/REPO/src/A.java:12: error: cannot find symbol";
+        or None if no line reports an error.
     """
+    # The indentation of the line that starts a list of missing diagnostics, while this
+    # loop examines the list; otherwise None.
+    list_indentation: int | None = None
     for line in lines:
+        indentation = len(line) - len(line.lstrip())
+        if (
+            list_indentation is not None
+            and indentation > list_indentation
+            and DIAGNOSTIC_LIST_ITEM_RE.match(line)
+        ):
+            continue
+        list_indentation = indentation if MISSING_DIAGNOSTICS_RE.search(line) else None
         match = next((m for regex in COMPILER_ERROR_RES if (m := regex.match(line))), None)
-        if match and not FORMATTING_RE.search(line):
+        if (
+            match
+            and not FORMATTING_RE.search(line)
+            and not AUTOCONF_PROBE_RE.fullmatch(match["file"])
+        ):
             start = match.start("file")
             workspace = CI_WORKSPACE_RE.match(line, start)
-            relative = line[:start] + line[workspace.end() :] if workspace else line
-            return relative.lstrip()[:200]
+            rest = line[workspace.end() :] if workspace else line[start:]
+            return (line[match.start("diagnostic") : start] + rest)[:200]
     return None
 
 
@@ -2145,8 +2194,8 @@ class LogExamination(NamedTuple):
 
     Attributes:
         transient: the line that shows that the job failed transiently, as
-            transient_reason returns it, or None if the log shows no transient failure or
-            shows that a formatting check failed.
+            transient_reason returns it, or None if the log shows no transient failure,
+            shows that a formatting check failed, or shows a compiler's error.
         formatting: the line that shows that a formatting check of the job failed, as
             formatting_failure returns it, or None if the log shows no such failure.
         error: the line in which a compiler reports an error, as compiler_error returns
@@ -2174,10 +2223,10 @@ class LogExamination(NamedTuple):
 def examine_log(log: str) -> LogExamination:
     """Return what `log` shows about the failure of its job.
 
-    A log that shows that a formatting check failed shows no transient failure, even if
-    some line of it matches TRANSIENT_RE, because the formatting check fails the same way
-    when the job is rerun.  A compiler's error, by contrast, does not change whether the
-    log shows a transient failure.  The lines that `examined_lines` omits are ignored.
+    A log that shows that a formatting check failed or that a compiler reported an error
+    shows no transient failure, even if some line of it matches TRANSIENT_RE, because the
+    formatting check or the compiler fails the same way when the job is rerun.  The lines
+    that `examined_lines` omits are ignored.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -2187,9 +2236,9 @@ def examine_log(log: str) -> LogExamination:
     """
     lines = examined_lines(log)
     formatting = formatting_failure(lines)
-    return LogExamination(
-        None if formatting else transient_reason(lines), formatting, compiler_error(lines)
-    )
+    error = compiler_error(lines)
+    transient = None if formatting or error else transient_reason(lines)
+    return LogExamination(transient, formatting, error)
 
 
 def gha_only_exit_status(log: str) -> bool:

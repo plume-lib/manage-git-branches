@@ -2377,8 +2377,8 @@ class ClassifyTest(unittest.TestCase):
                 f"{violations}\n{error}",
                 (1, f"not transient; formatting check failed: {violations}; error: {error}"),
             ),
-            # The error does not hide a transient failure.
-            (f"{error}\nConnection reset by peer", (0, "Connection reset by peer")),
+            # The error hides a transient failure, because a rerun fails the same way.
+            (f"{error}\nConnection reset by peer", (1, f"not transient; error: {error}")),
             # The Checker Framework took long to type-check a method, but javac also
             # reported an error.
             (
@@ -4124,7 +4124,49 @@ class ExamineLogTest(unittest.TestCase):
                 "[ERROR] /home/runner/work/repo/repo/src/A.java:[12,5] cannot find symbol",
                 "[ERROR] src/A.java:[12,5] cannot find symbol",
             ),
-            ("##[error]src/A.java:12: error: x", "##[error]src/A.java:12: error: x"),
+            # GitHub Actions' annotation prefix is omitted.
+            ("##[error]src/A.java:12: error: x", "src/A.java:12: error: x"),
+            (
+                "##[error]/home/runner/work/repo/repo/src/A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            # The Kotlin compiler on Windows.
+            (
+                "e: file:///D:/a/repo/repo/src/A.kt:3:5 Unresolved reference: foo",
+                "e: src/A.kt:3:5 Unresolved reference: foo",
+            ),
+            # Self-hosted GitHub Actions runners.
+            (
+                "/home/u/actions-runner/_work/repo/repo/src/A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            (
+                "C:\\actions-runner\\_work\\repo\\repo\\src\\A.java:12: error: x",
+                "src\\A.java:12: error: x",
+            ),
+            # An autoconf probe's error, which config.log records, is not reported.
+            ("conftest.c:12:10: fatal error: foo.h: No such file or directory", None),
+            # mypy checks a file of pytest that has a similar name.
+            (
+                "conftest.py:3: error: Name 'x' is not defined",
+                "conftest.py:3: error: Name 'x' is not defined",
+            ),
+            # A test harness lists diagnostics that the compiler did not issue.
+            ("1 expected diagnostic was not found:\n  MyTest.java:16: error: (assignment)", None),
+            (
+                (
+                    "    2 expected diagnostics were not found:\n"
+                    "      MyTest.java:16: error: (assignment)\n"
+                    "      MyTest.java:20: warning: (cast.unsafe)\n"
+                    "src/A.java:3: error: ';' expected"
+                ),
+                "src/A.java:3: error: ';' expected",
+            ),
+            # A test harness lists diagnostics that the compiler issued unexpectedly.
+            (
+                "1 unexpected diagnostic was found:\n  MyTest.java:16: error: (assignment)",
+                "MyTest.java:16: error: (assignment)",
+            ),
             # The line is truncated.
             (f"src/A.java:12: error: {'x' * 300}", f"src/A.java:12: error: {'x' * 300}"[:200]),
             # Warnings, notes, and messages that do not start with a file's name.
@@ -4147,14 +4189,12 @@ class ExamineLogTest(unittest.TestCase):
                 self.assertEqual(rerun_failed_ci.examine_log(log).error, expected)
 
     def test_compiler_error_transient(self) -> None:
-        """A compiler's error does not hide a transient failure."""
+        """A compiler's error makes a failure not transient."""
         self.assertEqual(
             rerun_failed_ci.examine_log(
                 "src/A.java:12: error: cannot find symbol\nConnection reset by peer"
             ),
-            rerun_failed_ci.LogExamination(
-                "Connection reset by peer", None, "src/A.java:12: error: cannot find symbol"
-            ),
+            rerun_failed_ci.LogExamination(None, None, "src/A.java:12: error: cannot find symbol"),
         )
 
 
