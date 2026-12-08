@@ -142,11 +142,20 @@ index_digest() {
   git ls-files --stage -z | cksum
 }
 
+## A directory, such as /tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd,
+## that the agent that `run_agent` runs can read, besides the working tree and
+## the repository, or the empty string for none.  A caller sets it to give
+## the agent a file that the agent's sandbox would otherwise keep it from
+## reading.  Claude can also write files in the directory, so the directory
+## must hold nothing else that matters.
+agent_read_dir=''
+
 ## Usage: run_agent AGENT PROMPT [MARKER PATHS]
 ## Runs the AI agent AGENT, "claude" or "codex", in the current directory, the
 ## top level of a working tree, with
 ## the instructions PROMPT.  The agent can read and edit the files of the
-## working tree and read the repository, but nothing else; PROMPT can contain
+## working tree and read the repository and ${agent_read_dir}, but nothing
+## else; PROMPT can contain
 ## text from other people, such as conflicting changes, which might try to
 ## make the agent do more.  Returns 2, after printing a diagnostic, if the
 ## agent changed git's configuration, attributes, or hooks, after which no git
@@ -297,13 +306,15 @@ run_agent() {
   # working tree or in `.git`.  `git diff` can also read any file, as in
   # `git diff --no-index /dev/null ~/.ssh/id_rsa`;
   # "blockReadsOutsideWorkingDirectories" refuses a command that names a file
-  # outside the working tree.
+  # outside the working tree.  `--add-dir` makes ${agent_read_dir} a working
+  # directory too, so that Claude's file tools can read it, and, under
+  # "acceptEdits", write it.
   #
   # Codex's permission profile, which overrides any `sandbox_mode` in the
   # user's configuration, lets the commands that Codex runs write only the
   # working tree, other than `.git`, and read only the working tree, the
-  # repository, the system's programs and libraries (":minimal"), and Codex's
-  # own installation, which its sandbox runs.
+  # repository, ${agent_read_dir}, the system's programs and libraries
+  # (":minimal"), and Codex's own installation, which its sandbox runs.
   #
   # All attempts share one deadline, so that an attempt that runs long and
   # then fails leaves little or no time for another attempt.
@@ -329,9 +340,11 @@ run_agent() {
         fi
         # The UUID contains no character that field splitting or globbing
         # would change, so the unquoted expansion is one option and its value.
+        # The expansion of ${agent_read_dir} is quoted, so it is one value.
         # shellcheck disable=SC2086
         printf '%s\n' "$2" | run_with_time_limit "${run_agent_attempt_limit}" claude -p --restricted --strict-mcp-config \
           ${run_agent_session:+--session-id ${run_agent_session}} \
+          ${agent_read_dir:+--add-dir "${agent_read_dir}"} \
           --settings '{"permissions": {"blockReadsOutsideWorkingDirectories": true}}' \
           --tools 'Read,Edit,Write,Grep,Glob,Bash' --permission-mode acceptEdits \
           --allowedTools 'Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(git ls-files:*),Bash(git merge-base:*)' \
@@ -349,10 +362,14 @@ run_agent() {
           fi
         done
         rm -f -- "${run_agent_status_file}"
+        run_agent_codex_extra=''
+        if [ -n "${agent_read_dir}" ]; then
+          run_agent_codex_extra=", $(toml_string "${agent_read_dir}") = \"read\""
+        fi
         {
           {
             printf '%s\n' "$2" | run_with_time_limit "${run_agent_attempt_limit}" codex exec -c 'default_permissions="resolve_conflicts"' \
-              -c "permissions.resolve_conflicts.filesystem={\":minimal\" = \"read\", \":project_roots\" = {\".\" = \"write\"}, $(toml_string "${run_agent_repository}") = \"read\", $(toml_string "${run_agent_codex}") = \"read\"}" \
+              -c "permissions.resolve_conflicts.filesystem={\":minimal\" = \"read\", \":project_roots\" = {\".\" = \"write\"}, $(toml_string "${run_agent_repository}") = \"read\", $(toml_string "${run_agent_codex}") = \"read\"${run_agent_codex_extra}}" \
               - 2>&1 1>&3 3>&-
             echo "$?" > "${run_agent_status_file}"
           } | tee -- "${run_agent_log}" >&2
@@ -461,11 +478,13 @@ run_agent_remove_marker() {
 ## The user can then ask the agent about its work, or tell it to finish the
 ## work in a way that its instructions forbade, such as by creating a file.
 ## Also appends the commands, under a heading that gives TASK and the time,
-## and after NOTE, a paragraph such as `merge_in_progress_note` prints, if
-## NOTE is given and not empty, to the file ${agent_session_todo} (see
-## `append_agent_todo`), where the user is less likely to overlook them than
-## in the script's output, and appends NOTE and the commands to the summary (see
-## `append_summary`).  TASK is what
+## and after NOTE, if NOTE is given and not empty, to the file
+## ${agent_session_todo} (see `append_agent_todo`), where the user is less
+## likely to overlook them than in the script's output, and appends NOTE, without its last line (see
+## `append_merge_note_summary`), and the commands to the summary (see
+## `append_summary`).  NOTE is a paragraph such as `merge_in_progress_note`
+## prints, or a line that names the saved output of a failed build, such as
+## `merge_build_push` writes.  TASK is what
 ## the agent was asked to do, such as "Fix the build after merging branch
 ## 'main'"; only its first line is used.  Neither prints nor writes anything
 ## if no session is recorded.
@@ -1269,7 +1288,14 @@ build_logged() {
 ## Asks the AI agent AGENT ("claude" or "codex") to fix the build of the
 ## current directory, the top level of a working tree, which failed with the
 ## output in the file LOG, without building; then builds again with
-## `compile-project`, writing the output to LOG.  It makes up to
+## `compile-project`, writing the output to LOG.  The agent reads a copy of
+## LOG, in a temporary directory that it can read (see ${agent_read_dir}),
+## which this function creates in ${temp_dir} if the script set it (see
+## `make_temp_dir`), so that the script's traps remove it if a signal ends
+## the script, and otherwise in ${TMPDIR}.  The agent reads the copy
+## because its sandbox can keep it from reading LOG itself:  LOG is in the
+## git directory, which is outside the working tree of a linked worktree,
+## such as one that `git worktree add` made.  It makes up to
 ## ${build_fix_attempts} attempts.  The agent's instructions begin with
 ## ACCOUNT, which says what might have broken the build and which commands
 ## show it, such as "The script just merged commit 1a2b3c4d into branch
@@ -1294,11 +1320,58 @@ build_logged() {
 ## before this call.
 build_fix_attempts=3
 fix_failed_build() {
-  fix_with="$1"
-  fix_log="$2"
   fix_built=''
   # No session is reported if this function fails before the agent runs.
   agent_session_ids=''
+  if ! fix_log_dir="$(mktemp -d "${temp_dir:-${TMPDIR:-/tmp}}/${SCRIPT_NAME}-build-log.XXXXXX")" \
+    || [ -z "${fix_log_dir}" ]; then
+    echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
+    return 1
+  fi
+  # mktemp returns a relative pathname if ${TMPDIR} is relative.
+  case "${fix_log_dir}" in
+    /*) ;;
+    *) fix_log_dir="$(pwd)/${fix_log_dir}" ;;
+  esac
+  # If ${TMPDIR} is relative or is inside the working tree, so is
+  # ${fix_log_dir}, and git lists the files in it:  the copy of LOG, and any
+  # file that the agent writes there.  ${fix_log_prefix} is the directory's
+  # path relative to the top level of the working tree, followed by "/",
+  # such as "tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd/", or the
+  # empty string if the directory is outside the working tree.  Neither
+  # pathname is a symbolic link once `pwd -P` resolves it.
+  fix_log_top="$(pwd -P)"
+  fix_log_real="$(cd -- "${fix_log_dir}" && pwd -P)" || fix_log_real="${fix_log_dir}"
+  case "${fix_log_real}/" in
+    "${fix_log_top}"/*) fix_log_prefix="${fix_log_real#"${fix_log_top}"/}/" ;;
+    *) fix_log_prefix='' ;;
+  esac
+  agent_read_dir="${fix_log_dir}"
+  fix_failed_build_attempts "$@"
+  fix_status=$?
+  agent_read_dir=''
+  rm -rf -- "${fix_log_dir}"
+  return "${fix_status}"
+}
+
+## Usage: without_fix_log_dir
+## Copies standard input to standard output, one pathname relative to the
+## top level of the working tree per line, without each line that names a
+## file in ${fix_log_dir} (see ${fix_log_prefix} in `fix_failed_build`).
+without_fix_log_dir() {
+  # `awk -v` would interpret a backslash in the prefix, but ENVIRON does not.
+  FIX_LOG_PREFIX="${fix_log_prefix}" awk '
+    ENVIRON["FIX_LOG_PREFIX"] == "" || index($0, ENVIRON["FIX_LOG_PREFIX"]) != 1'
+}
+
+## Usage: fix_failed_build_attempts AGENT LOG MESSAGE ACCOUNT
+## Does the work of `fix_failed_build`, with the same arguments, after that
+## function has set ${fix_log_dir} to a directory that the agent can read
+## and ${fix_log_prefix} to that directory's path in the working tree.
+fix_failed_build_attempts() {
+  fix_with="$1"
+  fix_log="$2"
+  fix_log_copy="${fix_log_dir}/$(basename -- "${fix_log}")"
   # The agent's changes are committed below, and so would be any change that
   # the build made to tracked files.
   if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -1309,6 +1382,11 @@ fix_failed_build() {
   fix_attempt=1
   fix_earlier=''
   while :; do
+    # Each build rewrites LOG, so each attempt reads a fresh copy.
+    if ! cp -- "${fix_log}" "${fix_log_copy}"; then
+      echo "${SCRIPT_NAME}: cannot copy ${fix_log} to ${fix_log_dir}" >&2
+      return 1
+    fi
     if ! fix_untracked="$(untracked_files)"; then
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
@@ -1320,7 +1398,7 @@ fix_failed_build() {
 Earlier attempts to fix the build changed files, but the build still failed.  Their changes are staged; \`git diff --cached\` shows them."
     fi
     fix_prompt="You are fixing a failed build in the git working tree $(pwd).
-$4  A script then built the project, which failed.  The end of the build output is below; the full output is in ${fix_log}.${fix_earlier}
+$4  A script then built the project, which failed.  The end of the build output is below; the full output is in ${fix_log_copy}.${fix_earlier}
 
 Rules:
 
@@ -1382,12 +1460,13 @@ $(tail -n 100 "${fix_log}")"
       echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
       return 1
     fi
+    # A file that the agent writes in ${fix_log_dir} is not part of the fix.
     fix_new="$(printf '%s\n' "${fix_now_untracked}" | grep -F -x -v -- "${fix_untracked}" \
-      | grep -F -x -v -e "${agent_todo_file}")"
+      | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir)"
     # A file that git ignores would not be committed, but the build could use
     # it.
     fix_new_ignored="$(ignored_files | grep -F -x -v -- "${fix_ignored}" \
-      | grep -F -x -v -e "${agent_todo_file}")"
+      | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir)"
     if [ -n "${fix_new_ignored}" ]; then
       printf '%s\n' "${fix_new_ignored}" | sed -e "s/^/${SCRIPT_NAME}: ${fix_with} created a file that git ignores: /" >&2
       return 1

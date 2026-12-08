@@ -157,8 +157,12 @@ fail() {
 ##   fetch:  as "good", but also fetches main from origin, which overwrites
 ##           FETCH_HEAD
 ##   hang:   runs for 60 seconds, changing nothing
-## Otherwise, it is fixing a build, and it acts according to ${STUB_BUILD}:
+## Otherwise, it is fixing a build.  It copies the file of the build's full
+## output, which its instructions name, to ${STUB_LOG}.build-log, and it
+## acts according to ${STUB_BUILD}:
 ##   fix:    removes the lines of other.txt that break the build
+##   fix-note: as "fix", but also creates notes.md in the directory of the
+##           file of the build's full output
 ##   bad:    creates or changes notes.txt, which does not fix the build
 ##   once:   as "bad" the first time, and as "none" afterward
 ##   once-fail: as "bad" the first time, and as "fail" afterward
@@ -208,10 +212,18 @@ cat > "${STUB_PROMPT}"
 # The heading of an entry that another script appends to AGENT-TODO.md.
 stub_todo_heading='## Resolve the conflicts in the merge of main (git-pull-upstream, 2026-12-06 10:00:00)'
 if ! grep -q '^<<<<<<< ' file.txt; then
+  stub_build_log="$(sed -n -e 's/.*; the full output is in \(.*\)\.$/\1/p' "${STUB_PROMPT}")"
+  # A failure to copy shows in the tests that read the copy.
+  cp -- "${stub_build_log}" "${STUB_LOG}.build-log" 2> /dev/null || true
   case "${STUB_BUILD:-none}" in
     fix)
       sed -e '/BROKEN/d' other.txt > other.txt.new
       mv other.txt.new other.txt
+      ;;
+    fix-note)
+      sed -e '/BROKEN/d' other.txt > other.txt.new
+      mv other.txt.new other.txt
+      echo "a note" > "$(dirname -- "${stub_build_log}")/notes.md"
       ;;
     bad) echo "an attempt" >> notes.txt ;;
     once)
@@ -420,7 +432,7 @@ setup_case() {
   done
   read -r feature_head < "${case_dir}/feature-head"
   : > "${STUB_LOG}"
-  rm -f -- "${STUB_LOG}.outage" "${STUB_LOG}.ready"
+  rm -f -- "${STUB_LOG}.outage" "${STUB_LOG}.ready" "${STUB_LOG}.build-log"
 }
 
 ## Usage: create_case_repositories DIR KIND
