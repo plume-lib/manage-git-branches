@@ -240,6 +240,11 @@ class FakeServer:
             of `gh repo view`, with keys "owner" and "parent".
         pr_urls: a map from a pull request, as for pr_checks, to its URL, which
             `gh pr view` reports, or None if `gh pr view` reports no URL.
+        pr_bases: a map from a pull request, as for pr_checks, to the full hash of the
+            head commit of its base branch, which `gh pr view` reports as "baseRefOid".
+            If a pull request is absent, `gh pr view` fails for it.
+        pr_base_requests: the pull requests, as for pr_checks, for which `gh pr view`
+            was asked for "baseRefOid", in order.
         blocked: the lowercase URLs of the blocked pull requests, such as
             "https://github.com/org/repo/pull/5".
         reruns: the rerun requests, as strings.
@@ -264,6 +269,8 @@ class FakeServer:
         self.push = ""
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
         self.pr_urls: dict[str, str | None] = {}
+        self.pr_bases: dict[str, str] = {}
+        self.pr_base_requests: list[str] = []
         self.blocked: set[str] = set()
         self.reruns: list[str] = []
         self.http_requests: list[str] = []
@@ -355,6 +362,11 @@ class FakeServer:
             return json.dumps(checks)
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = "" if cmd[3].startswith("--") else cmd[3]
+            if cmd[-2:] == ["--json", "baseRefOid"]:
+                self.pr_base_requests.append(pr)
+                if pr not in self.pr_bases:
+                    raise subprocess.CalledProcessError(1, cmd, "", "no pull request")
+                return json.dumps({"baseRefOid": self.pr_bases[pr]})
             return json.dumps({"url": self.pr_urls[pr]})
         if cmd == ["git", "branch", "--show-current"]:
             return self.branch + "\n"
@@ -5131,7 +5143,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         self.repo = BlameRepository(self)
 
     def last_change(self, error: str, commit: str | None = None) -> str | None:
-        """Return what error_line_last_change returns for `error` at `commit`.
+        """Return the description of what error_line_last_change returns for `error` at `commit`.
 
         Args:
             error: a compiler's diagnostic, as compiler_error returns it.
@@ -5140,7 +5152,8 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         Returns:
             The description of the commit that last changed the error's line, or None.
         """
-        return rerun_failed_ci.error_line_last_change(error, commit or self.repo.built)
+        change = rerun_failed_ci.error_line_last_change(error, commit or self.repo.built)
+        return change.description() if change else None
 
     def test_last_change(self) -> None:
         """The description names the commit that last changed the line, as of the built commit."""
@@ -5227,10 +5240,10 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
         kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
         moved = self.repo.commit_on_root("src/A.java", "a0\na1\na2\na3\n", "Insert a0")
-        self.assertEqual(
-            rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: kept),
-            expected,
-        )
+        change = rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: kept)
+        self.assertIsNotNone(change)
+        assert change
+        self.assertEqual(change.description(), expected)
         for merged_base in [
             # The base changed the file, so the merge's line 2 can differ from the head's.
             moved,
@@ -5364,6 +5377,51 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
 
+    def test_base(self) -> None:
+        """The change is in the base if the base branch holds the commit that changed the line."""
+        error = "src/A.java:2: error: x"
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        other = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
+        for base, in_base in [
+            # The base is the commit that last changed the line, or descends from it.
+            (self.repo.change, True),
+            (self.repo.later, True),
+            # The base does not descend from that commit.
+            (self.repo.root, False),
+            (other, False),
+            # The repository does not hold the base.
+            ("1" * 40, False),
+            # The base is not a full hash.
+            (self.repo.later[:10], False),
+            # The base is unknown.
+            (None, False),
+        ]:
+            with self.subTest(base=base):
+                change = rerun_failed_ci.error_line_last_change(
+                    error, self.repo.built, get_base=lambda base=base: base
+                )
+                self.assertIsNotNone(change)
+                assert change
+                self.assertEqual(change.in_base, in_base)
+                self.assertEqual(
+                    change.description(),
+                    expected
+                    + (
+                        ", which the pull request's base branch holds, so the pull request"
+                        " does not change that line"
+                        if in_base
+                        else ""
+                    ),
+                )
+        # The base is not asked for if git cannot name the commit that last changed the line.
+        get_base = mock.Mock(return_value=self.repo.later)
+        self.assertIsNone(
+            rerun_failed_ci.error_line_last_change(
+                "src/C.java:1: error: x", self.repo.built, get_base=get_base
+            )
+        )
+        get_base.assert_not_called()
+
     def test_suffix(self) -> None:
         """The description follows the error, and `fix-ci` still finds the file of diagnostics."""
         error = "src/A.java:2: error: [nullness:argument] x"
@@ -5371,22 +5429,35 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"+ ci-lint-diff /tmp/w.txt\n/__w/repo/repo/{error}\n"
             "* What went wrong:\nExecution failed for task ':compileJava'.\n"
         )
-        last_change = self.last_change(error)
-        suffix = examination._replace(last_change=last_change).not_transient_suffix()
-        self.assertEqual(
-            suffix,
-            f"; error: {error}; ci-lint-diff reported it, from the diagnostics in /tmp/w.txt;"
-            f" {last_change}; Gradle task :compileJava failed",
+        last_change = rerun_failed_ci.error_line_last_change(error, self.repo.built)
+        assert last_change
+        in_base = last_change._replace(in_base=True)
+        nearby = (
+            ", and ci-lint-diff reported the error because the pull request changes a nearby line"
         )
         # The sed command with which `fix-ci` (in mernst/mdedots) extracts the file.
         fix_ci = re.compile(
             r"^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the"
             r" diagnostics in ([^ ;]+).*"
         )
-        match = fix_ci.match(f"  build: not transient{suffix}")
-        self.assertIsNotNone(match)
-        assert match
-        self.assertEqual(match[2], "/tmp/w.txt")
+        for change, explanation in [(last_change, ""), (in_base, nearby)]:
+            with self.subTest(in_base=change.in_base):
+                suffix = examination._replace(last_change=change).not_transient_suffix()
+                self.assertEqual(
+                    suffix,
+                    f"; error: {error}; ci-lint-diff reported it, from the diagnostics in"
+                    f" /tmp/w.txt; {change.description()}{explanation}; Gradle task"
+                    " :compileJava failed",
+                )
+                match = fix_ci.match(f"  build: not transient{suffix}")
+                self.assertIsNotNone(match)
+                assert match
+                self.assertEqual(match[2], "/tmp/w.txt")
+        # If ci-lint-diff did not report the error, the suffix does not say that it did.
+        suffix = examination._replace(lint_diff=None, last_change=in_base).not_transient_suffix()
+        self.assertEqual(
+            suffix, f"; error: {error}; {in_base.description()}; Gradle task :compileJava failed"
+        )
 
 
 class LastChangeRerunTest(RerunTestCase):
@@ -5451,6 +5522,54 @@ class LastChangeRerunTest(RerunTestCase):
         run["event"] = "push"
         output = self.assert_reruns([], url)
         self.assertIn(f"  a: {self.expected}", output)
+
+    def test_pr_base(self) -> None:
+        """A job's line says whether the pull request changes a line that ci-lint-diff reported."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        run["head_sha"] = self.repo.built
+        run["event"] = "push"
+        s.pr_checks["6"] = [
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+        ]  # fmt: skip
+        s.pr_bases["6"] = self.repo.later
+        error = f"/home/runner/work/repo/repo/{self.ERROR}"
+        last_change = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        # A compiler's error that ci-lint-diff did not report needs no base.
+        s.gha_job(101, error)
+        output = self.assert_reruns([], "6")
+        self.assertIn(f"  a: {self.expected}", output)
+        self.assertEqual(s.pr_base_requests, [])
+        # The base branch holds the commit that last changed the line.
+        s.gha_job(101, f"+ ci-lint-diff /tmp/w.txt\n{error}")
+        output = self.assert_reruns([], "6")
+        self.assertIn(
+            f"  a: not transient; error: {self.ERROR}; ci-lint-diff reported it, from the"
+            f" diagnostics in /tmp/w.txt; {last_change}, which the pull request's base"
+            " branch holds, so the pull request does not change that line, and ci-lint-diff"
+            " reported the error because the pull request changes a nearby line\n",
+            output,
+        )
+        self.assertEqual(s.pr_base_requests, ["6"])
+        # The base branch does not hold that commit, or `gh` cannot name the base.
+        for base in [self.repo.root, None]:
+            with self.subTest(base=base):
+                if base is None:
+                    del s.pr_bases["6"]
+                else:
+                    s.pr_bases["6"] = base
+                output = self.assert_reruns([], "6")
+                self.assertIn(
+                    f"  a: not transient; error: {self.ERROR}; ci-lint-diff reported it, from"
+                    f" the diagnostics in /tmp/w.txt; {last_change}\n",
+                    output,
+                )
+        # A URL names no pull request, so no base.
+        s.pr_base_requests.clear()
+        output = self.assert_reruns([], "https://github.com/org/repo/actions/runs/100")
+        self.assertIn(f"; {last_change}\n", output)
+        self.assertEqual(s.pr_base_requests, [])
 
     def test_azure(self) -> None:
         """An Azure Pipelines job's line names the commit that last changed the error's line."""

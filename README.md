@@ -638,6 +638,10 @@ The commands are:
   It omits that commit, too, if the error is in a submodule or in another
   repository that the job cloned, or if the clone is shallow and its
   history ends before the commit that last changed the line.
+  If `ci-lint-diff` reported the error (it reports each diagnostic on a
+  changed line or near one), and the pull request's base branch holds the
+  commit that last changed the line, then the line says so, and says that
+  the pull request does not change that line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
