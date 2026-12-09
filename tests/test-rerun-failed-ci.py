@@ -6173,6 +6173,170 @@ class BlockedTest(RerunTestCase):
         self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
         self.assert_reruns([], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5)
 
+    def blocked_cancelled_run(self, *extra_jobs: dict[str, Any]) -> None:
+        """Serve run 100 of blocked pull request 6, whose jobs cancel-blocked-ci cancelled.
+
+        Jobs a (101) and b (103) were cancelled, and job all_green (102) started after
+        the cancellation, and failed because the jobs that it needs were cancelled.  Each
+        job has a check of the pull request.
+
+        Args:
+            extra_jobs: other jobs of the run, each a dict with keys such as "id",
+                "name", and "conclusion".
+        """
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "cancelled", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "a",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T22:52:49Z",
+            },
+            {
+                "id": 102,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T22:52:50Z",
+                "completed_at": "2026-11-26T22:52:53Z",
+            },
+            {
+                "id": 103,
+                "name": "b",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T22:52:49Z",
+            },
+            *extra_jobs,
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gh_logs.pop(101, None)
+        s.gha_job(101, None, "The run was canceled by @someone.")
+        s.gha_job(103, None, "The run was canceled by @someone.")
+        s.gha_job(
+            102,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        s.pr_checks["6"] = [
+            {
+                "name": job["name"],
+                "bucket": "cancel" if job["conclusion"] == "cancelled" else "fail",
+                "link": f"https://github.com/org/repo/actions/runs/100/job/{job['id']}",
+            }
+            for job in jobs
+        ]
+
+    def test_blocked_cancellations_summarized(self) -> None:
+        """One line summarizes the jobs of a blocked pull request that were cancelled."""
+        self.blocked_cancelled_run()
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5
+        )
+        self.assertIn(
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "  Every failed or cancelled job (3 jobs) was cancelled or started after a"
+            " cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull"
+            " request.\n",
+            output,
+        )
+        self.assertNotIn("a: cancelled", output)
+        self.assertNotIn("all_green: transient", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        # The jobs of a pull request that is not blocked are listed.
+        self.server.blocked = set()
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "6")
+        self.assertIn("  a: cancelled\n", output)
+        self.assertIn("  all_green: transient: started after the run was cancelled\n", output)
+        self.assertNotIn("cancel-blocked-ci", output)
+
+    def test_blocked_cancellations_with_real_failure(self) -> None:
+        """A job of a blocked pull request that did not fail transiently is still listed."""
+        self.blocked_cancelled_run(
+            {
+                "id": 104,
+                "name": "c",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T21:20:00Z",
+            }
+        )
+        self.server.gha_job(104, "Test failed")
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "--exit-5-if-blocked",
+            "6", status=4,
+        )  # fmt: skip
+        self.assertIn(
+            "  c: not transient\n"
+            "  Each of the 3 other failed or cancelled jobs was cancelled or started after a"
+            " cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull"
+            " request.\n",
+            output,
+        )
+        self.assertNotIn("a: cancelled", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        # With --stop-if-not-transient, the line summarizes the jobs examined before the stop.
+        output = self.assert_reruns([], "--only-if-all-transient", "--stop-if-not-transient", "6")
+        self.assertIn(
+            "  c: not transient\n"
+            "  Each of the 3 other failed or cancelled jobs was cancelled or started after a"
+            " cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull"
+            " request.\n"
+            "Examining no more jobs:  c did not fail transiently.\n",
+            output,
+        )
+
+    def test_blocked_cancellation_only(self) -> None:
+        """The line for a single cancelled job of a blocked pull request says so."""
+        self.server.blocked = {self.URL}
+        output = self.assert_reruns([], "6")
+        self.assertIn(
+            "  The only failed or cancelled job was cancelled, as when cancel-blocked-ci"
+            " cancels the jobs of a blocked pull request.\n",
+            output,
+        )
+        self.assertNotIn("a: cancelled", output)
+
+    def test_blocked_cancellations_circleci(self) -> None:
+        """One line summarizes the cancelled jobs of a blocked pull request's CircleCI workflow."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.circleci_workflow(3, "canceled")
+        s.circleci_jobs(3, [(31, "success"), (32, "canceled"), (33, "canceled")])
+        s.pr_checks["6"] = [
+            {"name": "c", "bucket": "cancel", "link": f"https://app.circleci.com/workflow/{uuid(3)}"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
+        self.assertIn(
+            "  Every failed or cancelled job (2 jobs) was cancelled, as when cancel-blocked-ci"
+            " cancels the jobs of a blocked pull request.\n",
+            output,
+        )
+        self.assertNotIn("job32: cancelled", output)
+
+    def test_blocked_cancellations_azure(self) -> None:
+        """One line summarizes the cancelled jobs of a blocked pull request's Azure build."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.azure_build(500, "completed", "canceled")
+        s.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "b", "canceled", None)
+        )
+        s.pr_checks["6"] = [
+            {"name": "p", "bucket": "cancel", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn(
+            "  a: not transient\n"
+            "  One other failed or cancelled job was cancelled, as when cancel-blocked-ci"
+            " cancels the jobs of a blocked pull request.\n",
+            output,
+        )
+        self.assertNotIn("b: cancelled", output)
+
     def test_blocked_case(self) -> None:
         """The URLs of blocked pull requests are compared without regard to case."""
         self.server.blocked = {self.URL}
