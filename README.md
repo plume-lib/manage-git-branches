@@ -260,6 +260,14 @@ The commands are:
   handlers, each block of commands has a button (📋) that copies the
   commands.
 
+  A "Land after" line can name a pull request in another repository, as in
+  "Land after codespecs/fjalar#95."  If GitHub cannot report the state of
+  that pull request, as when its repository is private or does not exist
+  (such as a misspelled name), then `pr-status` warns about it.  The
+  description keeps the line, but the pull request that the line names
+  does not block the described pull request, so `cancel-blocked-ci` does
+  not cancel the described pull request's builds.
+
   Run it in a directory that holds the working copy directories, or pass
   that directory with `-C`.
 

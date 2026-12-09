@@ -283,9 +283,10 @@ def command_failure(error: subprocess.CalledProcessError) -> str:
 
     Returns:
         One line:  the command, with each long argument abbreviated as brief_command does,
-        and its standard error.
+        and its standard error, if any.
     """
-    return f"{brief_command(error.cmd)} failed: {' '.join(error.stderr.split())}"
+    stderr = " ".join((error.stderr or "").split())
+    return f"{brief_command(error.cmd)} failed" + (f": {stderr}" if stderr else "")
 
 
 def and_list(items: Iterable[str]) -> str:
@@ -441,14 +442,15 @@ class Repo:
         """Return the state of PR n, which is not open.
 
         Returns:
-            "landed", "closed", or None (for an issue or a nonexistent number).
+            "landed", "closed", or None (for an issue or a nonexistent number, or, after a
+            warning on standard error, if GitHub cannot report the state).
         """
         if n not in self.closed_state:
-            try:
-                j = json.loads(run(["gh", "pr", "view", str(n), "-R", self.gh, "--json", "state"]))
-                self.closed_state[n] = {"MERGED": "landed", "CLOSED": "closed"}.get(j["state"])
-            except subprocess.CalledProcessError:
-                self.closed_state[n] = None
+            state = view_pr_state(
+                f"{self.gh}#{n}",
+                "does not report a description that names it as landed or closed",
+            )
+            self.closed_state[n] = state if state in ("landed", "closed") else None
         return self.closed_state[n]
 
 
@@ -846,10 +848,58 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
 PR_STATES = {"OPEN": "open", "MERGED": "landed", "CLOSED": "closed"}
 
 
-# The state of a PR in another repository that GitHub cannot report, because the
-# repository is private or requires SSO authorization that the token lacks, or because
-# GitHub stays unreachable after the retries.
+# The state of a PR that GitHub cannot report, because its repository is private, requires
+# SSO authorization that the token lacks, or does not exist (as when a description
+# misspells its name), or because GitHub stays unreachable after the retries.
 UNKNOWN_STATE = "unknown"
+
+# Matches the standard error of `gh pr view` for a number that is not a PR of a repository
+# that GitHub can read, as in "GraphQL: Could not resolve to a PullRequest with the number
+# of 9. (repository.pullRequest)".
+NO_SUCH_PR_RE = re.compile(r"Could not resolve to a PullRequest\b")
+
+# Matches the standard error of `gh pr view` for a repository that does not exist or that
+# the token cannot read, as in "GraphQL: Could not resolve to a Repository with the name
+# 'codespecs/fjlar'. (repository)".
+NO_SUCH_REPOSITORY_RE = re.compile(r"Could not resolve to a Repository\b")
+
+
+def view_pr_state(ref: str, consequence: str) -> str | None:
+    """Return the state of PR `ref`, as `gh pr view` reports it.
+
+    If GitHub cannot report the state, prints a warning on standard error.
+
+    Args:
+        ref: a PR, such as "owner/repo#5".
+        consequence: what the caller does with a PR whose state GitHub cannot report, as a
+            clause such as "does not count it as a prerequisite"; used for diagnostics.
+
+    Returns:
+        "open", "landed", "closed", None (for an issue or a nonexistent number in a
+        repository that GitHub can read), or UNKNOWN_STATE (if GitHub cannot report the
+        state).
+    """
+    gh, n = ref.split("#")
+    try:
+        output = run(["gh", "pr", "view", n, "-R", gh, "--json", "state"])
+    except subprocess.CalledProcessError as e:
+        stderr = e.stderr or ""
+        if NO_SUCH_PR_RE.search(stderr):
+            return None
+        reason = str(e)
+        if NO_SUCH_REPOSITORY_RE.search(stderr):
+            reason += f" (is {gh} misspelled, or is it private?)"
+    else:
+        try:
+            return PR_STATES.get(json.loads(output)["state"])
+        except (ValueError, KeyError, TypeError):
+            reason = f"`gh pr view` printed no state: {' '.join(output.split()) or 'nothing'}"
+    print(
+        f"pr-status: warning: cannot read the state of {ref}, so pr-status {consequence}: {reason}",
+        file=sys.stderr,
+    )
+    return UNKNOWN_STATE
+
 
 # Maps each PR "owner/repo#N" in another repository that external_state has looked up to
 # the result of external_state.
@@ -867,34 +917,24 @@ def external_state(ref: str) -> str | None:
         state).
     """
     if ref not in EXTERNAL_STATE:
-        gh, n = ref.split("#")
-        try:
-            j = json.loads(run(["gh", "pr", "view", n, "-R", gh, "--json", "state"]))
-            EXTERNAL_STATE[ref] = PR_STATES.get(j["state"])
-        except subprocess.CalledProcessError as e:
-            if "Could not resolve to a PullRequest" in (e.stderr or ""):
-                EXTERNAL_STATE[ref] = None
-            else:
-                print(
-                    f"pr-status: warning: cannot read the state of {ref}, so pr-status treats"
-                    f" it as open: {' '.join((e.stderr or '').split())}",
-                    file=sys.stderr,
-                )
-                EXTERNAL_STATE[ref] = UNKNOWN_STATE
+        EXTERNAL_STATE[ref] = view_pr_state(
+            ref,
+            'keeps each "Land after" line that names it, but does not count it as a prerequisite',
+        )
     return EXTERNAL_STATE[ref]
 
 
-def external_blocks(ref: str) -> bool:
-    """Return True if `ref` blocks the PRs that depend on it.
+def external_in_state(refs: Iterable[str], state: str) -> list[str]:
+    """Return the PRs of `refs` whose state is `state`, as external_state reports it.
 
     Args:
-        ref: a PR in another repository, such as "owner/repo#5".
+        refs: PRs in other repositories, such as {"owner/repo#5"}.
+        state: a state that external_state returns, such as "open" or UNKNOWN_STATE.
 
     Returns:
-        True if the PR is open, or if GitHub cannot report its state (as external_state
-        determines); False if it has landed or been closed, or if it is not a PR.
+        The PRs, sorted.
     """
-    return external_state(ref) in ("open", UNKNOWN_STATE)
+    return sorted(ref for ref in set(refs) if external_state(ref) == state)
 
 
 def external_link(model: Model, ref: str) -> str:
@@ -1105,8 +1145,8 @@ def query_pr_states(refs: Iterable[str]) -> dict[str, str | None]:
     Returns:
         A map from each ref to "open", "landed", "closed", or None (not a PR); or, after a
         warning on standard error, {} if GitHub cannot be asked, even after the retries
-        that run_retrying makes.  The map omits each ref whose repository GitHub cannot
-        read, such as a private repository, so that external_state looks it up again.
+        that run_retrying makes.  The map omits each ref whose repository GitHub does not
+        return, such as a private repository.
     """
     refs = sorted(set(refs))
     if not refs:
@@ -1446,12 +1486,19 @@ class Model:
         self.stated_partners: dict[int, set[int]] = {}
         self.external_partners: dict[int, set[str]] = {}
         self.stated_closed: dict[int, list[ClosedPr]] = {}
+        # The open PRs in other repositories that each PR depends on.
         self.external: dict[int, list[str]] = {}
+        # The PRs in other repositories whose state GitHub cannot report and that each PR
+        # depends on.  A PR is not blocked by them, but its description keeps its "Land after"
+        # lines that name them.
+        self.unknown_external: dict[int, list[str]] = {}
         # This model and the models that unite_partners unites it with, as a map from each
         # one's lowercase GitHub slug, such as "org/repo", to the model.
         self.by_gh: dict[str, Model] = {repo.gh.lower(): self}
         relations = {n: stated_relations(repo.prs[n]["body"], repo) for n in open_prs}
-        # Look up all the states at once; state_of and external_state look up any that remain.
+        # Look up all the states at once.  state_of and external_state look up each state
+        # that remains, such as one that query_pr_states omits because GitHub does not return
+        # its repository, and they warn about each state that GitHub cannot report.
         external = {e for s in relations.values() for e in s.external_prerequisites} | {
             e for refs in rc.get("extra_external_dependencies", {}).values() for e in refs
         }
@@ -1463,6 +1510,9 @@ class Model:
                 EXTERNAL_STATE[ref] = state
             else:
                 repo.closed_state[int(ref.split("#")[1])] = state if state != "open" else None
+        configured_external = {
+            int(n): set(refs) for n, refs in rc.get("extra_external_dependencies", {}).items()
+        }
         for n in open_prs:
             s = relations[n]
             names = s.prerequisites - {n}
@@ -1473,12 +1523,9 @@ class Model:
             self.stated_closed[n] = sorted(
                 ClosedPr(m, state) for m in names - set(repo.prs) if (state := repo.state_of(m))
             )
-            self.external[n] = sorted(e for e in s.external_prerequisites if external_blocks(e))
-        for n, refs in rc.get("extra_external_dependencies", {}).items():
-            if int(n) in open_prs:
-                self.external[int(n)] = sorted(
-                    set(self.external[int(n)]) | {e for e in refs if external_blocks(e)}
-                )
+            refs = s.external_prerequisites | configured_external.get(n, set())
+            self.external[n] = external_in_state(refs, "open")
+            self.unknown_external[n] = external_in_state(refs, UNKNOWN_STATE)
         # A stacked PR depends on the PR whose branch is its base branch:  its branch is
         # updated from that PR's branch.
         self.base_pr: dict[int, int] = {}
@@ -2058,6 +2105,9 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
     "Land before #1.", it keeps that line, even though PR 1's direct prerequisites do not
     include PR 3.
 
+    A description keeps each "Land after" line that names a PR in another repository whose
+    state GitHub cannot report, such as a PR in a private repository.
+
     Returns:
         A DescriptionUpdate for each such PR description.
     """
@@ -2080,15 +2130,15 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
                 & set(model.repo.prs)
                 for kind in ("after", "before")
             }
+            external = model.external[n] + model.unknown_external[n]
             if n in affected:
                 prerequisites, dependents = said["after"], said["before"]
                 said_after = {ref for kind, ref in parsed if kind == "after"}
-                external = [e for e in model.external[n] if e in said_after]
+                external = [e for e in external if e in said_after]
             else:
                 unit = model.unit[n]
                 prerequisites = model.direct[n] - unit
                 dependents = (model.dependents[n] - affected - unit) | (said["before"] & affected)
-                external = model.external[n]
             updated = updated_pr_description(body, model.repo, prerequisites, dependents, external)
             if updated != body:
                 updates.append(DescriptionUpdate(model, n, updated))
@@ -2108,10 +2158,11 @@ def refresh_description_facts(model: Model, cfg: dict[str, Any], n: int) -> None
         ClosedPr(m, state) for m in names - set(r.prs) if (state := r.state_of(m))
     )
     configured = cfg["repos"][r.name].get("extra_external_dependencies", {}).get(str(n), [])
+    refs = s.external_prerequisites | set(configured)
     model.external[n] = sorted(
-        {ref for ref in s.external_prerequisites | set(configured) if external_blocks(ref)}
-        | model.inherited_external.get(n, set())
+        set(external_in_state(refs, "open")) | model.inherited_external.get(n, set())
     )
+    model.unknown_external[n] = external_in_state(refs, UNKNOWN_STATE)
 
 
 def apply_description_updates(

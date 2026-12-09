@@ -10,7 +10,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 from unittest import mock
 
 TOPLEVEL = Path(__file__).resolve().parent.parent
@@ -135,6 +135,7 @@ class UpdatedPrDescriptionTest(unittest.TestCase):
             dependents={1: set(), 2: {1}},
             unit={1: {1, 2}, 2: {1, 2}},
             external={1: [], 2: []},
+            unknown_external={1: [], 2: []},
             cycle_affected=set(),
         )
         self.assertEqual(pr_status.description_updates([model]), [])
@@ -512,46 +513,127 @@ class ModelTest(unittest.TestCase):
                 },
             )
 
-    def external_model(self, stderr):
-        """Build a model of PR 5, which says "Land after other/repo#9.", in a repository.
+    class ExternalModel(NamedTuple):
+        """A model whose external prerequisite pr-status looked up, and the warnings.
 
-        The look-up of other/repo#9 fails with the given standard error.
+        Attributes:
+            model: a Model.
+            stderr: what pr-status wrote on standard error while it built the model.
+        """
+
+        model: pr_status.Model
+        stderr: str
+
+    def external_model(self, gh_pr_view, config=None):
+        """Return a model of PR 5, which says "Land after other/repo#9.", in a repository.
+
+        Args:
+            gh_pr_view: a function that stands for `run`, which pr-status calls to look up
+                other/repo#9 with `gh pr view`.
+            config: as for raw_model.
 
         Returns:
             The model, and what pr-status wrote on standard error.
+        """
+        with (
+            mock.patch.dict(pr_status.EXTERNAL_STATE, clear=True),
+            mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch.object(pr_status, "run", gh_pr_view),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            model = self.model({5: "Land after other/repo#9.\n\nBody."}, set(), config=config)
+        return self.ExternalModel(model, err.getvalue())
+
+    @staticmethod
+    def failing(stderr):
+        """Return a stand-in for `run` that fails with standard error `stderr`.
+
+        Returns:
+            A function that raises a CommandError with exit status 1.
         """
 
         def failing_run(cmd):
             raise pr_status.CommandError(1, cmd, "", stderr)
 
-        with (
-            mock.patch.dict(pr_status.EXTERNAL_STATE, clear=True),
-            mock.patch.object(pr_status, "query_pr_states", return_value={}),
-            mock.patch.object(pr_status, "run", failing_run),
-            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
-        ):
-            model = self.model({5: "Land after other/repo#9.\n\nBody."}, set())
-        return model, err.getvalue()
+        return failing_run
+
+    def assert_unknown_kept(self, result, *, also=()):
+        """Assert that PR 5 keeps its line that names other/repo#9, but is not blocked.
+
+        Args:
+            result: an ExternalModel.
+            also: the other PRs in other repositories whose state is unknown, which the
+                config makes prerequisites of PR 5.
+        """
+        model = result.model
+        self.assertEqual(model.external[5], [])
+        self.assertEqual(model.unknown_external[5], sorted(["other/repo#9", *also]))
+        self.assertFalse(model.is_blocked(5))
+        self.assertEqual(model.blocked(), [])
+        self.assertIn("cannot read the state of other/repo#9", result.stderr)
+        self.assertIn('keeps each "Land after" line that names it', result.stderr)
 
     def test_unreadable_external_prerequisite_is_kept(self):
-        """A PR in another repository whose state GitHub cannot report counts as open."""
-        model, err = self.external_model("HTTP 502: Bad Gateway\n")
-        self.assertEqual(model.external[5], ["other/repo#9"])
-        self.assertTrue(model.is_blocked(5))
-        self.assertEqual(self.updated_bodies(model), {5: "Land after other/repo#9.\n\nBody."})
-        self.assertIn("cannot read the state of other/repo#9", err)
-        self.assertIn("HTTP 502: Bad Gateway", err)
+        """A PR in another repository whose state GitHub cannot report blocks nothing.
+
+        The description keeps its line that names the PR.
+        """
+        result = self.external_model(self.failing("HTTP 502: Bad Gateway\n"))
+        self.assert_unknown_kept(result)
+        self.assertEqual(
+            self.updated_bodies(result.model), {5: "Land after other/repo#9.\n\nBody."}
+        )
+        self.assertIn("HTTP 502: Bad Gateway", result.stderr)
+
+    def test_configured_unreadable_external_prerequisite_is_kept(self):
+        """A configured PR whose state GitHub cannot report blocks nothing."""
+        result = self.external_model(
+            self.failing("HTTP 502: Bad Gateway\n"),
+            config={"extra_external_dependencies": {"5": ["other/repo#8"]}},
+        )
+        self.assert_unknown_kept(result, also=["other/repo#8"])
+        self.assertEqual(
+            self.updated_bodies(result.model),
+            {5: "Land after other/repo#8.\nLand after other/repo#9.\n\nBody."},
+        )
+
+    def test_misspelled_external_repository_blocks_nothing(self):
+        """A "Land after" line that names a nonexistent repository blocks nothing."""
+        result = self.external_model(
+            self.failing(
+                "GraphQL: Could not resolve to a Repository with the name 'other/repo'."
+                " (repository)\n"
+            )
+        )
+        self.assert_unknown_kept(result)
+        self.assertIn("(is other/repo misspelled, or is it private?)", result.stderr)
+
+    def test_external_lookup_without_stderr(self):
+        """A failure with no standard error is described by its exit status."""
+        result = self.external_model(self.failing(""))
+        self.assert_unknown_kept(result)
+        self.assertIn("failed (exit status 1)", result.stderr)
+        self.assertNotIn("failed:", result.stderr)
+
+    def test_external_lookup_with_unexpected_output(self):
+        """`gh pr view` that succeeds but prints no state leaves the state unknown."""
+        result = self.external_model(lambda _: "<html>Bad Gateway</html>\n")
+        self.assert_unknown_kept(result)
+        self.assertIn("printed no state: <html>Bad Gateway</html>", result.stderr)
 
     def test_external_issue_is_not_prerequisite(self):
         """A number in another repository that is not a PR is no prerequisite."""
-        model, err = self.external_model(
-            "GraphQL: Could not resolve to a PullRequest with the number of 9."
-            " (repository.pullRequest)\n"
+        result = self.external_model(
+            self.failing(
+                "GraphQL: Could not resolve to a PullRequest with the number of 9."
+                " (repository.pullRequest)\n"
+            )
         )
-        self.assertEqual(model.external[5], [])
-        self.assertFalse(model.is_blocked(5))
-        self.assertEqual(self.updated_bodies(model), {5: "Body."})
-        self.assertEqual(err, "")
+        self.assertEqual(result.model.external[5], [])
+        self.assertEqual(result.model.unknown_external[5], [])
+        self.assertFalse(result.model.is_blocked(5))
+        self.assertEqual(self.updated_bodies(result.model), {5: "Body."})
+        self.assertEqual(result.stderr, "")
 
     def test_fix_to_cycle_member_keeps_its_line(self):
         """A fix keeps its line that names its base PR, which is in a cycle.
@@ -1472,6 +1554,43 @@ class RunTest(unittest.TestCase):
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
         self.assertIn("cannot read the states of the PRs", written)
         self.assertIn("HTTP 401: Bad credentials", written)
+
+    def test_state_of_unreadable_pr_warns(self):
+        """Repo.state_of warns about a PR whose state GitHub cannot report."""
+        repo = config_repo()
+
+        def failing_run(cmd):
+            raise pr_status.CommandError(1, cmd, "", "HTTP 502: Bad Gateway\n")
+
+        with (
+            mock.patch.object(pr_status, "run", failing_run),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertIsNone(repo.state_of(12))
+        self.assertIn("cannot read the state of Owner/Repo#12", err.getvalue())
+        self.assertIn("HTTP 502: Bad Gateway", err.getvalue())
+
+    def test_state_of_issue_is_silent(self):
+        """Repo.state_of returns None, with no warning, for a number that is not a PR."""
+        repo = config_repo()
+
+        def failing_run(cmd):
+            raise pr_status.CommandError(
+                1, cmd, "", "GraphQL: Could not resolve to a PullRequest with the number of 12."
+            )
+
+        with (
+            mock.patch.object(pr_status, "run", failing_run),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertIsNone(repo.state_of(12))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_state_of_landed_pr(self):
+        """Repo.state_of reports a landed PR."""
+        repo = config_repo()
+        with mock.patch.object(pr_status, "run", return_value='{"state": "MERGED"}'):
+            self.assertEqual(repo.state_of(12), "landed")
 
     def test_query_pr_states_omits_unreadable_repository(self):
         """query_pr_states omits a PR whose repository GitHub cannot read."""
