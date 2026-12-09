@@ -548,7 +548,7 @@ def dormant_prs(repo: Repo) -> set[int]:
             *sorted(by_oid),
         ]
     )
-    cutoff = dt.datetime.now(dt.UTC).timestamp() - repo.dormant_after_days * 86400
+    cutoff = time.time() - repo.dormant_after_days * 86400
     result = set()
     for line in out.splitlines():
         oid, committed = line.split()
