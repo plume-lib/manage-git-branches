@@ -6321,12 +6321,14 @@ class BlockedTest(RerunTestCase):
         """One line summarizes the cancelled jobs of a blocked pull request's Azure build."""
         s = self.server
         s.blocked = {self.URL}
-        s.azure_build(500, "completed", "canceled")
+        s.azure_build(500, "completed", "failed")
         s.azure_timeline(
             500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "b", "canceled", None)
         )
+        # The build failed, so its check is in bucket "fail", though one of its jobs was
+        # cancelled.
         s.pr_checks["6"] = [
-            {"name": "p", "bucket": "cancel", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
+            {"name": "p", "bucket": "fail", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
         ]  # fmt: skip
         output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
         self.assertIn(
@@ -6336,6 +6338,7 @@ class BlockedTest(RerunTestCase):
             output,
         )
         self.assertNotIn("b: cancelled", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
 
     def test_blocked_case(self) -> None:
         """The URLs of blocked pull requests are compared without regard to case."""
