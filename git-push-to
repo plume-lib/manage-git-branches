@@ -889,6 +889,12 @@ git_push_to() {
     return 1
   fi
 
+  # Refuse now, rather than after the merge and the build, if `git push`
+  # would not push TO_DIR's branch (see `push_target`).
+  if ! push_target "${to_absolute}"; then
+    return 1
+  fi
+
   push_step="locking ${to}"
   if ! lock_working_tree "${to_absolute}"; then
     return 1
@@ -1204,10 +1210,31 @@ git_rebase_onto() {
   fi
 
   if [ "$(git rev-parse --verify HEAD)" != "${orig_head}" ]; then
-    # The rebase rewrote the branch, so a plain push would be refused.
-    # `--force-with-lease` refuses to overwrite commits that someone else
-    # pushed since `git_push_to` last pulled.
-    if ! git push --quiet --force-with-lease; then
+    # The rebase rewrote the branch, so a plain push would be refused.  The
+    # push names the branch, so that it pushes no other branch, unlike a plain
+    # `git push` when `push.default` is "matching" (see `push_target`).
+    if ! push_target .; then
+      reset_to_orig_head
+      return 1
+    fi
+    # The force-push may overwrite only a remote head that ${orig_head}
+    # contains, because the rebased branch has ${orig_head}'s content.  So the
+    # lease names the remote-tracking branch's head if ${orig_head} contains
+    # it, as it does after `git_push_to` pushed or pulled the branch.
+    # Otherwise, a fetch moved the remote-tracking branch to commits that
+    # someone else pushed, as a fetch in another working tree of the clone
+    # can, and the lease names ${orig_head}, so that the push fails rather
+    # than discards those commits.  A lease that names no commit would
+    # compare with the remote-tracking branch, and so would discard them.
+    lease_head="${orig_head}"
+    if lease_tracking="$(git for-each-ref --format='%(push)' "${push_target_source}")" \
+      && [ -n "${lease_tracking}" ] \
+      && lease_tracking_head="$(git rev-parse --verify --quiet "${lease_tracking}")" \
+      && git merge-base --is-ancestor "${lease_tracking_head}" "${orig_head}"; then
+      lease_head="${lease_tracking_head}"
+    fi
+    if ! git push --quiet --force-with-lease="${push_target_ref}:${lease_head}" \
+      "${push_target_remote}" "${push_target_source}:${push_target_ref}"; then
       echo "${SCRIPT_NAME}: problem pushing from $(pwd)" >&2
       reset_to_orig_head
       return 1

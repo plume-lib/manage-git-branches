@@ -4,8 +4,8 @@
 # that is, commits that have not been pushed.
 #
 # Usage:
-#   git-outgoing [--only-branch BRANCH]... [GIT-LOG-ARGS]
-#   git-outgoing [--only-branch BRANCH]... --omitted
+#   git-outgoing [--only-branch BRANCH]... [--ignore-ref REF]... [GIT-LOG-ARGS]
+#   git-outgoing [--only-branch BRANCH]... [--ignore-ref REF]... --omitted
 #
 # GIT-LOG-ARGS, such as `--oneline` or `-- PATH`, are passed to `git log`.
 # Any revisions among them are shown in addition to the local branches,
@@ -19,6 +19,17 @@
 #
 # `--omitted` prints, instead of commits, the full names of the branches that
 # this command omits, such as `refs/heads/main`, one per line.
+#
+# `--ignore-ref REF`, which can be repeated and can appear anywhere before a
+# `--`, makes this command act as though the remote-tracking ref REF, a full
+# ref name such as `refs/remotes/origin/feature`, did not exist, nor any
+# symbolic ref that names REF, such as `refs/remotes/origin/HEAD` for
+# `refs/remotes/origin/main`.  REF's commits then count as on no remote
+# branch, unless another remote-tracking ref holds them.
+# `git-remove-branch-directory` passes the remote-tracking refs whose branches
+# no longer exist in their remotes, so that this command examines, and omits,
+# a branch whose pull request was squash-merged, although a leftover
+# remote-tracking ref still holds the branch's commits.
 #
 # Unlike `git log --branches --not --remotes`, this command omits a branch
 # whose changes are already in some remote's default branch (`REMOTE/HEAD`),
@@ -116,6 +127,13 @@ require_git 40
 only_branches=
 # Non-empty if `--omitted` is given.
 print_omitted=
+# Each line is a full ref name that `--ignore-ref` names.
+ignored_refs=
+# The `git rev-list` options, separated by spaces, that keep the `--remotes`
+# that follows them from naming the refs of ${ignored_refs}, such as
+# "--exclude=origin/feature".  A ref name contains no whitespace and no glob
+# character, so the options can be expanded unquoted.
+remote_excludes=
 args_left="$#"
 past_paths_separator=
 while [ "${args_left}" -gt 0 ]; do
@@ -135,6 +153,23 @@ while [ "${args_left}" -gt 0 ]; do
 "
       ;;
     --omitted) print_omitted=1 ;;
+    --ignore-ref | --ignore-ref=*)
+      if [ "${arg}" = --ignore-ref ]; then
+        if [ "${args_left}" -eq 0 ]; then die "--ignore-ref requires a ref"; fi
+        ignored_ref="$1"
+        shift
+        args_left="$((args_left - 1))"
+      else
+        ignored_ref="${arg#--ignore-ref=}"
+      fi
+      case "${ignored_ref}" in
+        refs/remotes/?*) ;;
+        *) die "--ignore-ref requires a full remote-tracking ref name, such as refs/remotes/origin/feature, not: ${ignored_ref}" ;;
+      esac
+      ignored_refs="${ignored_refs}${ignored_ref}
+"
+      remote_excludes="${remote_excludes} --exclude=${ignored_ref#refs/remotes/}"
+      ;;
     --)
       past_paths_separator=1
       set -- "$@" "${arg}"
@@ -338,12 +373,34 @@ common_ancestor() {
 # is "COMMIT TREE" for one remote's default branch, without duplicates.  A
 # remote name may contain a slash, so the refs are matched against the remote
 # names.
+# This command leaves out a remote's default branch that `--ignore-ref`
+# names, directly or through the symbolic ref `REMOTE/HEAD`.
 git remote > "${tmpdir}/remotes" || exit 1
-git for-each-ref --format='%(refname) %(objectname) %(tree)' refs/remotes > "${tmpdir}/remote-refs" || exit 1
+# Each line is "REFNAME COMMIT TREE SYMREF", where SYMREF, the ref that
+# REFNAME names, is empty unless REFNAME is a symbolic ref.
+git for-each-ref --format='%(refname) %(objectname) %(tree) %(symref)' refs/remotes > "${tmpdir}/remote-refs" || exit 1
+# `--ignore-ref` also ignores each symbolic ref, such as
+# `refs/remotes/origin/HEAD`, that names an ignored ref, such as
+# `refs/remotes/origin/main`:  otherwise `--remotes` would still name the
+# ignored ref's commit through the symbolic ref.
+if [ -n "${ignored_refs}" ]; then
+  printf '%s' "${ignored_refs}" > "${tmpdir}/ignored-refs" || die "cannot write ${tmpdir}/ignored-refs"
+  ignored_symrefs="$(awk '
+    FILENAME == ARGV[1] { ignored[$0]; next }
+    $4 != "" && ($4 in ignored) && !($1 in ignored) { print $1 }
+  ' "${tmpdir}/ignored-refs" "${tmpdir}/remote-refs")" || die "awk failed"
+  for ignored_ref in ${ignored_symrefs}; do
+    ignored_refs="${ignored_refs}${ignored_ref}
+"
+    remote_excludes="${remote_excludes} --exclude=${ignored_ref#refs/remotes/}"
+  done
+fi
+printf '%s' "${ignored_refs}" > "${tmpdir}/ignored-refs" || die "cannot write ${tmpdir}/ignored-refs"
 awk '
-  FILENAME == ARGV[1] { want["refs/remotes/" $0 "/HEAD"]; next }
+  FILENAME == ARGV[1] { ignored[$0]; next }
+  FILENAME == ARGV[2] { if (!(("refs/remotes/" $0 "/HEAD") in ignored)) want["refs/remotes/" $0 "/HEAD"]; next }
   $1 in want { print $2, $3 }
-' "${tmpdir}/remotes" "${tmpdir}/remote-refs" > "${tmpdir}/all-bases" || die "awk failed"
+' "${tmpdir}/ignored-refs" "${tmpdir}/remotes" "${tmpdir}/remote-refs" > "${tmpdir}/all-bases" || die "awk failed"
 sort -u "${tmpdir}/all-bases" > "${tmpdir}/bases" || die "sort failed"
 
 # Create ${tmpdir}/unpushed-branches, which the merges below read, such that
@@ -366,7 +423,8 @@ if [ -n "${only_branches}" ]; then
 else
   mv "${tmpdir}/all-local-branches" "${tmpdir}/local-branches" || die "cannot write ${tmpdir}/local-branches"
 fi
-git rev-list --branches --not --remotes > "${tmpdir}/unpushed-commits" || exit 1
+# shellcheck disable=SC2086 # ${remote_excludes} is meant to be split.
+git rev-list --branches --not ${remote_excludes} --remotes > "${tmpdir}/unpushed-commits" || exit 1
 awk '
   FILENAME == ARGV[1] { line = ($3 == "" ? 0 : $3) " " $2; refs[$1] = ($1 in refs) ? refs[$1] "\n" line : line; next }
   $0 in refs { print refs[$0]; delete refs[$0] }
@@ -389,8 +447,9 @@ awk '
 # file; comparing trees needs no file contents.
 : > "${tmpdir}/working-branches" || die "cannot write ${tmpdir}/working-branches"
 while read -r branch_time branch; do
+  # shellcheck disable=SC2086 # ${remote_excludes} is meant to be split.
   if ! changing_commit="$(git rev-list -n 1 --no-merges --full-history \
-    "${branch}" --not --remotes -- :/ 2> "${tmpdir}/git-errors")"; then
+    "${branch}" --not ${remote_excludes} --remotes -- :/ 2> "${tmpdir}/git-errors")"; then
     git_failed "git rev-list ${branch}"
     continue
   fi
@@ -617,4 +676,5 @@ awk '
 # come last, so that a `--` in them does not turn `--remotes` into a path.
 # Even with no branches, no remote-tracking branches, and no revisions in
 # GIT-LOG-ARGS, `--remotes` keeps `git log` from showing HEAD.
-git log --stdin --not --remotes --not "$@" < "${tmpdir}/log-refs"
+# shellcheck disable=SC2086 # ${remote_excludes} is meant to be split.
+git log --stdin --not ${remote_excludes} --remotes --not "$@" < "${tmpdir}/log-refs"

@@ -286,33 +286,46 @@ source_without_pathname() {
   printf '%s%s\n' "${source_path_description}" "${source_path_path##*/}"
 }
 
-## Usage: fetch_head_location URL
-## Prints URL, a repository's URL, as `git fetch URL` names it in FETCH_HEAD
-## and therefore in a merge message:  without the user name and password
-## that precede an "@", and without trailing slashes and then without a
-## trailing ".git".  For example, prints "github.com:org/proj" for
-## "git@github.com:org/proj.git", and "https://github.com/org/proj" for
-## "https://user:token@github.com/org/proj.git".  Unlike `git fetch`, does
-## not first rewrite URL by `url.BASE.insteadOf`.
-fetch_head_location() {
-  fetch_head_url="$1"
+## Usage: url_without_userinfo URL
+## Prints URL, a repository's URL, without the user name and password that
+## precede an "@", as git does when it names a URL in FETCH_HEAD or in a
+## message.  For example, prints "github.com:org/proj.git" for
+## "git@github.com:org/proj.git", and "https://github.com/org/proj.git" for
+## "https://user:token@github.com/org/proj.git".  Prints a remote's name,
+## such as "origin", or a pathname unchanged.
+url_without_userinfo() {
+  url_without_userinfo_url="$1"
   # Git removes the text through the first "@", if that "@" is in the part of
   # the URL that names the host:  after the scheme and before the first "/"
   # of a URL with a scheme, or before the first ":" of an scp-style URL such
   # as "git@github.com:org/proj.git".
-  case "${fetch_head_url}" in
+  case "${url_without_userinfo_url}" in
     *://*)
-      fetch_head_rest="${fetch_head_url#*://}"
-      case "${fetch_head_rest%%/*}" in
-        *@*) fetch_head_url="${fetch_head_url%%://*}://${fetch_head_rest#*@}" ;;
+      url_without_userinfo_rest="${url_without_userinfo_url#*://}"
+      case "${url_without_userinfo_rest%%/*}" in
+        *@*) url_without_userinfo_url="${url_without_userinfo_url%%://*}://${url_without_userinfo_rest#*@}" ;;
       esac
       ;;
     *:*)
-      case "${fetch_head_url%%:*}" in
-        *@*) fetch_head_url="${fetch_head_url#*@}" ;;
+      case "${url_without_userinfo_url%%:*}" in
+        *@*) url_without_userinfo_url="${url_without_userinfo_url#*@}" ;;
       esac
       ;;
   esac
+  printf '%s\n' "${url_without_userinfo_url}"
+}
+
+## Usage: fetch_head_location URL
+## Prints URL, a repository's URL, as `git fetch URL` names it in FETCH_HEAD
+## and therefore in a merge message:  without the user name and password
+## that precede an "@" (see `url_without_userinfo`), and without trailing
+## slashes and then without a trailing ".git".  For example, prints
+## "github.com:org/proj" for "git@github.com:org/proj.git", and
+## "https://github.com/org/proj" for
+## "https://user:token@github.com/org/proj.git".  Unlike `git fetch`, does
+## not first rewrite URL by `url.BASE.insteadOf`.
+fetch_head_location() {
+  fetch_head_url="$(url_without_userinfo "$1")"
   fetch_head_url="${fetch_head_url%"${fetch_head_url##*[!/]}"}"
   printf '%s\n' "${fetch_head_url%.git}"
 }
@@ -1524,16 +1537,19 @@ merge_build_push() {
   fi
 
   merge_build_push_step='pushing'
-  if ! git push --quiet; then
+  # Name the branch, so that the push pushes no other branch, unlike a plain
+  # `git push` when `push.default` is "matching" (see `push_target`).
+  if ! push_target "$(pwd)"; then
+    return 1
+  fi
+  # shellcheck disable=SC2154 # set by `push_target`, in common-functions.sh
+  if ! git push --quiet "${push_target_remote}" "${push_target_source}:${push_target_ref}"; then
     echo "${SCRIPT_NAME}: problem pushing from $(pwd)" >&2
     return 1
   fi
   # No remote-tracking branch records the push if the remote is a URL, as
   # `branch.BRANCH.remote` can be.
-  if merge_push_branch="$(git symbolic-ref --quiet HEAD)" \
-    && merge_push_remote="$(git for-each-ref --format='%(push:remotename)' "${merge_push_branch}")" \
-    && [ -n "${merge_push_remote}" ] \
-    && is_built_remote "$(pwd)" "${merge_push_remote}" \
+  if is_built_remote "$(pwd)" "${push_target_remote}" \
     && merge_pushed_head="$(git rev-parse --verify HEAD)"; then
     record_built_head "$(pwd)" "${merge_pushed_head}"
   fi

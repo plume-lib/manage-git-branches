@@ -109,7 +109,9 @@ for branch in clean dirty unpushed both several1 several2 host inside \
   stashed detached localtag corrupt stale lockedstale envgitdir indexfile wthost \
   squashed empty landedwaived landedforced savedchange partlysaved deletion \
   chmodded localsaved submodulesaved manytags savedcommit reverted copied \
-  overwritten partlysavedcommits stashsaved stashuntracked subignored; do
+  overwritten partlysavedcommits stashsaved stashuntracked subignored \
+  deletedunlanded deletedsquashed otherdeleted unaskable unaskableclean \
+  unaskablesquashed stalelanded; do
   git -C "${work}/seed" push -q origin "main:refs/heads/${branch}"
 done
 
@@ -441,6 +443,119 @@ check_message 'work after a squash-merge' \
 git -C "${squashed}" reset -q --hard HEAD~1
 run_command 'a squash-merged branch' 0 "${squashed}"
 check_gone 'a squash-merged branch' "${squashed}"
+
+# A remote-tracking ref whose branch was deleted in the remote holds commits
+# that the remote no longer has, and `rm -rf` deletes the ref, so it does not
+# count as holding them.  That is what a pull request that was closed without
+# landing, and whose branch was then deleted, leaves behind, before the clone
+# prunes its remote-tracking refs.
+deletedunlanded="$(make_clone deletedunlanded)"
+echo "work that never landed" > "${deletedunlanded}/unlanded.txt"
+git -C "${deletedunlanded}" add unlanded.txt
+git -C "${deletedunlanded}" commit -q -m "Work that never landed"
+git -C "${deletedunlanded}" push -q origin deletedunlanded
+git --git-dir="${remote}" branch -q -D deletedunlanded
+run_command 'a stale remote-tracking ref' 1 "${deletedunlanded}"
+check_present 'a stale remote-tracking ref' "${deletedunlanded}"
+check_message 'a stale remote-tracking ref' \
+  "refusing to remove ${deletedunlanded}: 1 commit(s) are on no remote-tracking ref or tag; re-run with --force-unpushed"
+check_line 'a stale remote-tracking ref' \
+  "git-remove-branch-directory: ${deletedunlanded}: remote-tracking ref(s) origin/deletedunlanded hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+run_command 'a stale remote-tracking ref, waived' 0 --force-unpushed \
+  "${deletedunlanded}"
+check_gone 'a stale remote-tracking ref, waived' "${deletedunlanded}"
+
+# But a squash-merged branch whose remote branch was then deleted is removed,
+# though only a stale remote-tracking ref holds its commits.
+deletedsquashed="$(make_clone deletedsquashed)"
+echo "work to land" > "${deletedsquashed}/deletedsquashed.txt"
+git -C "${deletedsquashed}" add deletedsquashed.txt
+git -C "${deletedsquashed}" commit -q -m "Work to squash-merge"
+git -C "${deletedsquashed}" push -q origin deletedsquashed
+squash_merge "${deletedsquashed}"
+git --git-dir="${remote}" branch -q -D deletedsquashed
+run_command 'a squash-merged branch with a stale remote-tracking ref' 0 \
+  "${deletedsquashed}"
+check_gone 'a squash-merged branch with a stale remote-tracking ref' \
+  "${deletedsquashed}"
+
+# A stale remote-tracking ref of a branch that the clone does not have holds
+# none of the clone's own work, so it does not prevent the removal.
+otherdeleted="$(make_clone otherdeleted)"
+git -C "${work}/seed" fetch -q origin otherdeleted
+git -C "${work}/seed" checkout -q -b otherdeleted FETCH_HEAD
+echo "someone else's work" > "${work}/seed/other.txt"
+git -C "${work}/seed" add other.txt
+git -C "${work}/seed" commit -q -m "Someone else's work"
+git -C "${work}/seed" push -q origin otherdeleted
+git -C "${work}/seed" checkout -q main
+git -C "${work}/seed" branch -q -D otherdeleted
+git -C "${otherdeleted}" fetch -q origin
+git -C "${otherdeleted}" checkout -q -b local-other origin/main
+git -C "${otherdeleted}" branch -q -D otherdeleted
+git --git-dir="${remote}" branch -q -D otherdeleted
+run_command "a stale remote-tracking ref of another's branch" 0 "${otherdeleted}"
+check_gone "a stale remote-tracking ref of another's branch" "${otherdeleted}"
+
+# A remote that cannot be asked might no longer have any of the branches of
+# its remote-tracking refs, other than its default branch, so none of them
+# holds commits.
+unaskable="$(make_clone unaskable)"
+echo "pushed work" > "${unaskable}/unaskable.txt"
+git -C "${unaskable}" add unaskable.txt
+git -C "${unaskable}" commit -q -m "Pushed work"
+git -C "${unaskable}" push -q origin unaskable
+git -C "${unaskable}" remote set-url origin "${work}/no-such-repository.git"
+run_command 'a remote that cannot be asked' 1 "${unaskable}"
+check_present 'a remote that cannot be asked' "${unaskable}"
+check_message 'a remote that cannot be asked' \
+  "git-remove-branch-directory: ${unaskable}: cannot ask remote origin which branches it has, so of its remote-tracking refs only its default branch, origin/main, counts as holding commits: "
+check_line 'a remote that cannot be asked' \
+  "git-remove-branch-directory: ${unaskable}: remote-tracking ref(s) origin/unaskable hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+
+# A clone whose commits a remote's default branch holds is removed without
+# asking the remote anything, so a remote that cannot be asked does not
+# matter.
+unaskableclean="$(make_clone unaskableclean)"
+git -C "${unaskableclean}" remote set-url origin "${work}/no-such-repository.git"
+run_command 'a remote that cannot be asked, a clean clone' 0 "${unaskableclean}"
+check_gone 'a remote that cannot be asked, a clean clone' "${unaskableclean}"
+check_no_message 'a remote that cannot be asked, a clean clone' 'cannot ask remote'
+
+# The default branch of a remote that cannot be asked still holds commits,
+# so a branch whose changes landed there is removed.
+unaskablesquashed="$(make_clone unaskablesquashed)"
+echo "work to land" > "${unaskablesquashed}/unaskablesquashed.txt"
+git -C "${unaskablesquashed}" add unaskablesquashed.txt
+git -C "${unaskablesquashed}" commit -q -m "Work to squash-merge"
+git -C "${unaskablesquashed}" push -q origin unaskablesquashed
+squash_merge "${unaskablesquashed}"
+git -C "${unaskablesquashed}" remote set-url origin \
+  "${work}/no-such-repository.git"
+run_command 'a remote that cannot be asked, a squash-merged branch' 0 \
+  "${unaskablesquashed}"
+check_gone 'a remote that cannot be asked, a squash-merged branch' \
+  "${unaskablesquashed}"
+check_message 'a remote that cannot be asked, a squash-merged branch' \
+  "git-remove-branch-directory: ${unaskablesquashed}: cannot ask remote origin which branches it has, so of its remote-tracking refs only its default branch, origin/main, counts as holding commits: "
+
+# A refusal names only a stale remote-tracking ref that holds some of the
+# commits that the removal would lose, not one that holds only the commits
+# of a branch whose changes have landed.
+stalelanded="$(make_clone stalelanded)"
+echo "work to land" > "${stalelanded}/stalelanded.txt"
+git -C "${stalelanded}" add stalelanded.txt
+git -C "${stalelanded}" commit -q -m "Work to squash-merge"
+git -C "${stalelanded}" push -q origin stalelanded
+squash_merge "${stalelanded}"
+git --git-dir="${remote}" branch -q -D stalelanded
+git -C "${stalelanded}" checkout -q -b stalelanded-other origin/main
+add_unpushed_commit "${stalelanded}"
+run_command 'a stale ref of a landed branch' 1 "${stalelanded}"
+check_present 'a stale ref of a landed branch' "${stalelanded}"
+check_message 'a stale ref of a landed branch' \
+  "refusing to remove ${stalelanded}: 1 commit(s) are on no remote-tracking ref or tag, nor on a branch whose changes have landed, and 1 more on such a branch; re-run with --force-unpushed"
+check_no_message 'a stale ref of a landed branch' 'remote-tracking ref(s)'
 
 # A waiver reports every commit that it deletes, including those whose
 # changes have landed.
@@ -1076,6 +1191,164 @@ run_command 'a linked worktree whose nested worktree is gone' 0 \
   "${work}/myrepo-branch-wtouter"
 check_gone 'a linked worktree whose nested worktree is gone' \
   "${work}/myrepo-branch-wtouter"
+
+# A clone nested in a branch directory, such as one in an ignored directory,
+# is an untracked directory to the checks of the outer directory's own
+# repository.  Each nested clone is checked as if it were named, so removing
+# the outer directory is refused while a nested clone holds a commit that no
+# other ref holds, and `--force-unpushed` waives that refusal.
+
+## Usage: make_nested_clone DIRECTORY
+## Clones the remote's `main` into DIRECTORY/deps/inner, and prints the new
+## clone's directory.
+make_nested_clone() {
+  git clone -q -b main "${remote}" "$1/deps/inner"
+  printf '%s\n' "$1/deps/inner"
+}
+
+git -C "${work}/seed" push -q origin main:refs/heads/nestedclone
+nestedclone="$(make_clone nestedclone)"
+nestedclone_inner="$(make_nested_clone "${nestedclone}")"
+add_unpushed_commit "${nestedclone_inner}"
+run_command 'a clone that contains a clone with an unpushed commit' 1 \
+  "${nestedclone}"
+check_present 'a clone that contains a clone with an unpushed commit' \
+  "${nestedclone_inner}"
+check_message 'a clone that contains a clone with an unpushed commit' \
+  "refusing to remove ${nestedclone_inner}: 1 commit(s)"
+check_message 'a clone that contains a clone with an unpushed commit' \
+  "refusing to remove ${nestedclone}: it contains the repository ${nestedclone_inner}, which the check above refuses to remove"
+run_command 'a clone that contains a clone, with --force-unpushed' 0 \
+  --force-unpushed "${nestedclone}"
+check_gone 'a clone that contains a clone, with --force-unpushed' \
+  "${nestedclone}"
+check_message 'a clone that contains a clone, with --force-unpushed' \
+  "${nestedclone_inner}: --force-unpushed"
+
+# A nested clone that holds no work of its own does not stop the removal.
+git -C "${work}/seed" push -q origin main:refs/heads/nestedpushed
+nestedpushed="$(make_clone nestedpushed)"
+make_nested_clone "${nestedpushed}" > /dev/null
+run_command 'a clone that contains a clone with no unpushed work' 0 \
+  "${nestedpushed}"
+check_gone 'a clone that contains a clone with no unpushed work' \
+  "${nestedpushed}"
+
+# The same holds for a linked worktree, and for a directory that is no
+# repository at all.
+git -C "${wthost}" worktree add -q -b wtnestedclone "${work}/myrepo-branch-wtnestedclone"
+mark_created wtnestedclone
+wtnestedclone_inner="$(make_nested_clone "${work}/myrepo-branch-wtnestedclone")"
+add_unpushed_commit "${wtnestedclone_inner}"
+run_command 'a linked worktree that contains a clone with an unpushed commit' 1 \
+  "${work}/myrepo-branch-wtnestedclone"
+check_present 'a linked worktree that contains a clone with an unpushed commit' \
+  "${wtnestedclone_inner}"
+check_message 'a linked worktree that contains a clone with an unpushed commit' \
+  "it contains the repository ${wtnestedclone_inner}"
+
+mkdir "${work}/plain-nestedclone"
+plain_inner="$(make_nested_clone "${work}/plain-nestedclone")"
+add_unpushed_commit "${plain_inner}"
+run_command 'a plain directory that contains a clone with an unpushed commit' 1 \
+  "${work}/plain-nestedclone"
+check_present 'a plain directory that contains a clone with an unpushed commit' \
+  "${plain_inner}"
+check_message 'a plain directory that contains a clone with an unpushed commit' \
+  "it contains the repository ${plain_inner}"
+
+# A clone nested two levels deep is found too.
+mkdir "${work}/plain-deep"
+plain_deep_middle="$(make_nested_clone "${work}/plain-deep")"
+plain_deep_inner="$(make_nested_clone "${plain_deep_middle}")"
+add_unpushed_commit "${plain_deep_inner}"
+run_command 'a clone within a clone within a plain directory' 1 \
+  "${work}/plain-deep"
+check_present 'a clone within a clone within a plain directory' \
+  "${plain_deep_inner}"
+check_message 'a clone within a clone within a plain directory' \
+  "it contains the repository ${plain_deep_inner}"
+
+# A worktree of another repository, nested in a directory, would leave its
+# registration and its branch behind, so it must be removed by its own name
+# first, even with --force.
+mkdir "${work}/plain-nestedworktree"
+git clone -q -b main "${remote}" "${work}/otherhost"
+git -C "${work}/otherhost" worktree add -q -b otherwt \
+  "${work}/plain-nestedworktree/otherwt"
+run_command 'a directory that contains a worktree of another repository' 1 \
+  --force "${work}/plain-nestedworktree"
+check_present 'a directory that contains a worktree of another repository' \
+  "${work}/plain-nestedworktree/otherwt"
+check_message 'a directory that contains a worktree of another repository' \
+  "it contains the worktree ${work}/plain-nestedworktree/otherwt, which must be removed first"
+
+# A submodule's working tree in a directory within its superproject goes
+# with the directory, but the submodule's repository, in the superproject's
+# `.git/modules`, survives.  So only the submodule's uncommitted changes, which
+# the superproject's `git status` reports, stop the removal.
+git -C "${work}/seed" push -q origin main:refs/heads/nestedsub
+nestedsub="$(make_clone nestedsub)"
+git -C "${nestedsub}" -c protocol.file.allow=always submodule add -q \
+  "${remote}" vendor/lib
+git -C "${nestedsub}" commit -q -m 'Add a submodule'
+echo 'uncommitted' >> "${nestedsub}/vendor/lib/file.txt"
+run_command 'a directory within a clone that contains a modified submodule' 1 \
+  "${nestedsub}/vendor"
+check_present 'a directory within a clone that contains a modified submodule' \
+  "${nestedsub}/vendor/lib"
+check_message 'a directory within a clone that contains a modified submodule' \
+  "refusing to remove ${nestedsub}/vendor: 1 tracked file(s) have uncommitted changes"
+git -C "${nestedsub}/vendor/lib" checkout -q -- file.txt
+run_command 'a directory within a clone that contains a submodule' 0 \
+  "${nestedsub}/vendor"
+check_gone 'a directory within a clone that contains a submodule' \
+  "${nestedsub}/vendor"
+check_no_message 'a directory within a clone that contains a submodule' \
+  "submodule's working tree"
+
+# A nested repository that has no remote, such as one that a test suite
+# creates in build output, is a throwaway and does not stop the removal.
+git init -q -b main "${work}/plain-noremote/build/tmp/repo"
+git -C "${work}/plain-noremote/build/tmp/repo" commit -q --allow-empty \
+  -m 'A commit that a test made'
+run_command 'a directory that contains a repository with no remote' 0 \
+  "${work}/plain-noremote"
+check_gone 'a directory that contains a repository with no remote' \
+  "${work}/plain-noremote"
+
+# A directory that cannot be searched for nested repositories, such as one
+# that a container created, stops the removal, unless `--force` is given.
+# The superuser can read any directory, so skip this case when running as
+# root.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "${work}/plain-unreadable/data"
+  chmod 000 "${work}/plain-unreadable/data"
+  run_command 'a directory with an unreadable subdirectory' 1 \
+    "${work}/plain-unreadable"
+  check_present 'a directory with an unreadable subdirectory' \
+    "${work}/plain-unreadable/data"
+  check_message 'a directory with an unreadable subdirectory' \
+    "refusing to remove ${work}/plain-unreadable: some of its directories cannot be searched for other repositories; re-run with --force"
+  run_command 'a directory with an unreadable subdirectory, forced' 0 \
+    --force "${work}/plain-unreadable"
+  check_gone 'a directory with an unreadable subdirectory, forced' \
+    "${work}/plain-unreadable"
+  check_message 'a directory with an unreadable subdirectory, forced' \
+    "${work}/plain-unreadable: --force: removing it, though some of its directories cannot be searched"
+  case "${out}" in
+    *"so moved what remains to "*)
+      moved="${out##*so moved what remains to }"
+      moved="${moved%%"
+"*}"
+      chmod -R u+rwx "${moved}"
+      rm -rf -- "${moved}"
+      ;;
+  esac
+  if [ -e "${work}/plain-unreadable" ]; then
+    chmod -R u+rwx "${work}/plain-unreadable"
+  fi
+fi
 
 # A branch that git-new-branch and git-checkout-branch did not create, such
 # as `main` in a worktree that the user added by hand, outlives the worktree,

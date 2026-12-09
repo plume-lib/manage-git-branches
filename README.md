@@ -87,6 +87,9 @@ The commands are:
   its remote if compilation succeeds.  Each directory must be the top level
   of a working tree and must have an upstream branch.  You can also pass a
   list of directories: each is pushed into the subsequent one.
+  The push sends only TO_DIR's branch, to the branch that `git push` would
+  push it to, even when `git push` would push other branches too, as when
+  `push.default` is "matching".
 
   Before pushing, it reformats the files that TO_DIR's branch changes, with
   `compile-project --format`, which runs the formatter that the buildfile
@@ -206,9 +209,11 @@ The commands are:
   [--claude | --codex] [--summary FILE] FROM_DIR TO_DIR ...`:
   Runs `git-push-to` on the arguments, then rebases each branch onto the
   previous branch, to eliminate merge commits, and force-pushes each
-  branch.  This is useful for maintaining a stack of GitHub pull requests,
-  each of whose base is the previous one.  With `--squash`, each branch
-  becomes a single commit on top of the previous branch.
+  branch.  A force-push fails, rather than discarding commits, if the remote
+  branch has commits that the branch lacks.  This is useful for maintaining
+  a stack of GitHub pull requests, each of whose base is the previous one.
+  With `--squash`, each branch becomes a single commit on top of the
+  previous branch.
   The arguments may be slugs, as for `git-push-to`.
 * [`git-pull-from`](git-pull-from)
   `[--nocompile] [--noformat] [--llm | --no-llm] [--claude | --codex]
@@ -227,7 +232,7 @@ The commands are:
 
   It does not push a branch whose push destination is the default branch of
   the upstream repository, nor, in a fork, any branch of the upstream
-  repository.
+  repository.  It pushes only the current branch, as `git-push-to` does.
 
   It does not merge into a branch whose open pull request builds on another
   pull request:  one whose base branch is the branch of another open pull
@@ -259,6 +264,14 @@ The commands are:
   each dependency chain.  In a Markdown renderer that keeps HTML event
   handlers, each block of commands has a button (📋) that copies the
   commands.
+
+  A "Land after" line can name a pull request in another repository, as in
+  "Land after codespecs/fjalar#95."  If GitHub cannot report the state of
+  that pull request, as when its repository is private or does not exist
+  (such as a misspelled name), then `pr-status` warns about it.  The
+  description keeps the line, but the pull request that the line names
+  does not block the described pull request, so `cancel-blocked-ci` does
+  not cancel the described pull request's builds.
 
   Run it in a directory that holds the working copy directories, or pass
   that directory with `-C`.
@@ -459,6 +472,9 @@ The commands are:
   `claude`, and Python 3.9 or later.
 * [`is-deleted-branch`](is-deleted-branch) `DIRECTORY`:
   Tests whether the given directory is the top level of a deleted branch.
+  It asks the repository that `git push` of the branch updates and the one
+  that the branch's remote fetches from, which differ if
+  `remote.NAME.pushurl` names another.
   It is also true of a directory that holds nothing but leftovers, which a
   branch directory can leave behind when its working tree is gone:  Eclipse
   `.project` files, Python `.venv` directories, and `*.egg-info`
@@ -536,6 +552,16 @@ The commands are:
   Removes a branch directory (a directory that holds a branch's working
   tree, or one that holds nothing of value, such as a directory that
   `git-orphaned-branches` reports), unless the removal would lose work.
+  It also checks each repository nested in the directory, such as a clone
+  in an ignored directory, because the removal would take that repository
+  too.  It does not check a nested repository that has no remote, such as
+  one that a test suite creates in build output.
+  Removing a clone loses no commit that a tag or a remote-tracking ref holds,
+  or whose changes have landed.  A remote-tracking ref counts only if its
+  branch still exists in its remote:  `rm -rf` deletes the ref along with the
+  clone, so a ref whose branch was deleted holds nothing that survives.
+  When the command cannot ask a remote, as when the computer is offline, only
+  the remote's default branch counts.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in
@@ -544,7 +570,7 @@ The commands are:
   same condition.
 
 * [`git-outgoing`](git-outgoing)
-  `[--only-branch BRANCH]... [--omitted | GIT-LOG-ARGS]`:
+  `[--only-branch BRANCH]... [--ignore-ref REF]... [--omitted | GIT-LOG-ARGS]`:
   Shows the commits on local branches that have not been pushed.
   Unlike `git log --branches --not --remotes`, it omits a branch whose
   changes are already in a remote's default branch, as after a squash-merge.

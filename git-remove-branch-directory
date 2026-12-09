@@ -44,13 +44,13 @@
 #    surviving ref names.  A surviving ref is one that the removal leaves:
 #    for a directory within a working tree, any ref; for a linked worktree,
 #    a remote-tracking ref, a tag, or a branch other than the one that the
-#    removal deletes; and for a clone, a remote-tracking ref or a tag, but
-#    not a local branch, which `rm -rf` deletes with the clone.  Only the
-#    commit that a ref names counts, not the ref's history.  Different
-#    versions, and different files, can be saved by different refs.  For
-#    example, a file whose working-tree contents equal its contents in
-#    `origin/main` is saved.  A deleted file, a submodule, and a symbolic
-#    link are never saved.
+#    removal deletes; and for a clone, a live remote-tracking ref (see below)
+#    or a tag, but not a local branch, which `rm -rf` deletes with the clone.
+#    Only the commit that a ref names counts, not the ref's history.
+#    Different versions, and different files, can be saved by different refs.
+#    For example, a file whose working-tree contents equal its contents in
+#    `origin/main` is saved.  A deleted file, a submodule, and a symbolic link
+#    are never saved.
 #  * Commits that no other ref holds, waived by `--force-unpushed`.
 #    For a clone, the question is about every ref of the clone, not just the
 #    branch that is checked out, because `rm -rf` takes all of them with it:
@@ -58,6 +58,21 @@
 #    a year is exactly what this check exists to catch, and so are a stash
 #    entry and a commit made on a detached HEAD, which no branch names at
 #    all.  A commit counts as held if a remote-tracking ref or a tag holds it.
+#    For a clone, the remote-tracking ref must be live:  its remote, asked
+#    with `git ls-remote`, must still have the branch that the ref tracks.
+#    A stale ref -- one left behind when the branch was deleted in the
+#    remote, as after a pull request is closed without landing, until the
+#    clone prunes -- holds commits that the remote might no longer have, and
+#    `rm -rf` deletes it.  When this command cannot ask a remote, as when the
+#    computer is offline, it counts the remote's default branch
+#    (`REMOTE/HEAD`) as live, since a remote rarely deletes its default
+#    branch, and every other remote-tracking ref of the remote as stale, and
+#    it says so.  This command asks no remote if a tag or a remote's default
+#    branch holds every commit of the clone and no tracked file has
+#    uncommitted changes, since then no stale ref can matter.  A refusal
+#    names the stale refs that hold some of the commits that the removal
+#    would lose.  This command does not ask about a stale ref's own commits,
+#    since a remote-tracking ref holds no work of the user's own.
 #    A bare repository is asked the same question:  it holds no working tree,
 #    so the first check has nothing to ask about, but its objects are its own.
 #    For a linked worktree, the question is about its HEAD and its branch,
@@ -128,6 +143,29 @@
 #    would delete, and says how many of those are on a branch whose changes
 #    have landed and how many have saved changes.
 #
+# Both checks are also made of each repository nested in a DIRECTORY that is
+# not a bare repository, such as a clone in an ignored directory, as if a user
+# had named it, because the removal takes it too.  A nested repository is a
+# directory, at any depth, that holds a `.git` directory or file; a bare
+# repository is not looked for.  Some nested repositories are not checked
+# this way:
+#
+#  * A submodule's working tree whose superproject is in DIRECTORY, because
+#    the checks above ask about the submodule.
+#  * A submodule's working tree whose superproject contains DIRECTORY and
+#    whose repository lies outside DIRECTORY, as in the superproject's
+#    `.git/modules`.  The removal takes only the submodule's working tree,
+#    and the check of DIRECTORY's uncommitted changes asks about it.
+#  * A repository that has no remote, such as one that a test suite creates
+#    in build output.  Such a repository is a throwaway, and refusing on
+#    account of it would refuse nearly every directory of a project whose
+#    tests create one.
+#
+# A nested repository that another user owns, such as one that a container
+# running as root cloned, cannot be checked, because git refuses to inspect
+# it; so is the content of a directory that cannot be searched.  `--force`
+# waives the refusal of each of these.
+#
 # `--force` waives both.  Each refusal names the check, says what the removal
 # would delete, and quotes the flag that waives it; each waiver says on
 # standard error what it overrode, so that a user who forces a removal still
@@ -149,8 +187,13 @@
 #  * a linked worktree that is locked, whether or not its directory exists,
 #    since `git worktree lock` is the user's own statement that it must not
 #    be removed;
-#  * a directory that contains another worktree of its repository, which must
-#    be removed first, by its own name, so that it is checked;
+#  * a directory that contains another worktree of its repository, or a
+#    linked worktree of any other repository, which must be removed first,
+#    by its own name, so that it is checked and its registration and branch
+#    are removed with it;
+#  * a directory that contains a `.git` that git cannot use, or that git
+#    treats as part of some other working tree, since what it holds cannot
+#    be checked;
 #  * a copy of a linked worktree, made with `cp -R`, whose `.git` names the
 #    administrative directory of a worktree that still exists, since removing
 #    that administrative directory would break that worktree;
@@ -180,9 +223,11 @@
 # This command requires git 2.31 or later.  Before git 2.40, which
 # `git-outgoing` requires, a commit counts as held only if a ref holds it.
 #
-# This command does not ask whether the branch was deleted in its remote.
-# `git-orphaned-branches` and `is-deleted-branch` answer that question, and a
-# user who names a directory has already decided.
+# This command does not ask whether the branch was deleted in its remote, as
+# a reason to remove the directory.  `git-orphaned-branches` and
+# `is-deleted-branch` answer that question, and a user who names a directory
+# has already decided.  It asks the remotes of a clone which branches they
+# have only to tell which remote-tracking refs still hold commits.
 
 # Resolve $0 through any symbolic links, so that ${SCRIPT_DIR} is the
 # directory that contains this package's other files even when this script is
@@ -313,7 +358,12 @@ line_count() {
 # whose changes are saved in the commits that the arguments after the first
 # `--not` in REV-LIST-ARGS name, as `saved_commits` decides; those arguments
 # are ref options such as `--remotes --tags`.  Sets ${count_unlanded_saved}
-# to the number of the saved commits, which excludes the landed ones.
+# to the number of the saved commits, which excludes the landed ones, and
+# ${count_unlanded_saved_list} to their hashes, one per line.  Where it asks
+# which commits are saved, it sets ${count_unlanded_graph} to the commits that
+# it asks about, those that the arguments list other than the landed ones, as
+# `git rev-list --topo-order --parents` prints them; the lost commits are
+# those of ${count_unlanded_graph} other than the saved ones.
 # ${count_unlanded_lost} equals ${count_unlanded_listed} wherever
 # `count_unlanded` neither asks which branches have landed nor finds a saved
 # commit.  LANDABLE names the local branches that might have landed:  `--all`
@@ -326,6 +376,9 @@ line_count() {
 # but its changes are in the remote's default branch, so removing the only
 # local copy of its commits loses nothing.  `git-outgoing --omitted` names
 # the branches whose changes have landed, and their commits are not counted.
+# It treats the refs of ${stale_tracking_refs} as absent, so that it examines
+# a branch whose commits only such a ref holds, as after the remote branch of
+# a squash-merged pull request is deleted and before the clone prunes.
 # If `git-outgoing` fails, it names no branch.  `count_pr_unlanded` excludes
 # the commits of the branches that GitHub holds.  `saved_commits` is asked
 # only about the commits that remain after both, and only if some remain.
@@ -347,6 +400,8 @@ count_unlanded() {
   shift 2
   count_unlanded_lost=''
   count_unlanded_saved=0
+  count_unlanded_saved_list=''
+  count_unlanded_graph=''
   if count_unlanded_listed="$(git -C "${count_unlanded_dir}" rev-list \
     --count "$@" 2> /dev/null)"; then
     count_unlanded_lost="${count_unlanded_listed}"
@@ -363,8 +418,10 @@ count_unlanded() {
     else
       count_unlanded_only="--only-branch=${count_unlanded_landable}"
     fi
+    # shellcheck disable=SC2046 # stale_tracking_options is meant to be split.
     if ! count_unlanded_omitted="$(cd -- "${count_unlanded_dir}" \
-      && "${SCRIPT_DIR}"/git-outgoing ${count_unlanded_only:+"${count_unlanded_only}"} --omitted)"; then
+      && "${SCRIPT_DIR}"/git-outgoing ${count_unlanded_only:+"${count_unlanded_only}"} \
+        $(stale_tracking_options --ignore-ref= '') --omitted)"; then
       echo "${SCRIPT_NAME}: cannot tell whether the changes of the commits in ${count_unlanded_dir} have landed in a remote's default branch" >&2
       count_unlanded_omitted=''
     elif [ -n "${count_unlanded_omitted}" ]; then
@@ -406,8 +463,9 @@ count_unlanded() {
       count_unlanded_past_not=1
     fi
   done
-  count_unlanded_saved="$(line_count "$(saved_commits "${count_unlanded_dir}" \
-    "${count_unlanded_graph}" "$@")")"
+  count_unlanded_saved_list="$(saved_commits "${count_unlanded_dir}" \
+    "${count_unlanded_graph}" "$@")"
+  count_unlanded_saved="$(line_count "${count_unlanded_saved_list}")"
   count_unlanded_lost=$((count_unlanded_lost - count_unlanded_saved))
 }
 
@@ -514,12 +572,13 @@ count_excluding() {
 # Each query of GitHub takes time, so GitHub is asked only about a branch
 # that holds some of the commits that are counted, and only if the clone has
 # no remote-tracking ref for the branch's head branch, the remote branch that
-# `pr_repositories` names.  A remote-tracking ref would mean that the remote
-# branch still exists, and since the remote branch does not hold all of the
-# local branch's commits, GitHub does not hold them either.  Without one, the
-# remote branch was deleted, or the branch was never pushed, which GitHub's
-# answer reveals.  A branch's commits count when nothing is known about its
-# pull requests:  when it has none on GitHub, or when GitHub cannot be asked.
+# `pr_repositories` names, other than one of ${stale_tracking_refs}.  A
+# remote-tracking ref would mean that the remote branch still exists, and
+# since the remote branch does not hold all of the local branch's commits,
+# GitHub does not hold them either.  Without one, the remote branch was
+# deleted, or the branch was never pushed, which GitHub's answer reveals.
+# A branch's commits count when nothing is known about its pull requests:
+# when it has none on GitHub, or when GitHub cannot be asked.
 count_pr_unlanded() {
   count_pr_unlanded_dir="$1"
   count_pr_unlanded_excluded="$3"
@@ -552,7 +611,9 @@ ${count_pr_unlanded_ref}" "$@")"
     for count_pr_unlanded_tracking in $(is_deleted_branch_tracking_refs \
       "${count_pr_unlanded_dir}" "${pr_head_remote}" "refs/heads/${pr_head_branch}"); do
       if git -C "${count_pr_unlanded_dir}" rev-parse --verify --quiet \
-        "${count_pr_unlanded_tracking}" > /dev/null; then
+        "${count_pr_unlanded_tracking}" > /dev/null \
+        && ! printf '%s\n' "${stale_tracking_refs}" \
+          | grep -q -x -F -e "${count_pr_unlanded_tracking}"; then
         count_pr_unlanded_tracked=1
       fi
     done
@@ -851,21 +912,275 @@ github_git() (
   fi
 )
 
+# Usage: find_stale_tracking_refs DIRECTORY
+# Sets ${stale_tracking_refs} to the full names of the stale remote-tracking
+# refs of the repository of a directory DIRECTORY, one per line, such as
+# "refs/remotes/origin/feature", and sets ${stale_tracking_asked} to 1.
+# Does nothing if ${stale_tracking_asked} is already 1, so that a caller can
+# call it wherever it needs the answer; the main loop sets it to 0 before
+# each directory.  For each remote that it cannot ask, it prints a note on
+# standard error.  DIRECTORY is used for diagnostics too.
+#
+# A remote-tracking ref is live if one of the repository's remotes has, as
+# `git ls-remote` says now, a ref that the remote's fetch refspecs map to the
+# remote-tracking ref.  A symbolic ref, such as `refs/remotes/origin/HEAD`, is
+# live if the ref that it names is live.  The ref that the `REMOTE/HEAD` of a
+# remote that this function cannot ask names, such as
+# `refs/remotes/origin/main`, is live too, because a remote rarely deletes
+# its default branch, and refusing to remove every clone while offline would
+# make this command useless there.  Every other remote-tracking ref is stale:
+# one whose branch was deleted in its remote, one of a remote that this
+# function cannot ask, and one that no remote's fetch refspecs produce, such
+# as one of a remote that was renamed.
+#
+# `git fetch` keeps a remote-tracking ref after its branch is deleted in the
+# remote, unless it prunes, so a stale ref holds commits that the remote
+# might no longer have, such as those of a pull request that was closed
+# without landing.  Removing a clone with `rm -rf` deletes the stale ref
+# along with the clone's other refs, so a stale ref does not count as holding
+# commits.
+#
+# This function does not ask a remote whose fetch refspecs produce no
+# remote-tracking ref.  It asks a remote whose fetch refspecs take only
+# branches, as the default refspec does, for its branches, through
+# `remote_heads`, which remembers each answer for the next directory; it asks
+# any other remote for all of its refs, such as `refs/pull/123/head`.
+find_stale_tracking_refs() {
+  if [ "${stale_tracking_asked}" -eq 1 ]; then
+    return 0
+  fi
+  stale_tracking_asked=1
+  stale_tracking_refs=''
+  # Each line is "REFNAME SYMREF", where SYMREF, the ref that REFNAME names,
+  # is empty unless REFNAME is a symbolic ref.
+  stale_tracking_all="$(git -C "$1" for-each-ref \
+    --format='%(refname) %(symref)' refs/remotes 2> /dev/null)" || return 0
+  if [ -z "${stale_tracking_all}" ]; then
+    return 0
+  fi
+  # Each line is a live remote-tracking ref, except that a symbolic ref is
+  # not listed.
+  stale_tracking_live=''
+  stale_tracking_remotes="$(git -C "$1" remote 2> /dev/null)" \
+    || stale_tracking_remotes=''
+  # A remote's name is part of a ref name, which contains no whitespace and no
+  # glob character, so splitting the list yields each name intact.
+  for stale_tracking_remote in ${stale_tracking_remotes}; do
+    stale_tracking_refspecs="$(git -C "$1" config --get-all \
+      "remote.${stale_tracking_remote}.fetch")" || continue
+    # A refspec is [+]SOURCE:DESTINATION; one that starts with "^" is
+    # negative, and one without a DESTINATION creates no remote-tracking ref.
+    case "$(printf '%s\n' "${stale_tracking_refspecs}" | awk '
+        { spec = $0; sub(/^\+/, "", spec) }
+        spec ~ /^\^/ || index(spec, ":") == 0 { next }
+        substr(spec, index(spec, ":") + 1) !~ /^refs\/remotes\// { next }
+        { tracking = 1 }
+        substr(spec, 1, index(spec, ":") - 1) !~ /^refs\/heads\// { other = 1 }
+        END { print (other ? "all" : (tracking ? "heads" : "none")) }')" in
+      none) continue ;;
+      heads)
+        if remote_heads "$1" "${stale_tracking_remote}" \
+          "$(remote_heads_key "$1" "${stale_tracking_remote}")"; then
+          stale_tracking_answer="${remote_heads_output}"
+        else
+          stale_tracking_unaskable "$1" "${stale_tracking_remote}" \
+            "${remote_heads_error}"
+          continue
+        fi
+        ;;
+      *)
+        if git_batch_ssh_capture "$1" ls-remote "${stale_tracking_remote}"; then
+          # shellcheck disable=SC2154 # set by `git_batch_ssh_capture`, in common-functions.sh
+          stale_tracking_answer="${git_batch_ssh_capture_output}"
+        else
+          # shellcheck disable=SC2154 # set by `git_batch_ssh_capture`, in common-functions.sh
+          stale_tracking_unaskable "$1" "${stale_tracking_remote}" \
+            "${git_batch_ssh_capture_error}"
+          continue
+        fi
+        ;;
+    esac
+    # Map each ref of the answer, whose lines are "SHA<TAB>REFNAME", through
+    # each refspec.  A "*" in SOURCE matches any substring, and DESTINATION's
+    # "*" stands for what SOURCE's matched, as in
+    # `is_deleted_branch_tracking_refs`.  A ref name contains no "*", so the
+    # one in SOURCE is the only pattern character.
+    stale_tracking_live="${stale_tracking_live}$({
+      printf '%s\n' "${stale_tracking_refspecs}" | sed 's/^/S /'
+      printf '%s\n' "${stale_tracking_answer}" | awk -F '\t' 'NF >= 2 { print "R " $2 }'
+    } | awk '
+      $1 == "S" {
+        spec = $2
+        sub(/^\+/, "", spec)
+        if (spec ~ /^\^/ || index(spec, ":") == 0) next
+        n++
+        src[n] = substr(spec, 1, index(spec, ":") - 1)
+        dst[n] = substr(spec, index(spec, ":") + 1)
+        next
+      }
+      {
+        ref = $2
+        for (i = 1; i <= n; i++) {
+          star = index(src[i], "*")
+          if (star == 0) {
+            if (ref != src[i]) continue
+            out = dst[i]
+          } else {
+            pre = substr(src[i], 1, star - 1)
+            suf = substr(src[i], star + 1)
+            if (length(ref) <= length(pre) + length(suf)) continue
+            if (substr(ref, 1, length(pre)) != pre) continue
+            if (substr(ref, length(ref) - length(suf) + 1) != suf) continue
+            mid = substr(ref, length(pre) + 1, length(ref) - length(pre) - length(suf))
+            dstar = index(dst[i], "*")
+            out = dstar ? substr(dst[i], 1, dstar - 1) mid substr(dst[i], dstar + 1) : dst[i]
+          }
+          if (out ~ /^refs\/remotes\//) print out
+        }
+      }')
+"
+  done
+  stale_tracking_refs="$({
+    printf '%s' "${stale_tracking_live}" | sed 's/^/L /'
+    printf '%s\n' "${stale_tracking_all}" | sed 's/^/A /'
+  } | awk '
+    $1 == "L" { live[$2]; next }
+    $1 == "A" && !((($3 != "") ? $3 : $2) in live) { print $2 }')"
+}
+
+# Usage: stale_tracking_options PREFIX STRIP
+# Prints an option for each ref of ${stale_tracking_refs}, separated by
+# spaces:  PREFIX followed by the ref's name without its leading STRIP, such
+# as "--exclude=origin/feature" for the PREFIX "--exclude=" and the STRIP
+# "refs/remotes/".  The output is meant to be expanded unquoted:  a ref name
+# contains no space and no glob character.
+stale_tracking_options() {
+  printf '%s\n' "${stale_tracking_refs}" | awk -v prefix="$1" -v strip="$2" '
+    $0 != "" {
+      ref = $0
+      if (substr(ref, 1, length(strip)) == strip) ref = substr(ref, length(strip) + 1)
+      printf "%s%s%s", sep, prefix, ref
+      sep = " "
+    }'
+}
+
+# Usage: stale_tracking_unaskable DIRECTORY REMOTE ERROR
+# For `find_stale_tracking_refs`, which cannot ask a remote REMOTE, such as
+# "origin", which branches it has:  adds the ref that REMOTE's `REMOTE/HEAD`
+# names, if any, to ${stale_tracking_live}, and prints on standard error a
+# note that says which of REMOTE's remote-tracking refs count as holding
+# commits.  DIRECTORY is a directory to remove, and ERROR is git's message,
+# of which the note quotes the first line; both are used for diagnostics.
+stale_tracking_unaskable() {
+  stale_tracking_default="$(printf '%s\n' "${stale_tracking_all}" \
+    | awk -v head="refs/remotes/$2/HEAD" '$1 == head && $2 != "" { print $2 }')"
+  stale_tracking_error="$(printf '%s\n' "$3" | head -n 1)"
+  if [ -n "${stale_tracking_default}" ]; then
+    stale_tracking_live="${stale_tracking_live}${stale_tracking_default}
+"
+    echo "${SCRIPT_NAME}: $1: cannot ask remote $2 which branches it has, so of its remote-tracking refs only its default branch, ${stale_tracking_default#refs/remotes/}, counts as holding commits: ${stale_tracking_error}" >&2
+  else
+    echo "${SCRIPT_NAME}: $1: cannot ask remote $2 which branches it has, so none of its remote-tracking refs counts as holding commits: ${stale_tracking_error}" >&2
+  fi
+}
+
+# Usage: held_by_default_branches DIRECTORY
+# Returns 0 if a tag or a ref that a remote's `REMOTE/HEAD` names, such as
+# `refs/remotes/origin/main`, holds every commit that HEAD or a ref other
+# than a remote-tracking ref holds, in the repository of a directory
+# DIRECTORY, and 1 otherwise, including when git fails.
+#
+# When it returns 0, no stale remote-tracking ref can hold a commit that the
+# removal would lose, provided that each remote still has its default branch,
+# as `find_stale_tracking_refs` assumes of a remote that it cannot ask.  So
+# the removal need not ask the remotes which branches they have, which takes
+# a network round trip for each remote.
+held_by_default_branches() {
+  held_by_default_refs="$(git -C "$1" for-each-ref \
+    --format='%(refname) %(symref)' refs/remotes 2> /dev/null \
+    | awk '$1 ~ /\/HEAD$/ && $2 != "" { print $2 }')" || return 1
+  # shellcheck disable=SC2086 # A ref name contains no space and no glob character.
+  held_by_default_rest="$(git -C "$1" rev-list -n 1 \
+    '--exclude=refs/remotes/*' --all --not ${held_by_default_refs} --tags \
+    2> /dev/null)" || return 1
+  [ -z "${held_by_default_rest}" ]
+}
+
+# Usage: report_stale_tracking_refs DIRECTORY
+# Prints on standard error a note that names each ref of
+# ${stale_tracking_refs} that holds some of the commits that the last call of
+# `count_unlanded`, for the repository of a directory DIRECTORY, counted as
+# lost, and that says that the ref does not count as holding them.
+# DIRECTORY is used for diagnostics too.
+#
+# The commits that `count_unlanded` counted are those of
+# ${count_unlanded_graph}, other than those of ${count_unlanded_saved_list}.
+# A ref that holds one of them also holds a bottom one:  one of them that has
+# no parent among them.  So one `git for-each-ref --contains` for the bottom
+# commits finds the refs, with one walk of the history for all of the stale
+# refs.  `xargs` splits the bottom commits among several commands if they do
+# not fit on one command line.
+report_stale_tracking_refs() {
+  [ -n "${stale_tracking_refs}" ] || return 0
+  report_stale_bottoms="$({
+    printf '%s\n' "${count_unlanded_saved_list}" | sed 's/^/S /'
+    printf '%s\n' "${count_unlanded_graph}" | sed 's/^/G /'
+  } | awk '
+    $1 == "S" { saved[$2]; next }
+    $1 == "G" && NF >= 2 && !($2 in saved) { line[++n] = $0; lost[$2] }
+    END {
+      for (i = 1; i <= n; i++) {
+        k = split(line[i], field, " ")
+        bottom = 1
+        for (j = 3; j <= k; j++) if (field[j] in lost) bottom = 0
+        if (bottom) print field[2]
+      }
+    }')"
+  [ -n "${report_stale_bottoms}" ] || return 0
+  report_stale_holders="$(printf '%s\n' "${report_stale_bottoms}" \
+    | sed 's/^/--contains=/' \
+    | xargs git -C "$1" for-each-ref --format='%(refname)' refs/remotes \
+      2> /dev/null)" || return 0
+  # The stale refs that hold some of the commits, in the order of
+  # ${stale_tracking_refs}, without `refs/remotes/`, separated by ", ".
+  report_stale_held="$({
+    printf '%s\n' "${report_stale_holders}" | sed 's/^/H /'
+    printf '%s\n' "${stale_tracking_refs}" | sed 's/^/S /'
+  } | awk '
+    $1 == "H" { holder[$2]; next }
+    $1 == "S" && ($2 in holder) {
+      sub(/^refs\/remotes\//, "", $2)
+      printf "%s%s", sep, $2
+      sep = ", "
+    }')"
+  if [ -n "${report_stale_held}" ]; then
+    echo "${SCRIPT_NAME}: $1: remote-tracking ref(s) ${report_stale_held} hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs" >&2
+  fi
+}
+
 # Usage: surviving_refs KIND [DOOMED]
 # Prints the arguments of `git rev-parse`, separated by spaces, that name the
 # refs that the removal of a directory of kind KIND leaves, such as
 # "--remotes --tags":  for `within-working-tree`, every ref; for
 # `linked-worktree`, every branch other than DOOMED, a branch name such as
 # "feature" or empty, as well as every remote-tracking ref and tag; and for
-# any other kind, every remote-tracking ref and tag.  The output is meant to
-# be expanded unquoted:  a branch name contains no space and no glob
-# character.  `--exclude` applies only to the option that follows it, and a
-# pattern for `--branches` omits `refs/heads/`.
+# any other kind, every remote-tracking ref other than those of
+# ${stale_tracking_refs}, as `find_stale_tracking_refs` explains, and every
+# tag.  The output is meant to be expanded unquoted:  a ref name contains no
+# space and no glob character.  `--exclude` applies only to the option that
+# follows it, and a pattern for `--branches` or `--remotes` omits
+# `refs/heads/` or `refs/remotes/`.
+#
+# The remote-tracking refs of a linked worktree's repository all survive the
+# removal, stale or not, because the repository does.
 surviving_refs() {
   case "$1" in
     within-working-tree) echo '--all' ;;
     linked-worktree) echo "${2:+--exclude=$2 }--branches --remotes --tags" ;;
-    *) echo '--remotes --tags' ;;
+    *)
+      surviving_refs_excludes="$(stale_tracking_options --exclude= refs/remotes/)"
+      echo "${surviving_refs_excludes:+${surviving_refs_excludes} }--remotes --tags"
+      ;;
   esac
 }
 
@@ -1658,10 +1973,188 @@ remove_tree() {
   return 1
 }
 
+# Asks, of each repository nested in the directory $1, the questions that
+# `remove_branch_directory` asks of $1, because `rm -rf` and
+# `git worktree remove --force` would take that repository along with $1.
+# Sets remove_refusals to 1 if the removal must not proceed.  $1 is a physical
+# pathname, as `physical_path` prints.
+#
+# The checks of $1 ask about $1's own repository, to which a nested repository
+# -- a clone in an ignored directory, say -- is merely an untracked directory,
+# so without this function `rm -rf` would take the nested repository's commits
+# unchecked.  A nested repository is a directory, other than $1, that holds a
+# `.git` directory or file.  A bare repository is not looked for.
+#
+# Each nested repository is checked as if a user had named it, with the same
+# `--force` flags, by `remove_branch_directory` with ${check_only} set to 1,
+# which removes nothing.  That call runs in a subshell, which keeps its
+# variables from overwriting this call's.  It does not look for repositories
+# nested in the nested one, because the search here finds them, at any depth.
+# Some kinds of nested repository are treated differently:
+#  * A submodule's working tree whose superproject is $1, or lies within $1,
+#    is skipped:  `check_submodules_unpushed` asks about it, for $1 or for the
+#    nested repository that is its superproject.
+#  * A submodule's working tree whose superproject contains $1, which is then
+#    a directory within that superproject's working tree, is skipped if the
+#    submodule's repository lies outside $1, as in the superproject's
+#    `.git/modules`:  the removal takes only the submodule's working tree,
+#    whose uncommitted changes the `git status` of $1 reports.
+#  * A repository that has no remote is skipped:  it is a throwaway, such as
+#    one that a test suite creates in build output.
+#  * A repository that another user owns, which git refuses to inspect, is
+#    refused unless both `--force` flags are given, and then it is skipped
+#    with a note.
+#  * A linked worktree is refused, and no flag waives the refusal.  Removing
+#    its directory would leave behind its registration and its branch in its
+#    repository, which lies elsewhere, so it must be removed first, by its own
+#    name.  A linked worktree of $1's own repository never gets here:  the
+#    refusals in `remove_branch_directory` that concern linked worktrees have
+#    already refused $1.
+#  * A directory whose `.git` git cannot use, or uses as part of some other
+#    working tree, is refused, and no flag waives the refusal:  what it holds
+#    cannot be checked.
+#
+# The search reads every directory under $1, as `rm -rf` does.  If it fails,
+# as on a directory that cannot be read, the repositories that it found are
+# checked, and the removal is refused unless both `--force` flags are given,
+# because what the unread directories hold is unknown.  Such a directory is
+# often one that a container created, which `remove_tree` moves to /tmp.
+check_nested_repositories() {
+  check_nested_search_failed=0
+  check_nested_found="$(find "$1" -name .git -prune -print)" \
+    || check_nested_search_failed=1
+  # The loop runs in a subshell, so it reports each refusal through its
+  # output, as a line "-", and its diagnostics go to standard error.  Its last
+  # line is "checked", so that a loop that stops early, or that the shell
+  # cannot run, refuses the removal rather than permitting it.  The loop body
+  # is a function because bash 3.2, the /bin/sh of macOS, cannot parse a
+  # `case` pattern's ")" inside a command substitution, and it reports that
+  # only when it runs the command substitution.
+  check_nested_output="$(printf '%s\n' "${check_nested_found}" \
+    | {
+      while IFS= read -r check_nested_git; do
+        check_nested_repository "$1" "${check_nested_git}"
+      done
+      echo 'checked'
+    })"
+  case "${check_nested_output}" in
+    checked) ;;
+    *"
+checked") remove_refusals=1 ;;
+    *)
+      echo "${SCRIPT_NAME}: refusing to remove $1: cannot tell whether it contains other repositories" >&2
+      remove_refusals=1
+      ;;
+  esac
+  if [ "${check_nested_search_failed}" -eq 1 ]; then
+    if [ "${force_uncommitted}" -eq 1 ] && [ "${force_unpushed}" -eq 1 ]; then
+      echo "${SCRIPT_NAME}: $1: --force: removing it, though some of its directories cannot be searched for other repositories" >&2
+    else
+      echo "${SCRIPT_NAME}: refusing to remove $1: some of its directories cannot be searched for other repositories; re-run with --force" >&2
+      remove_refusals=1
+    fi
+  fi
+}
+
+# Checks the repository whose `.git` is $2, which lies within the directory
+# $1, for `check_nested_repositories`, whose documentation describes the
+# checks.  Prints a line "-" if the removal of $1 must not proceed, and
+# diagnostics on standard error.  Prints nothing if $2 is empty or is $1's own
+# `.git`.
+check_nested_repository() {
+  case "$2" in
+    '' | "$1" | "$1/.git") return ;;
+  esac
+  check_nested_dir="$(dirname -- "$2")"
+  check_nested_top="$(git -C "${check_nested_dir}" rev-parse \
+    --show-toplevel 2> /dev/null)"
+  # Git refuses to inspect a repository that another user owns ("dubious
+  # ownership"), unless `safe.directory` names it.  Overriding that would let
+  # the other user's configuration, such as `core.fsmonitor`, run commands as
+  # this user.
+  if [ -z "${check_nested_top}" ] \
+    && [ -n "$(find "${check_nested_dir}" "$2" -prune ! -user "$(id -u)" \
+      -print 2> /dev/null)" ]; then
+    if [ "${force_uncommitted}" -eq 1 ] && [ "${force_unpushed}" -eq 1 ]; then
+      echo "${SCRIPT_NAME}: $1: --force: removing the repository ${check_nested_dir}, which another user owns, unchecked" >&2
+    else
+      echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which another user owns, so git will not inspect it; re-run with --force" >&2
+      echo '-'
+    fi
+    return
+  fi
+  if [ -n "${check_nested_top}" ]; then
+    check_nested_top="$(physical_path "${check_nested_top}" 2> /dev/null)"
+    if [ "${check_nested_top}" != "${check_nested_dir}" ]; then
+      echo "${SCRIPT_NAME}: refusing to remove $1: it contains ${check_nested_dir}, whose .git git does not use as a repository of its own; inspect it" >&2
+      echo '-'
+      return
+    fi
+    check_nested_gitdir="$(git -C "${check_nested_dir}" rev-parse \
+      --path-format=absolute --git-dir 2> /dev/null)"
+    check_nested_common="$(git -C "${check_nested_dir}" rev-parse \
+      --path-format=absolute --git-common-dir 2> /dev/null)"
+    check_nested_super="$(git -C "${check_nested_dir}" rev-parse \
+      --show-superproject-working-tree 2> /dev/null)"
+    if [ -n "${check_nested_super}" ]; then
+      check_nested_super="$(physical_path "${check_nested_super}" 2> /dev/null)"
+      case "${check_nested_super}" in
+        "$1" | "$1"/*) return ;;
+      esac
+      # The superproject contains $1.  A submodule's repository outside $1
+      # survives the removal.
+      if [ -n "${check_nested_common}" ]; then
+        check_nested_common_physical="$(physical_path "${check_nested_common}" \
+          2> /dev/null)"
+        case "${check_nested_common_physical}" in
+          '' | "$1" | "$1"/*) ;;
+          *) return ;;
+        esac
+      fi
+    fi
+    if [ -z "${check_nested_super}" ] && [ -n "${check_nested_gitdir}" ] \
+      && [ "${check_nested_gitdir}" != "${check_nested_common}" ]; then
+      echo "${SCRIPT_NAME}: refusing to remove $1: it contains the worktree ${check_nested_dir}, which must be removed first" >&2
+      echo '-'
+      return
+    fi
+    if check_nested_remotes="$(git -C "${check_nested_dir}" remote \
+      2> /dev/null)" && [ -z "${check_nested_remotes}" ]; then
+      return
+    fi
+  fi
+  # Git cannot use a `.git` whose top level it cannot find, and
+  # `remove_branch_directory` refuses such a directory and says why.
+  # Standard input is /dev/null, because the loop reads its own, and
+  # standard output is standard error, because the loop's output is for
+  # refusals alone.  The stale remote-tracking refs that the check of $1 found
+  # are $1's repository's, so the nested repository's are found afresh, as the
+  # main loop does for each directory.
+  if ! (check_only=1 && stale_tracking_refs='' && stale_tracking_asked=0 \
+    && remove_branch_directory "${check_nested_dir}") \
+    < /dev/null >&2; then
+    echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which the check above refuses to remove" >&2
+    echo '-'
+  fi
+}
+
+# 1 while `check_nested_repositories` asks about a nested repository, and 0
+# otherwise.  While it is 1, `remove_branch_directory` makes its checks,
+# except the search for nested repositories, but removes nothing.
+check_only=0
+
 # Removes directory $1, unless one of the checks refuses.  Prints a diagnostic
-# and returns 1 if it does not remove the directory.
+# and returns 1 if it does not remove the directory.  If ${check_only} is 1,
+# makes the checks and removes nothing; then the return status is 0 if the
+# checks permit the removal.
 remove_branch_directory() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    if [ "${check_only}" -eq 1 ]; then
+      # `remove_missing_worktree` removes things.  A nested repository that
+      # vanished after the search found it cannot be checked.
+      echo "${SCRIPT_NAME}: cannot check $1: it no longer exists" >&2
+      return 1
+    fi
     remove_missing_worktree "$1"
     return
   fi
@@ -1900,6 +2393,11 @@ remove_branch_directory() {
     # lists and `saved_changes` prints is discounted.
     if [ "${remove_status_failed}" -eq 0 ] && [ "${remove_modified_count}" -gt 0 ] \
       && [ "${force_uncommitted}" -eq 0 ]; then
+      # `rm -rf` deletes the remote-tracking refs of a clone, so ask which of
+      # them are stale and save nothing that a remote still has.
+      if [ "${remove_kind}" = 'working-tree' ]; then
+        find_stale_tracking_refs "${remove_dir}"
+      fi
       # shellcheck disable=SC2046 # surviving_refs is meant to be split.
       remove_saved="$(saved_changes "${remove_dir}" \
         $(surviving_refs "${remove_kind}" "${remove_doomed}"))"
@@ -1945,8 +2443,13 @@ remove_branch_directory() {
     # This is the question that matters -- would removing this directory lose
     # commits? -- and it needs no upstream configuration, unlike
     # `git branch --delete`'s merged-into-upstream test.  A remote-tracking
-    # ref counts as holding the commits, which is right:  those commits are in
-    # the remote.
+    # ref counts as holding the commits if it is live, which is right:  those
+    # commits are in the remote.  A stale one does not, as
+    # `find_stale_tracking_refs` explains, and this check does not ask about
+    # a remote-tracking ref's own commits, since such a ref holds no work of
+    # the user's own:  `--exclude` keeps `--all` from naming it.  The check
+    # asks the remotes which refs are stale only if the answer can matter, as
+    # `held_by_default_branches` explains.
     # So does a remote's default branch that holds the changes of their
     # branch, as `count_unlanded` explains.  The removal takes every branch,
     # so `count_unlanded` asks about every one.
@@ -1957,16 +2460,26 @@ remove_branch_directory() {
     # copies of such commits, such as `refs/pr/123`, as `pull_holders`
     # decides.  A clone used for reviewing can hold hundreds of them.
     # `pull_holders` runs in this shell, not in a command substitution, so
-    # that what it learns from GitHub serves the next directory too.
+    # that what it learns from GitHub serves the next directory too.  The
+    # check of a nested repository runs in a subshell, as
+    # `check_nested_repositories` explains, so what `pull_holders` learns
+    # there serves neither the directory that contains it nor the next
+    # nested repository.
+    if ! held_by_default_branches "${remove_dir}"; then
+      find_stale_tracking_refs "${remove_dir}"
+    fi
     remove_surviving="$(surviving_refs "${remove_kind}")"
     # shellcheck disable=SC2086 # The revisions are meant to be split.
     pull_holders "${remove_dir}" ${remove_surviving}
     # shellcheck disable=SC2086 # The revisions are meant to be split.
-    count_unlanded "${remove_dir}" --all --all --not ${remove_surviving} \
-      ${pull_holders_result}
+    count_unlanded "${remove_dir}" --all '--exclude=refs/remotes/*' --all \
+      --not ${remove_surviving} ${pull_holders_result}
     report_unlanded "${remove_dir}" "${count_unlanded_listed}" \
       "${count_unlanded_lost}" 'remote-tracking ref or tag' '' '' \
       "${count_unlanded_saved}"
+    if [ -n "${count_unlanded_lost}" ] && [ "${count_unlanded_lost}" -gt 0 ]; then
+      report_stale_tracking_refs "${remove_dir}"
+    fi
   fi
 
   if [ "${remove_kind}" = 'linked-worktree' ]; then
@@ -1979,8 +2492,17 @@ remove_branch_directory() {
     check_submodules_unpushed "${remove_dir}"
   fi
 
+  # A bare repository holds no working tree, so nothing in it is another
+  # repository's.
+  if [ "${remove_kind}" != 'bare-repository' ] && [ "${check_only}" -eq 0 ]; then
+    check_nested_repositories "${remove_dir}"
+  fi
+
   if [ "${remove_refusals}" -ne 0 ]; then
     return 1
+  fi
+  if [ "${check_only}" -eq 1 ]; then
+    return 0
   fi
 
   if [ "${remove_kind}" = 'linked-worktree' ]; then
@@ -2040,6 +2562,10 @@ remove_branch_directory() {
 
 status=0
 for directory in "$@"; do
+  # Only the removal of a clone or a bare repository sets these, through
+  # `find_stale_tracking_refs`.
+  stale_tracking_refs=''
+  stale_tracking_asked=0
   if ! remove_branch_directory "${directory}"; then
     status=1
   fi
