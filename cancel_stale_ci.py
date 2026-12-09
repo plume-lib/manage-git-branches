@@ -954,6 +954,7 @@ def unfinished_workflows(pipeline: str) -> list[dict[str, Any]]:
         ]
     except urllib.error.HTTPError as e:
         if e.code == 404:  # The pipeline was deleted after it was listed.
+            e.close()
             return []
         raise
 

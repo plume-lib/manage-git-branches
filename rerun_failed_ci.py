@@ -1622,7 +1622,8 @@ def server_serves_file(url: str) -> bool:
     """
     try:
         request_util.head(url)
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        e.close()
         return False
     return True
 
