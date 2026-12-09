@@ -7,8 +7,9 @@
 # The tests run in parallel, JOBS at a time (by default, the number of
 # processors).  As each test finishes, this script prints a line that says
 # whether it passed.  After every test has finished, this script prints the
-# output of each test, in the order of the tests' names.  The exit status is 0
-# if every test passed, and 1 otherwise.
+# output of each test, in the order of the tests' names, and then the name of
+# each test that failed, so that the end of the output names every failure.
+# The exit status is 0 if every test passed, and 1 otherwise.
 #
 # Usage:
 #   tests/run-tests.sh [-j JOBS]
@@ -97,8 +98,10 @@ done | sort -k1,1nr -k2 | cut -d ' ' -f 2- | tr '\n' '\0' \
 # Reads the test names from a here-document, rather than splitting `${tests}`,
 # so that the shell neither splits a name at a blank nor expands a name that
 # contains a wildcard.  Unlike a pipeline, the loop runs in this shell, so its
-# assignments to `status` persist.
+# assignments to `status` and `failed_tests` persist.
 status=0
+# The names of the tests that failed, each on its own line.
+failed_tests=''
 while IFS= read -r test_script; do
   if [ -z "${test_script}" ]; then continue; fi
   echo "Output of ${test_script}:"
@@ -106,9 +109,16 @@ while IFS= read -r test_script; do
   if [ "$(cat -- "${LOG_DIR}/${test_script}.status" 2> /dev/null)" != 0 ]; then
     echo "FAILED: ${test_script}"
     status=1
+    failed_tests="${failed_tests}  ${test_script}
+"
   fi
 done << EOF
 ${tests}
 EOF
+
+if [ -n "${failed_tests}" ]; then
+  echo "These tests failed:"
+  printf '%s' "${failed_tests}"
+fi
 
 exit "${status}"
