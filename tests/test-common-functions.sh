@@ -392,6 +392,22 @@ check_fetch_head_location 'https://github.com/org/a@b.git' 'https://github.com/o
 check_fetch_head_location 'github.com:org/a@b' 'github.com:org/a@b'
 check_fetch_head_location '/srv/git/proj.git' '/srv/git/proj'
 
+## Usage: check_url_without_userinfo URL EXPECTED
+## Checks that `url_without_userinfo` prints EXPECTED for URL.
+check_url_without_userinfo() {
+  check_url_without_userinfo_actual="$(url_without_userinfo "$1")"
+  if [ "${check_url_without_userinfo_actual}" != "$2" ]; then
+    fail "url_without_userinfo [$1] printed [${check_url_without_userinfo_actual}], not [$2]"
+  fi
+}
+
+# Only the user name and password are removed; a trailing ".git" stays.
+check_url_without_userinfo 'https://user:token@github.com/org/proj.git' 'https://github.com/org/proj.git'
+check_url_without_userinfo 'file://user:token@/srv/git/proj.git' 'file:///srv/git/proj.git'
+check_url_without_userinfo 'git@github.com:org/proj.git' 'github.com:org/proj.git'
+check_url_without_userinfo 'origin' 'origin'
+check_url_without_userinfo '/srv/git/proj.git' '/srv/git/proj.git'
+
 # A `file://` URL and the pathname of one directory are one repository, but
 # they reach it through different transports, so one answer to
 # `git ls-remote` does not serve both.
