@@ -237,10 +237,10 @@ case "\$1" in
     for arg; do path="\${arg}"; done
     case "\${path}" in
       */actions/runs/60) echo '{"name": "ci", "status": "completed", "conclusion": "failure"}' ;;
-      */actions/runs/60/jobs*) echo '[{"jobs": [{"id": 61, "name": "build", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
+      */actions/runs/60/jobs*) echo '[{"jobs": [{"id": 61, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
       */check-runs/61/annotations* | */check-runs/151/annotations*) echo '[[]]' ;;
       */actions/runs/150) echo '{"name": "ci", "status": "in_progress", "conclusion": null}' ;;
-      */actions/runs/150/jobs*) echo '[{"jobs": [{"id": 151, "name": "build", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}, {"id": 152, "name": "test", "conclusion": null}]}]' ;;
+      */actions/runs/150/jobs*) echo '[{"jobs": [{"id": 151, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}, {"id": 152, "name": "test", "status": "in_progress", "conclusion": null}]}]' ;;
       */actions/jobs/151) echo '{"id": 151, "steps": [{"name": "compile", "conclusion": "failure", "started_at": "2026-01-01T00:00:01Z", "completed_at": "2026-01-01T00:00:01Z"}]}' ;;
       */actions/jobs/151/logs) echo '2026-01-01T00:00:01.0000000Z error: cannot find symbol' ;;
       *) echo "unexpected gh api request: \${path}" >&2; exit 1 ;;
