@@ -2800,10 +2800,12 @@ class SlowRunnerTest(unittest.TestCase):
         reference_log = gha_log(
             "##[group]Run ./gradlew assemble",
             "./gradlew assemble",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "BUILD SUCCESSFUL in 40s",
             "##[group]Run ./checks.sh",
             "./checks.sh",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "+ ./gradlew javadoc",
             "BUILD SUCCESSFUL in 30s",
@@ -2815,14 +2817,17 @@ class SlowRunnerTest(unittest.TestCase):
         log = gha_log(
             "##[group]Run ./gradlew spotlessCheck",
             "./gradlew spotlessCheck",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "BUILD SUCCESSFUL in 5m",
             "##[group]Run ./gradlew assemble",
             "./gradlew assemble",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "BUILD SUCCESSFUL in 41s",
             "##[group]Run ./checks.sh",
             "./checks.sh",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "+ ./gradlew checkstyle",
             "BUILD SUCCESSFUL in 1m 40s",
@@ -2837,6 +2842,22 @@ class SlowRunnerTest(unittest.TestCase):
             rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"),
             "BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL); each of 2"
             " builds took at least 3.0 times as long",
+        )
+
+    def test_script_group_named_run(self) -> None:
+        """A build in a group that a step's script opens is timed, even a group named "Run ..."."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "./ci.sh",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run unit tests",
+            "BUILD SUCCESSFUL in 40s",
+            "##[endgroup]",
+        )
+        self.assertEqual(
+            list(rerun_failed_ci.timed_commands(log)),
+            [rerun_failed_ci.CommandKey("##[group]Run ./ci.sh", None, "Gradle", 0)],
         )
 
 
@@ -4327,13 +4348,36 @@ class ExamineLogTest(unittest.TestCase):
             (
                 (
                     "##[group]Run ./gradlew spotlessCheck || echo 'had format violations'\n"
-                    "##[endgroup]\nTest failed"
+                    "shell: /usr/bin/bash -e {0}\n##[endgroup]\nTest failed"
                 ),
                 None,
             ),
         ]:
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).formatting, expected)
+
+    def test_script_group_named_run(self) -> None:
+        """A group that a step's script opens is examined, even a group named "Run ..."."""
+        header = "##[group]Run ./ci.sh\n./ci.sh\nshell: /usr/bin/bash -e {0}\n##[endgroup]\n"
+        exit_status = "##[error]Process completed with exit code 1.\n"
+        for group in ["##[group]Unit tests", "##[group]Run unit tests"]:
+            with self.subTest(group=group):
+                log = (
+                    f"{header}{group}\nCould not resolve host: repo.maven.apache.org\n{exit_status}"
+                )
+                self.assertEqual(
+                    rerun_failed_ci.examine_log(log).transient,
+                    "Could not resolve host: repo.maven.apache.org",
+                )
+                log = f"{header}{group}\nsrc/A.java:3: error: cannot find symbol\n{exit_status}"
+                self.assertEqual(
+                    rerun_failed_ci.examine_log(log).error,
+                    "src/A.java:3: error: cannot find symbol",
+                )
+                log = f"{header}{group}\nFooTest > testBar() FAILED\nBUILD FAILED\n{exit_status}"
+                self.assertFalse(rerun_failed_ci.gha_only_exit_status(log))
+        # The step's header itself is not examined.
+        self.assertTrue(rerun_failed_ci.gha_only_exit_status(header + exit_status))
 
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
@@ -4854,7 +4898,10 @@ class ExamineLogTest(unittest.TestCase):
             # A shell trace line, and an echoed script.
             ("+ echo 'src/A.java:12: error: x'", None),
             (
-                "##[group]Run echo 'src/A.java:12: error: x'\n##[endgroup]\nTest failed",
+                (
+                    "##[group]Run echo 'src/A.java:12: error: x'\n"
+                    "shell: /usr/bin/bash -e {0}\n##[endgroup]\nTest failed"
+                ),
                 None,
             ),
         ]:
@@ -4908,7 +4955,7 @@ class ExamineLogTest(unittest.TestCase):
             # A script that GitHub Actions echoes before running it is not a trace.
             (
                 "##[group]Run ci-lint-diff /tmp/w.txt\n+ ci-lint-diff /tmp/w.txt\n"
-                "##[endgroup]\n" + error,
+                "shell: /usr/bin/bash -e {0}\n##[endgroup]\n" + error,
                 None,
             ),
         ]:
@@ -5983,7 +6030,7 @@ Cleaning up orphan processes
         self.server.gha_job(
             103,
             "##[group]Run ./gradlew build || grep -q 'Connection reset' build.log\n"
-            "##[endgroup]\nerror: cannot find symbol",
+            "shell: /usr/bin/bash -e {0}\n##[endgroup]\nerror: cannot find symbol",
         )
         self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
 
@@ -6075,6 +6122,7 @@ Cleaning up orphan processes
                             "failure",
                             [
                                 "##[group]Run ./gradlew build",
+                                "shell: /usr/bin/bash -e {0}",
                                 "##[endgroup]",
                                 *lines,
                                 "##[error]Process completed with exit code 1.",
