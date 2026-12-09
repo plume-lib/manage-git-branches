@@ -38,6 +38,9 @@ import rerun_failed_ci  # ruff: ignore[module-import-not-at-top-of-file]
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+# The name by which rerun-failed-ci calls itself in its output.
+PROGRAM = rerun_failed_ci.PROGRAM
+
 
 GRADLE_429 = (
     "   > Could not GET 'https://repo.maven.apache.org/x.pom'. Received status code 429"
@@ -473,19 +476,28 @@ class FakeServer:
             + [{"id": uuid(999), "name": "other", "created_at": "2026-01-09"}],
         }
 
-    def circleci_jobs(self, n: int, *pages: list[tuple[int, str]]) -> None:
+    def circleci_jobs(
+        self, n: int, *pages: list[tuple[int, str] | tuple[int, str, list[int]]]
+    ) -> None:
         """Serve the jobs of the given CircleCI workflow.
 
         Args:
             n: a workflow's number, from which uuid makes its id.
-            pages: the pages of jobs; each job is a job number and a status.
+            pages: the pages of jobs; each job is a job number, a status, and optionally
+                the numbers of the jobs that it requires.
         """
         path = f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"
         for i, jobs in enumerate(pages):
             self.urls[path + (f"#page{i}" if i else "")] = {
                 "items": [
-                    {"job_number": j, "id": f"id{j}", "status": s, "name": f"job{j}"}
-                    for j, s in jobs
+                    {
+                        "job_number": job[0],
+                        "id": f"id{job[0]}",
+                        "status": job[1],
+                        "name": f"job{job[0]}",
+                        "dependencies": [f"id{d}" for d in job[2]] if len(job) > 2 else [],
+                    }
+                    for job in jobs
                 ],
                 "next_page_token": f"page{i + 1}" if i + 1 < len(pages) else None,
             }
@@ -539,7 +551,19 @@ class FakeServer:
             "created_at": "2026-11-24T22:40:03Z",
             "run_started_at": "2026-11-24T22:40:03Z",
         }
-        page = [{"jobs": [{"id": i, "name": n, "conclusion": c} for i, n, c in jobs]}]
+        page = [
+            {
+                "jobs": [
+                    {
+                        "id": i,
+                        "name": n,
+                        "status": "completed" if c is not None else "queued",
+                        "conclusion": c,
+                    }
+                    for i, n, c in jobs
+                ]
+            }
+        ]
         self.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = page
         self.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = page
         self.gh["repos/org/repo"] = {"default_branch": "main"}
@@ -632,12 +656,14 @@ class RerunTestCase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def rerun(self, *args: str, status: int = 0) -> str:
+    def rerun(self, *args: str, status: int = 0, verbose: bool = True) -> str:
         """Run rerun-failed-ci with the given arguments.
 
         Args:
             args: the command-line arguments.
             status: the expected exit status.
+            verbose: True if rerun-failed-ci also gets the --verbose argument, so that the
+                output gives the reason for each transient failure.
 
         Returns:
             The output (standard output and standard error).
@@ -652,7 +678,9 @@ class RerunTestCase(unittest.TestCase):
             cached.cache_clear()
         output = io.StringIO()
         with (
-            mock.patch.object(sys, "argv", ["rerun-failed-ci", *args]),
+            mock.patch.object(
+                sys, "argv", ["rerun-failed-ci", *(["--verbose"] if verbose else []), *args]
+            ),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
@@ -660,13 +688,21 @@ class RerunTestCase(unittest.TestCase):
         self.assertEqual(actual_status, status, output.getvalue())
         return output.getvalue()
 
-    def assert_reruns(self, expected: list[str], *args: str, status: int = 0) -> str:
+    def assert_reruns(
+        self, expected: list[str], *args: str, status: int = 0, verbose: bool = True
+    ) -> str:
         """Check that rerun-failed-ci with the given arguments makes the expected reruns.
+
+        Args:
+            expected: the reruns, as FakeServer.reruns records them.
+            args: the command-line arguments.
+            status: the expected exit status.
+            verbose: as for rerun.
 
         Returns:
             The output.
         """
-        output = self.rerun(*args, status=status)
+        output = self.rerun(*args, status=status, verbose=verbose)
         self.assertEqual(self.server.reruns, expected, output)
         return output
 
@@ -2511,6 +2547,40 @@ class RerunLabelTest(unittest.TestCase):
         self.assertEqual(rerun_failed_ci.rerun_label("cancelled"), "transient: cancelled")
 
 
+class GhaUnfinishedJobsTextTest(unittest.TestCase):
+    """Tests for gha_unfinished_jobs_text."""
+
+    def test_gha_unfinished_jobs_text(self) -> None:
+        """The text names at most MAX_UNFINISHED_JOBS of the jobs that have not finished."""
+
+        def jobs(*statuses: str) -> list[dict[str, Any]]:
+            return [{"name": f"j{i}", "status": s} for i, s in enumerate(statuses, 1)]
+
+        text = rerun_failed_ci.gha_unfinished_jobs_text
+        self.assertIsNone(text([]))
+        self.assertIsNone(text(jobs("completed", "completed")))
+        self.assertEqual(text(jobs("completed", "in_progress")), "job j2 is in progress")
+        self.assertEqual(
+            text(jobs("queued", "completed", "queued")), 'jobs "j1" and "j3" have not finished'
+        )
+        self.assertEqual(
+            text(jobs("queued", "queued", "in_progress")),
+            'jobs "j1", "j2", and "j3" have not finished',
+        )
+        self.assertEqual(
+            text(jobs("queued", "queued", "queued", "queued", "completed", "queued")),
+            'jobs "j1", "j2", and 3 more have not finished',
+        )
+        # A name that contains ", ", as a matrix job's name does, is unambiguous.
+        matrix = [
+            {"name": "build (ubuntu, 17)", "status": "queued"},
+            {"name": "build (macos, 21)", "status": "in_progress"},
+        ]
+        self.assertEqual(
+            text(matrix), 'jobs "build (ubuntu, 17)" and "build (macos, 21)" have not finished'
+        )
+
+
 def gha_log(*lines: str) -> str:
     """Return the whole log of a GitHub Actions job that has the given lines.
 
@@ -2582,15 +2652,15 @@ class SlowRunnerTest(unittest.TestCase):
         log = timed_log("BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s")
         self.assertEqual(
             rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"),
-            "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in"
-            " URL); each of 2 builds took at least 4.4 times as long",
+            "BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in URL); each of"
+            " 2 builds took at least 4.4 times as long",
         )
         # A build that took less than a second in the reference job is not compared.
         log += timed_log("[INFO] Total time:  19:18 min", "[INFO] Total time:  0.180 s")
         self.assertEqual(
             rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"),
-            "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in"
-            " URL); each of 3 builds took at least 4.4 times as long",
+            "BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in URL); each of"
+            " 3 builds took at least 4.4 times as long",
         )
 
     def test_not_slow(self) -> None:
@@ -2701,8 +2771,8 @@ class SlowRunnerTest(unittest.TestCase):
         log = log.replace("in 41s", "in 2m").replace("in 31s", "in 1m 30s")
         self.assertEqual(
             rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"),
-            "slow runner: BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL);"
-            " each of 2 builds took at least 3.0 times as long",
+            "BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL); each of 2"
+            " builds took at least 3.0 times as long",
         )
 
 
@@ -2893,6 +2963,14 @@ class AzureTest(RerunTestCase):
         self.assertIn("Reran the failed jobs.", output)
         output = self.assert_reruns([], "--dry-run", self.BUILD)
         self.assertIn("Would rerun the failed jobs", output)
+
+    def test_not_verbose(self) -> None:
+        """Without --verbose, the line about a job that failed transiently omits why."""
+        output = self.assert_reruns([self.RETRY], self.BUILD, verbose=False)
+        self.assertIn("  a: transient\n", output)
+        self.assertIn("  c: transient\n", output)
+        output = self.assert_reruns([self.RETRY], self.BUILD)
+        self.assertIn("  a: transient: ", output)
 
     def test_some_transient(self) -> None:
         """A stage whose failed jobs all failed transiently is rerun."""
@@ -3236,7 +3314,12 @@ class AzureTest(RerunTestCase):
             500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "c", None, None)
         )
         output = self.assert_reruns([], "--exit-4-if-not-transient", self.BUILD, status=4)
-        self.assertIn("Its status is inProgress.", output)
+        self.assertIn(
+            f"  It has not finished (its status is inProgress), so {PROGRAM} reruns none"
+            f" of its jobs now.  Run {PROGRAM} again after it finishes, to rerun its jobs"
+            " that fail transiently.\n",
+            output,
+        )
         self.assertIn("a: not transient", output)
         self.assertNotIn("c:", output)
 
@@ -3252,7 +3335,7 @@ class AzureTest(RerunTestCase):
         self.server.azure_build(500, "notStarted", None)
         self.server.urls[f"{AZURE}/500/timeline"] = ""
         output = self.assert_reruns([], self.BUILD)
-        self.assertIn("Its status is notStarted.", output)
+        self.assertIn("It has not finished (its status is notStarted)", output)
         self.assertIn("It has no failed or cancelled job.", output)
 
     def test_no_credentials(self) -> None:
@@ -3294,6 +3377,16 @@ class CircleciTest(RerunTestCase):
         )
         output = self.assert_reruns([], "--dry-run", url)
         self.assertIn("Would rerun the failed jobs", output)
+
+    def test_not_verbose(self) -> None:
+        """Without --verbose, the line about a job that failed transiently omits why."""
+        rerun = f'POST {CIRCLECI}/v2/workflow/{uuid(2)}/rerun {{"jobs": ["id21", "id23"]}}'
+        url = f"https://app.circleci.com/workflow/{uuid(2)}"
+        output = self.assert_reruns([rerun], url, verbose=False)
+        self.assertIn("  job21: transient\n", output)
+        self.assertIn("  job23: transient\n", output)
+        output = self.assert_reruns([rerun], url)
+        self.assertIn("  job21: transient: Connection reset", output)
 
     def test_some_transient(self) -> None:
         """If only some failed jobs failed transiently, only they are rerun."""
@@ -3487,6 +3580,44 @@ class CircleciTest(RerunTestCase):
             [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
         )
 
+    def test_not_run(self) -> None:
+        """rerun-failed-ci names each job that did not run because a job that it requires failed."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        s.circleci_workflow(3, "failed")
+        s.circleci_jobs(
+            3,
+            [
+                (31, "failed"),
+                (32, "success"),
+                (33, "not_run", [31, 32]),
+                (34, "canceled"),
+                (35, "not_run", [33, 34]),
+                (36, "not_run", [31]),
+                (37, "not_run", [32]),
+            ],
+        )
+        s.circleci_job(31, "Test failed")
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because job31 did not succeed: job33, job36\n"
+            "  Not run, because job31, job34 did not succeed: job35\n"
+            "  Not run: job37\n",
+            output,
+        )
+        # A URL of a job names no job that did not run.
+        output = self.assert_reruns([], f"{url}/jobs/31")
+        self.assertIn("job31: not transient", output)
+        self.assertNotIn("Not run", output)
+        # Rerunning the workflow from its failed jobs also runs the jobs that did not run,
+        # so rerun-failed-ci names none of them.
+        s.circleci_job(31, "Connection reset")
+        output = self.assert_reruns(
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
+        )
+        self.assertIn("job31: transient: Connection reset", output)
+        self.assertNotIn("Not run", output)
+
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""
         s = self.server
@@ -3496,7 +3627,7 @@ class CircleciTest(RerunTestCase):
         s.circleci_job(31, "Connection reset")
         s.circleci_job(32, "Test failed")
         output = self.assert_reruns([], "--exit-4-if-not-transient", url, status=4)
-        self.assertIn("Its status is failing.", output)
+        self.assertIn("It has not finished (its status is failing)", output)
         self.assertIn("job31: transient: Connection reset", output)
         self.assertIn("job32: not transient", output)
         # A workflow that is in progress and that has no failed job is not an error.
@@ -4300,6 +4431,25 @@ class ExamineLogTest(unittest.TestCase):
                 f"ATest > t() FAILED\nBTest > t() FAILED\nATest > run[1] FAILED\n{report}",
                 "failed tests: ATest, BTest.t",
             ),
+            # examine_log names a class alone if Gradle reports a failure of the class
+            # rather than of one of its methods.
+            (
+                (
+                    "ATest > classMethod FAILED\nBTest > initializationError FAILED\n"
+                    f"CTest > t FAILED\n{report}"
+                ),
+                "failed tests: ATest, BTest, CTest.t",
+            ),
+            # examine_log names a class alone if Gradle names a failed test of it by a
+            # display name that is an identifier, in a class of JUnit 5, but not in a class
+            # of JUnit 4.
+            (
+                (
+                    "ATest > Addition FAILED\nATest > testOther() PASSED\n"
+                    f"BTest > Addition FAILED\n{report}"
+                ),
+                "failed tests: ATest, BTest.Addition",
+            ),
             # examine_log names at most MAX_FAILED_TESTS tests.
             (
                 "".join(f"T{i}Test > t() FAILED\n" for i in range(12)) + report,
@@ -4850,6 +5000,16 @@ class GithubActionsTest(RerunTestCase):
             "b: cancelled",
             "all_green: transient: started after a job was cancelled",
             "Reran the failed or cancelled jobs.",
+        ]:
+            self.assertIn(message, output)
+        # Without --verbose, the line for a job that started after a cancellation says so.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], self.RUN, verbose=False
+        )
+        for message in [
+            "  a: transient\n",
+            "  b: cancelled\n",
+            "  all_green: transient: started after a job was cancelled\n",
         ]:
             self.assertIn(message, output)
         # A URL that names job all_green reruns every failed job, which it examines.
@@ -5434,6 +5594,11 @@ Cleaning up orphan processes
             " took at least 4.4 times as long",
             output,
         )
+        # Without --verbose, the line says that the runner was slow, but not why.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], self.RUN, verbose=False
+        )
+        self.assertIn("  c: transient: slow runner\n", output)
         # A runner that ran the first build about as fast as the reference job's runner
         # was not slow.
         s.gh["repos/org/repo/actions/jobs/103/logs"] = timed_log(
@@ -5561,7 +5726,7 @@ Cleaning up orphan processes
             }
         ]
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
-        self.assertIn(f"a: transient: {CONCURRENCY_CANCEL}", output)
+        self.assertIn(f"a: cancelled: {CONCURRENCY_CANCEL}", output)
         self.assertIn(
             f"all_green: transient: started after the run was cancelled: {CONCURRENCY_CANCEL}",
             output,
@@ -5569,6 +5734,12 @@ Cleaning up orphan processes
         # Each job's annotations are read once.
         annotation_requests = [r for r in s.gh_requests if "/annotations" in r]
         self.assertEqual(len(annotation_requests), len(set(annotation_requests)))
+        # Without --verbose, the lines omit the annotation.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], self.RUN, verbose=False
+        )
+        self.assertIn("  a: cancelled\n", output)
+        self.assertIn("  all_green: transient: started after the run was cancelled\n", output)
         # A URL that names the job that failed because of the cancellation reruns the
         # jobs that it needs too.
         output = self.assert_reruns(
@@ -5682,7 +5853,8 @@ Cleaning up orphan processes
         self.server.gha_run("in_progress", None, [(101, "a", "")])
         self.assert_reruns([], self.RUN)
         output = self.assert_reruns([], f"{self.RUN}/job/101")
-        self.assertIn("Its status is in_progress.", output)
+        # Every job has finished, so the line gives the run's status.
+        self.assertIn("It has not finished (its status is in_progress)", output)
 
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a run that is in progress are examined, but not rerun."""
@@ -5698,7 +5870,7 @@ Cleaning up orphan processes
         output = self.assert_reruns(
             [], "--exit-4-if-not-transient", "--exit-3-if-reran", f"{self.RUN}/job/101"
         )
-        self.assertIn("Its status is in_progress.", output)
+        self.assertIn("It has not finished (job b is queued)", output)
         self.assertIn("a: transient", output)
         # A job of it did not fail transiently.
         output = self.assert_reruns([], "--exit-4-if-not-transient", self.RUN, status=4)
@@ -5721,6 +5893,23 @@ Cleaning up orphan processes
                 }
             ],
         )
+
+    def test_in_progress_transient(self) -> None:
+        """A run that is in progress names its unfinished jobs, and no reason without -v."""
+        s = self.server
+        s.gha_run("queued", None, [(101, "a", "failure"), (102, "all_green", None)])
+        s.gha_api_log(101, [("Run ./gradlew build", "failure", [GRADLE_429])])
+        output = self.assert_reruns([], self.RUN, verbose=False)
+        self.assertEqual(
+            output,
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            f"  It has not finished (job all_green is queued), so {PROGRAM} reruns none of"
+            f" its jobs now.  Run {PROGRAM} again after it finishes, to rerun its jobs"
+            " that fail transiently.\n"
+            "  a: transient\n",
+        )
+        output = self.assert_reruns([], self.RUN)
+        self.assertIn("  a: transient: ", output)
 
     def test_in_progress_failed_steps_log(self) -> None:
         """A finished job of a run that is in progress is examined by its failed steps.
@@ -5758,7 +5947,7 @@ Cleaning up orphan processes
                 output = self.assert_reruns(
                     [], "--exit-4-if-not-transient", self.RUN, status=status
                 )
-                self.assertIn("Its status is in_progress.", output)
+                self.assertIn("It has not finished (", output)
                 self.assertIn(classification, output)
                 self.assertNotIn("cannot read the log", output)
         # No `gh run view` command ran, because `gh` prints no log of a run that is in

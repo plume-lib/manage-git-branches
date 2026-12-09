@@ -4,9 +4,9 @@ A transient failure is one such as a network error or a rate limit, rather than 
 problem with the code.
 
 Usage:
-  rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
-                  [--stop-if-not-transient] [--exit-3-if-reran]
-                  [--exit-4-if-not-transient] [--exit-5-if-blocked]
+  rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
+                  [--only-if-all-transient] [--stop-if-not-transient]
+                  [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
                   [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
@@ -183,7 +183,13 @@ This command reruns no job of a build, workflow, or workflow run that is still i
 progress, because its jobs that have not completed might fail too.  It does examine and
 report the failed and cancelled jobs of such a build, workflow, or workflow run that
 have completed, so that a caller can learn that some job did not fail transiently
-without waiting for the other jobs (see `--exit-4-if-not-transient`).  This command
+without waiting for the other jobs (see `--exit-4-if-not-transient`).  For such a
+build, this command prints a line such as "  It has not finished (its status is
+inProgress), so rerun-failed-ci reruns none of its jobs now.", followed by advice to run
+this command again after the build finishes.  For a GitHub Actions workflow run, the
+parenthetical names the jobs that have not finished, as in "(job all_green is queued)",
+because GitHub gives a run the status "queued" while some job of it is queued, even if
+every other job of it has finished.  This command
 does nothing to a build, workflow, or workflow run that has been rerun since the
 failure.  It also does not rerun an Azure Pipelines stage, a CircleCI workflow, or a
 GitHub Actions job that has already been run N times in total, where N is given by
@@ -215,6 +221,19 @@ This command reports such a job as one that did not fail transiently (see
 runs failed in the same way", followed by why each of the two runs failed.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
+
+For each failed or cancelled job that it would rerun if nothing prevented a rerun, this
+command prints a line such as "  build: transient" or "  build: cancelled", even if it
+does not rerun the job, as when the job has already been run the maximum number of times
+or the job's build has not finished.  The line for a GitHub Actions job also
+says when the job timed out on a slow runner, as in "  build: transient: slow runner",
+or failed because it started after a cancellation, as in
+"  all_green: transient: started after a job was cancelled".  With `--verbose`, the line
+also gives the evidence for the reason, if there is any, such as the line of the job's
+log that shows the failure, as in "  build: transient: Connection reset by peer", or the
+failure annotation of a job that the run's concurrency group cancelled, as in
+"  build: cancelled: Canceling since a higher priority waiting request for CI-8598
+exists".
 
 With `--only-if-all-transient`, for each PR, BRANCH, or URL, this command reruns
 nothing unless it would rerun every failed or cancelled job that it examines for that
@@ -324,20 +343,32 @@ none, the first of the report's details, as in "  typecheck: not transient; Grad
 [interning:not.interned] attempting to use a non-@Interned comparison operand".  If the
 report names no task, the suffix is "; Gradle build failed: " and the report's first
 line.  This suffix follows any "; formatting check failed: " and "; error: " suffixes.
-If the log also shows that tests failed, in lines such as "ValueTest > testFoo() FAILED",
-then the job's line ends with "; failed tests: " and the distinct failed tests, at most
-10 of them, as in "; failed tests: ValueTest.testFoo, ValueUncheckedDefaultsTest".  Each
-test is named as a Gradle test filter (the argument of `--tests`) names it:  by its class
-and its method, as in "ValueTest.testFoo", or by its class alone, as in
-"ValueUncheckedDefaultsTest", if Gradle names the test by something other than a method
-name, as for a parameterized test, so that the class alone selects every test that
-failed.  A caller can use these suffixes to learn which task (and which tests) to run to
-reproduce the failure, and which error to fix first.  If some test failed, the job's line
-is followed by a line that starts with "    first test failure: " and names the first
-test that failed, followed by the first lines of its failure message, up to its stack
-trace, as in "    first test failure: RandoopSystemTest > runJDKTest:
-java.lang.AssertionError: Expected methods not covered (given lines adjust goals in
-src/JDKTest.covgoals): java7.util7.TreeMap.valEquals exclude25".
+If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
+FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
+at most 10 of them, as in "; failed tests: ValueTest.testFoo,
+ValueUncheckedDefaultsTest".  The line names each test as a Gradle test filter (the
+argument of `--tests`) names it:  by its class and its method, as in
+"ValueTest.testFoo", or by its class alone, as in "ValueUncheckedDefaultsTest", if
+Gradle names some failed test of the class by something other than a method name, as for
+a parameterized test or for a failure of the class's setup, so that the class alone
+selects every test that failed.  A caller can use these suffixes to learn which task
+(and which tests) to run to reproduce the failure, and which error to fix first.  If
+some test failed, the job's line is followed by a line that starts with "    first test
+failure: " and names the first test that failed, followed by the first lines of its
+failure message, up to its stack trace, as in "    first test failure:
+RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not covered
+(given lines adjust goals in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals
+exclude25".
+
+A job of a finished CircleCI workflow does not run if a job that it requires failed or
+was cancelled, so the job does not test a fix of the failed jobs.  For each set of
+failed or cancelled jobs that such jobs require, directly or through other jobs that did
+not run, this command prints a line "  Not run, because JOBS did not succeed: " followed
+by the names of the jobs that did not run, as in "  Not run, because systemTest-jdk25
+did not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names
+if they require no failed or cancelled job.  It prints no such line for a URL of a
+CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
+jobs that did not run.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -431,9 +462,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
 PROGRAM = Path(sys.argv[0]).name
-# The advice for a build that is still in progress.  Even if some completed job of the
-# build did not fail transiently, running again can rerun the build's other jobs.
-RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
+# The most unfinished jobs that the line about a GitHub Actions workflow run that is still
+# in progress names.
+MAX_UNFINISHED_JOBS = 3
 
 # The most requests, such as `gh` commands, that this program makes at once.  GitHub's
 # secondary rate limit allows at most 100 concurrent requests.
@@ -544,7 +575,14 @@ GRADLE_TEST_RESULT_RE = re.compile(r"([A-Za-z_$][\w$.]*) > (.*) (FAILED|PASSED)\
 # select, as in "testBar()" from JUnit 5 or "testBar" from JUnit 4, but not
 # "run[/src/tests/value]" or "testBar(String) > [1] x" from a parameterized test, nor a
 # display name such as "adds two numbers".  Group 1 is the method's name, as in "testBar".
-GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\(\))?")
+# Group 2 is "()" for a method of JUnit 5, and absent for a method of JUnit 4.
+GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(\(\))?")
+# The names by which Gradle reports a failure of a JUnit test class rather than of one of
+# its methods, as in "FooTest > classMethod FAILED" for a failed @BeforeClass or
+# @AfterClass method, or "FooTest > initializationError FAILED" for a class that JUnit
+# cannot run.  A Gradle test filter that names such a name, as in
+# "FooTest.classMethod", selects no test.
+GRADLE_CLASS_FAILURE_NAMES = frozenset({"classMethod", "initializationError"})
 # The most tests that failed_tests names.
 MAX_FAILED_TESTS = 10
 # Matches a line of a stack trace, as in "        at org.junit.Assert.fail(Assert.java:89)"
@@ -1908,9 +1946,9 @@ def slow_runner_reason(log: str, reference_log: str, reference_url: str) -> str 
 
     Returns:
         The first compared command of each log and the least factor by which the compared
-        commands slowed, such as "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD
-        SUCCESSFUL in 1m 23s in URL); each of 9 builds took at least 3.3 times as long",
-        or None if the log does not show that the runner was slow.
+        commands slowed, such as "BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in
+        1m 23s in URL); each of 9 builds took at least 3.3 times as long", or None if the
+        log does not show that the runner was slow.
     """
     reference = timed_commands(reference_log)
     pairs = [
@@ -1925,7 +1963,7 @@ def slow_runner_reason(log: str, reference_log: str, reference_url: str) -> str 
         return None
     command, ref = pairs[0]
     return (
-        f"slow runner: {command.line} (versus {ref.line} in {reference_url});"
+        f"{command.line} (versus {ref.line} in {reference_url});"
         f" each of {len(pairs)} builds took at least {factor:.1f} times as long"
     )
 
@@ -2366,15 +2404,21 @@ def failed_tests(lines: list[str]) -> str | None:
     Returns:
         "failed tests: " and the distinct tests that failed, in the order of the first
         lines that report them, separated by ", ", as in "failed tests:
-        ValueTest.testFoo, org.example.FooTest"; or None if no test failed.  Each test is
-        named as a Gradle test filter names it:  by its class and its method, as in
-        "ValueTest.testFoo", if GRADLE_TEST_METHOD_RE matches the rest of its name;
-        otherwise by its class alone, as in "org.example.FooTest", which then also stands
-        for every other failed test of the class.  If naming every test would exceed
-        MAX_FAILED_TESTS tests or 300 characters, the text names only as many of the
-        first tests as fit, followed by ", and N more", as in "failed tests: ATest.t, ...,
-        JTest.t, and 2 more".  The text names at least one test, and it is truncated to
-        300 characters.
+        ValueTest.testFoo, org.example.FooTest"; or None if no test failed.  The text
+        names each test as a Gradle test filter names it:  by its class and its method,
+        as in "ValueTest.testFoo", if Gradle names the test by its method; otherwise by
+        its class alone, as in "org.example.FooTest", which then also stands for every
+        other failed test of the class.  This procedure treats the rest of a test's name
+        as the name of a method if GRADLE_TEST_METHOD_RE matches it, the method is not
+        in GRADLE_CLASS_FAILURE_NAMES, and either the name is in the form of JUnit 5, as
+        in "testFoo()", or Gradle names no test of the class in the form of JUnit 5.  In
+        a class of JUnit 5, a name without "()", as in "Addition", is a display name.
+        This procedure mistakes a display name that is an identifier for a method of
+        JUnit 4 if Gradle names no other test of the class in the form of JUnit 5.  If
+        naming every test would exceed MAX_FAILED_TESTS tests or 300 characters, the
+        text names only as many of the first tests as fit, followed by ", and N more",
+        as in "failed tests: ATest.t, ..., JTest.t, and 2 more".  The text names at
+        least one test, and it is truncated to 300 characters.
     """
     # Maps each test, by its class and the rest of its name, to the result in the last
     # line that reports the test, "FAILED" or "PASSED".
@@ -2382,13 +2426,38 @@ def failed_tests(lines: list[str]) -> str | None:
     for line in last_gradle_build(lines).output:
         if match := GRADLE_TEST_RESULT_RE.match(line):
             results[match[1], match[2]] = match[3]
+    # The classes of which Gradle names some test in the form of JUnit 5, as in "testFoo()".
+    junit5_classes = {
+        cls
+        for cls, rest in results
+        if (match := GRADLE_TEST_METHOD_RE.fullmatch(rest)) and match[2]
+    }
+
+    def method_filter(cls: str, rest: str) -> str | None:
+        """Return the name by which a Gradle test filter selects a test by its method.
+
+        Args:
+            cls: a test's class, as in "ValueTest".
+            rest: the rest of the test's name, after its class, as in "testFoo()".
+
+        Returns:
+            the class and the method, as in "ValueTest.testFoo", or None if Gradle names
+            the test by something other than its method.
+        """
+        match = GRADLE_TEST_METHOD_RE.fullmatch(rest)
+        if (
+            match is None
+            or match[1] in GRADLE_CLASS_FAILURE_NAMES
+            or (cls in junit5_classes and not match[2])
+        ):
+            return None
+        return f"{cls}.{match[1]}"
+
     # Maps each failed test, by its class and the rest of its name, to the name by which
     # a Gradle test filter selects it by its method, as in "ValueTest.testFoo", or to None
     # if a filter cannot select it by its method.
     methods = {
-        (cls, rest): f"{cls}.{match[1]}"
-        if (match := GRADLE_TEST_METHOD_RE.fullmatch(rest))
-        else None
+        (cls, rest): method_filter(cls, rest)
         for (cls, rest), result in results.items()
         if result == "FAILED"
     }
@@ -3088,19 +3157,76 @@ def circleci_failed_step(name: str | None, action: dict[str, Any]) -> FailedStep
     return FailedStep(name, CIRCLECI_DEFAULT_SHELL, command)
 
 
-def rerun_label(reason: str | Cancelled) -> str:
-    """Return the text that describes the given reason to rerun the job that it names.
+def unfinished_text(why: str) -> str:
+    """Return the line that reports that the build that `why` describes is still in progress.
 
-    The text is printed after the job's name and a colon.
+    The line also gives the advice to run this command again after the build finishes.
+    Even if some completed job of the build did not fail transiently, running again can
+    rerun the build's other jobs.
 
     Args:
-        reason: a reason to rerun a job:  CANCELLED, or a description of the job's
-            transient failure, such as a line of its log.
+        why: what shows that a build has not finished, such as "its status is
+            inProgress" or "job all_green is queued".
 
     Returns:
-        The text, such as "cancelled" or "transient: Connection reset".
+        The line, such as "  It has not finished (its status is inProgress), so
+        rerun-failed-ci reruns none of its jobs now.  Run rerun-failed-ci again after it
+        finishes, to rerun its jobs that fail transiently."
     """
-    return "cancelled" if reason is CANCELLED else f"transient: {reason}"
+    return (
+        f"  It has not finished ({why}), so {PROGRAM} reruns none of its jobs now."
+        f"  Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
+    )
+
+
+def gha_unfinished_jobs_text(jobs: list[dict[str, Any]]) -> str | None:
+    """Return the text that names the jobs of `jobs` that have not finished.
+
+    Args:
+        jobs: the jobs of a GitHub Actions workflow run, as for gha_jobs.
+
+    Returns:
+        The text, such as "job all_green is queued" for one job, or 'jobs "a", "b", and 2
+        more have not finished' for several, naming at most MAX_UNFINISHED_JOBS jobs; or
+        None if every job of `jobs` has finished.  A list of several jobs quotes each
+        name, because a name can contain ", ", as a matrix job's name such as
+        "build (ubuntu, 17)" does.
+    """
+    unfinished = [j for j in jobs if j["status"] != "completed"]
+    if not unfinished:
+        return None
+    if len(unfinished) == 1:
+        job = unfinished[0]
+        return f"job {job['name']} is {job['status'].replace('_', ' ')}"
+    names = [f'"{j["name"]}"' for j in unfinished]
+    if len(names) > MAX_UNFINISHED_JOBS:
+        named = names[: MAX_UNFINISHED_JOBS - 1]
+        names = [*named, f"{len(unfinished) - len(named)} more"]
+    serial_comma = "," if len(names) > 2 else ""
+    return f"jobs {', '.join(names[:-1])}{serial_comma} and {names[-1]} have not finished"
+
+
+def rerun_label(reason: str | Cancelled, kind: str | None = None, verbose: bool = True) -> str:
+    """Return the text that describes `reason`, a reason to rerun a job.
+
+    The text is printed after the job's name and a colon.  It is `kind`, followed by a
+    colon and `reason` if `verbose` is True and `reason` is not CANCELLED.
+
+    Args:
+        reason: a reason to rerun a job:  CANCELLED, or a description of why, such as
+            the line of the job's log that shows a transient failure, or the failure
+            annotation of a job that its run's concurrency group cancelled.
+        kind: the text that describes the kind of `reason`, such as "cancelled" or
+            "transient: slow runner"; or None for "cancelled" if `reason` is CANCELLED
+            and "transient" otherwise.
+        verbose: True if the text gives `reason` when `reason` is not CANCELLED.
+
+    Returns:
+        The text, such as "cancelled", "transient", or "transient: Connection reset".
+    """
+    if kind is None:
+        kind = "cancelled" if reason is CANCELLED else "transient"
+    return f"{kind}: {reason}" if verbose and reason is not CANCELLED else kind
 
 
 def failed_or_cancelled(cancelled: bool) -> str:
@@ -3483,6 +3609,10 @@ class Rerunner:
         failed_steps: each failed step of each job that did not fail transiently, in the
             order in which this examined the jobs; or None if this does not record
             failed steps.
+        verbose: True if the line about a job to rerun gives the evidence for its
+            reason, if there is any, such as the line of the job's log that shows a
+            transient failure, or the failure annotation of a job that its run's
+            concurrency group cancelled.
     """
 
     def __init__(
@@ -3492,6 +3622,7 @@ class Rerunner:
         only_if_all_transient: bool,
         stop_if_not_transient: bool = False,
         records_failed_steps: bool = False,
+        verbose: bool = False,
     ) -> None:
         """Create a Rerunner.
 
@@ -3502,6 +3633,7 @@ class Rerunner:
             stop_if_not_transient: as the attribute, but it has effect only if
                 only_if_all_transient is True.
             records_failed_steps: True if this should record failed_steps.
+            verbose: as the attribute.
         """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
@@ -3520,6 +3652,23 @@ class Rerunner:
         self.stopped = False
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
+        self.verbose = verbose
+
+    def print_rerun_reason(
+        self, job: str, reason: str | Cancelled, label: str | None = None
+    ) -> None:
+        """Print the line that reports that job `job` is to be rerun for `reason`.
+
+        The line is "  JOB: TEXT", where TEXT is as rerun_label returns it, as in
+        "  build: transient", or, if verbose is True, "  build: transient: Connection
+        reset".
+
+        Args:
+            job: the name of a job, such as "build".
+            reason: why the job is to be rerun, as for rerun_label.
+            label: the kind of `reason`, as rerun_label's `kind`.
+        """
+        print(f"  {job}: {rerun_label(reason, label, self.verbose)}")
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -3791,7 +3940,7 @@ class Rerunner:
         # completed might fail too, but its completed jobs are examined.
         in_progress = build_json["status"] != "completed"
         if in_progress:
-            print(f"  Its status is {build_json['status']}.  {RUN_AGAIN}")
+            print(unfinished_text(f"its status is {build_json['status']}"))
             self.not_rerun(f"Azure Pipelines build {build_name} is still in progress")
         elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
@@ -3895,7 +4044,7 @@ class Rerunner:
                     return
                 result = "not transient"
             elif reason is not None:
-                print(f"  {job['name']}: {rerun_label(reason)}")
+                self.print_rerun_reason(job["name"], reason)
                 result = "cancelled" if reason is CANCELLED else "transient"
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
@@ -4153,21 +4302,18 @@ class Rerunner:
         # completed might fail too, but its completed jobs are examined.
         in_progress = wf["status"] not in {"failed", "error", CIRCLECI_CANCELLED}
         if in_progress:
-            print(f"  Its status is {wf['status']}.  {RUN_AGAIN}")
+            print(unfinished_text(f"its status is {wf['status']}"))
             self.not_rerun(f"CircleCI workflow {wf['name']} is still in progress")
 
         try:
-            failed_jobs = [
-                j
-                for j in ci_build.circleci_items(f"/v2/workflow/{workflow}/job")
-                if j["status"] in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}
-            ]
+            jobs = list(ci_build.circleci_items(f"/v2/workflow/{workflow}/job"))
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the jobs of CircleCI workflow {workflow}: {request_util.failure(e)}",
                 in_progress=in_progress,
             )
             return
+        failed_jobs = [j for j in jobs if j["status"] in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}]
         if only_job is not None:
             failed_jobs = [j for j in failed_jobs if j.get("job_number") == only_job]
             if not failed_jobs:
@@ -4251,13 +4397,18 @@ class Rerunner:
                 all_transient = False
                 real_failure = real_failure or job["name"]
                 continue
-            print(f"  {job['name']}: {rerun_label(reason)}")
+            self.print_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
             if reason is not CANCELLED:
                 transient_jobs.append((job, reason))
 
         if in_progress:
             return
+        # Rerunning the workflow from its failed jobs, as this does below if every failed
+        # job failed transiently, also runs the jobs that did not run.
+        if only_job is None and (not all_transient or attempts >= self.max_attempts):
+            for line in circleci_not_run_lines(jobs):
+                print(line)
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -4344,7 +4495,6 @@ class Rerunner:
         # might fail too, but its completed jobs are examined.
         in_progress = run_json["status"] != "completed"
         if in_progress:
-            print(f"  Its status is {run_json['status']}.  {RUN_AGAIN}")
             self.not_rerun(f"GitHub Actions workflow run {run_json['name']} is still in progress")
         elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
@@ -4360,12 +4510,22 @@ class Rerunner:
             latest_jobs = self.prefetcher.call(gha_jobs, repo, run, "latest")
             all_jobs = self.prefetcher.call(gha_jobs, repo, run, "all")
         except request_util.REQUEST_ERRORS as e:
+            if in_progress:
+                print(unfinished_text(f"its status is {run_json['status']}"))
             self.warn(
                 f"cannot read the jobs of GitHub Actions workflow run {run}:"
                 f" {request_util.failure(e)}",
                 in_progress=in_progress,
             )
             return
+        if in_progress:
+            # GitHub gives a run the status "queued" while some job of it is queued, even if
+            # every other job of it has finished.
+            print(
+                unfinished_text(
+                    gha_unfinished_jobs_text(latest_jobs) or f"its status is {run_json['status']}"
+                )
+            )
         # The failure annotations of each job whose annotations have been read, or None
         # for a job whose annotations cannot be read.
         annotations: dict[int, list[str] | None] = {}
@@ -4532,6 +4692,8 @@ class Rerunner:
             log = gha_job_log(log_failed, job_annotations(job["id"]))
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
+            # The label of `reason`, as for print_rerun_reason.
+            label: str | None = None
             started_after = False
             # A job that ran longer than its time limit is examined like a failed one,
             # because the hang is usually a problem with the code.  It failed transiently,
@@ -4564,6 +4726,7 @@ class Rerunner:
             if reason is None and timed_out:
                 try:
                     reason = gha_slow_runner_reason(repo, run_json, job)
+                    label = "transient: slow runner"
                 except request_util.REQUEST_ERRORS as e:
                     # Whether the job failed transiently depends on what could not be read.
                     self.warn(
@@ -4575,6 +4738,7 @@ class Rerunner:
                     continue
             if reason is None and job["conclusion"] == GITHUB_CANCELLED and not timed_out:
                 reason = cancellation()
+                label = "cancelled"
                 cancelled_ids.add(job["id"])
             elif (
                 reason is None
@@ -4603,9 +4767,8 @@ class Rerunner:
                     print(f"  {job['name']}: {started_after_text}, not rerun")
                     superseded = True
                     continue
-                reason = started_after_text
-                if why is not CANCELLED:
-                    reason += f": {why}"
+                reason = why
+                label = f"transient: {started_after_text}"
                 started_after = True
                 cancelled_ids.add(job["id"])
             elif (
@@ -4677,7 +4840,7 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 all_transient = False
                 continue
-            print(f"  {job['name']}: {rerun_label(reason)}")
+            self.print_rerun_reason(job["name"], reason, label)
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
@@ -5486,6 +5649,69 @@ def circleci_job_output(slug: str, job: int) -> CircleciJobOutput:
     return CircleciJobOutput(details, "\n".join(output))
 
 
+def circleci_not_run_lines(jobs: list[dict[str, Any]]) -> list[str]:
+    """Return lines that name the jobs of `jobs` that did not run.
+
+    A job of a finished workflow does not run if a job that it requires, directly or
+    through other jobs, did not succeed.  Such a job tests nothing, so a fix of the jobs
+    that failed can fail in it.
+
+    Args:
+        jobs: the jobs of a CircleCI workflow that has finished, each as a dict parsed
+            from the CircleCI API's JSON, with keys such as "id", "name", "status", and
+            "dependencies" (the ids of the jobs that the job requires).
+
+    Returns:
+        For each set of failed or cancelled jobs that the jobs that did not run require,
+        a line "  Not run, because JOBS did not succeed: " followed by the names of the
+        jobs that did not run because of them, in the order of `jobs`, as in "  Not run,
+        because systemTest-jdk25 did not succeed: systemTest-jdk11, systemTest-jdk17".
+        JOBS is the names of the failed or cancelled jobs, separated by ", ", in the order
+        of `jobs`.  A job that did not run, but that requires no failed or cancelled job,
+        is named in a line "  Not run: " followed by the names of such jobs.  The lines
+        are in the order of the first job that each names.
+    """
+    by_id = {job["id"]: job for job in jobs}
+    position = {job["id"]: i for i, job in enumerate(jobs)}
+
+    @functools.cache
+    def blockers(job_id: str) -> frozenset[str]:
+        """Return the ids of the failed or cancelled jobs that the job `job_id` requires.
+
+        Args:
+            job_id: the id of a job of `jobs`.
+
+        Returns:
+            The ids of the failed or cancelled jobs that the job requires, directly or
+            through jobs that did not run.
+        """
+        result: set[str] = set()
+        for dependency in by_id[job_id].get("dependencies") or []:
+            status = by_id.get(dependency, {}).get("status")
+            if status in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}:
+                result.add(dependency)
+            elif status == "not_run":
+                result |= blockers(dependency)
+        return frozenset(result)
+
+    # Maps each set of failed or cancelled jobs to the names of the jobs that did not run
+    # because of them.
+    groups: dict[frozenset[str], list[str]] = {}
+    for job in jobs:
+        if job["status"] == "not_run":
+            groups.setdefault(blockers(job["id"]), []).append(job["name"])
+    lines = []
+    for blocking, names in groups.items():
+        if blocking:
+            blocking_names = ", ".join(
+                by_id[i]["name"] for i in sorted(blocking, key=position.__getitem__)
+            )
+            lines.append(f"  Not run, because {blocking_names} did not succeed: {', '.join(names)}")
+        else:
+            lines.append(f"  Not run: {', '.join(names)}")
+    return lines
+
+
 def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
     """Return the jobs of `workflow`, by name.
 
@@ -6127,6 +6353,13 @@ def main() -> int:
         " transiently, and the scripts that they ran",
     )
     parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="for each failed or cancelled job to rerun, print the evidence for rerunning"
+        " it, such as a line of its log",
+    )
+    parser.add_argument(
         "--classify", action="store_true", help="classify log files; contact no CI server"
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
@@ -6147,6 +6380,7 @@ def main() -> int:
         args.only_if_all_transient,
         args.stop_if_not_transient,
         records_failed_steps=args.failed_steps_file is not None,
+        verbose=args.verbose,
     )
     try:
         if not args.args:
