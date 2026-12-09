@@ -80,7 +80,7 @@ next run compares its facts.  A script that runs pr-status should use it, so tha
 person runs pr-status, it reports every change since that person's previous run, rather
 than only the changes since the script's run.
 
-pr-status needs Python 3.10 or later, and the programs that pr-merge-analysis needs.
+pr-status needs Python 3.11 or later, and the programs that pr-merge-analysis needs.
 """
 
 from __future__ import annotations
