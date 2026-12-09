@@ -357,7 +357,7 @@ diagnostics in " suffix, if any) this command writes "; commit ", the first 10
 hexadecimal digits of the hash of the commit that last changed the line that the error
 names, that commit's subject in parentheses, " last changed line ", and the line number,
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
-d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git blame` on
+d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git log -L` on
 the commit that the job built to learn which commit last changed the line.  The suffix
 tells a reader whether the pull request's own commits caused the error, or another
 commit did, such as one that the pull request's branch merged from another branch.  If
@@ -375,9 +375,11 @@ the line of that number in the head commit can differ from the line that the err
 names, and this command omits the suffix.  This command likewise omits the suffix for an
 Azure Pipelines build of a pull request, which also builds a merge commit, unless the
 clone holds that commit.  This command also omits the suffix if no file of the built
-commit's tree has the name, if the file has fewer lines than the line number, or if the
-clone is shallow and its history ends before the commit that last changed the line, so
-that git cannot name that commit.
+commit's tree has the name; if the error names a file in a submodule, or in another
+repository that a GitHub Actions job cloned beside its own, as in
+"/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer lines than the line number; or
+if the clone is shallow and its history ends before the commit that last changed the
+line, so that git cannot name that commit.
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
@@ -737,6 +739,15 @@ CI_WORKSPACE_RE = re.compile(
     r"|/(?:home/[^/\s:]+|Users/[^/\s:]+|root)/project/"
     r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
     r")"
+)
+# Matches the start of the name of a file in another repository that a GitHub Actions job
+# cloned beside its own, in a name in which "/" separates directories, such as
+# "/__w/REPO/OTHER-REPO/" or "D:/a/REPO/OTHER-REPO/".  CI_WORKSPACE_RE matches the
+# directory of the job's own repository, such as "/__w/REPO/REPO/".
+SIBLING_CLONE_RE = re.compile(
+    r"(?:/home/runner/work|/Users/runner/work|/__w|/(?:[^\s:]*/)?_work"
+    r"|/?[A-Za-z]:/(?:a|(?:[^\s:]*/)?_work))"
+    r"/(?P<repo>[^/]+)/(?!(?P=repo)/)[^/]+/"
 )
 # Matches the start of the line number that follows the name of the source file in a
 # compiler's diagnostic, as in ":12" of "src/A.java:12: error: ...", ":3" of "e:
@@ -2869,7 +2880,8 @@ class LogExamination(NamedTuple):
             first_test_failure returns them, or None if tests is None.
         last_change: the commit that last changed the line of error, as
             error_line_last_change returns it, such as "commit d3cf9464bf (Fix a bug)
-            last changed line 12", or None if error is None or if this is unknown.
+            last changed line 12", or None if error is None, if the commit that the
+            job built is unknown, or if error_line_last_change returns None.
             examine_log always sets it to None, because a log does not show which commit
             its job built.
     """
@@ -3013,9 +3025,11 @@ class SourceLocation(NamedTuple):
 def git_output(args: list[str], stdin: str = "") -> str | None:
     """Return the standard output of git, run in the current directory with arguments `args`.
 
+    git neither prompts for credentials nor fetches an object that a partial clone lacks.
+
     Args:
-        args: arguments of git, such as ["rev-parse", "HEAD"].
-        stdin: the standard input of git.
+        args: a list of arguments of git, such as ["rev-parse", "HEAD"].
+        stdin: the text that git reads from its standard input.
 
     Returns:
         The standard output, or None if git cannot be run, exits with a nonzero status,
@@ -3030,6 +3044,7 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
             encoding="utf-8",
             errors="replace",
             timeout=GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -3055,10 +3070,16 @@ def tree_path(file: str, commit: str) -> str | None:
 
     Returns:
         The first candidate that names a file in the tree of `commit`, in the repository
-        of the current directory; or None if no candidate does, or if the current
-        directory is not in a git repository that holds `commit`.
+        of the current directory.  None if no candidate does; if, before that
+        candidate, a candidate names a file in a submodule of the tree, as
+        "lib/src/A.java" does if "lib" is a submodule; if `file` names a file in
+        another repository that a GitHub Actions job cloned beside its own, as
+        SIBLING_CLONE_RE determines; or if the current directory is not in a git
+        repository that holds `commit`.
     """
     name = file.removeprefix("file://").replace("\\", "/")
+    if SIBLING_CLONE_RE.match(name):
+        return None
     if drive := WINDOWS_DRIVE_RE.match(name):
         name = name[drive.end() :]
     absolute = name.startswith("/")
@@ -3067,24 +3088,45 @@ def tree_path(file: str, commit: str) -> str | None:
     candidates += ["/".join(parts[i:]) for i in range(0 if absolute else 1, len(parts) - 1)]
     if not candidates:
         return None
+    # Each candidate, preceded by each of its directories, as "src" and then "src/A.java".
+    queries = list(
+        dict.fromkeys(
+            "/".join(components[:end])
+            for candidate in candidates
+            for components in [candidate.split("/")]
+            for end in range(1, len(components) + 1)
+        )
+    )
     output = git_output(
         ["cat-file", "--batch-check=%(objecttype)"],
-        "".join(f"{commit}:{candidate}\n" for candidate in candidates),
+        "".join(f"{commit}:{query}\n" for query in queries),
     )
     if output is None:
         return None
-    return next(
-        (c for c, kind in zip(candidates, output.splitlines()) if kind == "blob"),
-        None,
-    )
+    # cat-file writes "blob" for a file, "tree" for a directory, and, for a submodule,
+    # "commit" if the repository holds the submodule's commit and "HASH submodule" if not.
+    kinds = dict(zip(queries, output.splitlines()))
+    for candidate in candidates:
+        directories = candidate.split("/")[:-1]
+        if any(
+            kind == "commit" or kind.endswith(" submodule")
+            for end in range(1, len(directories) + 1)
+            for kind in [kinds.get("/".join(directories[:end]), "")]
+        ):
+            return None
+        if kinds.get(candidate) == "blob":
+            return candidate
+    return None
 
 
 def error_line_last_change(error: str, commit: str) -> str | None:
-    """Return a description of the commit that last changed the line of `error`.
+    """Return the description of the commit that last changed the line of `error`.
 
     The line is the one that `error` names, in the file that tree_path returns, as of
-    `commit`.  `git blame`, run in the current directory, names the commit that last
-    changed it.
+    `commit`.  `git log -L`, run in the top-level directory of the repository of the
+    current directory, names the commit that last changed it.  Unlike `git blame`, `git
+    log` does not skip the commits that the git configuration variable
+    blame.ignoreRevsFile lists.
 
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
@@ -3107,24 +3149,28 @@ def error_line_last_change(error: str, commit: str) -> str | None:
     path = tree_path(location.file, commit)
     if path is None:
         return None
+    repository = git_output(["rev-parse", "--show-toplevel", "--is-shallow-repository"])
+    if repository is None:
+        return None
+    top_level, shallow = repository.splitlines()
     line = location.line
-    output = git_output(["blame", "--porcelain", "-L", f"{line},{line}", commit, "--", path])
+    # `git log -L` resolves the file's name from the current directory.
+    output = git_output(
+        [
+            *("-C", top_level, "log", "-1", "--no-show-signature"),
+            *("--format=%H%x00%P%x00%s", "-L", f"{line},{line}:{path}", commit),
+        ]
+    )
     if not output:
         return None
-    # The first line of `git blame --porcelain` output starts with the commit's hash, and
-    # header lines such as "summary Fix a bug" follow it, up to the line of the file,
-    # which starts with a tab.
-    first, *rest = output.splitlines()
-    headers = list(itertools.takewhile(lambda h: not h.startswith("\t"), rest))
-    # git reports as a "boundary" a commit whose parents it did not examine:  a root
-    # commit, which did last change the line, or the oldest commit of a shallow clone,
-    # which need not have.
-    if "boundary" in headers and git_output(["rev-parse", "--is-shallow-repository"]) != (
-        "false\n"
-    ):
+    # The first line holds the commit's hash, its parents' hashes, and its subject; the
+    # diff of the line follows.
+    hash_, parents, summary = output.split("\n", 1)[0].split("\0", 2)
+    # A commit without parents is a root commit, which did last change the line, or the
+    # oldest commit of a shallow clone, which need not have.
+    if not parents and shallow != "false":
         return None
-    summary = next((h.removeprefix("summary ") for h in headers if h.startswith("summary ")), "")
-    return f"commit {first[:10]} ({summary}) last changed line {line}"
+    return f"commit {hash_[:10]} ({summary}) last changed line {line}"
 
 
 def gha_only_exit_status(log: str) -> bool:

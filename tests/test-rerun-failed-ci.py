@@ -5114,6 +5114,53 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
 
+    def test_subdirectory(self) -> None:
+        """The description names the commit if the current directory is a subdirectory."""
+        os.chdir(self.repo.directory / "src")
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x"),
+            f"commit {self.repo.change[:10]} (Change a2) last changed line 2",
+        )
+
+    def test_ignore_revs_file(self) -> None:
+        """The description names a commit that the configuration blame.ignoreRevsFile lists."""
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        directory = str(self.repo.directory)
+        # A file that does not exist.
+        self.repo.git("-C", directory, "config", "blame.ignoreRevsFile", "missing-revs")
+        self.assertEqual(self.last_change("src/A.java:2: error: x"), expected)
+        # A file that lists the commit that last changed the line.
+        (self.repo.directory / "ignored-revs").write_text(f"{self.repo.change}\n")
+        self.repo.git("-C", directory, "config", "blame.ignoreRevsFile", "ignored-revs")
+        self.assertEqual(self.last_change("src/A.java:2: error: x"), expected)
+
+    def test_other_repository(self) -> None:
+        """The description is None if the error is in a submodule or another repository."""
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        for error in [
+            "/__w/repo/other/src/A.java:2: error: x",
+            "/home/runner/work/repo/other/src/A.java:2: error: x",
+            "D:\\a\\repo\\other\\src\\A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertIsNone(self.last_change(error))
+        # The job's own repository, if compiler_error has not removed its directory.
+        self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
+        # A commit whose tree has a submodule "lib".
+        directory = str(self.repo.directory)
+        self.repo.git(
+            "-C", directory, "update-index", "--add", "--cacheinfo", f"160000,{self.repo.root},lib"
+        )
+        self.repo.git("-C", directory, "commit", "-q", "-m", "Add lib")
+        with_lib = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        for error in ["lib/src/A.java:2: error: x", "/checkout/lib/src/A.java:2: error: x"]:
+            with self.subTest(error=error):
+                self.assertIsNone(self.last_change(error, with_lib))
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x", with_lib),
+            f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
+        )
+
     def test_suffix(self) -> None:
         """The description follows the error, and `fix-ci` still finds the file of diagnostics."""
         error = "src/A.java:2: error: [nullness:argument] x"
