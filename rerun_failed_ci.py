@@ -58,12 +58,15 @@ that repository serves it when this command requests it.  If the log shows that
 examined, except for the reports of `gradlew-retry` about locations that serve
 artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
 that the CI service reports for the job, which describe failures, such as a lost runner
-or a job that no runner picked up, that leave no log.  Shell trace lines, which start
-with `+ `, and the scripts that Azure Pipelines and GitHub Actions echo before running a
-step, are ignored, because a script that itself looks for such messages, in order to
-retry a command, contains them.  Shell comment lines, which a shell echoes under `set -o
-verbose`, are ignored too, because a comment can mention such a message, as in `This
-can avoid "403 rate limit exceeded" failures.`  A line is taken to be a shell comment
+or a job that no runner picked up, that leave no log.  The log of a CircleCI job holds
+the whole output of each failed step, even an output longer than the 400,000 characters
+of it that the CircleCI API gives, if CircleCI serves the whole output when this
+command requests it.  Shell trace lines, which start with `+ `, and the scripts that
+Azure Pipelines and GitHub Actions echo before running a step, are ignored, because a
+script that itself looks for such messages, in order to retry a command, contains them.
+Shell comment lines, which a shell echoes under `set -o verbose`, are ignored too,
+because a comment can mention such a message, as in `This can avoid "403 rate limit
+exceeded" failures.`  A line is taken to be a shell comment
 if it starts with `#` followed by whitespace or by the end of the line, so a comment
 such as `#Retry on Connection reset` is examined, as are the commands that a shell
 echoes under `set -o verbose`.  Two kinds of tool output also start with `#` and are
@@ -6544,10 +6547,61 @@ def circleci_job_output(slug: str, job: int) -> CircleciJobOutput:
     for step in details["steps"]:
         for action in step["actions"]:
             if action.get("status") in {"failed", "timedout"} and action.get("output_url"):
-                output.extend(
-                    m["message"] for m in request_util.request("GET", action["output_url"])
-                )
+                output.extend(circleci_action_output(slug, job, action))
     return CircleciJobOutput(details, "\n".join(output))
+
+
+def circleci_action_output(slug: str, job: int, action: dict[str, Any]) -> list[str]:
+    """Return the messages that CircleCI recorded for `action`, with each message whole.
+
+    The "output_url" of an action gives at most 400,000 characters of each message:  it
+    keeps only the end of a longer one, and it marks the message as "truncated".  The
+    beginning of a long output can hold the error, as when a script reports its failures
+    only at its end, after other commands print much more.  So for a truncated output
+    message (of type "out"), this reads the whole output from the URL that the CircleCI
+    web app's link "Download the full output" uses.  If that URL cannot be read, or if
+    what it serves does not end with the truncated message, this keeps the truncated
+    message and prints a notice to standard error.
+
+    Args:
+        slug: the job's project slug, such as "gh/ORG/REPO".
+        job: a job's number, an integer such as 230602 in ".../jobs/230602".
+        action: an action of a step of the job, as a dict parsed from the CircleCI API's
+            JSON, with keys such as "output_url", "step", and "index".
+
+    Returns:
+        The text of each message, in order, such as the output of the action's script and
+        then CircleCI's message "Exited with code exit status 1".
+    """
+    result = []
+    for message in request_util.request("GET", action["output_url"]):
+        text = message["message"]
+        if message.get("type") == "out" and message.get("truncated"):
+            url = (
+                f"{ci_build.CIRCLECI_API}/private/output/raw/{slug}/{job}/output"
+                f"/{action['index']}/{action['step']}"
+            )
+            try:
+                whole = request_util.http("GET", url, ci_build.circleci_headers()).decode(
+                    errors="replace"
+                )
+            except request_util.REQUEST_ERRORS as e:
+                problem = f"the whole output cannot be read: {request_util.failure(e)}"
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
+            else:
+                problem = None if whole.endswith(text) else f"{url} does not end with them"
+            if problem is None:
+                text = whole
+            else:
+                print(
+                    f"{PROGRAM}: examining only the last {len(text):,} characters of the"
+                    f" output of step {action['step']} of CircleCI job {job} of {slug},"
+                    f" because {problem}",
+                    file=sys.stderr,
+                )
+        result.append(text)
+    return result
 
 
 def circleci_not_run_lines(jobs: list[dict[str, Any]]) -> list[str]:
