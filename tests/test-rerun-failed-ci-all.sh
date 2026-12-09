@@ -247,19 +247,20 @@ if grep -q -- 'head=[^ ]*:main ' "${work}/gh.log"; then
   fail "the pull requests of the default branch were queried"
 fi
 
-# -C, --dry-run, and --max-attempts, which are passed to rerun-failed-ci.
+# -C, and the options --dry-run, --verbose, and --max-attempts, which are
+# passed to rerun-failed-ci.
 rm -rf "${scan}/proj-branch-other-fails" "${work}/prs/broken.error"
 : > "${work}/runs.log"
-if ! output="$("${RERUN_FAILED_CI_ALL}" --dry-run --max-attempts=5 -C "${scan}" 2>&1)"; then
+if ! output="$("${RERUN_FAILED_CI_ALL}" --dry-run --verbose --max-attempts=5 -C "${scan}" 2>&1)"; then
   fail "the exit status is nonzero although every run succeeded: ${output}"
 fi
-expected="Zed-dup --dry-run --max-attempts 5 https://github.com/someone/proj/pull/14
-proj-alt-branch-alt --dry-run --max-attempts 5 https://github.com/someone/proj/pull/17
-proj-branch-alt --dry-run --max-attempts 5 https://github.com/someone/proj/pull/16
-proj-branch-feature --dry-run --max-attempts 5 https://github.com/someone/proj/pull/1
-proj-branch-theirs --dry-run --max-attempts 5 https://github.com/someone/proj/pull/8
-proj-branch-wt --dry-run --max-attempts 5 https://github.com/someone/proj/pull/4
-proj-fork-me-branch-forked --dry-run --max-attempts 5 https://github.com/someone/proj/pull/11"
+expected="Zed-dup --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/14
+proj-alt-branch-alt --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/17
+proj-branch-alt --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/16
+proj-branch-feature --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/1
+proj-branch-theirs --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/8
+proj-branch-wt --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/4
+proj-fork-me-branch-forked --dry-run --verbose --max-attempts 5 https://github.com/someone/proj/pull/11"
 if [ "$(cat "${work}/runs.log")" != "${expected}" ]; then
   fail "with -C and options, the runs are:
 $(cat "${work}/runs.log")
@@ -267,15 +268,15 @@ not:
 ${expected}"
 fi
 
-# -n is short for --dry-run, and N can have leading zeros, as
-# `rerun-failed-ci` permits.
+# -n is short for --dry-run, -v is short for --verbose, and N can have
+# leading zeros, as `rerun-failed-ci` permits.
 : > "${work}/runs.log"
-if ! output="$("${RERUN_FAILED_CI_ALL}" -n --max-attempts 05 -C "${scan}" 2>&1)"; then
-  fail "the exit status for -n and --max-attempts 05 is nonzero: ${output}"
+if ! output="$("${RERUN_FAILED_CI_ALL}" -n -v --max-attempts 05 -C "${scan}" 2>&1)"; then
+  fail "the exit status for -n, -v, and --max-attempts 05 is nonzero: ${output}"
 fi
-if ! grep -q -x -F 'proj-branch-feature --dry-run --max-attempts 05 https://github.com/someone/proj/pull/1' \
+if ! grep -q -x -F 'proj-branch-feature --dry-run --verbose --max-attempts 05 https://github.com/someone/proj/pull/1' \
   "${work}/runs.log"; then
-  fail "with -n and --max-attempts 05, the runs are:
+  fail "with -n, -v, and --max-attempts 05, the runs are:
 $(cat "${work}/runs.log")"
 fi
 

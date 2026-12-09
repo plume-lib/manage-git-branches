@@ -6,7 +6,7 @@
 # failed CI job of a pull request whose failure appears to be transient.
 #
 # Usage:
-#   rerun-failed-ci-all [-n | --dry-run] [--max-attempts N] [-C DIR]
+#   rerun-failed-ci-all [-n | --dry-run] [-v | --verbose] [--max-attempts N] [-C DIR]
 #
 # The directory that holds the working copy directories is DIR, or the
 # current directory.  A working copy directory is an entry of it that is the
@@ -38,6 +38,8 @@
 #
 #   -n, --dry-run      passed to `rerun-failed-ci`, which reports what it would
 #                      rerun but reruns nothing
+#   -v, --verbose      passed to `rerun-failed-ci`, which prints the evidence
+#                      for rerunning each job, such as a line of its log
 #   --max-attempts N   passed to `rerun-failed-ci`:  the most runs of a job
 #   -C DIR             the directory that holds the working copy directories
 #
@@ -93,10 +95,11 @@ fi
 . "${SCRIPT_DIR}/common-functions.sh"
 
 usage() {
-  echo "Usage: ${SCRIPT_NAME} [-n | --dry-run] [--max-attempts N] [-C DIR]"
+  echo "Usage: ${SCRIPT_NAME} [-n | --dry-run] [-v | --verbose] [--max-attempts N] [-C DIR]"
 }
 
 dry_run=false
+verbose=false
 max_attempts=""
 max_attempts_given=false
 base_arg="."
@@ -108,6 +111,10 @@ while [ "$#" -ne 0 ]; do
       ;;
     -n | --dry-run)
       dry_run=true
+      shift
+      ;;
+    -v | --verbose)
+      verbose=true
       shift
       ;;
     --max-attempts)
@@ -160,6 +167,9 @@ fi
 set --
 if [ "${dry_run}" = true ]; then
   set -- "$@" --dry-run
+fi
+if [ "${verbose}" = true ]; then
+  set -- "$@" --verbose
 fi
 if [ "${max_attempts_given}" = true ]; then
   set -- "$@" --max-attempts "${max_attempts}"

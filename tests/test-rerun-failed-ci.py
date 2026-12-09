@@ -2552,15 +2552,23 @@ class GhaUnfinishedJobsTextTest(unittest.TestCase):
         self.assertIsNone(text(jobs("completed", "completed")))
         self.assertEqual(text(jobs("completed", "in_progress")), "job j2 is in progress")
         self.assertEqual(
-            text(jobs("queued", "completed", "queued")), "jobs j1 and j3 have not finished"
+            text(jobs("queued", "completed", "queued")), 'jobs "j1" and "j3" have not finished'
         )
         self.assertEqual(
             text(jobs("queued", "queued", "in_progress")),
-            "jobs j1, j2, and j3 have not finished",
+            'jobs "j1", "j2", and "j3" have not finished',
         )
         self.assertEqual(
             text(jobs("queued", "queued", "queued", "queued", "completed", "queued")),
-            "jobs j1, j2, and 3 more have not finished",
+            'jobs "j1", "j2", and 3 more have not finished',
+        )
+        # A name that contains ", ", as a matrix job's name does, is unambiguous.
+        matrix = [
+            {"name": "build (ubuntu, 17)", "status": "queued"},
+            {"name": "build (macos, 21)", "status": "in_progress"},
+        ]
+        self.assertEqual(
+            text(matrix), 'jobs "build (ubuntu, 17)" and "build (macos, 21)" have not finished'
         )
 
 
@@ -2635,15 +2643,15 @@ class SlowRunnerTest(unittest.TestCase):
         log = timed_log("BUILD SUCCESSFUL in 8m 45s", "[INFO] Total time:  9.636 s")
         self.assertEqual(
             rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"),
-            "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in"
-            " URL); each of 2 builds took at least 4.4 times as long",
+            "BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in URL); each of"
+            " 2 builds took at least 4.4 times as long",
         )
         # A build that took less than a second in the reference job is not compared.
         log += timed_log("[INFO] Total time:  19:18 min", "[INFO] Total time:  0.180 s")
         self.assertEqual(
             rerun_failed_ci.slow_runner_reason(log, REFERENCE_LOG, "URL"),
-            "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in"
-            " URL); each of 3 builds took at least 4.4 times as long",
+            "BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in 1m 23s in URL); each of"
+            " 3 builds took at least 4.4 times as long",
         )
 
     def test_not_slow(self) -> None:
@@ -2754,8 +2762,8 @@ class SlowRunnerTest(unittest.TestCase):
         log = log.replace("in 41s", "in 2m").replace("in 31s", "in 1m 30s")
         self.assertEqual(
             rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"),
-            "slow runner: BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL);"
-            " each of 2 builds took at least 3.0 times as long",
+            "BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL); each of 2"
+            " builds took at least 3.0 times as long",
         )
 
 
@@ -4821,6 +4829,16 @@ class GithubActionsTest(RerunTestCase):
             "Reran the failed or cancelled jobs.",
         ]:
             self.assertIn(message, output)
+        # Without --verbose, the line for a job that started after a cancellation says so.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], self.RUN, verbose=False
+        )
+        for message in [
+            "  a: transient\n",
+            "  b: cancelled\n",
+            "  all_green: transient: started after a job was cancelled\n",
+        ]:
+            self.assertIn(message, output)
         # A URL that names job all_green reruns every failed job, which it examines.
         output = self.assert_reruns(
             ["gh run rerun --repo org/repo --failed 100"], f"{self.RUN}/job/103"
@@ -5403,6 +5421,11 @@ Cleaning up orphan processes
             " took at least 4.4 times as long",
             output,
         )
+        # Without --verbose, the line says that the runner was slow, but not why.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], self.RUN, verbose=False
+        )
+        self.assertIn("  c: transient: slow runner\n", output)
         # A runner that ran the first build about as fast as the reference job's runner
         # was not slow.
         s.gh["repos/org/repo/actions/jobs/103/logs"] = timed_log(
@@ -5530,7 +5553,7 @@ Cleaning up orphan processes
             }
         ]
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
-        self.assertIn(f"a: transient: {CONCURRENCY_CANCEL}", output)
+        self.assertIn(f"a: cancelled: {CONCURRENCY_CANCEL}", output)
         self.assertIn(
             f"all_green: transient: started after the run was cancelled: {CONCURRENCY_CANCEL}",
             output,
@@ -5538,6 +5561,12 @@ Cleaning up orphan processes
         # Each job's annotations are read once.
         annotation_requests = [r for r in s.gh_requests if "/annotations" in r]
         self.assertEqual(len(annotation_requests), len(set(annotation_requests)))
+        # Without --verbose, the lines omit the annotation.
+        output = self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"], self.RUN, verbose=False
+        )
+        self.assertIn("  a: cancelled\n", output)
+        self.assertIn("  all_green: transient: started after the run was cancelled\n", output)
         # A URL that names the job that failed because of the cancellation reruns the
         # jobs that it needs too.
         output = self.assert_reruns(

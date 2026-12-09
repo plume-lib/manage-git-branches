@@ -590,8 +590,9 @@ The commands are:
   transiently.
   It reruns no job of a build that is still in progress, but it examines
   the build's completed failed and cancelled jobs.
-  With `--verbose`, for each job that failed transiently, it prints why,
-  such as the line of the job's log that shows the failure.
+  With `--verbose`, for each job that it would rerun, it prints the
+  evidence for rerunning the job, such as the line of the job's log that
+  shows a transient failure.
   It reruns no job of a blocked pull request, one that depends on another
   open pull request as `pr-status` determines it, because
   `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
@@ -622,12 +623,13 @@ The commands are:
   This command needs Python 3.9 or later and `gh`; to tell whether a pull
   request is blocked, it needs Python 3.11 or later.
 * [`rerun-failed-ci-all`](rerun-failed-ci-all)
-  `[-n | --dry-run] [--max-attempts N] [-C DIR]`:
+  `[-n | --dry-run] [-v | --verbose] [--max-attempts N] [-C DIR]`:
   Runs `rerun-failed-ci` for each open pull request that a working copy
   directory holds:  one whose head is the branch that `git push` in the
   directory pushes to.  It runs once per pull request, even if several
   directories hold it, and it includes pull requests that someone else
-  opened.  `--dry-run` and `--max-attempts` are passed to `rerun-failed-ci`.
+  opened.  `--dry-run`, `--verbose`, and `--max-attempts` are passed to
+  `rerun-failed-ci`.
   Run it in a directory that holds the working copy directories, or pass
   that directory with `-C`.
 * [`normalize-log`](normalize-log) `[FILE]...`:

@@ -223,9 +223,15 @@ runs failed in the same way", followed by why each of the two runs failed.
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
 For each failed or cancelled job that it would rerun, this command prints a line such as
-"  build: transient" or "  build: cancelled".  With `--verbose`, the line for a job that
-failed transiently also gives the reason, such as the line of the job's log that shows
-the failure, as in "  build: transient: Connection reset by peer".
+"  build: transient" or "  build: cancelled".  The line for a GitHub Actions job also
+says when the job timed out on a slow runner, as in "  build: transient: slow runner",
+or failed because it started after a cancellation, as in
+"  all_green: transient: started after a job was cancelled".  With `--verbose`, the line
+also gives the evidence for the reason, if there is any, such as the line of the job's
+log that shows the failure, as in "  build: transient: Connection reset by peer", or the
+failure annotation of a job that the run's concurrency group cancelled, as in
+"  build: cancelled: Canceling since a higher priority waiting request for CI-8598
+exists".
 
 With `--only-if-all-transient`, for each PR, BRANCH, or URL, this command reruns
 nothing unless it would rerun every failed or cancelled job that it examines for that
@@ -1899,9 +1905,9 @@ def slow_runner_reason(log: str, reference_log: str, reference_url: str) -> str 
 
     Returns:
         The first compared command of each log and the least factor by which the compared
-        commands slowed, such as "slow runner: BUILD SUCCESSFUL in 8m 45s (versus BUILD
-        SUCCESSFUL in 1m 23s in URL); each of 9 builds took at least 3.3 times as long",
-        or None if the log does not show that the runner was slow.
+        commands slowed, such as "BUILD SUCCESSFUL in 8m 45s (versus BUILD SUCCESSFUL in
+        1m 23s in URL); each of 9 builds took at least 3.3 times as long", or None if the
+        log does not show that the runner was slow.
     """
     reference = timed_commands(reference_log)
     pairs = [
@@ -1916,7 +1922,7 @@ def slow_runner_reason(log: str, reference_log: str, reference_url: str) -> str 
         return None
     command, ref = pairs[0]
     return (
-        f"slow runner: {command.line} (versus {ref.line} in {reference_url});"
+        f"{command.line} (versus {ref.line} in {reference_url});"
         f" each of {len(pairs)} builds took at least {factor:.1f} times as long"
     )
 
@@ -3007,14 +3013,14 @@ def circleci_failed_step(name: str | None, action: dict[str, Any]) -> FailedStep
 
 
 def unfinished_text(why: str) -> str:
-    """Return the line that reports that a build is still in progress.
+    """Return the line that reports that the build that `why` describes is still in progress.
 
     The line also gives the advice to run this command again after the build finishes.
     Even if some completed job of the build did not fail transiently, running again can
     rerun the build's other jobs.
 
     Args:
-        why: what shows that the build has not finished, such as "its status is
+        why: what shows that a build has not finished, such as "its status is
             inProgress" or "job all_green is queued".
 
     Returns:
@@ -3035,9 +3041,11 @@ def gha_unfinished_jobs_text(jobs: list[dict[str, Any]]) -> str | None:
         jobs: the jobs of a GitHub Actions workflow run, as for gha_jobs.
 
     Returns:
-        The text, such as "job all_green is queued" for one job, or "jobs a, b, and 2 more
-        have not finished" for several, naming at most MAX_UNFINISHED_JOBS jobs; or None
-        if every job of `jobs` has finished.
+        The text, such as "job all_green is queued" for one job, or 'jobs "a", "b", and 2
+        more have not finished' for several, naming at most MAX_UNFINISHED_JOBS jobs; or
+        None if every job of `jobs` has finished.  A list of several jobs quotes each
+        name, because a name can contain ", ", as a matrix job's name such as
+        "build (ubuntu, 17)" does.
     """
     unfinished = [j for j in jobs if j["status"] != "completed"]
     if not unfinished:
@@ -3045,7 +3053,7 @@ def gha_unfinished_jobs_text(jobs: list[dict[str, Any]]) -> str | None:
     if len(unfinished) == 1:
         job = unfinished[0]
         return f"job {job['name']} is {job['status'].replace('_', ' ')}"
-    names = [j["name"] for j in unfinished]
+    names = [f'"{j["name"]}"' for j in unfinished]
     if len(names) > MAX_UNFINISHED_JOBS:
         named = names[: MAX_UNFINISHED_JOBS - 1]
         names = [*named, f"{len(unfinished) - len(named)} more"]
@@ -3491,19 +3499,27 @@ class Rerunner:
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
 
-    def print_rerun_reason(self, job: str, reason: str | Cancelled) -> None:
+    def print_rerun_reason(
+        self, job: str, reason: str | Cancelled, label: str | None = None
+    ) -> None:
         """Print the line that reports that job `job` is to be rerun for `reason`.
 
-        The line is "  JOB: cancelled" or "  JOB: transient".  If verbose is True, a line
-        for a job that failed transiently also gives `reason`, as rerun_label does, as in
-        "  JOB: transient: Connection reset".
+        The line is "  JOB: LABEL", as in "  build: transient".  If verbose is True and
+        `reason` is not CANCELLED, `reason` follows LABEL, as in
+        "  build: transient: Connection reset".
 
         Args:
             job: the name of a job, such as "build".
-            reason: why the job is to be rerun:  CANCELLED, or a description of the job's
-                transient failure, such as a line of its log.
+            reason: why the job is to be rerun:  CANCELLED, or a description of why,
+                such as the line of its log that shows a transient failure.
+            label: the text that describes the kind of `reason`, such as "cancelled" or
+                "transient: slow runner"; or None for "cancelled" if `reason` is
+                CANCELLED and "transient" otherwise.
         """
-        label = rerun_label(reason) if self.verbose or reason is CANCELLED else "transient"
+        if label is None:
+            label = "cancelled" if reason is CANCELLED else "transient"
+        if self.verbose and reason is not CANCELLED:
+            label = f"{label}: {reason}"
         print(f"  {job}: {label}")
 
     def begin(self, header: str) -> None:
@@ -4523,6 +4539,8 @@ class Rerunner:
             log = gha_job_log(log_failed, job_annotations(job["id"]))
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
+            # The label of `reason`, as for print_rerun_reason.
+            label: str | None = None
             started_after = False
             # A job that ran longer than its time limit is examined like a failed one,
             # because the hang is usually a problem with the code.  It failed transiently,
@@ -4555,6 +4573,7 @@ class Rerunner:
             if reason is None and timed_out:
                 try:
                     reason = gha_slow_runner_reason(repo, run_json, job)
+                    label = "transient: slow runner"
                 except request_util.REQUEST_ERRORS as e:
                     # Whether the job failed transiently depends on what could not be read.
                     self.warn(
@@ -4566,6 +4585,7 @@ class Rerunner:
                     continue
             if reason is None and job["conclusion"] == GITHUB_CANCELLED and not timed_out:
                 reason = cancellation()
+                label = "cancelled"
                 cancelled_ids.add(job["id"])
             elif (
                 reason is None
@@ -4594,9 +4614,8 @@ class Rerunner:
                     print(f"  {job['name']}: {started_after_text}, not rerun")
                     superseded = True
                     continue
-                reason = started_after_text
-                if why is not CANCELLED:
-                    reason += f": {why}"
+                reason = why
+                label = f"transient: {started_after_text}"
                 started_after = True
                 cancelled_ids.add(job["id"])
             elif (
@@ -4668,7 +4687,7 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 all_transient = False
                 continue
-            self.print_rerun_reason(job["name"], reason)
+            self.print_rerun_reason(job["name"], reason, label)
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
@@ -6121,7 +6140,8 @@ def main() -> int:
         "-v",
         "--verbose",
         action="store_true",
-        help="for each job that failed transiently, print why, such as a line of its log",
+        help="for each job to rerun, print the evidence for rerunning it, such as a line"
+        " of its log",
     )
     parser.add_argument(
         "--classify", action="store_true", help="classify log files; contact no CI server"
