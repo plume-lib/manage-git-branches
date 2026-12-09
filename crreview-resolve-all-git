@@ -16,6 +16,17 @@
 # runs `git -C DIR SUBCOMMAND ARGUMENT...`, where SUBCOMMAND is status, diff,
 # log, show, add, or commit.
 #
+# Git runs no hook and no file system monitor (`core.fsmonitor`) for the
+# command, and diff, log, and show run no external diff program and no
+# textconv filter.  Each of those runs a command that the configuration
+# names, and the configuration can name a file in the working tree, as
+# `core.hooksPath` ".githooks" does.  A hook can also run a command that a
+# file in the working tree names, as a hook of prek or pre-commit does with
+# prek.toml or .pre-commit-config.yaml.  The session that runs this command
+# can edit such a file, so the command could run any program.  A clean or
+# smudge filter that the configuration names, as `filter.lfs.clean` does,
+# still runs for add, commit, and status.
+#
 # This command rejects:
 #  * for commit, any argument other than -a, --all, -q, --quiet, -m MESSAGE,
 #    -am MESSAGE, -mMESSAGE, and --message=MESSAGE.  For example, it rejects
@@ -26,9 +37,10 @@
 #    --pathspec-from-file and --force.
 #  * for status, diff, log, and show, an option that writes a file, such as
 #    --output; that compares files outside the working tree (--no-index);
-#    that runs an external diff program (--ext-diff); or that reads names of
-#    files from a file (--pathspec-from-file).  It also rejects an
-#    abbreviation of one of these options, as for --no-inde.
+#    that runs an external diff program (--ext-diff) or a textconv filter
+#    (--textconv); or that reads names of files from a file
+#    (--pathspec-from-file).  It also rejects an abbreviation of one of these
+#    options, as for --no-inde.
 #  * for add, status, diff, log, and show, an argument that names an
 #    existing file or directory outside the working tree, or a symbolic
 #    link, which could point outside it.  Given such a file, `git diff`
@@ -130,7 +142,7 @@ case "${subcommand}" in
             after_dashes=true
             continue
             ;;
-          --ou* | --no-in* | --ext* | --pathspec-f*)
+          --ou* | --no-in* | --ext* | --textc* | --pathspec-f*)
             reject "this option is not allowed: ${arg}"
             ;;
           -*) continue ;;
@@ -138,10 +150,15 @@ case "${subcommand}" in
       fi
       check_path "${arg}"
     done
+    if [ "${subcommand}" != status ]; then
+      set -- --no-ext-diff --no-textconv "$@"
+    fi
     ;;
   *)
     reject "only the git subcommands status, diff, log, show, add, and commit are allowed"
     ;;
 esac
 
-exec git -C "${dir}" "${subcommand}" "$@"
+# An empty `core.fsmonitor` means no monitor, also for git before 2.36,
+# which takes the value as the pathname of a hook.
+exec git -C "${dir}" -c core.hooksPath=/dev/null -c core.fsmonitor= "${subcommand}" "$@"
