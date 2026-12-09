@@ -642,9 +642,10 @@ The commands are:
   commit for a GitHub Actions run of an event other than `pull_request`,
   `push`, `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
   commit for an Azure Pipelines build of a pull request, which builds a merge
-  commit, unless the clone holds that commit; if the error is in a submodule
-  or in another repository that the job cloned; and if the clone is shallow
-  and its history ends before the commit that last changed the line.
+  commit, unless the clone holds that commit.
+  It omits that commit, too, if the error is in a submodule or in another
+  repository that the job cloned, or if the clone is shallow and its
+  history ends before the commit that last changed the line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
@@ -665,8 +666,10 @@ The commands are:
   open pull request as `pr-status` determines it, because
   `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
   the failed and cancelled jobs.  For a blocked pull request, it prints one
-  line that counts the cancelled jobs of each build, rather than one line
-  for each cancelled job, so that the jobs that need a fix stand out.
+  line that counts the jobs of each build that were cancelled or that
+  failed because they started after a cancellation (such as `all_green`),
+  rather than one line for each such job, so that the jobs that need a fix
+  stand out.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a

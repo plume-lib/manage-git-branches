@@ -228,6 +228,8 @@ def azure_get(url: str, *, text: bool = False) -> Any:
             refused = not isinstance(e, urllib.error.HTTPError) or e.code in AZURE_REFUSALS
             if not refused or not azure_headers():
                 raise
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
         # A refusal, such as a 404 for a build that does not exist, can come from a public
         # project, so the project is not known to be private until credentials succeed.
         result = get(azure_headers())

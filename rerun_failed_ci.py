@@ -197,10 +197,10 @@ does not do, and a GitHub Actions job that it does not rerun because the job has
 been run the maximum number of times.  This command determines whether a pull request is
 blocked only when it would otherwise rerun some job of it, which includes examining a
 cancelled job, or when some job of it is not to be rerun for another reason, such as a
-job that did not fail transiently, and some check of it was cancelled, because
-determining that can take many seconds.  In the latter case, a caller that fixes the
-failed jobs can learn from the output that the pull request is blocked, so that it does
-not try to fix or rerun the cancelled jobs.  If
+job that did not fail transiently, and some check of it, or some job of it that this
+command examined, was cancelled, because determining that can take many seconds.  In the
+latter case, a caller that fixes the failed jobs can learn from the output that the pull
+request is blocked, so that it does not try to fix or rerun the cancelled jobs.  If
 `pr-status` cannot determine the blocked pull
 requests, as when the running Python is older than 3.11 or the config is invalid, this
 command says so and treats the pull request as not blocked.  A URL of a build, workflow,
@@ -373,11 +373,12 @@ d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git lo
 the commit that the job built to learn which commit last changed the line.  The suffix
 tells a reader whether the pull request's own commits caused the error, or another
 commit did, such as one that the pull request's branch merged from another branch.  If
-the error names its file by a relative name of a file in the built commit's tree, that
-is the file.  Otherwise, the file is the one in the tree whose name is the longest
-suffix of the error's name that starts after a "/" and that has at least two components
-(a directory and a file), as "src/A.java" for "/checkout/src/A.java", a name that
-CI_WORKSPACE_RE does not shorten.  The commit that the job built is the commit that an
+the error names its file by a relative name, without a ".." component, of a file in the
+built commit's tree, that is the file.  Otherwise, the file is the one in the tree whose
+name is the longest suffix of the error's name that starts after a "/", after the last
+".." component if any, and that has at least two components (a directory and a file),
+as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
+shorten, or for "../src/A.java".  The commit that the job built is the commit that an
 Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
 ("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
 GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
@@ -509,6 +510,7 @@ import itertools
 import json
 import operator
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -1735,7 +1737,8 @@ def server_serves_file(url: str) -> bool:
     """
     try:
         request_util.head(url)
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        e.close()
         return False
     return True
 
@@ -3109,14 +3112,17 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
-    The candidates are, in order:  `file` itself, if it is a relative name; then each
-    suffix of `file` that starts after a "/" and that has at least two components (a
-    directory and a file), longest first, as "checkout/lib/src/A.java", "lib/src/A.java",
-    and "src/A.java" for "/checkout/lib/src/A.java".  A compiler can name a file by its
-    absolute name on a CI service's runner, whose prefix CI_WORKSPACE_RE does not match,
-    as in a container whose working directory is the repository.  This function ignores
-    a leading "file://" and a leading Windows drive letter, and it treats a backslash as
-    "/".
+    This function first resolves each ".." component of `file` that follows a directory,
+    as "mod/build/../src/A.java" becomes "mod/src/A.java".  The candidates are, in order:
+    the resolved name itself, if it is a relative name without a leading ".." component;
+    then each suffix of the resolved name that starts after a "/", after the leading ".."
+    components if any, and that has at least two components (a directory and a file),
+    longest first, as "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
+    "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
+    name a file by its absolute name on a CI service's runner, whose prefix
+    CI_WORKSPACE_RE does not match, as in a container whose working directory is the
+    repository.  This function ignores a leading "file://" and a leading Windows drive
+    letter, and it treats a backslash as "/".
 
     Args:
         file: the name of a source file in a compiler's diagnostic, such as
@@ -3137,10 +3143,21 @@ def tree_path(file: str, commit: str) -> str | None:
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
         name = name[drive.end() :]
-    absolute = name.startswith("/")
-    parts = [part for part in name.split("/") if part not in {"", "."}]
-    candidates = [] if absolute or not parts else ["/".join(parts)]
-    candidates += ["/".join(parts[i:]) for i in range(0 if absolute else 1, len(parts) - 1)]
+    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
+    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
+    parts = [part for part in posixpath.normpath(name).split("/") if part not in {"", "."}]
+    # True if `name` itself is a candidate:  a relative name without a leading ".."
+    # component.  A name with a leading ".." component, as "../src/A.java" from a compiler
+    # that runs in a subdirectory, names a file relative to an unknown directory, as an
+    # absolute name does.  git rejects a path that starts with "..", because the path is
+    # outside the repository, so the candidates start after the leading ".." components.
+    name_is_candidate = not name.startswith("/") and ".." not in parts
+    while parts and parts[0] == "..":
+        parts = parts[1:]
+    candidates = ["/".join(parts)] if name_is_candidate and parts else []
+    candidates += [
+        "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
+    ]
     if not candidates:
         return None
     # Each candidate, preceded by each of its directories, as "src" and then "src/A.java".
@@ -3153,20 +3170,26 @@ def tree_path(file: str, commit: str) -> str | None:
         )
     )
     output = git_output(
-        ["cat-file", "--batch-check=%(objecttype)"],
-        "".join(f"{commit}:{query}\n" for query in queries),
+        ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", *queries]
     )
     if output is None:
         return None
-    # cat-file writes "blob" for a file, "tree" for a directory, and, for a submodule,
-    # "commit" if the repository holds the submodule's commit and "HASH submodule" if not.
-    kinds = dict(zip(queries, output.splitlines()))
+    # Each entry is "MODE TYPE HASH", a tab, and the path, where TYPE is "blob" for a file
+    # and "commit" for a submodule, whether or not the repository holds the submodule's
+    # commit.  ls-tree omits a path that is not in the tree.  `git cat-file --batch-check`
+    # would not do:  older versions of git report a submodule whose commit the repository
+    # does not hold as "missing", as they report a path that is not in the tree.
+    kinds = {
+        path: info.split(" ")[1]
+        for entry in output.split("\0")
+        if entry
+        for info, path in [entry.split("\t", 1)]
+    }
     for candidate in candidates:
         directories = candidate.split("/")[:-1]
         if any(
-            kind == "commit" or kind.endswith(" submodule")
+            kinds.get("/".join(directories[:end])) == "commit"
             for end in range(1, len(directories) + 1)
-            for kind in [kinds.get("/".join(directories[:end]), "")]
         ):
             return None
         if kinds.get(candidate) == "blob":
@@ -4169,12 +4192,12 @@ class Rerunner:
             rerun, and that prints so the first time; or None if no pull request's checks
             are being examined.  It is called only when some job would otherwise be
             rerun, or when some job is not to be rerun for another reason and some check
-            of the pull request was cancelled, because determining whether a pull
+            or job of the pull request was cancelled, because determining whether a pull
             request is blocked can take many seconds.  The function caches its result.
-        pr_blocked_quietly: a function like pr_blocked that prints nothing, or None if
-            pr_blocked is None.  It is called also when a job of the pull request was
-            cancelled, so that omit_blocked_cancellation can omit the job's line.  The
-            function caches its result, which pr_blocked uses.
+        pr_blocked_quietly: a function like pr_blocked that does not print that the pull
+            request is blocked, or None if pr_blocked is None.  It is called also when a
+            job of the pull request was cancelled, so that omit_blocked_cancellation can
+            omit the job's line.  The function caches its result, which pr_blocked uses.
         omitted_cancelled: the number of cancelled jobs of the build that is being
             examined whose lines omit_blocked_cancellation omitted.
         omitted_started_after: the number of jobs of the build that is being examined,
@@ -4265,14 +4288,17 @@ class Rerunner:
     def omit_blocked_cancellation(
         self, reason: str | Cancelled, started_after: bool = False
     ) -> bool:
-        """Return True if this omits the line of a job, because cancel-blocked-ci cancelled the job.
+        """Return True if this omits the line of a cancelled job of a blocked pull request.
 
-        A cancelled job of a blocked pull request is one that cancel-blocked-ci cancels,
-        so listing each such job would hide the jobs that need a fix.  If this returns
-        True, it increments omitted_cancelled or omitted_started_after, so that
-        print_omitted_cancellations counts the job.  This omits the job's line only if
-        `reason` is CANCELLED, not an annotation that shows that the run's concurrency
-        group cancelled the job, which is not what cancel-blocked-ci does.
+        cancel-blocked-ci cancels the jobs of a blocked pull request, so listing each
+        cancelled job of such a pull request would hide the jobs that need a fix.  This
+        omits the line of every such job, including one that, say, a person or a matrix's
+        fail-fast cancelled.  If this returns True, it increments omitted_cancelled or
+        omitted_started_after, so that print_omitted_cancellations counts the job.  This
+        omits the job's line only if `reason` is CANCELLED, not an annotation that shows
+        that the run's concurrency group cancelled the job:  the job's line, which
+        includes that annotation, explains the cancellation, whereas the line of
+        print_omitted_cancellations attributes it to cancel-blocked-ci.
 
         Args:
             reason: why a job of the build that is being examined is to be rerun, as for
@@ -5854,10 +5880,15 @@ class Rerunner:
         self.pr_blocked_quietly = pr_blocked_quietly
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
-        # blocked, so that it does not try to fix or rerun a job that cancel-blocked-ci
-        # cancelled.
-        if self.not_all_transient is not None and any(
-            check["bucket"] == "cancel" for check in failed
+        # blocked, so that it does not try to fix or rerun a cancelled job.  If
+        # pr_blocked_quietly has already found that the pull request is blocked, then
+        # omit_blocked_cancellation omitted some job's line or pr_blocked printed the
+        # line, so calling pr_blocked costs nothing.  `gh pr checks` reports a build that
+        # has both a failed job and a cancelled job as a check in bucket "fail", so a
+        # check in bucket "cancel" is not the only sign of a cancelled job.
+        if (pr_blocked_quietly.cache_info().currsize and pr_blocked_quietly()) or (
+            self.not_all_transient is not None
+            and any(check["bucket"] == "cancel" for check in failed)
         ):
             pr_blocked()
 

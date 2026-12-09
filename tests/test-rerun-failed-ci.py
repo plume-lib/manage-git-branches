@@ -5159,9 +5159,31 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "e: file:///checkout/src/A.java:2:5 Unresolved reference: foo",
             "D:\\checkout\\src\\A.java:2: error: cannot find symbol",
             "[ERROR] /D:/checkout/src/A.java:[2,5] cannot find symbol",
+            # A name relative to a subdirectory, which git rejects as outside the
+            # repository.
+            "../src/A.java:2: error: cannot find symbol",
+            "../../build/../src/A.java:2: error: cannot find symbol",
+            "/checkout/build/../src/A.java:2: error: cannot find symbol",
+            # A name with a ".." component that follows a directory.
+            "src/sub/../A.java:2: error: cannot find symbol",
+            "/checkout/src/sub/../A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
                 self.assertEqual(self.last_change(error), expected)
+        # A ".." component resolves to the file in "mod", not to the file of the same name
+        # outside "mod".
+        (self.repo.directory / "mod" / "src").mkdir(parents=True)
+        (self.repo.directory / "mod" / "src" / "A.java").write_text("m1\nm2\n")
+        with_mod = self.repo.commit("Add mod")
+        for error in [
+            "mod/build/../src/A.java:2: error: x",
+            "/checkout/mod/build/../src/A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(
+                    self.last_change(error, with_mod),
+                    f"commit {with_mod[:10]} (Add mod) last changed line 2",
+                )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
             self.last_change("src/A.java:2: error: x", self.repo.later),
@@ -5183,6 +5205,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             ("src/B.java:1: error: x", self.repo.change),
             # A file name with one component matches no file unless it is relative.
             ("/checkout/Top.java:1: error: x", self.repo.built),
+            ("../Top.java:1: error: x", self.repo.built),
             # The repository does not hold the commit.
             ("src/A.java:2: error: x", "1" * 40),
             # The commit is not a full hash.
@@ -5318,14 +5341,22 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertIsNone(self.last_change(error))
         # The job's own repository, if compiler_error has not removed its directory.
         self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
-        # A commit whose tree has a submodule "lib".
+        # A commit whose tree has a submodule "lib", whose commit the repository holds,
+        # and a submodule "absent", whose commit the repository does not hold.
         directory = str(self.repo.directory)
-        self.repo.git(
-            "-C", directory, "update-index", "--add", "--cacheinfo", f"160000,{self.repo.root},lib"
-        )
-        self.repo.git("-C", directory, "commit", "-q", "-m", "Add lib")
+        for submodule, commit in [("lib", self.repo.root), ("absent", "1" * 40)]:
+            self.repo.git(
+                *("-C", directory, "update-index", "--add"),
+                *("--cacheinfo", f"160000,{commit},{submodule}"),
+            )
+        self.repo.git("-C", directory, "commit", "-q", "-m", "Add submodules")
         with_lib = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
-        for error in ["lib/src/A.java:2: error: x", "/checkout/lib/src/A.java:2: error: x"]:
+        for error in [
+            "lib/src/A.java:2: error: x",
+            "/checkout/lib/src/A.java:2: error: x",
+            "absent/src/A.java:2: error: x",
+            "../absent/src/A.java:2: error: x",
+        ]:
             with self.subTest(error=error):
                 self.assertIsNone(self.last_change(error, with_lib))
         self.assertEqual(
@@ -7013,6 +7044,25 @@ class BlockedTest(RerunTestCase):
         )
         self.assertNotIn("a: cancelled", output)
 
+    def test_blocked_listed_cancellation(self) -> None:
+        """Output says that a pull request is blocked even if it lists each cancelled job.
+
+        The line of a job that the run's concurrency group cancelled is not omitted, so
+        only the check in bucket "cancel" shows that the pull request might be blocked.
+        """
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "cancelled", [(101, "a", "cancelled"), (104, "d", "failure")])
+        s.gha_job(101, None, CONCURRENCY_CANCEL)
+        s.gha_job(104, "Test failed")
+        # No newer run replaces the run.
+        s.gh[NEWER_RUNS] = [{"workflow_runs": []}]
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn("  a: cancelled", output)
+        self.assertIn("  d: not transient", output)
+        self.assertNotIn("as when cancel-blocked-ci cancels", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+
     def test_blocked_cancellations_circleci(self) -> None:
         """One line summarizes the cancelled jobs of a blocked pull request's CircleCI workflow."""
         s = self.server
@@ -7034,12 +7084,14 @@ class BlockedTest(RerunTestCase):
         """One line summarizes the cancelled jobs of a blocked pull request's Azure build."""
         s = self.server
         s.blocked = {self.URL}
-        s.azure_build(500, "completed", "canceled")
+        s.azure_build(500, "completed", "failed")
         s.azure_timeline(
             500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "b", "canceled", None)
         )
+        # The build failed, so its check is in bucket "fail", though one of its jobs was
+        # cancelled.
         s.pr_checks["6"] = [
-            {"name": "p", "bucket": "cancel", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
+            {"name": "p", "bucket": "fail", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
         ]  # fmt: skip
         output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
         self.assertIn(
@@ -7049,6 +7101,7 @@ class BlockedTest(RerunTestCase):
             output,
         )
         self.assertNotIn("b: cancelled", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
 
     def test_blocked_case(self) -> None:
         """The URLs of blocked pull requests are compared without regard to case."""
