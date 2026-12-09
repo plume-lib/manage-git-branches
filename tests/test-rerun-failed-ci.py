@@ -5380,7 +5380,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
     def test_base(self) -> None:
         """The change is in the base if the base branch holds the commit that changed the line."""
         error = "src/A.java:2: error: x"
-        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        commit = f"commit {self.repo.change[:10]} (Change a2)"
         other = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
         for base, in_base in [
             # The base is the commit that last changed the line, or descends from it.
@@ -5405,12 +5405,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertEqual(change.in_base, in_base)
                 self.assertEqual(
                     change.description(),
-                    expected
-                    + (
-                        ", which the pull request's base branch holds, so the pull request"
-                        " does not change that line"
+                    (
+                        f"{commit}, which the pull request's base branch holds, last changed"
+                        " line 2, so the pull request does not change that line"
                         if in_base
-                        else ""
+                        else f"{commit} last changed line 2"
                     ),
                 )
         # The base is not asked for if git cannot name the commit that last changed the line.
@@ -5535,7 +5534,8 @@ class LastChangeRerunTest(RerunTestCase):
         ]  # fmt: skip
         s.pr_bases["6"] = self.repo.later
         error = f"/home/runner/work/repo/repo/{self.ERROR}"
-        last_change = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        commit = f"commit {self.repo.change[:10]} (Change a2)"
+        last_change = f"{commit} last changed line 2"
         # A compiler's error that ci-lint-diff did not report needs no base.
         s.gha_job(101, error)
         output = self.assert_reruns([], "6")
@@ -5546,9 +5546,10 @@ class LastChangeRerunTest(RerunTestCase):
         output = self.assert_reruns([], "6")
         self.assertIn(
             f"  a: not transient; error: {self.ERROR}; ci-lint-diff reported it, from the"
-            f" diagnostics in /tmp/w.txt; {last_change}, which the pull request's base"
-            " branch holds, so the pull request does not change that line, and ci-lint-diff"
-            " reported the error because the pull request changes a nearby line\n",
+            f" diagnostics in /tmp/w.txt; {commit}, which the pull request's base branch"
+            " holds, last changed line 2, so the pull request does not change that line, and"
+            " ci-lint-diff reported the error because the pull request changes a nearby"
+            " line\n",
             output,
         )
         self.assertEqual(s.pr_base_requests, ["6"])

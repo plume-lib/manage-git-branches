@@ -406,11 +406,12 @@ the checks of a pull request, and the clone holds the head commit of the pull re
 base branch, as `gh pr view` names it, then this command determines whether that commit
 descends from the commit that last changed the line, so that the pull request's own
 commits do not change the line.  If so, then ", which the pull request's base branch
-holds, so the pull request does not change that line, and ci-lint-diff reported the
-error because the pull request changes a nearby line" follows the line number, as in
-"commit 94173a4b03 (Reformat) last changed line 2499, which the pull request's base
-branch holds, so the pull request does not change that line, and ci-lint-diff reported
-the error because the pull request changes a nearby line".  The base branch might have
+holds," follows the commit's subject, and ", so the pull request does not change that
+line, and ci-lint-diff reported the error because the pull request changes a nearby
+line" follows the line number, as in "commit 94173a4b03 (Reformat), which the pull
+request's base branch holds, last changed line 2499, so the pull request does not change
+that line, and ci-lint-diff reported the error because the pull request changes a nearby
+line".  The base branch might have
 the same diagnostic, or a change of the pull request elsewhere might cause it.
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
@@ -2951,8 +2952,10 @@ class LogExamination(NamedTuple):
         test_failure: the first test that failed, and its failure message, as
             first_test_failure returns them, or None if tests is None.
         last_change: the commit that last changed the line of error, as
-            error_line_last_change returns it, or None if error is None, if the commit
-            that the job built is unknown, or if error_line_last_change returns None.
+            error_line_last_change returns it, such as one whose description is "commit
+            d3cf9464bf (Fix a bug) last changed line 12", or None if error is None, if
+            the commit that the job built is unknown, or if error_line_last_change
+            returns None.
             examine_log always sets it to None, because a log does not show which commit
             its job built.
     """
@@ -3240,17 +3243,19 @@ class LineLastChange(NamedTuple):
         Returns:
             "commit ", the first 10 hexadecimal digits of the commit's hash, the subject
             in parentheses, " last changed line ", and the line number, as in "commit
-            d3cf9464bf (Fix a bug) last changed line 12", followed by ", which the pull
-            request's base branch holds, so the pull request does not change that line"
-            if in_base is True.
+            d3cf9464bf (Fix a bug) last changed line 12".  If in_base is True, then ",
+            which the pull request's base branch holds," follows the subject, and ", so
+            the pull request does not change that line" follows the line number, as in
+            "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
+            last changed line 12, so the pull request does not change that line".
         """
-        description = f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
-        if self.in_base:
-            description += (
-                ", which the pull request's base branch holds, so the pull request does not"
-                " change that line"
-            )
-        return description
+        if not self.in_base:
+            return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
+        return (
+            f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
+            f" branch holds, last changed line {self.line}, so the pull request does not"
+            " change that line"
+        )
 
 
 def error_line_last_change(
