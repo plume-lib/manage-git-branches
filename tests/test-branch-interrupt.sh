@@ -65,7 +65,13 @@ create_repositories() {
 ## The script may run `cp` from a subshell, whose command line is the
 ## script's own.  A real interrupt reaches every process in the foreground
 ## process group, so the signal goes to the parent and to each ancestor that
-## shares its command line, which ends at the script itself.
+## shares its command line, which ends at the script itself.  The signal goes
+## to the outermost of them first.  A shell that receives a signal for which
+## it has a trap while it waits for a foreground command runs the trap only
+## after the command finishes, so the script, which has such a trap, cannot
+## exit before the signal reaches its subshell.  If the signal went to the
+## subshell first, the subshell could die, and the script could report that
+## the copy failed and exit, before the signal reached the script.
 create_interrupting_cp() {
   mkdir -p "${FAKE_BIN}"
   cat > "${FAKE_BIN}/cp" << 'INNER'
@@ -82,7 +88,7 @@ pid="${PPID}"
 args="$(ps -o args= -p "${pid}")"
 targets=""
 while [ -n "${pid}" ] && [ "$(ps -o args= -p "${pid}")" = "${args}" ]; do
-  targets="${targets} ${pid}"
+  targets="${pid} ${targets}"
   pid="$(ps -o ppid= -p "${pid}" | tr -d ' ')"
 done
 # shellcheck disable=SC2086 # Split ${targets} into process IDs.
