@@ -381,14 +381,19 @@ CI_WORKSPACE_RE does not shorten.  The commit that the job built is the commit t
 Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
 ("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
 GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
-builds a merge of the pull request's head into its base, which the run does not name and
-which a clone rarely holds.  A change to the base can move the line within the file, so
-the line of that number in the head commit can differ from the line that the error
-names, and this command omits the suffix.  This command likewise omits the suffix for an
-Azure Pipelines build of a pull request, which also builds a merge commit, unless the
-clone holds that commit.  This command also omits the suffix if no file of the built
-commit's tree has the name; if the error names a file in a submodule, or in another
-repository that a GitHub Actions job cloned beside its own, as in
+builds a merge of the pull request's head into its base, which a clone rarely holds.  The
+log of the job's checkout step names the base, and this command reads the job's whole log
+to learn it, if the clone holds the head commit.  If the base has the same file as the
+merge base of the head and the base has, then the merge has the same file as the head
+has, and this command names the commit that last changed the line of that number in the
+head commit.  Otherwise, a change to the base can have moved the line within the file, so
+that the line of that number in the head commit differs from the line that the error
+names, and this command omits the suffix.  It also omits the suffix if the log names no
+base, or if the clone does not hold the base or is shallow.  This command likewise omits
+the suffix for an Azure Pipelines build of a pull request, which also builds a merge
+commit, unless the clone holds that commit.  This command also omits the suffix if no
+file of the built commit's tree has the name; if the error names a file in a submodule,
+or in another repository that a GitHub Actions job cloned beside its own, as in
 "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer lines than the line number; or
 if the clone is shallow and its history ends before the commit that last changed the
 line, so that git cannot name that commit.
@@ -783,6 +788,16 @@ COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Matches the drive letter at the start of a Windows file name in which "/" separates
 # directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
 WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
+# Matches the line in which actions/checkout reports that it checked out the merge commit
+# that GitHub made of a pull request's head and its base, as in "HEAD is now at a21711c
+# Merge 15e992bb40b68824cf9dce75fb168ac3c839a7ed into
+# 95251ff41f90739d7dfbf29d8423cbe28af6ead9" (after the log line's time).  Group "head" is
+# the full hash of the pull request's head commit, and group "base" is the full hash of
+# the base commit into which GitHub merged it.
+GHA_CHECKOUT_MERGE_RE = re.compile(
+    r"HEAD is now at [0-9a-f]+ Merge (?P<head>[0-9a-f]{40}) into (?P<base>[0-9a-f]{40})\r?$",
+    re.MULTILINE,
+)
 # The longest time, in seconds, that this command waits for a git command that tells which
 # commit last changed the line of a compiler's error.
 GIT_TIMEOUT = 30
@@ -1313,8 +1328,8 @@ GITHUB_RUN_ACTION_REQUIRED = ("waiting", "action_required")
 # The events for which a GitHub Actions workflow run builds, by default, the run's head
 # commit (its "head_sha").  A run for another event can build some other commit:  for
 # example, a run for "pull_request" builds a merge of the pull request's head into its
-# base, as "refs/pull/N/merge" names it, and a run for "pull_request_target" or
-# "workflow_run" builds the last commit of a branch.
+# base, as "refs/pull/N/merge" names it (see gha_merged_base), and a run for
+# "pull_request_target" or "workflow_run" builds the last commit of a branch.
 GITHUB_EVENTS_BUILDING_HEAD = ("push", "workflow_dispatch", "schedule", "merge_group")
 
 
@@ -3106,7 +3121,7 @@ def tree_path(file: str, commit: str) -> str | None:
     Args:
         file: the name of a source file in a compiler's diagnostic, such as
             "src/A.java" or "/checkout/src/A.java".
-        commit: the full hash of a commit, such as "d3cf9464bf...".
+        commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
 
     Returns:
         The first candidate that names a file in the tree of `commit`, in the repository
@@ -3159,7 +3174,9 @@ def tree_path(file: str, commit: str) -> str | None:
     return None
 
 
-def error_line_last_change(error: str, commit: str) -> str | None:
+def error_line_last_change(
+    error: str, commit: str, get_merged_base: Callable[[], str | None] | None = None
+) -> str | None:
     """Return the description of the commit that last changed the line of `error`.
 
     The line is the one that `error` names, in the file that tree_path returns, as of
@@ -3168,11 +3185,23 @@ def error_line_last_change(error: str, commit: str) -> str | None:
     log` does not skip the commits that the git configuration variable
     blame.ignoreRevsFile lists.
 
+    If `get_merged_base` is not None, then the CI job built a merge of `commit` into the
+    commit that `get_merged_base` returns, and the line that `error` names is a line of
+    that merge.  That line is the line of the same number in `commit` if the merge has
+    the same file as `commit` has, as merge_keeps_file determines.  If it does not, this
+    returns None.  A call of `get_merged_base` can be costly, so this calls it only if
+    tree_path finds the file and the clone is not shallow.
+
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
             "src/A.java:12: error: cannot find symbol".
         commit: the full hash of the commit that the CI job that reported `error`
-            built, such as "d3cf9464bf...".
+            built, or of the head commit that the job merged into the commit that
+            `get_merged_base` returns, such as "d3cf9464bf...".
+        get_merged_base: a function of no arguments that returns the full hash of the
+            commit into which the CI job merged `commit`, such as "95251ff41f...", or
+            None if it cannot tell which commit; or None if the job built `commit`
+            itself.
 
     Returns:
         "commit ", the first 10 hexadecimal digits of the hash of the commit that last
@@ -3180,8 +3209,10 @@ def error_line_last_change(error: str, commit: str) -> str | None:
         changed line ", and the line number, as in "commit d3cf9464bf (Fix a bug) last
         changed line 12".  None if `commit` is not a full commit hash, if `error` names
         no line, if tree_path returns None, if the file has fewer lines than the line
-        number, if git fails, or if the clone is shallow and its history ends before the
-        commit that last changed the line, so that git cannot name that commit.
+        number, if git fails, if the clone is shallow and its history ends before the
+        commit that last changed the line, so that git cannot name that commit, or if
+        `get_merged_base` is not None and the clone is shallow, `get_merged_base`
+        returns None, or merge_keeps_file returns False.
     """
     location = SourceLocation.from_diagnostic(error)
     if not COMMIT_HASH_RE.fullmatch(commit) or not location:
@@ -3193,6 +3224,12 @@ def error_line_last_change(error: str, commit: str) -> str | None:
     if repository is None:
         return None
     top_level, shallow = repository.splitlines()
+    if get_merged_base is not None:
+        if shallow != "false":
+            return None
+        merged_base = get_merged_base()
+        if merged_base is None or not merge_keeps_file(commit, merged_base, location.file, path):
+            return None
     line = location.line
     # `git log -L` resolves the file's name from the current directory.
     output = git_output(
@@ -3211,6 +3248,78 @@ def error_line_last_change(error: str, commit: str) -> str | None:
     if not parents and shallow != "false":
         return None
     return f"commit {hash_[:10]} ({summary}) last changed line {line}"
+
+
+def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
+    """Return True if a merge of `head` into `base` has the same file `path` as `head` has.
+
+    The merge is the one that `git merge-tree --write-tree` makes, in the repository of
+    the current directory.  Like the merge that GitHub makes for a pull request, it
+    detects renames, so it can change `path` even if `base` has no file `path`, as when
+    `head` renamed a file to `path` and `base` changed that file under its old name.  If
+    `head` and `base` have more than one merge base, as after criss-cross merges, git and
+    GitHub can merge them in different ways, so this returns False.  This also returns
+    False if tree_path resolves `file` in the merge to a path other than `path`, as it
+    does if `base` added a file whose name is a longer suffix of `file`.
+
+    Args:
+        head: the full hash of a commit, such as "d3cf9464bf...".
+        base: the full hash of the commit into which a merge merged `head`.
+        file: the name of a source file in a compiler's diagnostic, such as
+            "/checkout/src/A.java".
+        path: the name to which tree_path resolves `file` in the tree of `head`, such as
+            "src/A.java".
+
+    Returns:
+        True if tree_path resolves `file` to `path` in the merge and the merge has the
+        same file `path` as `head` has.  False if it might not, if the merge has
+        conflicts, if git is older than 2.38, which introduced `git merge-tree
+        --write-tree`, or if the repository does not hold `head` or `base`.
+    """
+    if not COMMIT_HASH_RE.fullmatch(base):
+        return False
+    merge_bases = git_output(["merge-base", "--all", head, base])
+    if merge_bases is None or len(merge_bases.split()) != 1:
+        return False
+    # `git merge-tree` exits with status 1, so git_output returns None, if the merge has
+    # conflicts.  Otherwise it writes only the hash of the merge's tree.
+    merged = git_output(["merge-tree", "--write-tree", head, base])
+    if merged is None or tree_path(file, merged.strip()) != path:
+        return False
+    # `git diff --quiet` exits with status 1, so git_output returns None, if the file
+    # differs.
+    unchanged = git_output(["diff", "--quiet", head, merged.strip(), "--", f":(top,literal){path}"])
+    return unchanged is not None
+
+
+def gha_merged_base(repo: str, job: int, head: str) -> str | None:
+    """Return the commit into which GitHub Actions job `job` merged commit `head`.
+
+    A workflow run for a "pull_request" event builds the merge commit that GitHub made of
+    the pull request's head and its base, which "refs/pull/N/merge" names.  The run names
+    only the head commit (its "head_sha"), and the base can have changed since the run.
+    actions/checkout names both commits in the log of the job's checkout step, a step
+    that usually succeeds, so this reads the job's whole log from the GitHub API.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of a run of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+        head: the full hash of the head commit of the job's run, such as "d3cf9464bf...".
+
+    Returns:
+        The full hash of the base commit, as in the line that GHA_CHECKOUT_MERGE_RE
+        matches, or None if the GitHub API does not serve the job's log or if the log
+        shows no checkout of a merge of `head`.
+    """
+    try:
+        log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    except request_util.REQUEST_ERRORS:
+        return None
+    return next(
+        (match["base"] for match in GHA_CHECKOUT_MERGE_RE.finditer(log) if match["head"] == head),
+        None,
+    )
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -4267,6 +4376,7 @@ class Rerunner:
         examination: LogExamination,
         timed_out: bool = False,
         commit: str | None = None,
+        get_merged_base: Callable[[], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -4275,9 +4385,9 @@ class Rerunner:
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
-        the line of examination.error, as error_line_last_change returns it.  If
-        examination.test_failure is not None, it follows on another line, after
-        "    first test failure: ".
+        the line of examination.error, as error_line_last_change returns it for `commit`
+        and `get_merged_base`.  If examination.test_failure is not None, it follows on
+        another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -4287,12 +4397,16 @@ class Rerunner:
             job: the name of a job, such as "build".
             examination: what the job's log shows, as examine_log returns it.
             timed_out: True if the job ran longer than its time limit.
-            commit: the full hash of the commit that the job built, such as
+            commit: the full hash of the commit that the job built, or of the head commit
+                that the job merged into the commit that `get_merged_base` returns, such as
                 "d3cf9464bf...", or None if it is unknown.
+            get_merged_base: a function of no arguments that returns the full hash of the
+                commit into which the job merged `commit`, or None if it cannot tell
+                which commit; or None if the job built `commit` itself.
         """
         if commit and examination.error:
             examination = examination._replace(
-                last_change=error_line_last_change(examination.error, commit)
+                last_change=error_line_last_change(examination.error, commit, get_merged_base)
             )
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
@@ -5418,12 +5532,21 @@ class Rerunner:
                     continue
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
-                    commit = (
-                        run_json.get("head_sha")
-                        if run_json.get("event") in GITHUB_EVENTS_BUILDING_HEAD
-                        else None
+                    commit = run_json.get("head_sha")
+                    get_merged_base = None
+                    if run_json.get("event") == "pull_request":
+                        if commit:
+                            # gha_merged_base reads the job's whole log, which costs a
+                            # request, so error_line_last_change calls it only if it can
+                            # use the base.
+                            get_merged_base = functools.partial(
+                                gha_merged_base, repo, job["id"], commit
+                            )
+                    elif run_json.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
+                        commit = None
+                    self.report_real_failure(
+                        job["name"], examination, timed_out, commit, get_merged_base
                     )
-                    self.report_real_failure(job["name"], examination, timed_out, commit)
                     record_job_failed_steps()
                     if self.stopped:
                         return
