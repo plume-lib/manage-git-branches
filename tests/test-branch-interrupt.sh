@@ -18,6 +18,8 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 COMMANDS_DIR="$(CDPATH='' cd -- "${TESTS_DIR}/.." && pwd -P)" || exit 1
 
 . "${TESTS_DIR}/lib-git-test-env.sh"
+# shellcheck source=common-test-functions.sh
+. "${TESTS_DIR}/common-test-functions.sh"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")"
 # The signal handlers re-raise the signal with the handler removed, so that
@@ -137,17 +139,6 @@ fi
 exit "\${git_status}"
 INNER
   chmod +x "${FAKE_GIT_BIN}/git"
-}
-
-## Runs the command "$@" with SIGINT at its default disposition.  A shell
-## without job control starts a background command with SIGINT ignored, as
-## `fix-ci` and `tests/run-tests.sh &` do, and a shell cannot trap or reset a
-## signal that was ignored when it started.  If the branch scripts inherited
-## that, they would ignore the interrupts that this test sends them.  Perl can
-## reset the disposition before it runs the command.
-with_default_sigint() {
-  perl -e '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "cannot run $ARGV[0]: $!\n"' \
-    -- "$@"
 }
 
 ## Runs the given branch script on the given branch, in MAIN_DIR and with the

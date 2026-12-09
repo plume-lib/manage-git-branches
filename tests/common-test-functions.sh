@@ -358,3 +358,16 @@ stop_stand_in_agent() {
   kill "${agent_pid}" 2> /dev/null || true
   wait "${agent_pid}" 2> /dev/null || true
 }
+
+## Usage: with_default_sigint COMMAND [ARGUMENT ...]
+## Runs COMMAND with SIGINT at its default disposition, and exits with its
+## status.  A shell without job control starts a background command with
+## SIGINT ignored, as `fix-ci` and `tests/run-tests.sh &` do, and a shell
+## cannot trap or reset a signal that was ignored when it started.  A command
+## that inherited that disposition would ignore the SIGINT that a test sends
+## it, so a test of interrupt handling runs the command through this
+## function.  Perl can reset the disposition before it runs the command.
+with_default_sigint() {
+  perl -e '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "cannot run $ARGV[0]: $!\n"' \
+    -- "$@"
+}
