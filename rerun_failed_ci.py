@@ -330,6 +330,16 @@ failed tests, at most 10 of them, as in "; failed test classes: ValueTest,
 ValueUncheckedDefaultsTest".  A caller can use these suffixes to learn which task (and
 which tests) to run to reproduce the failure, and which error to fix first.
 
+A job of a finished CircleCI workflow does not run if a job that it requires failed or
+was cancelled, so the job does not test a fix of the failed jobs.  For each set of
+failed or cancelled jobs that such jobs require, directly or through other jobs that did
+not run, this command prints a line "  Not run, because JOBS did not succeed: " followed
+by the names of the jobs that did not run, as in "  Not run, because systemTest-jdk25
+did not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names
+if they require no failed or cancelled job.  It prints no such line for a URL of a
+CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
+jobs that did not run.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -4061,17 +4071,14 @@ class Rerunner:
             self.not_rerun(f"CircleCI workflow {wf['name']} is still in progress")
 
         try:
-            failed_jobs = [
-                j
-                for j in ci_build.circleci_items(f"/v2/workflow/{workflow}/job")
-                if j["status"] in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}
-            ]
+            jobs = list(ci_build.circleci_items(f"/v2/workflow/{workflow}/job"))
         except request_util.REQUEST_ERRORS as e:
             self.warn(
                 f"cannot read the jobs of CircleCI workflow {workflow}: {request_util.failure(e)}",
                 in_progress=in_progress,
             )
             return
+        failed_jobs = [j for j in jobs if j["status"] in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}]
         if only_job is not None:
             failed_jobs = [j for j in failed_jobs if j.get("job_number") == only_job]
             if not failed_jobs:
@@ -4162,6 +4169,11 @@ class Rerunner:
 
         if in_progress:
             return
+        # Rerunning the workflow from its failed jobs, as this does below if every failed
+        # job failed transiently, also runs the jobs that did not run.
+        if only_job is None and (not all_transient or attempts >= self.max_attempts):
+            for line in circleci_not_run_lines(jobs):
+                print(line)
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -5388,6 +5400,69 @@ def circleci_job_output(slug: str, job: int) -> CircleciJobOutput:
                     m["message"] for m in request_util.request("GET", action["output_url"])
                 )
     return CircleciJobOutput(details, "\n".join(output))
+
+
+def circleci_not_run_lines(jobs: list[dict[str, Any]]) -> list[str]:
+    """Return lines that name the jobs of `jobs` that did not run.
+
+    A job of a finished workflow does not run if a job that it requires, directly or
+    through other jobs, did not succeed.  Such a job tests nothing, so a fix of the jobs
+    that failed can fail in it.
+
+    Args:
+        jobs: the jobs of a CircleCI workflow that has finished, each as a dict parsed
+            from the CircleCI API's JSON, with keys such as "id", "name", "status", and
+            "dependencies" (the ids of the jobs that the job requires).
+
+    Returns:
+        For each set of failed or cancelled jobs that the jobs that did not run require,
+        a line "  Not run, because JOBS did not succeed: " followed by the names of the
+        jobs that did not run because of them, in the order of `jobs`, as in "  Not run,
+        because systemTest-jdk25 did not succeed: systemTest-jdk11, systemTest-jdk17".
+        JOBS is the names of the failed or cancelled jobs, separated by ", ", in the order
+        of `jobs`.  A job that did not run, but that requires no failed or cancelled job,
+        is named in a line "  Not run: " followed by the names of such jobs.  The lines
+        are in the order of the first job that each names.
+    """
+    by_id = {job["id"]: job for job in jobs}
+    position = {job["id"]: i for i, job in enumerate(jobs)}
+
+    @functools.cache
+    def blockers(job_id: str) -> frozenset[str]:
+        """Return the ids of the failed or cancelled jobs that the job `job_id` requires.
+
+        Args:
+            job_id: the id of a job of `jobs`.
+
+        Returns:
+            The ids of the failed or cancelled jobs that the job requires, directly or
+            through jobs that did not run.
+        """
+        result: set[str] = set()
+        for dependency in by_id[job_id].get("dependencies") or []:
+            status = by_id.get(dependency, {}).get("status")
+            if status in {*CIRCLECI_FAILED, CIRCLECI_CANCELLED}:
+                result.add(dependency)
+            elif status == "not_run":
+                result |= blockers(dependency)
+        return frozenset(result)
+
+    # Maps each set of failed or cancelled jobs to the names of the jobs that did not run
+    # because of them.
+    groups: dict[frozenset[str], list[str]] = {}
+    for job in jobs:
+        if job["status"] == "not_run":
+            groups.setdefault(blockers(job["id"]), []).append(job["name"])
+    lines = []
+    for blocking, names in groups.items():
+        if blocking:
+            blocking_names = ", ".join(
+                by_id[i]["name"] for i in sorted(blocking, key=position.__getitem__)
+            )
+            lines.append(f"  Not run, because {blocking_names} did not succeed: {', '.join(names)}")
+        else:
+            lines.append(f"  Not run: {', '.join(names)}")
+    return lines
 
 
 def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
