@@ -1211,8 +1211,8 @@ git_rebase_onto() {
 
   if [ "$(git rev-parse --verify HEAD)" != "${orig_head}" ]; then
     # The rebase rewrote the branch, so a plain push would be refused.  The
-    # push names the branch, so that it pushes no other branch, as a plain
-    # `git push` does when `push.default` is "matching" (see `push_target`).
+    # push names the branch, so that it pushes no other branch, unlike a plain
+    # `git push` when `push.default` is "matching" (see `push_target`).
     if ! push_target .; then
       reset_to_orig_head
       return 1

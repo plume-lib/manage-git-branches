@@ -1524,8 +1524,8 @@ merge_build_push() {
   fi
 
   merge_build_push_step='pushing'
-  # Name the branch, so that the push pushes no other branch, as a plain
-  # `git push` does when `push.default` is "matching" (see `push_target`).
+  # Name the branch, so that the push pushes no other branch, unlike a plain
+  # `git push` when `push.default` is "matching" (see `push_target`).
   if ! push_target "$(pwd)"; then
     return 1
   fi

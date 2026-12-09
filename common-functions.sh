@@ -1125,13 +1125,103 @@ fetch_remote() {
   printf '%s\n' "${remote_result}"
 }
 
+## Usage: push_refspec_target DIRECTORY REMOTE SOURCE
+## Prints the full name of the ref, such as "refs/heads/feature" or
+## "refs/for/main", that the refspecs of `remote.REMOTE.push` in DIRECTORY
+## make a plain `git push` push SOURCE to.  SOURCE is the full name of the
+## branch that is checked out in DIRECTORY, such as "refs/heads/feature".
+## Prints nothing if the refspecs do not push SOURCE, as when none names it or
+## a negative refspec such as "^refs/heads/feature" excludes it.
+##
+## Follows git's rules for a refspec, with an optional leading "+":  a
+## source of "HEAD" names SOURCE; a source without "refs/", such as
+## "feature" or "heads/feature", names a branch; a source with a "*" matches
+## SOURCE as a pattern, and the "*" of the destination stands for what the
+## "*" of the source matched; a refspec without a ":", such as "HEAD" or
+## "refs/heads/*", pushes to the ref of the same name as SOURCE; and a
+## destination without "refs/", such as "other", names a branch.  The
+## matching refspec ":" pushes SOURCE to the ref of the same name, even if
+## the remote lacks that ref, though git then does not push it.  If several
+## refspecs push SOURCE, prints the destination of the first.
+##
+## `%(push:remoteref)` of `git for-each-ref` would not do:  it prints nothing
+## for a refspec whose source is "HEAD" or that has no ":", and it prints a
+## destination without "refs/" as it is, such as "other".
+push_refspec_target() {
+  push_refspec_branch="${3#refs/heads/}"
+  push_refspec_result=''
+  push_refspec_excluded=0
+  # A here-document, unlike a pipe, runs the loop in this shell, so that the
+  # loop's assignments last after it.
+  while IFS= read -r push_refspec; do
+    push_refspec="${push_refspec#+}"
+    push_refspec_negative=0
+    case "${push_refspec}" in
+      ^*)
+        push_refspec_negative=1
+        push_refspec="${push_refspec#^}"
+        ;;
+    esac
+    case "${push_refspec}" in
+      *:*)
+        push_refspec_src="${push_refspec%%:*}"
+        push_refspec_dst="${push_refspec#*:}"
+        ;;
+      *)
+        push_refspec_src="${push_refspec}"
+        push_refspec_dst=''
+        ;;
+    esac
+    # ${push_refspec_star} is the part of SOURCE that the "*" of a pattern
+    # source matches.
+    push_refspec_star=''
+    case "${push_refspec_src}" in
+      '')
+        # ":" pushes each branch that the remote has too; ":DST" deletes DST.
+        [ -z "${push_refspec_dst}" ] || continue
+        ;;
+      HEAD | "$3" | "heads/${push_refspec_branch}" | "${push_refspec_branch}") ;;
+      *'*'*)
+        push_refspec_prefix="${push_refspec_src%%\**}"
+        push_refspec_suffix="${push_refspec_src#*\*}"
+        case "$3" in
+          "${push_refspec_prefix}"*"${push_refspec_suffix}") ;;
+          *) continue ;;
+        esac
+        push_refspec_star="${3#"${push_refspec_prefix}"}"
+        push_refspec_star="${push_refspec_star%"${push_refspec_suffix}"}"
+        ;;
+      *) continue ;;
+    esac
+    if [ "${push_refspec_negative}" -eq 1 ]; then
+      push_refspec_excluded=1
+      continue
+    fi
+    [ -z "${push_refspec_result}" ] || continue
+    case "${push_refspec_dst}" in
+      '') push_refspec_result="$3" ;;
+      *'*'*) push_refspec_result="${push_refspec_dst%%\**}${push_refspec_star}${push_refspec_dst#*\*}" ;;
+      *) push_refspec_result="${push_refspec_dst}" ;;
+    esac
+    case "${push_refspec_result}" in
+      refs/*) ;;
+      *) push_refspec_result="refs/heads/${push_refspec_result}" ;;
+    esac
+  done << EOF
+$(git -C "$1" config --get-all "remote.$2.push")
+EOF
+  if [ "${push_refspec_excluded}" -eq 0 ]; then
+    printf '%s\n' "${push_refspec_result}"
+  fi
+}
+
 ## Usage: push_target DIRECTORY
 ## Sets ${push_target_remote} to the remote that a plain `git push` in
 ## DIRECTORY pushes the branch checked out there to, which is a remote's name
 ## such as "origin" or a URL such as "../myrepo.git"; sets
 ## ${push_target_source} to that branch's full name, such as
 ## "refs/heads/feature"; and sets ${push_target_ref} to the full name of the
-## remote's branch that the push updates, such as "refs/heads/feature".  So
+## remote's ref that the push updates, such as "refs/heads/feature".  So
 ##   git push "${push_target_remote}" "${push_target_source}:${push_target_ref}"
 ## pushes what a plain `git push` pushes for the checked-out branch, and
 ## nothing else.  A plain `git push` can push other branches too:  every
@@ -1140,8 +1230,9 @@ fetch_remote() {
 ##
 ## Follows git's rules, which differ from those of `push_remote`.  The remote
 ## is the one that `%(push:remotename)` names.  If `remote.REMOTE.push` is set,
-## the remote's branch is the one that its refspecs map the checked-out branch
-## to.  Otherwise, `push.default` determines it:  for "upstream", it is the
+## the remote's ref is the one that its refspecs map the checked-out branch to
+## (see `push_refspec_target`).  Otherwise, `push.default` determines it:  for
+## "upstream", it is the
 ## upstream branch; for "simple" (the default), "current", and "matching", it
 ## is the branch of the same name.
 ##
@@ -1150,7 +1241,7 @@ fetch_remote() {
 ## configured, if `push.default` is "nothing", if it is "upstream" and the
 ## remote is not that of the upstream branch, if it is "simple", the remote
 ## is that of the upstream branch, and the upstream branch has another name,
-## or if the refspecs of `remote.REMOTE.push` do not name the branch.  Also
+## or if the refspecs of `remote.REMOTE.push` do not push the branch.  Also
 ## returns 1 if `remote.REMOTE.mirror` is set:  then a plain `git push` pushes
 ## every ref, forcibly, and git refuses to push a refspec.
 push_target() {
@@ -1167,8 +1258,8 @@ push_target() {
   elif [ "$(git -C "$1" config --bool --get "remote.${push_target_remote}.mirror")" = true ]; then
     push_target_reason="remote.${push_target_remote}.mirror is set, so \`git push\` would push every ref"
   elif [ -n "$(git -C "$1" config --get-all "remote.${push_target_remote}.push")" ]; then
-    push_target_ref="$(git -C "$1" for-each-ref --format='%(push:remoteref)' "${push_target_source}")"
-    push_target_reason="remote.${push_target_remote}.push is set and does not name it"
+    push_target_ref="$(push_refspec_target "$1" "${push_target_remote}" "${push_target_source}")"
+    push_target_reason="remote.${push_target_remote}.push is set and does not push it"
   else
     push_target_merge="$(git -C "$1" config --get-all "branch.${push_target_branch}.merge")"
     if [ "$(git -C "$1" config --get "branch.${push_target_branch}.remote")" = "${push_target_remote}" ]; then

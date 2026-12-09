@@ -367,6 +367,36 @@ elif ! grep -q 'remote.github.mirror is set' "${testdir}/errors"; then
 fi
 git -C "${fork}" config --unset remote.github.mirror
 
+# A branch that a plain `git push` would not push is refused, before the pull:
+# when the refspecs of `remote.github.push` do not name it, when
+# `push.default` is "nothing", and when `push.default` is "upstream" and the
+# branch pushes to a remote other than that of its upstream branch.  The
+# current branch's upstream branch still has the new commit, which must not be
+# pulled.
+for setting in 'remote.github.push=refs/heads/other:refs/heads/other' \
+  'push.default=nothing' 'push.default=upstream'; do
+  setting_name="${setting%%=*}"
+  setting_value="${setting#*=}"
+  case "${setting}" in
+    remote.github.push=*) reason='remote.github.push is set and does not push it' ;;
+    push.default=nothing) reason='push.default is "nothing"' ;;
+    *)
+      reason='push.default is "upstream" and it pushes to'
+      git -C "${fork}" config branch.feature.pushRemote "${fork_remote}"
+      ;;
+  esac
+  git -C "${fork}" config "${setting_name}" "${setting_value}"
+  if pull_upstream_nocompile "${fork}"; then
+    fail "${setting}: succeeded"
+  elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
+    fail "${setting}: pulled"
+  elif ! grep -q "cannot be pushed:  ${reason}" "${testdir}/errors"; then
+    fail "${setting}: wrong message: $(cat "${testdir}/errors")"
+  fi
+  git -C "${fork}" config --unset "${setting_name}"
+  git -C "${fork}" config --unset branch.feature.pushRemote || true
+done
+
 # In a triangular workflow, a branch that matches the branch it pulls from but
 # not the branch it pushes to is pushed, even though there is nothing to merge.
 # The branch pulls from `github/feature` and pushes to `push/feature`, which
@@ -396,19 +426,22 @@ git -C "${fork}" remote remove push
 # Only the current branch is pushed, even when a plain `git push` would push
 # other branches too.  The fork's branch "side" has a commit that the fork's
 # remote lacks, so a plain `git push` would push it when `push.default` is
-# "matching" or when `remote.github.push` names every branch.
+# "matching" or when `remote.github.push` names every branch.  A
+# `remote.github.push` of "HEAD", for which `%(push:remoteref)` prints
+# nothing, pushes the current branch too.
 git -C "${fork_remote}" branch side refs/heads/feature
 git -C "${fork}" fetch -q github
 git -C "${fork}" branch -q side github/side
 unpushed="$(git -C "${fork}" commit-tree -p side -m "not to be pushed" 'side^{tree}')"
 git -C "${fork}" update-ref refs/heads/side "${unpushed}"
 side_before="$(git -C "${fork_remote}" rev-parse refs/heads/side)"
-for setting in push.default remote.github.push; do
-  case "${setting}" in
-    push.default) git -C "${fork}" config push.default matching ;;
-    *) git -C "${fork}" config "${setting}" 'refs/heads/*:refs/heads/*' ;;
-  esac
-  commit_file "${fork}" "only-${setting}.txt" 'only the current branch'
+setting_number=0
+for setting in 'push.default=matching' 'remote.github.push=refs/heads/*:refs/heads/*' \
+  'remote.github.push=HEAD'; do
+  setting_name="${setting%%=*}"
+  setting_number=$((setting_number + 1))
+  git -C "${fork}" config "${setting_name}" "${setting#*=}"
+  commit_file "${fork}" "only-${setting_number}.txt" 'only the current branch'
   if ! pull_upstream_nocompile "${fork}"; then
     fail "${setting}: failed: $(cat "${testdir}/errors")"
   elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
@@ -416,7 +449,7 @@ for setting in push.default remote.github.push; do
   elif [ "$(git -C "${fork_remote}" rev-parse refs/heads/side)" != "${side_before}" ]; then
     fail "${setting}: pushed another branch"
   fi
-  git -C "${fork}" config --unset "${setting}"
+  git -C "${fork}" config --unset "${setting_name}"
 done
 git -C "${fork}" branch -q -D side
 git -C "${fork_remote}" branch -q -D side
