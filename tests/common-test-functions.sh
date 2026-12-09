@@ -308,3 +308,53 @@ script_shell() {
       ;;
   esac
 }
+
+## Usage: make_stand_in_agent DIRECTORY
+## Makes, in DIRECTORY, an executable `claude` that stands in for an AI agent
+## for `is-agent-working` and `agent_working_in`:  a copy of `sleep`, or,
+## where that copy cannot run, as for a `sleep` that is a link to a
+## multi-call binary, a script that runs until it is killed.  On Linux, `ps`
+## names either one "claude".  `start_stand_in_agent` runs it.
+make_stand_in_agent() {
+  stand_in_agent="$1/claude"
+  if cp -- "$(command -v sleep)" "${stand_in_agent}" 2> /dev/null \
+    && "${stand_in_agent}" 0 > /dev/null 2>&1; then
+    stand_in_agent_args=100000
+  else
+    printf '#!/bin/sh\nwhile :; do sleep 1; done\n' > "${stand_in_agent}"
+    chmod +x "${stand_in_agent}"
+    stand_in_agent_args=''
+  fi
+}
+
+## Usage: start_stand_in_agent DIRECTORY
+## Starts, in the background, the stand-in agent that `make_stand_in_agent`
+## made, with DIRECTORY as its current directory, and sets ${agent_pid} to its
+## process id.  Returns 0 once `ps` names it "claude".  Returns 1, after
+## stopping it, if `ps` does not name it "claude" within 10 seconds, as on a
+## system where `ps` names a script after its interpreter; the caller then
+## skips its tests of agents.
+start_stand_in_agent() {
+  # ${stand_in_agent_args} is empty or one word.
+  # shellcheck disable=SC2086
+  (cd -- "$1" && exec "${stand_in_agent}" ${stand_in_agent_args}) &
+  agent_pid=$!
+  agent_tries=0
+  # Until the subshell runs `exec`, `ps` names it after the shell.
+  while [ "$(basename -- "$(ps -o comm= -p "${agent_pid}" 2> /dev/null)")" != claude ]; do
+    agent_tries=$((agent_tries + 1))
+    if [ "${agent_tries}" -gt 10 ]; then
+      stop_stand_in_agent
+      return 1
+    fi
+    sleep 1
+  done
+  return 0
+}
+
+## Usage: stop_stand_in_agent
+## Stops the stand-in agent whose process id is ${agent_pid}.
+stop_stand_in_agent() {
+  kill "${agent_pid}" 2> /dev/null || true
+  wait "${agent_pid}" 2> /dev/null || true
+}

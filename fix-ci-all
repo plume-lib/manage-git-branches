@@ -29,12 +29,19 @@
 # as it does when it cannot update a pull request's description, this command
 # continues.
 #
-# A pull request is skipped if someone else opened it, or if `gh pr view`
-# shows it in none of its working copy directories.  Fixing another person's
-# pull request is that person's job, and the push would usually be refused,
-# after the Claude Code session had run.  A directory where `gh pr view` shows
-# a different pull request, such as a clone of the upstream repository with a
-# branch of the same name, would make `fix-ci` work on that pull request.
+# A pull request is skipped if someone else opened it, if `gh pr view`
+# shows it in none of its working copy directories, or if an AI agent, such
+# as a Claude Code session, is working in any of its working copy
+# directories, as `is-agent-working` determines without starting an agent.
+# Fixing another person's pull request is that person's job, and the push
+# would usually be refused, after the Claude Code session had run.  A
+# directory where `gh pr view` shows a different pull request, such as a
+# clone of the upstream repository with a branch of the same name, would make
+# `fix-ci` work on that pull request.  An agent that is working in any
+# directory of the pull request could be fixing the same failure and pushing
+# to the same branch, and in the chosen directory `fix-ci` would also change
+# the working tree under it; this command lists such pull requests at the
+# end, and they make its exit status 1.
 #
 # `fix-ci` runs in one directory at a time, because each run can start a
 # Claude Code session, which is interactive unless a CLAUDE-OPTION such as
@@ -57,7 +64,8 @@
 # not one of the above options is a usage error.
 #
 # The exit status is 0 if `pr-status` and every run of `fix-ci` succeeded,
-# and 1 otherwise.  It is 2 for a usage error.
+# and no pull request was skipped because an AI agent was working in one of
+# its directories; it is 1 otherwise.  It is 2 for a usage error.
 
 SCRIPT_NAME="$(basename -- "$0")"
 
@@ -105,6 +113,8 @@ if [ ! -r "${SCRIPT_DIR}/common-functions.sh" ]; then
 fi
 # shellcheck source=common-functions.sh
 . "${SCRIPT_DIR}/common-functions.sh"
+# `agent_working_in` runs git in other directories.
+unset_git_location_variables
 
 usage() {
   echo "Usage: ${SCRIPT_NAME} [--dry-run] [--no-pr-status] [-C DIR] [-- CLAUDE-OPTION...]"
@@ -217,6 +227,9 @@ tab="$(printf '\t')"
 candidates="${temp_dir}/candidates"
 # The pull requests for which `fix-ci` failed, one per line.
 failed=""
+# The pull requests that were skipped because an AI agent was working in
+# one of their directories, one per line.
+agent_skipped=""
 # The loop reads the pull requests from file descriptor 3, so that `fix-ci`
 # and Claude Code can use the standard input.
 while IFS="${tab}" read -r url author head dirs <&3; do
@@ -260,6 +273,22 @@ while IFS="${tab}" read -r url author head dirs <&3; do
       "working copy directories"
     continue
   fi
+  # Skip the pull request if an AI agent is working in any of its
+  # directories.  `agent_working_in` names each agent that it finds.
+  agent_dir=""
+  while IFS= read -r candidate; do
+    if agent_working_in "${base}/${candidate}" < /dev/null; then
+      agent_dir="${candidate}"
+      break
+    fi
+  done < "${candidates}"
+  if [ -n "${agent_dir}" ]; then
+    echo "${SCRIPT_NAME}: skipping ${url}, because an AI agent is working in ${agent_dir}"
+    agent_skipped="${agent_skipped}${url} (in ${agent_dir})
+"
+    status=1
+    continue
+  fi
   if [ "${dry_run}" = true ]; then
     echo "Would run fix-ci in ${dir} for ${url}"
     continue
@@ -271,6 +300,11 @@ while IFS="${tab}" read -r url author head dirs <&3; do
     status=1
   fi
 done 3< "${failing}"
+
+if [ -n "${agent_skipped}" ]; then
+  echo "${SCRIPT_NAME}: fix-ci did not run for these pull requests, because an AI agent was working in one of their directories:" >&2
+  printf '%s' "${agent_skipped}" >&2
+fi
 
 if [ -n "${failed}" ]; then
   echo "${SCRIPT_NAME}: fix-ci failed for:" >&2
