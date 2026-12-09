@@ -62,16 +62,28 @@ create_repositories() {
 ## expansion but still searches PATH, so putting this command first on PATH
 ## makes it the one that runs.
 ##
-## The script may run `cp` from a subshell, whose command line is the
-## script's own.  A real interrupt reaches every process in the foreground
-## process group, so the signal goes to the parent and to each ancestor that
-## shares its command line, which ends at the script itself.  The signal goes
-## to the outermost of them first.  A shell that receives a signal for which
-## it has a trap while it waits for a foreground command runs the trap only
-## after the command finishes, so the script, which has such a trap, cannot
-## exit before the signal reaches its subshell.  If the signal went to the
-## subshell first, the subshell could die, and the script could report that
-## the copy failed and exit, before the signal reached the script.
+## The script can run `cp` from a subshell, or from nested subshells, each of
+## whose command line is the script's own.  A real interrupt reaches every
+## process in the foreground process group, so the signal goes to the parent
+## and to each ancestor that shares its command line, which ends at the script
+## itself.  The signal goes to the outermost of them first.  While a shell
+## waits for a foreground command, if it receives a signal for which it has a
+## trap, it runs the trap only after the command finishes.  The script has
+## such a trap, so the script cannot exit before the signal reaches its
+## outermost subshell.  The script can exit before the signal reaches an inner
+## subshell, but that is harmless:  each inner subshell waits for this `cp`,
+## which signals the inner subshell before exiting, so no inner subshell can
+## go on copying.
+##
+## That reasoning describes dash, the /bin/sh of Debian and Ubuntu, in which a
+## subshell with no trap dies as soon as it receives SIGINT.  If the signal
+## went to the outermost subshell first, the subshell could die, and the
+## script could report that the copy failed and exit, before the signal
+## reached the script.  In bash, the /bin/sh of macOS, a subshell that
+## receives SIGINT while it waits for a foreground command goes on if the
+## command exits normally, as this `cp` does.  Under bash, the subshell copies
+## the remaining entries, each with this `cp`, and then the script runs its
+## trap, so the test still passes.
 create_interrupting_cp() {
   mkdir -p "${FAKE_BIN}"
   cat > "${FAKE_BIN}/cp" << 'INNER'
