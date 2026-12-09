@@ -615,14 +615,17 @@ The commands are:
   line also names the commit that last changed the line of the error, as in
   "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
   reader can tell whether the pull request's own commits caused the error.
-  It omits that commit for a GitHub Actions run of an event other than
-  `push`, `workflow_dispatch`, `schedule`, and `merge_group`, such as a
-  `pull_request` event, which builds a merge commit that the run does not
-  name.  It also omits that commit for an Azure Pipelines build of a pull
-  request, which builds a merge commit, unless the clone holds that commit;
-  if the error is in a submodule or in another repository that the job
-  cloned; and if the clone is shallow and its history ends before the
-  commit that last changed the line.
+  For a GitHub Actions run of a `pull_request` event, which builds a merge
+  of the pull request's head into its base, it names that commit only if the
+  job's log names the base, the clone holds the base, and the base has not
+  changed the file since the merge base of the head and the base, so that the
+  merge has the same file as the head has.  It omits that commit for a GitHub
+  Actions run of an event other than `pull_request`, `push`,
+  `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
+  commit for an Azure Pipelines build of a pull request, which builds a merge
+  commit, unless the clone holds that commit; if the error is in a submodule
+  or in another repository that the job cloned; and if the clone is shallow
+  and its history ends before the commit that last changed the line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
