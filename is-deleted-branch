@@ -85,8 +85,10 @@
 # so such a branch is "cannot tell" (status 3) rather than "deleted".
 #
 # A branch's upstream configuration is its own if it names a branch of the
-# same name or a ref that is not a branch, or if the clone records a push to
-# the branch that it names, as `git push -u REMOTE BRANCH:OTHER` leaves.
+# same name or a ref that is not a branch, if the clone records a push of
+# BRANCH to the branch OTHER that it names, as `git push -u REMOTE
+# BRANCH:OTHER` leaves, or if no fetch refspec of the clone maps OTHER to a
+# remote-tracking ref, as in a clone that `git clone --single-branch` made.
 # Otherwise the configuration names someone else's branch:
 # `git checkout -b BRANCH REMOTE/OTHER` sets it to OTHER, the branch that
 # BRANCH started from.  The deletion of OTHER says nothing about BRANCH, so

@@ -267,6 +267,34 @@ for renamed in renamed-dead renamed-live; do
     "${renamed}:${renamed}-remote"
 done
 
+## A working tree in a clone that `git clone --single-branch` made, whose
+## branch was pushed under another name.  No fetch refspec maps the remote
+## branch to a remote-tracking ref, so nothing in the clone shows the
+## upstream configuration to be someone else's.
+singlebranch="${testdir}/myrepo-branch-singlebranch"
+git clone -q --single-branch -b live "${remote}" "${singlebranch}"
+git -C "${singlebranch}" checkout -q -b singlebranch
+git -C "${singlebranch}" push -q -u origin singlebranch:singlebranch-remote
+
+## A working tree whose branch was started from a remote branch that the
+## same clone pushed earlier, from a local branch of that name.  The push that
+## the remote-tracking ref's reflog records is not a push of this branch,
+## which holds a file that it never pushed.  The remote branch is deleted
+## below.  The push gets a time in the past, because reflog times have a
+## resolution of one second.
+pushedother="${testdir}/myrepo-branch-pushedother"
+git clone -q "${remote}" "${pushedother}"
+git -C "${pushedother}" checkout -q -b pushed-dead
+echo 'pushed' > "${pushedother}/pushed.txt"
+git -C "${pushedother}" add pushed.txt
+git -C "${pushedother}" commit -q -m 'Commit on a branch that is pushed'
+GIT_COMMITTER_DATE='@1600000000 +0000' git -C "${pushedother}" push -q origin \
+  pushed-dead
+git -C "${pushedother}" checkout -q -b pushedother origin/pushed-dead
+echo 'unpushed' > "${pushedother}/unpushed.txt"
+git -C "${pushedother}" add unpushed.txt
+git -C "${pushedother}" commit -q -m 'Unpushed commit'
+
 ## Make the remote's "live" branch have a commit that the working tree lacks.
 ## A `git pull` in the working tree would fetch this commit.
 (
@@ -300,9 +328,10 @@ git -C "${superproject}" -c protocol.file.allow=always submodule add -q \
 git -C "${superproject}" commit -q -m 'Add the submodule'
 submodule="${superproject}/sub"
 
-## Delete the "dead" branch in the remote, and the remote branch that
-## "renamed-dead" was pushed to.
-git -C "${testdir}/setup" push -q origin --delete dead renamed-dead-remote
+## Delete the "dead" branch in the remote, the remote branch that
+## "renamed-dead" was pushed to, and the one that "pushedother" started from.
+git -C "${testdir}/setup" push -q origin --delete dead renamed-dead-remote \
+  pushed-dead
 
 ## Pruning the working tree above deletes its remote-tracking ref for the
 ## deleted branch, and the ref's reflog along with it.
@@ -550,6 +579,10 @@ expect_status 0 "${testdir}/myrepo-branch-renamed-dead" \
   'branch that was pushed under another name, which was deleted in the remote'
 expect_status 1 "${testdir}/myrepo-branch-renamed-live" \
   'branch that was pushed under another name, which exists in the remote'
+expect_status 1 "${singlebranch}" \
+  'branch of a single-branch clone that was pushed under another name'
+expect_status 3 "${pushedother}" \
+  'unpushed branch started from a remote branch that the clone pushed earlier'
 expect_status 3 "${testdir}/myrepo-branch-detached" 'working tree with a detached HEAD'
 expect_status 3 "${testdir}/myrepo-branch-unborn" 'working tree whose branch has no commit'
 expect_status 1 "${testdir}/myrepo-branch-tag-upstream" \

@@ -102,20 +102,82 @@ is_deleted_branch_was_pushed() {
   return "${is_deleted_branch_was_pushed_result}"
 }
 
+## Usage: is_deleted_branch_pushed_from DIRECTORY TRACKING-REF BRANCH-REF
+## Returns 0 (true) if a reflog entry of TRACKING-REF, a remote-tracking ref
+## of the clone in DIRECTORY such as "refs/remotes/origin/OTHER", records a
+## push of the commit that BRANCH-REF, a local branch's ref such as
+## "refs/heads/BRANCH", held at the time of the push.  Returns 1 (false)
+## otherwise, including when either ref has no reflog.
+##
+## A push entry alone does not show which branch was pushed.  This clone
+## might have pushed OTHER from a local branch OTHER, and BRANCH might have
+## started from OTHER later.  Then BRANCH held no commit at the time of the
+## push, or held another commit.  Reflog times have a resolution of one
+## second, so BRANCH counts as holding the commit that the newest of its
+## entries no later than the push's second gives it.
+is_deleted_branch_pushed_from() {
+  {
+    git -C "$1" reflog show --date=unix --format='push %gd %H %gs' "$2" \
+      2> /dev/null
+    git -C "$1" reflog show --date=unix --format='branch %gd %H' "$3" \
+      2> /dev/null
+  } | awk '
+    # The second field is REF@{TIME}, such as "x@{1700000000}".  A ref name
+    # cannot contain "@{".
+    {
+      time = $2
+      sub(/.*@\{/, "", time)
+      sub(/\}$/, "", time)
+    }
+    $1 == "push" && / update by push$/ {
+      push_count++
+      push_time[push_count] = time + 0
+      push_commit[push_count] = $3
+    }
+    # `git reflog show` prints the newest entry first.
+    $1 == "branch" {
+      branch_count++
+      branch_time[branch_count] = time + 0
+      branch_commit[branch_count] = $3
+    }
+    END {
+      for (p = 1; p <= push_count; p++) {
+        held = ""
+        held_time = -1
+        for (b = 1; b <= branch_count; b++) {
+          # A tie keeps the entry that is listed first, the newer one.
+          if (branch_time[b] <= push_time[p] && branch_time[b] > held_time) {
+            held = branch_commit[b]
+            held_time = branch_time[b]
+          }
+        }
+        if (held == push_commit[p]) {
+          exit 0
+        }
+      }
+      exit 1
+    }
+  '
+}
+
 ## Usage: is_deleted_branch_own_refs DIRECTORY REMOTE BRANCH MERGE-REFS
-## Prints, one per line, each ref of MERGE-REFS that the clone in DIRECTORY
-## shows to be BRANCH's own ref in REMOTE, rather than another branch's.
-## MERGE-REFS is the value of `branch.BRANCH.merge`, which names refs in
+## Prints, one per line, each ref of MERGE-REFS that is BRANCH's own ref in
+## REMOTE, rather than another branch's, as far as the clone in DIRECTORY
+## shows.  MERGE-REFS is the value of `branch.BRANCH.merge`, which names refs in
 ## REMOTE, one per line, such as "refs/heads/BRANCH".
 ##
-## A ref "refs/heads/OTHER", where OTHER is not BRANCH, is BRANCH's own only
-## if a reflog entry records a push to a remote-tracking ref for it, as
-## `git push -u REMOTE BRANCH:OTHER` leaves.  Git also sets
-## `branch.BRANCH.merge` to such a ref when `git checkout -b BRANCH
-## REMOTE/OTHER` starts BRANCH from another branch, by default, and then OTHER
-## is someone else's branch, whose deletion says nothing about BRANCH.  A
-## remote-tracking ref at BRANCH's commit is no sign either way:  BRANCH
-## starts at OTHER's commit.
+## Git sets `branch.BRANCH.merge` to another branch's ref when
+## `git checkout -b BRANCH REMOTE/OTHER` starts BRANCH from OTHER, by default,
+## and then OTHER is someone else's branch, whose deletion says nothing about
+## BRANCH.  Git sets it so only if a fetch refspec of REMOTE maps
+## "refs/heads/OTHER" to the remote-tracking ref that BRANCH started from.
+## So a ref "refs/heads/OTHER", where OTHER is not BRANCH, is BRANCH's own if
+## no fetch refspec maps it to a remote-tracking ref, as in a clone that
+## `git clone --single-branch` made or when REMOTE is a URL.  Otherwise it is
+## BRANCH's own only if a reflog entry of the remote-tracking ref records a
+## push of BRANCH, as `git push -u REMOTE BRANCH:OTHER` leaves; see
+## `is_deleted_branch_pushed_from`.  A remote-tracking ref at BRANCH's commit
+## is no sign either way:  BRANCH starts at OTHER's commit.
 ##
 ## Every other ref is BRANCH's own:  "refs/heads/BRANCH", and a ref outside
 ## refs/heads/, such as "refs/tags/v1", which no command but `git config`
@@ -134,15 +196,18 @@ is_deleted_branch_own_refs() {
     case "${own_refs_ref}" in
       "refs/heads/$3") ;;
       refs/heads/*)
-        for own_refs_tracking_ref in $(is_deleted_branch_tracking_refs "$1" \
-          "$2" "${own_refs_ref}"); do
-          if git -C "$1" reflog show "${own_refs_tracking_ref}" 2> /dev/null \
-            | grep -q ': update by push$'; then
-            printf '%s\n' "${own_refs_ref}"
-            break
-          fi
-        done
-        continue
+        own_refs_tracking_refs="$(is_deleted_branch_tracking_refs "$1" "$2" \
+          "${own_refs_ref}")"
+        if [ -n "${own_refs_tracking_refs}" ]; then
+          for own_refs_tracking_ref in ${own_refs_tracking_refs}; do
+            if is_deleted_branch_pushed_from "$1" "${own_refs_tracking_ref}" \
+              "refs/heads/$3"; then
+              printf '%s\n' "${own_refs_ref}"
+              break
+            fi
+          done
+          continue
+        fi
         ;;
       *) ;;
     esac
