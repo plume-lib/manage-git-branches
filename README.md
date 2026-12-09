@@ -389,10 +389,16 @@ The commands are:
   git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
   which rejects arguments that read or write files outside those
   directories.  Git runs no hooks for the session, nor for this command's
-  git commands after the session, because a hook, such as one of prek,
-  can run a program that the session wrote in the working tree.  So your
-  hooks, such as a pre-commit hook that checks formatting, do not check the
-  session's commits; the pull request's CI does.
+  git commands after the first session, including those for other pull
+  requests, because a hook, such as one of prek, can run a program that the
+  session wrote in the working tree.  So your hooks, such as a pre-commit
+  hook that checks formatting, do not check the session's commits; the pull
+  request's CI does.  The setting that turns off hooks, `core.hooksPath`,
+  does not turn off a hook that your git configuration defines through
+  `hook.<name>.command`, so no session runs where your configuration
+  defines one, and after a session, this command pushes nothing and runs
+  `crreview-resolve` for no pull request where your configuration defines
+  one.
   After the session, this command checks the session's
   commits, pushes them, merges each fix into the branch of the pull request
   and into the branches of its dependents, and resolves the review threads.
@@ -603,6 +609,10 @@ The commands are:
   current branch).  In a clone of a fork, the pull request for a branch can
   be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
+  It names the commit that each build tested.  When it works on the pull
+  request for the current branch, and the current directory's HEAD has moved
+  on from that commit, it lists the newest few commits since then, which
+  might already fix the build's failures.
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.
@@ -610,6 +620,19 @@ The commands are:
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
   code and pushing the fix starts a new CI run.
+  Its line for such a job shows the compiler's first error.  If the current
+  directory is in a clone that holds the commit that the job built, the
+  line also names the commit that last changed the line of the error, as in
+  "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
+  reader can tell whether the pull request's own commits caused the error.
+  It omits that commit for a GitHub Actions run of an event other than
+  `push`, `workflow_dispatch`, `schedule`, and `merge_group`, such as a
+  `pull_request` event, which builds a merge commit that the run does not
+  name.  It also omits that commit for an Azure Pipelines build of a pull
+  request, which builds a merge commit, unless the clone holds that commit;
+  if the error is in a submodule or in another repository that the job
+  cloned; and if the clone is shallow and its history ends before the
+  commit that last changed the line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
