@@ -474,7 +474,7 @@ class FakeServer:
         }
 
     def circleci_jobs(
-        self, n: int, *pages: list[tuple[int, str]] | list[tuple[int, str, list[int]]]
+        self, n: int, *pages: list[tuple[int, str] | tuple[int, str, list[int]]]
     ) -> None:
         """Serve the jobs of the given CircleCI workflow.
 
@@ -3497,7 +3497,7 @@ class CircleciTest(RerunTestCase):
         )
 
     def test_not_run(self) -> None:
-        """The jobs that did not run because a job that they require failed are named."""
+        """rerun-failed-ci names each job that did not run because a job that it requires failed."""
         s = self.server
         url = f"https://app.circleci.com/workflow/{uuid(3)}"
         s.circleci_workflow(3, "failed")
@@ -3524,6 +3524,14 @@ class CircleciTest(RerunTestCase):
         # A URL of a job names no job that did not run.
         output = self.assert_reruns([], f"{url}/jobs/31")
         self.assertIn("job31: not transient", output)
+        self.assertNotIn("Not run", output)
+        # Rerunning the workflow from its failed jobs also runs the jobs that did not run,
+        # so rerun-failed-ci names none of them.
+        s.circleci_job(31, "Connection reset")
+        output = self.assert_reruns(
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
+        )
+        self.assertIn("job31: transient: Connection reset", output)
         self.assertNotIn("Not run", output)
 
     def test_in_progress_not_transient(self) -> None:

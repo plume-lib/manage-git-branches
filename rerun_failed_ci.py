@@ -331,13 +331,14 @@ ValueUncheckedDefaultsTest".  A caller can use these suffixes to learn which tas
 which tests) to run to reproduce the failure, and which error to fix first.
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
-was cancelled, so a fix of the failed jobs is not tested in it.  For each set of failed
-or cancelled jobs that such jobs require, directly or through other jobs that did not
-run, this command prints a line "  Not run, because JOBS did not succeed: " followed by
-the names of the jobs that did not run, as in "  Not run, because systemTest-jdk25 did
-not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names if
-they require no failed or cancelled job.  It prints no such line for a URL of a CircleCI
-job.
+was cancelled, so the job does not test a fix of the failed jobs.  For each set of
+failed or cancelled jobs that such jobs require, directly or through other jobs that did
+not run, this command prints a line "  Not run, because JOBS did not succeed: " followed
+by the names of the jobs that did not run, as in "  Not run, because systemTest-jdk25
+did not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names
+if they require no failed or cancelled job.  It prints no such line for a URL of a
+CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
+jobs that did not run.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -4168,7 +4169,9 @@ class Rerunner:
 
         if in_progress:
             return
-        if only_job is None:
+        # Rerunning the workflow from its failed jobs, as this does below if every failed
+        # job failed transiently, also runs the jobs that did not run.
+        if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
         if real_failure is not None and cancelled_ids:
@@ -5400,10 +5403,10 @@ def circleci_job_output(slug: str, job: int) -> CircleciJobOutput:
 
 
 def circleci_not_run_lines(jobs: list[dict[str, Any]]) -> list[str]:
-    """Return lines that name the jobs of a finished CircleCI workflow that did not run.
+    """Return lines that name the jobs of `jobs` that did not run.
 
     A job of a finished workflow does not run if a job that it requires, directly or
-    through other jobs, did not succeed.  Such a job is not tested, so a fix of the jobs
+    through other jobs, did not succeed.  Such a job tests nothing, so a fix of the jobs
     that failed can fail in it.
 
     Args:
@@ -5426,7 +5429,7 @@ def circleci_not_run_lines(jobs: list[dict[str, Any]]) -> list[str]:
 
     @functools.cache
     def blockers(job_id: str) -> frozenset[str]:
-        """Return the failed or cancelled jobs that the given job requires.
+        """Return the ids of the failed or cancelled jobs that the job `job_id` requires.
 
         Args:
             job_id: the id of a job of `jobs`.
