@@ -102,7 +102,13 @@
 # `crreview-resolve --print-comments` and `crreview-resolve-all-git`, which
 # runs the git commands status, diff, log, show, add, and commit in those
 # directories and rejects arguments that read or write files outside them.
-# The comments are untrusted input, so the session cannot push.
+# The comments are untrusted input, so the session cannot push.  Git runs no
+# hook for the session, nor for this command's git commands after the
+# session, because a hook can run a program that the session wrote, as a
+# hook of prek does with the prek.toml file of the working tree.  So the
+# user's hooks, such as a pre-commit hook that checks formatting, do not
+# check the session's commits; the pull request's continuous integration
+# does.
 #
 # After a session that succeeded, this command checks, in each of the
 # session's directories, that the session left no uncommitted changes, that
@@ -517,6 +523,7 @@ directories, where you can edit files.  Run git there as \
 Do not merge one branch into another." "${skill_related}"
     fi
   } | (cd -- "${skill_dir}" \
+    && disable_git_hooks \
     && command claude --restricted --strict-mcp-config --model opus \
       --settings '{"attribution": {"commit": "", "pr": ""}}' \
       --tools "Bash,Read,Edit,Write,Glob,Grep" --permission-mode acceptEdits \
@@ -538,7 +545,26 @@ Do not merge one branch into another." "${skill_related}"
       "and resolves no review threads"
     return "${skill_status}"
   fi
-  finish_skill "${skill_dir}" "${skill_wcs}" "${skill_printed}"
+  (disable_git_hooks && finish_skill "${skill_dir}" "${skill_wcs}" "${skill_printed}")
+}
+
+# Make each git command that this shell and its child processes run
+# afterward run no hook and no file system monitor, as
+# `crreview-resolve-all-git` does, by adding to the configuration that the
+# environment variables GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, and
+# GIT_CONFIG_VALUE_n give.  A hook can run a program that a session of the
+# skill wrote, as a hook of prek does with the prek.toml file of the working
+# tree, both during the session and afterward, as a pre-push hook does when
+# this command pushes the session's commits.
+disable_git_hooks() {
+  disable_n="${GIT_CONFIG_COUNT:-0}"
+  eval "GIT_CONFIG_KEY_${disable_n}=core.hooksPath GIT_CONFIG_VALUE_${disable_n}=/dev/null"
+  export "GIT_CONFIG_KEY_${disable_n}" "GIT_CONFIG_VALUE_${disable_n}"
+  disable_n=$((disable_n + 1))
+  eval "GIT_CONFIG_KEY_${disable_n}=core.fsmonitor GIT_CONFIG_VALUE_${disable_n}="
+  export "GIT_CONFIG_KEY_${disable_n}" "GIT_CONFIG_VALUE_${disable_n}"
+  GIT_CONFIG_COUNT=$((disable_n + 1))
+  export GIT_CONFIG_COUNT
 }
 
 # Print, one per line and sorted in the C locale, the untracked files that

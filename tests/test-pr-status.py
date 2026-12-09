@@ -10,7 +10,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 from unittest import mock
 
 TOPLEVEL = Path(__file__).resolve().parent.parent
@@ -131,10 +131,12 @@ class UpdatedPrDescriptionTest(unittest.TestCase):
         model = types.SimpleNamespace(
             repo=repo,
             open={1, 2},
+            excluded=set(),
             direct={1: {2}, 2: set()},
             dependents={1: set(), 2: {1}},
             unit={1: {1, 2}, 2: {1, 2}},
             external={1: [], 2: []},
+            unknown_external={1: [], 2: []},
             cycle_affected=set(),
         )
         self.assertEqual(pr_status.description_updates([model]), [])
@@ -313,6 +315,18 @@ class StatedPrerequisitesTest(unittest.TestCase):
             ({5}, set(), set(), set(), set()),
         )
 
+    def test_landing_line_is_a_sentence(self):
+        """A landing-order line without a final period is a sentence by itself."""
+        for body, relations in [
+            ("Land after #5\nFixes #7.", ({5}, set(), set(), set(), set())),
+            ("Land with #5\nFixes #7", (set(), set(), set(), {5}, set())),
+            ("Land after #5 and #6\nFixes #7.", ({5, 6}, set(), set(), set(), set())),
+            ("Do not merge\nLand after #5.\n\nBody.", ({5}, set(), set(), set(), set())),
+            ("Land before #5\r\nFixes #7\r\n", (set(), set(), {5}, set(), set())),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(pr_status.stated_relations(body, self.repo), relations)
+
 
 class ModelTest(unittest.TestCase):
     """Tests for Model."""
@@ -350,6 +364,7 @@ class ModelTest(unittest.TestCase):
             contains=contains,
             closed_state={},
             state_of=lambda _: None,
+            url=lambda n: f"https://github.com/{gh}/pull/{n}",
         )
         return pr_status.Model(repo, {"repos": {gh: config or {}}})
 
@@ -383,6 +398,18 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.cyclic, [])
         self.assertEqual(model.blocked(), [2])
         self.assertEqual(self.updated_bodies(model), {1: "Land before #2.", 2: "Land after #1."})
+
+    def test_landing_line_without_period(self):
+        """The line after a landing-order line, or before it, does not change its meaning.
+
+        PR 1's "Do not merge" does not negate its "Land after #5", and its "Fixes #7" names
+        no prerequisite.  So PR 1's description keeps its line, and PR 7's gains none.
+        """
+        bodies = {1: "Do not merge\nLand after #5\nFixes #7.", 5: "", 7: ""}
+        with mock.patch.object(pr_status, "query_pr_states", return_value={}):
+            model = self.model(bodies, set())
+        self.assertEqual(model.direct[1], {5})
+        self.assertEqual(self.updated_bodies(model), bodies | {5: "Land before #1."})
 
     def test_fix_lands_before_base_pr(self):
         """A stacked PR that says to land before its base PR is a fix to that PR."""
@@ -471,6 +498,42 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.lands_into, {2: 1, 3: 1})
         self.assertEqual(self.updated_bodies(model), bodies)
 
+    def test_keeps_landing_lines_that_name_an_excluded_pr(self):
+        """A description keeps its landing-order lines that name a PR that the config excludes.
+
+        PRs 7 and 8 are excluded but still open.  PR 5's lines that name them are kept, though
+        the analysis ignores them, and description_updates warns about each such line.  PR 5's
+        other lines are updated; in particular, PR 5 loses its line that names PR 10, which the
+        config excludes but which is not open.  PR 7's description, which names PR 6, is not
+        updated, and PR 6 gains no line that names PR 7.
+        """
+        bodies = {
+            5: "Land after #7.\nLand after #9.\nLand after #10.\nLand before #8.\n\nBody.",
+            6: "Land after #5.",
+            7: "Land after #6.",
+            8: "",
+        }
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch("sys.stderr", stderr),
+        ):
+            model = self.model(bodies, set(), config={"excluded": {"prs": [7, 8, 10]}})
+            self.assertEqual(model.cyclic, [])
+            self.assertEqual(model.blocked(), [6])
+            self.assertEqual(
+                self.updated_bodies(model),
+                {
+                    5: "Land after #7.\nLand before #6.\nLand before #8.\n\nBody.",
+                    6: "Land after #5.",
+                },
+            )
+        warnings = stderr.getvalue().splitlines()
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("owner/repo/pull/5: ", warnings[0])
+        self.assertTrue(warnings[0].endswith("names an excluded PR: Land after #7."))
+        self.assertTrue(warnings[1].endswith("names an excluded PR: Land before #8."))
+
     def test_cycle_keeps_landing_lines(self):
         """No description gains or loses a line about a PR in or after a cycle.
 
@@ -495,9 +558,11 @@ class ModelTest(unittest.TestCase):
             "extra_external_dependencies": {"1": ["other/repo#8"]},
         }
         states = {"other/repo#5": "open", "other/repo#6": "closed", "other/repo#8": "open"}
+        stderr = io.StringIO()
         with (
             mock.patch.dict(pr_status.EXTERNAL_STATE, states),
             mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch("sys.stderr", stderr),
         ):
             model = self.model(bodies, set(), config=config)
             self.assertEqual(model.cyclic, [1, 2])
@@ -511,6 +576,131 @@ class ModelTest(unittest.TestCase):
                     5: "Land before #6.",
                 },
             )
+        warnings = stderr.getvalue().splitlines()
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].endswith("names an excluded PR: Land after #7."))
+
+    class ExternalModel(NamedTuple):
+        """A model whose external prerequisite pr-status looked up, and the warnings.
+
+        Attributes:
+            model: a Model.
+            stderr: what pr-status wrote on standard error while it built the model.
+        """
+
+        model: pr_status.Model
+        stderr: str
+
+    def external_model(self, gh_pr_view, config=None):
+        """Return a model of PR 5, which says "Land after other/repo#9.", in a repository.
+
+        Args:
+            gh_pr_view: a function that stands for `run`, which pr-status calls to look up
+                other/repo#9 with `gh pr view`.
+            config: as for raw_model.
+
+        Returns:
+            The model, and what pr-status wrote on standard error.
+        """
+        with (
+            mock.patch.dict(pr_status.EXTERNAL_STATE, clear=True),
+            mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch.object(pr_status, "run", gh_pr_view),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            model = self.model({5: "Land after other/repo#9.\n\nBody."}, set(), config=config)
+        return self.ExternalModel(model, err.getvalue())
+
+    @staticmethod
+    def failing(stderr):
+        """Return a stand-in for `run` that fails with standard error `stderr`.
+
+        Returns:
+            A function that raises a CommandError with exit status 1.
+        """
+
+        def failing_run(cmd):
+            raise pr_status.CommandError(1, cmd, "", stderr)
+
+        return failing_run
+
+    def assert_unknown_kept(self, result, *, also=()):
+        """Assert that PR 5 keeps its line that names other/repo#9, but is not blocked.
+
+        Args:
+            result: an ExternalModel.
+            also: the other PRs in other repositories whose state is unknown, which the
+                config makes prerequisites of PR 5.
+        """
+        model = result.model
+        self.assertEqual(model.external[5], [])
+        self.assertEqual(model.unknown_external[5], sorted(["other/repo#9", *also]))
+        self.assertFalse(model.is_blocked(5))
+        self.assertEqual(model.blocked(), [])
+        self.assertIn("cannot read the state of other/repo#9", result.stderr)
+        self.assertIn('keeps each "Land after" line that names it', result.stderr)
+
+    def test_unreadable_external_prerequisite_is_kept(self):
+        """A PR in another repository whose state GitHub cannot report blocks nothing.
+
+        The description keeps its line that names the PR.
+        """
+        result = self.external_model(self.failing("HTTP 502: Bad Gateway\n"))
+        self.assert_unknown_kept(result)
+        self.assertEqual(
+            self.updated_bodies(result.model), {5: "Land after other/repo#9.\n\nBody."}
+        )
+        self.assertIn("HTTP 502: Bad Gateway", result.stderr)
+
+    def test_configured_unreadable_external_prerequisite_is_kept(self):
+        """A configured PR whose state GitHub cannot report blocks nothing."""
+        result = self.external_model(
+            self.failing("HTTP 502: Bad Gateway\n"),
+            config={"extra_external_dependencies": {"5": ["other/repo#8"]}},
+        )
+        self.assert_unknown_kept(result, also=["other/repo#8"])
+        self.assertEqual(
+            self.updated_bodies(result.model),
+            {5: "Land after other/repo#8.\nLand after other/repo#9.\n\nBody."},
+        )
+
+    def test_misspelled_external_repository_blocks_nothing(self):
+        """A "Land after" line that names a nonexistent repository blocks nothing."""
+        result = self.external_model(
+            self.failing(
+                "GraphQL: Could not resolve to a Repository with the name 'other/repo'."
+                " (repository)\n"
+            )
+        )
+        self.assert_unknown_kept(result)
+        self.assertIn("(is other/repo misspelled, or is it private?)", result.stderr)
+
+    def test_external_lookup_without_stderr(self):
+        """A failure with no standard error is described by its exit status."""
+        result = self.external_model(self.failing(""))
+        self.assert_unknown_kept(result)
+        self.assertIn("failed (exit status 1)", result.stderr)
+        self.assertNotIn("failed:", result.stderr)
+
+    def test_external_lookup_with_unexpected_output(self):
+        """`gh pr view` that succeeds but prints no state leaves the state unknown."""
+        result = self.external_model(lambda _: "<html>Bad Gateway</html>\n")
+        self.assert_unknown_kept(result)
+        self.assertIn("printed no state: <html>Bad Gateway</html>", result.stderr)
+
+    def test_external_issue_is_not_prerequisite(self):
+        """A number in another repository that is not a PR is no prerequisite."""
+        result = self.external_model(
+            self.failing(
+                "GraphQL: Could not resolve to a PullRequest with the number of 9."
+                " (repository.pullRequest)\n"
+            )
+        )
+        self.assertEqual(result.model.external[5], [])
+        self.assertEqual(result.model.unknown_external[5], [])
+        self.assertFalse(result.model.is_blocked(5))
+        self.assertEqual(self.updated_bodies(result.model), {5: "Body."})
+        self.assertEqual(result.stderr, "")
 
     def test_fix_to_cycle_member_keeps_its_line(self):
         """A fix keeps its line that names its base PR, which is in a cycle.
@@ -1431,6 +1621,58 @@ class RunTest(unittest.TestCase):
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
         self.assertIn("cannot read the states of the PRs", written)
         self.assertIn("HTTP 401: Bad credentials", written)
+
+    def test_state_of_unreadable_pr_warns(self):
+        """Repo.state_of warns about a PR whose state GitHub cannot report."""
+        repo = config_repo()
+
+        def failing_run(cmd):
+            raise pr_status.CommandError(1, cmd, "", "HTTP 502: Bad Gateway\n")
+
+        with (
+            mock.patch.object(pr_status, "run", failing_run),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertIsNone(repo.state_of(12))
+        self.assertIn("cannot read the state of Owner/Repo#12", err.getvalue())
+        self.assertIn("HTTP 502: Bad Gateway", err.getvalue())
+
+    def test_state_of_issue_is_silent(self):
+        """Repo.state_of returns None, with no warning, for a number that is not a PR."""
+        repo = config_repo()
+
+        def failing_run(cmd):
+            raise pr_status.CommandError(
+                1, cmd, "", "GraphQL: Could not resolve to a PullRequest with the number of 12."
+            )
+
+        with (
+            mock.patch.object(pr_status, "run", failing_run),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            self.assertIsNone(repo.state_of(12))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_state_of_landed_pr(self):
+        """Repo.state_of reports a landed PR."""
+        repo = config_repo()
+        with mock.patch.object(pr_status, "run", return_value='{"state": "MERGED"}'):
+            self.assertEqual(repo.state_of(12), "landed")
+
+    def test_query_pr_states_omits_unreadable_repository(self):
+        """query_pr_states omits a PR whose repository GitHub cannot read."""
+        data = json.dumps(
+            {
+                "data": {"r0": None, "r1": {"pullRequest": None}},
+                "errors": [{"type": "NOT_FOUND", "path": ["r0"]}],
+            }
+        )
+        with (
+            mock.patch.object(pr_status.subprocess, "run", return_value=completed(1, data)),
+            mock.patch.object(pr_status, "GH_RETRIES_EXHAUSTED", False),
+        ):
+            states = pr_status.query_pr_states(["a/private#1", "o/r#2"])
+        self.assertEqual(states, {"o/r#2": None})
 
     def test_other_command_is_not_retried(self):
         """A command other than gh is not run again, whatever its error."""

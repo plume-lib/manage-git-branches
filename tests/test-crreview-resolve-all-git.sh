@@ -126,4 +126,38 @@ if [ "$(git -C "${tree}" log -1 --format=%B)" != "Second commit" ]; then
   fail "a rejected command changed the commits: $(git -C "${tree}" log -1 --format=%B)"
 fi
 
+# Git runs no program that the configuration names and that the session
+# could edit, because it is in the working tree:  a hook in a directory
+# that `core.hooksPath` names, a file system monitor, an external diff
+# program, or a textconv filter.  Each program appends its name to
+# ${work}/programs.log, outside the working tree.
+mkdir "${tree}/.githooks"
+for program in .githooks/pre-commit .githooks/prepare-commit-msg .githooks/commit-msg \
+  .githooks/post-commit .githooks/post-index-change .githooks/reference-transaction \
+  fsmonitor ext-diff textconv; do
+  printf '#!/bin/sh\necho %s >> "%s"\n' "${program}" "${work}/programs.log" \
+    > "${tree}/${program}"
+  chmod +x "${tree}/${program}"
+done
+git -C "${tree}" config core.hooksPath .githooks
+git -C "${tree}" config core.fsmonitor "${tree}/fsmonitor"
+git -C "${tree}" config diff.external "${tree}/ext-diff"
+git -C "${tree}" config diff.conv.textconv "${tree}/textconv"
+echo "*.txt diff=conv" > "${tree}/.gitattributes"
+echo "Text for the hooks" >> "${tree}/file.txt"
+accepts "status with programs in the working tree" status
+accepts "diff with programs in the working tree" diff
+accepts "add with programs in the working tree" add file.txt
+accepts "commit with programs in the working tree" commit -q -m "Third commit"
+accepts "log with programs in the working tree" log -p -1
+accepts "show with programs in the working tree" show HEAD
+if [ "$(git -C "${tree}" log -1 --format=%B)" != "Third commit" ]; then
+  fail "the commit with programs in the working tree did not happen"
+fi
+if [ -e "${work}/programs.log" ]; then
+  fail "git ran programs in the working tree: $(cat "${work}/programs.log")"
+fi
+rejects "--textconv" show --textconv HEAD
+rejects "an abbreviation of --textconv" log -p --textc -1
+
 exit "${status}"

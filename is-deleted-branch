@@ -15,9 +15,9 @@
 #    the question does not apply,
 #  * 3 (false) if the question cannot be answered: HEAD is detached, no
 #    remote can be determined for the branch, the branch has no upstream
-#    configuration and nothing shows that it was ever pushed, the remote
-#    could not be contacted, or this script could not resolve the location of
-#    its own helper scripts,
+#    configuration of its own and nothing shows that it was ever pushed, the
+#    remote could not be contacted, or this script could not resolve the
+#    location of its own helper scripts,
 #  * 64 if this command was invoked incorrectly.
 #
 # A caller must not treat every nonzero status as "the branch still exists";
@@ -73,6 +73,16 @@
 # working tree holds nothing of value:  the branch can hold commits that were
 # never pushed, and deleting the directory would lose them.
 #
+# A branch's remote is the remote that `git push` uses for the branch, and
+# this command asks each repository that `git push` to that remote updates,
+# and the repository that the remote fetches from.  Those differ if
+# `remote.NAME.pushurl` names another repository, as in a clone that fetches
+# from an upstream repository and pushes to a fork.  The branch still exists
+# in its remote if any of those repositories has it, so a branch that was
+# deleted from the fork but that the upstream repository has, such as one
+# that `git checkout --track` set up from an upstream branch, is not reported
+# as deleted.
+#
 # A branch that has no upstream configuration is reported as deleted only if
 # this clone still holds a record that the branch was pushed:  a
 # remote-tracking ref for it, or a reflog entry for such a ref.  Either record
@@ -83,6 +93,19 @@
 # even when the ref survives, because Git runs `git gc --auto` from commands
 # such as `git commit` and `git fetch`.  Git then keeps no record of the push,
 # so such a branch is "cannot tell" (status 3) rather than "deleted".
+#
+# A branch's upstream configuration is its own if it names a branch of the
+# same name or a ref that is not a branch, if the clone records a push of
+# BRANCH to the branch OTHER that it names, as `git push -u REMOTE
+# BRANCH:OTHER` leaves, or if no fetch refspec of the clone maps OTHER to a
+# remote-tracking ref, as in a clone that `git clone --single-branch` made.
+# Otherwise the configuration names someone else's branch:
+# `git checkout -b BRANCH REMOTE/OTHER` sets it to OTHER, the branch that
+# BRANCH started from.  The deletion of OTHER says nothing about BRANCH, so
+# such a branch is judged as one with no upstream configuration.  The record
+# of a push to OTHER is a reflog entry, and reflog expiry can delete it, as
+# above; a branch that was pushed under another name is then usually "cannot
+# tell" (status 3).
 
 # Resolve $0 through any symbolic links, so that ${SCRIPT_DIR} is the
 # directory that contains this package's other scripts even when this script

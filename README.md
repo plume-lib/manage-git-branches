@@ -260,6 +260,14 @@ The commands are:
   handlers, each block of commands has a button (📋) that copies the
   commands.
 
+  A "Land after" line can name a pull request in another repository, as in
+  "Land after codespecs/fjalar#95."  If GitHub cannot report the state of
+  that pull request, as when its repository is private or does not exist
+  (such as a misspelled name), then `pr-status` warns about it.  The
+  description keeps the line, but the pull request that the line names
+  does not block the described pull request, so `cancel-blocked-ci` does
+  not cancel the described pull request's builds.
+
   Run it in a directory that holds the working copy directories, or pass
   that directory with `-C`.
 
@@ -375,7 +383,12 @@ The commands are:
   edit and commit in the same directories, but not push.  The session runs
   git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
   which rejects arguments that read or write files outside those
-  directories.  After the session, this command checks the session's
+  directories.  Git runs no hooks for the session, nor for this command's
+  git commands after the session, because a hook, such as one of prek,
+  can run a program that the session wrote in the working tree.  So your
+  hooks, such as a pre-commit hook that checks formatting, do not check the
+  session's commits; the pull request's CI does.
+  After the session, this command checks the session's
   commits, pushes them, merges each fix into the branch of the pull request
   and into the branches of its dependents, and resolves the review threads.
   A session that writes a question or an error to a file `AGENT-todo.md`
@@ -448,6 +461,9 @@ The commands are:
   `claude`, and Python 3.9 or later.
 * [`is-deleted-branch`](is-deleted-branch) `DIRECTORY`:
   Tests whether the given directory is the top level of a deleted branch.
+  It asks the repository that `git push` of the branch updates and the one
+  that the branch's remote fetches from, which differ if
+  `remote.NAME.pushurl` names another.
   It is also true of a directory that holds nothing but leftovers, which a
   branch directory can leave behind when its working tree is gone:  Eclipse
   `.project` files, Python `.venv` directories, and `*.egg-info`
@@ -529,6 +545,12 @@ The commands are:
   in an ignored directory, because the removal would take that repository
   too.  It does not check a nested repository that has no remote, such as
   one that a test suite creates in build output.
+  Removing a clone loses no commit that a tag or a remote-tracking ref holds,
+  or whose changes have landed.  A remote-tracking ref counts only if its
+  branch still exists in its remote:  `rm -rf` deletes the ref along with the
+  clone, so a ref whose branch was deleted holds nothing that survives.
+  When the command cannot ask a remote, as when the computer is offline, only
+  the remote's default branch counts.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in
@@ -537,7 +559,7 @@ The commands are:
   same condition.
 
 * [`git-outgoing`](git-outgoing)
-  `[--only-branch BRANCH]... [--omitted | GIT-LOG-ARGS]`:
+  `[--only-branch BRANCH]... [--ignore-ref REF]... [--omitted | GIT-LOG-ARGS]`:
   Shows the commits on local branches that have not been pushed.
   Unlike `git log --branches --not --remotes`, it omits a branch whose
   changes are already in a remote's default branch, as after a squash-merge.
@@ -860,7 +882,9 @@ not copied.  This has some consequences:
   clone.  The copy includes `.git`, so it can be made only from a directory
   whose `.git` is a directory, such as a clone:  run in a linked worktree,
   whose `.git` is a file, the commands refuse, and say to run them in the
-  main working tree instead.
+  main working tree instead.  `git-checkout-branch` still refuses a branch
+  that a worktree of the repository has checked out, as it does when it
+  makes a worktree.
 
 Do not remove or move a worktree with file-system commands:
 
