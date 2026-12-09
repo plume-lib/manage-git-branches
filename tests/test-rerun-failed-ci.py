@@ -5056,6 +5056,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "e: file:///checkout/src/A.java:2:5 Unresolved reference: foo",
             "D:\\checkout\\src\\A.java:2: error: cannot find symbol",
             "[ERROR] /D:/checkout/src/A.java:[2,5] cannot find symbol",
+            # A name relative to a subdirectory, which git rejects as outside the
+            # repository.
+            "../src/A.java:2: error: cannot find symbol",
+            "../../build/../src/A.java:2: error: cannot find symbol",
+            "/checkout/build/../src/A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
                 self.assertEqual(self.last_change(error), expected)
@@ -5080,6 +5085,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             ("src/B.java:1: error: x", self.repo.change),
             # A file name with one component matches no file unless it is relative.
             ("/checkout/Top.java:1: error: x", self.repo.built),
+            ("../Top.java:1: error: x", self.repo.built),
             # The repository does not hold the commit.
             ("src/A.java:2: error: x", "1" * 40),
             # The commit is not a full hash.
@@ -5146,14 +5152,22 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertIsNone(self.last_change(error))
         # The job's own repository, if compiler_error has not removed its directory.
         self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
-        # A commit whose tree has a submodule "lib".
+        # A commit whose tree has a submodule "lib", whose commit the repository holds,
+        # and a submodule "absent", whose commit the repository does not hold.
         directory = str(self.repo.directory)
-        self.repo.git(
-            "-C", directory, "update-index", "--add", "--cacheinfo", f"160000,{self.repo.root},lib"
-        )
-        self.repo.git("-C", directory, "commit", "-q", "-m", "Add lib")
+        for submodule, commit in [("lib", self.repo.root), ("absent", "1" * 40)]:
+            self.repo.git(
+                *("-C", directory, "update-index", "--add"),
+                *("--cacheinfo", f"160000,{commit},{submodule}"),
+            )
+        self.repo.git("-C", directory, "commit", "-q", "-m", "Add submodules")
         with_lib = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
-        for error in ["lib/src/A.java:2: error: x", "/checkout/lib/src/A.java:2: error: x"]:
+        for error in [
+            "lib/src/A.java:2: error: x",
+            "/checkout/lib/src/A.java:2: error: x",
+            "absent/src/A.java:2: error: x",
+            "../absent/src/A.java:2: error: x",
+        ]:
             with self.subTest(error=error):
                 self.assertIsNone(self.last_change(error, with_lib))
         self.assertEqual(
