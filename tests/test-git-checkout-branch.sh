@@ -540,6 +540,43 @@ if ! git -C "${super_extra}/sub" status > /dev/null 2>&1; then
   fail "the submodule of the checkout in a repository with submodules is not usable"
 fi
 
+# The copy refuses a branch that a worktree of the repository has checked out,
+# whether that worktree is the directory that the command runs in or a linked
+# worktree, just as `git worktree add` refuses for a branch without submodules.
+# The copy's `.git` omits `.git/worktrees`, so without the command's own test,
+# the `git checkout` in the copy would succeed.
+checked_parent="${tmpdir}/checked-out"
+mkdir -p "${checked_parent}" || exit 1
+checked_parent="$(CDPATH='' cd -- "${checked_parent}" && pwd -P)" || exit 1
+make_submodule_superproject "${checked_parent}" || exit 1
+checked_source="${checked_parent}/super-branch-main"
+checked_linked="${checked_parent}/linked-elsewhere"
+(
+  cd "${checked_source}" || exit 1
+  git checkout -q -b in-source
+  git branch in-linked
+  git worktree add -q "${checked_linked}" in-linked
+) || exit 1
+for checked_branch in in-source in-linked; do
+  case "${checked_branch}" in
+    in-source) checked_at="${checked_source}" ;;
+    *) checked_at="${checked_linked}" ;;
+  esac
+  if out="$(cd "${checked_source}" && "${GIT_CHECKOUT_BRANCH}" "${checked_branch}" 2>&1)"; then
+    fail "zero exit status for ${checked_branch}, which ${checked_at} has checked out"
+  fi
+  case "${out}" in
+    *"branch ${checked_branch} is already checked out at ${checked_at}"*) ;;
+    *) fail "unexpected message for ${checked_branch}, which ${checked_at} has checked out: ${out}" ;;
+  esac
+  for leftover in "${checked_parent}/super-branch-${checked_branch}" \
+    "${checked_parent}/super-branch-${checked_branch}-TMP"; do
+    if [ -e "${leftover}" ]; then
+      fail "directory was created for ${checked_branch}, which ${checked_at} has checked out: ${leftover}"
+    fi
+  done
+done
+
 # Whether a branch has submodules is decided by the branch, not by the
 # working tree that the command runs in:  a branch of a repository with
 # submodules that itself has none gets a worktree.

@@ -70,7 +70,10 @@
 # a copy of the whole current directory, `.git` included, in which the branch
 # is then checked out:  an independent clone, which carries along the current
 # directory's untracked files and those of its uncommitted changes that the
-# checkout does not conflict with.
+# checkout does not conflict with.  This command still refuses a branch that a
+# worktree of the current repository -- the main working tree or a linked
+# worktree -- has checked out, naming that worktree, as git does.  It cannot
+# see a branch that another clone has checked out, such as an earlier copy.
 #
 # Remove a new linked worktree with `git-remove-branch-directory`, and move
 # it with `git worktree move`, never with file-system commands; the
@@ -458,6 +461,21 @@ branch_settings() {
     "$(remote_urls "$1" "$(push_remote "$1" "${BRANCHNAME}")" --push)"
 }
 
+# Usage: worktree_with_branch DIRECTORY
+# Prints the top level of a worktree that has the branch ${BRANCHNAME} checked
+# out, such as "/home/me/proj-branch-feature", among the worktrees of the
+# repository of the working tree DIRECTORY, or prints nothing if none of them
+# has it checked out.  The worktrees are the main working tree and every
+# linked worktree, including one whose directory no longer exists, which
+# `git worktree add` also counts.  A branch name contains no backslash, which
+# `awk -v` would interpret.
+worktree_with_branch() {
+  git -C "$1" worktree list --porcelain \
+    | awk -v branch="branch refs/heads/${BRANCHNAME}" '
+        index($0, "worktree ") == 1 { worktree = substr($0, 10) }
+        $0 == branch { print worktree; exit }'
+}
+
 # Usage: choose_worktree_host
 # Sets ${WORKTREE_HOST}, which `add_worktree` registers the new worktree in, to
 # the project's main clone if this repository is a branch directory's (see
@@ -504,8 +522,7 @@ choose_worktree_host() {
     fi
     for choose_worktree_host_repo in "${WORKTREE_HOST}" "${TOPLEVEL}"; do
       if [ -z "${choose_worktree_host_reason}" ] \
-        && git -C "${choose_worktree_host_repo}" worktree list --porcelain \
-          | grep -q -x -F -- "branch refs/heads/${BRANCHNAME}"; then
+        && [ -n "$(worktree_with_branch "${choose_worktree_host_repo}")" ]; then
         choose_worktree_host_reason="a worktree of ${choose_worktree_host_repo} has ${BRANCHNAME} checked out"
       fi
     done
@@ -585,7 +602,18 @@ fi
 # so `check_git_dir_is_directory` now refuses a linked worktree too.  This
 # second test cannot be merged with the first, which runs before the `git
 # pull`, because whether the branch has submodules is known only now.
+#
+# A copy also needs its own test for a branch that is checked out elsewhere.
+# `git worktree add` refuses such a branch, but the `git checkout` in the copy
+# cannot:  the copy omits `.git/worktrees` (see `copy_repository`), so it does
+# not know which branches this repository's worktrees have checked out.  The
+# test precedes the copy, which can be large.
 if has_gitlinks "${CHECKOUT_START_POINT:-refs/heads/${BRANCHNAME}}"; then
+  CHECKED_OUT_AT="$(worktree_with_branch .)"
+  if [ -n "${CHECKED_OUT_AT}" ]; then
+    echo "${SCRIPT_NAME}: ERROR: branch ${BRANCHNAME} is already checked out at ${CHECKED_OUT_AT}" >&2
+    exit 1
+  fi
   note_copy_for_submodules "branch ${BRANCHNAME}"
   if ! check_git_dir_is_directory "${TOPLEVEL}"; then
     exit 1
