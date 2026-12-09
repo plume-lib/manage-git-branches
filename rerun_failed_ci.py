@@ -300,6 +300,16 @@ job's line ends with "; formatting check failed: hook HOOK-ID modified files", a
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
 
+If the log of a job that did not fail transiently shows that a pre-commit or prek hook
+failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
+the job's line ends with "; failed hooks: " and the id of each hook that failed, each
+id once, as in "  prek: not transient; formatting check failed: hook gradle-spotless modified files;
+failed hooks: gradle-spotless, shellcheck".  This suffix follows any "; formatting check
+failed: " suffix.  `gh run view`, from which this command reads the log of a GitHub
+Actions job, prints the escape character of a color code in caret notation, as in
+"^[[2m- hook id: ruff^[[0m"; this command ignores such color codes in the lines that
+show that a hook failed or changed files.
+
 If the log of a failed job contains a line in which a compiler reports an error in a
 source file, such as javac's "src/A.java:12: error: cannot find symbol", then the job
 did not fail transiently, even if another line of its log shows a transient failure,
@@ -408,10 +418,11 @@ With `--classify`, this command reruns nothing and contacts no server other than
 public repositories, such as Maven Central, where Gradle or Maven searched for an
 artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
 one that shows a transient failure, it prints the line that shows it.  For each one that
-shows no transient failure but shows that a formatting check failed, that a compiler
-reported an error, that `ci-lint-diff` printed a compiler's warning, or that a Gradle
-build failed, it prints "not transient" and the suffixes "; formatting check failed: ",
-"; error: ", "; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
+shows no transient failure but shows that a formatting check failed, that a pre-commit
+or prek hook failed, that a compiler reported an error, that `ci-lint-diff` printed a
+compiler's warning, or that a Gradle build failed, it prints "not transient" and the
+suffixes "; formatting check failed: ", "; failed hooks: ", "; error: ",
+"; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
 (or "; Gradle build failed: "), and "; failed tests: " that are described above,
 as in "not transient; error: src/A.java:12: error: cannot find symbol".  It does not
 recognize a run that its concurrency group cancelled, because that requires asking
@@ -552,7 +563,18 @@ FORMATTER_HOOK_RE = re.compile(
     r"\s*- hook id: (\S*(?:format|fmt|spotless)\S*|autopep8|black|isort|prettier|yapf)\s*$"
 )
 # Matches the line in which pre-commit or prek names a hook, as in "- hook id: ruff".
-HOOK_ID_RE = re.compile(r"\s*- hook id: ")
+# Group 1 is the hook's id, as in "ruff".
+HOOK_ID_RE = re.compile(r"\s*- hook id: (\S+)")
+# Matches the line in which pre-commit or prek reports that a hook failed, as in
+# "ruff..............Failed".  The line that HOOK_ID_RE matches follows it.
+HOOK_FAILED_RE = re.compile(r"\.Failed\s*$")
+# Matches a color code (an SGR control sequence) in caret notation, as `gh run view`
+# prints it, such as "^[[2m" or "^[[31;7m".  `gh` prints the escape character as "^["
+# (a caret and a bracket), and `normalize-log` removes only the escape sequences that
+# start with the escape character itself, so pre-commit and prek lines such as
+# "^[[2m- hook id: ruff^[[0m" keep their color codes.  This does not match text such as
+# "^[[:space:]]".
+CARET_COLOR_RE = re.compile(r"\^\[\[[0-9;]*m")
 
 # Matches the line in which Gradle names the task that failed, as in "Execution failed
 # for task ':framework:checkInterning' (registered in build file 'build.gradle').".
@@ -2262,7 +2284,7 @@ def formatting_failure(lines: list[str]) -> str | None:
     A line shows it if FORMATTING_RE matches the line.  A line also shows it if
     HOOK_MODIFIED_FILES_RE matches the line and FORMATTER_HOOK_RE matches the nearest
     earlier line that HOOK_ID_RE matches, which names the pre-commit or prek hook that
-    changed files.
+    changed files.  This ignores the color codes that CARET_COLOR_RE matches.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2271,14 +2293,15 @@ def formatting_failure(lines: list[str]) -> str | None:
 
     Returns:
         The first of the lines that FORMATTING_RE matches, without leading whitespace
-        and truncated to 200 characters, or for a formatter hook that changed files,
-        "hook HOOK-ID modified files", as in "hook ruff-format modified files"; or None
-        if no line shows that a formatting check failed.
+        and color codes and truncated to 200 characters, or for a formatter hook that
+        changed files, "hook HOOK-ID modified files", as in "hook ruff-format modified
+        files"; or None if no line shows that a formatting check failed.
     """
     # The id of the pre-commit or prek hook that the log names last, if that hook formats
     # code, or None if it does not or if the log names no hook.
     formatter_hook = None
-    for line in lines:
+    for colored_line in lines:
+        line = CARET_COLOR_RE.sub("", colored_line)
         if FORMATTING_RE.search(line):
             return line.lstrip()[:200]
         if HOOK_ID_RE.match(line):
@@ -2287,6 +2310,33 @@ def formatting_failure(lines: list[str]) -> str | None:
         elif formatter_hook and HOOK_MODIFIED_FILES_RE.match(line):
             return f"hook {formatter_hook} modified files"[:200]
     return None
+
+
+def failed_hooks(lines: list[str]) -> str | None:
+    """Return the ids of the pre-commit or prek hooks that failed, in `lines`.
+
+    A hook failed if HOOK_FAILED_RE matches a line and HOOK_ID_RE matches the line that
+    immediately follows it, which names the hook.  This ignores the color codes that
+    CARET_COLOR_RE matches.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "failed hooks: " and the id of each hook that failed, each id once and in the
+        order in which `lines` names the hooks, separated by ", " and truncated to 200
+        characters, as in "failed hooks: gradle-spotless, shellcheck"; or None if no hook failed.
+    """
+    uncolored = [CARET_COLOR_RE.sub("", line) for line in lines]
+    hooks = [
+        match[1]
+        for previous, line in zip(uncolored, uncolored[1:])
+        if HOOK_FAILED_RE.search(previous) and (match := HOOK_ID_RE.match(line))
+    ]
+    if not hooks:
+        return None
+    return f"failed hooks: {', '.join(dict.fromkeys(hooks))}"[:200]
 
 
 class GradleBuild(NamedTuple):
@@ -2601,6 +2651,8 @@ class LogExamination(NamedTuple):
             not show that `ci-lint-diff` printed error.
         tests: the tests that failed, as failed_tests returns them,
             or None if gradle is None or if the log shows no failed test.
+        hooks: the pre-commit or prek hooks that failed, as failed_hooks returns them,
+            or None if the log shows no failed hook.
     """
 
     transient: str | None
@@ -2609,22 +2661,26 @@ class LogExamination(NamedTuple):
     gradle: str | None
     lint_diff: str | None = None
     tests: str | None = None
+    hooks: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
 
         Returns:
             "; formatting check failed: " and formatting, if formatting is not None
-            (without a colon at its end if gradle is not None), followed by "; error: "
-            and error, if error is not None, followed by "; ci-lint-diff reported it, from
-            the diagnostics in " and lint_diff, if lint_diff is not None, followed by "; "
-            and gradle, if gradle is not None, followed by "; " and tests, if tests is not
-            None, as in "; formatting check failed: The following files had format
-            violations:; error: src/A.java:12: error: cannot find symbol", "; Gradle task
-            :framework:checkInterning failed: A.java:3: error: not.interned", or "; Gradle
+            (without a colon at its end if gradle is not None), followed by "; " and
+            hooks, if hooks is not None, followed by "; error: " and error, if error is
+            not None, followed by "; ci-lint-diff reported it, from the diagnostics in "
+            and lint_diff, if lint_diff is not None, followed by "; " and gradle, if
+            gradle is not None, followed by "; " and tests, if tests is not None, as in
+            "; formatting check failed: The following files had format violations:;
+            error: src/A.java:12: error: cannot find symbol", "; Gradle task
+            :framework:checkInterning failed: A.java:3: error: not.interned", "; Gradle
             task :framework:test failed: There were failing tests. See the report at:
-            file:///r/index.html; failed tests: ValueTest.testFoo"; or "" if formatting,
-            error, gradle, and tests are None.
+            file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
+            check failed: hook gradle-spotless modified files; failed hooks:
+            gradle-spotless"; or "" if formatting, hooks, error, gradle, and tests are
+            None.
         """
         if not self.formatting:
             formatting = ""
@@ -2632,6 +2688,7 @@ class LogExamination(NamedTuple):
             formatting = f"; formatting check failed: {self.formatting.rstrip(':')}"
         else:
             formatting = f"; formatting check failed: {self.formatting}"
+        hooks = f"; {self.hooks}" if self.hooks else ""
         error = f"; error: {self.error}" if self.error else ""
         lint_diff = (
             f"; ci-lint-diff reported it, from the diagnostics in {self.lint_diff}"
@@ -2640,7 +2697,7 @@ class LogExamination(NamedTuple):
         )
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + error + lint_diff + gradle + tests
+        return formatting + hooks + error + lint_diff + gradle + tests
 
 
 def examine_log(log: str) -> LogExamination:
@@ -2684,7 +2741,8 @@ def examine_log(log: str) -> LogExamination:
     transient = None if formatting or error else transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
-    return LogExamination(transient, formatting, error, gradle, lint_diff, tests)
+    hooks = failed_hooks(lines)
+    return LogExamination(transient, formatting, error, gradle, lint_diff, tests, hooks)
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -3364,11 +3422,12 @@ def classify(files: list[str]) -> int:
 
     For a log that shows a transient failure, the printed line is "FILE: " and the line
     that shows it.  For a log that shows no transient failure but shows a failed
-    formatting check, a compiler's error, or a failed Gradle build, the printed line is
-    "FILE: not transient" followed by the suffix that LogExamination.not_transient_suffix
-    returns, as in "FILE: not transient; formatting check failed: The following files had
-    format violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  For any other log, this prints nothing.
+    formatting check, a failed pre-commit or prek hook, a compiler's error, or a failed
+    Gradle build, the printed line is "FILE: not transient" followed by the suffix that
+    LogExamination.not_transient_suffix returns, as in "FILE: not transient; formatting
+    check failed: The following files had format violations:" or "FILE: not transient;
+    error: src/A.java:12: error: cannot find symbol".  For any other log, this prints
+    nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
