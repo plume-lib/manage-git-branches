@@ -80,6 +80,13 @@ next run compares its facts.  A script that runs pr-status should use it, so tha
 person runs pr-status, it reports every change since that person's previous run, rather
 than only the changes since the script's run.
 
+If pr-status cannot read the default branch or the open PRs of a repository that the
+config describes, or cannot analyze those PRs, it warns and skips that repository:  the
+documents omit it, it updates none of its PRs' descriptions, and the snapshot keeps the
+facts that an earlier run recorded about it.  The exit status is then 1, after pr-status
+does the rest of its work.  The exit status is also 1 if GitHub rejects an update of a
+PR's description.
+
 pr-status needs Python 3.10 or later, and the programs that pr-merge-analysis needs.
 """
 
@@ -2083,25 +2090,43 @@ def load_models(cfg: dict[str, Any], pairwise: bool = True) -> list[Model]:
 
     Returns:
         The model of each repository, in the order that cfg gives, except a repository whose
-        open PRs cannot be read or analyzed, about which a warning is printed on standard
-        error.
+        default branch or open PRs cannot be read, or whose open PRs cannot be analyzed.
+        For such a repository, a warning is printed on standard error, and
+        omitted_repositories names it.
     """
     models = []
     for name in cfg["order"]:
-        repo = Repo(name, cfg["repos"][name])
         try:
+            repo = Repo(name, cfg["repos"][name])
             load_repo(repo, pairwise=pairwise)
+            model = Model(repo, cfg)
         except CommandError as error:
+            rc = cfg["repos"][name]
             print(
-                f"pr-status: warning: cannot read or analyze the open PRs of {repo.gh} in"
-                f" {repo.clone}, so the documents omit them: {brief_command(error.cmd)}"
+                f"pr-status: warning: skipping {rc['gh']} in {rc['clone']}, whose open PRs"
+                f" pr-status cannot read or analyze: {brief_command(error.cmd)}"
                 f" failed:\n{error.stderr.rstrip()}",
                 file=sys.stderr,
             )
             continue
-        models.append(Model(repo, cfg))
+        models.append(model)
     unite_partners(models)
     return models
+
+
+def omitted_repositories(cfg: dict[str, Any], models: list[Model]) -> list[str]:
+    """Return the repositories that cfg describes but models omits, as load_models omits them.
+
+    Args:
+        cfg: a pr-status config, as load_config returns it.
+        models: the models of some of cfg's repositories, as load_models returns them.
+
+    Returns:
+        The key in cfg's "repos", such as "daikon", of each repository in cfg's "order"
+        that no model in models is of, in that order.
+    """
+    loaded = {m.repo.name for m in models}
+    return [name for name in cfg["order"] if name not in loaded]
 
 
 class DescriptionUpdate(NamedTuple):
@@ -5038,6 +5063,8 @@ def main() -> None:
     cfg = load_config("pr-status")
     dependencies = pathlib.Path(pr_status_config.dependency_document_name(cfg))
     models = load_models(cfg)
+    # The exit status is 1 if load_models omitted a repository, which it warned about.
+    omitted = omitted_repositories(cfg, models)
     if args.previous_arguments:
         highlight = selecting_highlight_words(models, highlight)
     try:
@@ -5113,6 +5140,8 @@ def main() -> None:
         for m, n, _ in updates:
             print(m.repo.ref(n))
     if check_only:
+        if omitted:
+            sys.exit(1)
         return
     # Both lists come from this one place, so the document and the snapshot agree.
     conflicting = [push_chains(m, base, conflicts_only=True) for m in models]
@@ -5139,7 +5168,7 @@ def main() -> None:
     write_json_atomically(pathlib.Path(pr_status_config.SNAPSHOT), snapshot)
     written.append(pr_status_config.SNAPSHOT)
     print(f"## Wrote {and_list(written)}")
-    if failed_updates:
+    if failed_updates or omitted:
         sys.exit(1)
 
 

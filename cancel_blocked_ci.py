@@ -17,7 +17,9 @@ each other, the push builds of a blocked PR whose head branch is the base of
 another open PR are not cancelled.
 
 The script also cancels the builds that cancel-stale-ci cancels, in every
-repository that the config describes.  See `cancel_stale_ci.py`.
+repository that the config describes.  See `cancel_stale_ci.py`.  In a repository
+whose open PRs pr-status cannot read or analyze, the script cancels only the stale
+builds, and it reports the failure.
 
 The supported CI systems are Azure Pipelines, CircleCI, and GitHub Actions.  For
 Azure Pipelines and CircleCI, only the builds of each blocked PR's head commit
@@ -99,10 +101,27 @@ def blocked_prs(cfg: dict[str, Any]) -> list[RepoBlockedPrs]:
         cfg: a pr-status config, as pr_status.load_config returns it.
 
     Returns:
-        A list of the RepoBlockedPrs of each repository.
+        A list of the RepoBlockedPrs of each repository, in the order that cfg gives.  For a
+        repository whose open PRs pr-status cannot read or analyze, this function reports
+        the failure, which makes the exit status 1, and the RepoBlockedPrs names no blocked
+        PR.  If cancel_stale_ci cannot read that repository's open PRs either, the list
+        omits the repository.
     """
+    models = pr_status.load_models(cfg, pairwise=False)
+    omitted = pr_status.omitted_repositories(cfg, models)
+    models_by_name = {m.repo.name: m for m in models}
     result = []
-    for m in pr_status.load_models(cfg, pairwise=False):
+    for name in cfg["order"]:
+        if name in omitted:
+            label, gh = cfg["repos"][name]["label"], cfg["repos"][name]["gh"]
+            cancel_stale_ci.report_failure(
+                f"{label}: failed to find the blocked PRs, so cancelling only stale builds"
+            )
+            open_prs = cancel_stale_ci.open_prs_or_report(label, gh)
+            if open_prs is not None:
+                result.append(RepoBlockedPrs(label, gh, [], set(), open_prs))
+            continue
+        m = models_by_name[name]
         repo = m.repo
         blocked = list(m.blocked())
         result.append(

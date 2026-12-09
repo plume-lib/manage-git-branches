@@ -76,13 +76,15 @@ class CancelBlockedCiTest(unittest.TestCase):
             ]
         }
         model = mock.Mock()
+        model.repo.name = "repo"
         model.repo.label = "repo"
         model.repo.gh = "Org/repo"
         model.repo.prs = prs
         model.repo.ref.side_effect = lambda n: f"#{n}"
         model.blocked.return_value = [2, 3]
+        cfg = {"order": ["repo"], "repos": {"repo": {"label": "repo", "gh": "Org/repo"}}}
         with mock.patch.object(cancel_blocked_ci.pr_status, "load_models", return_value=[model]):
-            [repo] = cancel_blocked_ci.blocked_prs({})
+            [repo] = cancel_blocked_ci.blocked_prs(cfg)
         self.assertEqual(
             repo.prs,
             [
@@ -92,6 +94,49 @@ class CancelBlockedCiTest(unittest.TestCase):
         )
         self.assertEqual(repo.pr_shared_branches, {"main", "develop", "feature"})
         self.assertEqual(repo.open_prs, prs)
+
+    def test_blocked_prs_of_unloadable_repository(self) -> None:
+        """A repository that pr-status cannot load has no blocked PR, and is a failure.
+
+        Its stale builds are still cancelled, if its open PRs can be read; otherwise the
+        result omits it.  The other repositories are unaffected.
+        """
+        loaded = mock.Mock()
+        loaded.repo.name = "b"
+        loaded.repo.label = "b"
+        loaded.repo.gh = "Org/b"
+        loaded.repo.prs = {}
+        loaded.blocked.return_value = []
+        cfg = {
+            "order": ["a", "b"],
+            "repos": {name: {"label": name, "gh": f"Org/{name}"} for name in ["a", "b"]},
+        }
+        open_pr = {"owner": "org", "headRefName": "fix", "baseRefName": "main"}
+        for open_prs, expected_labels in [({7: open_pr}, ["a", "b"]), (None, ["b"])]:
+            with (
+                self.subTest(open_prs=open_prs),
+                mock.patch.object(
+                    cancel_blocked_ci.pr_status, "load_models", return_value=[loaded]
+                ),
+                mock.patch.object(
+                    cancel_stale_ci, "open_prs_or_report", return_value=open_prs
+                ) as open_prs_or_report,
+                mock.patch.object(cancel_stale_ci, "failed", False),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                repos = cancel_blocked_ci.blocked_prs(cfg)
+                failed = cancel_stale_ci.failed
+            self.assertEqual([repo.label for repo in repos], expected_labels)
+            self.assertTrue(failed)
+            self.assertIn(
+                "a: failed to find the blocked PRs, so cancelling only stale builds",
+                stderr.getvalue(),
+            )
+            open_prs_or_report.assert_called_once_with("a", "Org/a")
+            if open_prs is not None:
+                self.assertEqual(
+                    repos[0], cancel_blocked_ci.RepoBlockedPrs("a", "Org/a", [], set(), open_prs)
+                )
 
     def test_circleci_pipeline_workflows(self) -> None:
         """The workflows come from the recent pipelines of the commit on the branches.
