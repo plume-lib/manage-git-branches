@@ -244,7 +244,7 @@ The commands are:
   prints do, or pass `--allow-dependent` to merge anyway.  It asks GitHub
   with `gh`, and it skips this check if `gh` cannot be used.  It reads the
   "Land after" lines with `pr-status --print-land-after`, which needs
-  Python 3.10 or later; if `python3` is older, it runs `pr-status` with
+  Python 3.11 or later; if `python3` is older, it runs `pr-status` with
   `uv`, if `uv` is installed (see [Python version](#python-version)), and
   otherwise it ignores those lines.
 

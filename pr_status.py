@@ -80,7 +80,7 @@ next run compares its facts.  A script that runs pr-status should use it, so tha
 person runs pr-status, it reports every change since that person's previous run, rather
 than only the changes since the script's run.
 
-pr-status needs Python 3.10 or later, and the programs that pr-merge-analysis needs.
+pr-status needs Python 3.11 or later, and the programs that pr-merge-analysis needs.
 """
 
 from __future__ import annotations
@@ -548,7 +548,7 @@ def dormant_prs(repo: Repo) -> set[int]:
             *sorted(by_oid),
         ]
     )
-    cutoff = time.time() - repo.dormant_after_days * 86400
+    cutoff = dt.datetime.now(dt.UTC).timestamp() - repo.dormant_after_days * 86400
     result = set()
     for line in out.splitlines():
         oid, committed = line.split()
