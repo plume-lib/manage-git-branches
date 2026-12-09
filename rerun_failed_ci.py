@@ -1491,7 +1491,9 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
     "Starting Command Output") and GitHub Actions (in a step's header, as
     gha_step_header_end describes it) echo before running a step.  It includes a group
     that a step's script opens, even one whose name starts with "Run ", as with
-    "::group::Run unit tests", because that group holds the script's output.  It
+    "::group::Run unit tests", because that group holds the script's output.  It omits
+    an empty group whose name starts with "Run ", such as the header of a step that runs
+    a local action that has no inputs, as in "##[group]Run ./.github/actions/check".  It
     includes the log's shell trace lines, as `set -x` prints them.  This procedure marks
     as a comment each line that COMMENT_LINE_RE matches, such as a shell comment, except
     for two kinds of tool output:  the diagnostics that immediately follow a TAP line
@@ -1529,6 +1531,14 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
             continue
         in_azure_script = bool(AZURE_SCRIPT_START_RE.match(line))
         header_end = gha_step_header_end(lines, i)
+        if (
+            header_end is None
+            and GHA_STEP_START_RE.match(line)
+            and i + 1 < len(lines)
+            and GHA_SCRIPT_END_RE.match(lines[i + 1])
+        ):
+            # An empty group holds no output, whether or not it is a step's header.
+            header_end = i + 1
         if header_end is not None:
             gha_header_end = header_end
         is_comment = bool(COMMENT_LINE_RE.match(line))

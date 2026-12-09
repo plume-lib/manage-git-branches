@@ -4379,6 +4379,17 @@ class ExamineLogTest(unittest.TestCase):
         # The step's header itself is not examined.
         self.assertTrue(rerun_failed_ci.gha_only_exit_status(header + exit_status))
 
+    def test_empty_group_named_run(self) -> None:
+        """An empty group named "Run ...", as for a local action without inputs, is not examined."""
+        log = (
+            "##[group]Run ./.github/actions/check\n##[endgroup]\n"
+            "##[error]Process completed with exit code 1.\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.examined_lines(log), ["##[error]Process completed with exit code 1."]
+        )
+        self.assertTrue(rerun_failed_ci.gha_only_exit_status(log))
+
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
         compiler_error = (
