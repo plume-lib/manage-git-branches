@@ -737,11 +737,8 @@ class CircleciJobOutputTest(RerunTestCase):
     """Tests for circleci_job_output."""
 
     def setUp(self) -> None:
-        """Serve job 5, whose failed step's output CircleCI cut to its last 10 characters."""
+        """Serve job 5, whose failed step's output CircleCI truncated."""
         super().setUp()
-        patcher = mock.patch.object(rerun_failed_ci, "CIRCLECI_OUTPUT_LIMIT", 10)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.server.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/5"] = {
             "steps": [
                 {
@@ -757,31 +754,46 @@ class CircleciJobOutputTest(RerunTestCase):
             ]
         }
         self.server.urls["https://logs/out-5"] = [
-            {"type": "out", "message": "x\r\nexit 1\r\n"},
-            {"type": "error", "message": "Exited with code exit status 1"},
+            {"type": "out", "message": "x\r\nexit 1\r\n", "truncated": True},
+            {"type": "error", "message": "Exited with code exit status 1", "truncated": False},
         ]
         self.raw = f"{CIRCLECI}/private/output/raw/gh/org/repo/5/output/0/104"
 
+    def job_log(self) -> tuple[str, str]:
+        """Return the log of job 5, and what reading it printed to standard error.
+
+        Returns:
+            The log, and the text that circleci_job_output printed to standard error.
+        """
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            log = rerun_failed_ci.circleci_job_output("gh/org/repo", 5).log
+        return log, stderr.getvalue()
+
     def test_whole_output(self) -> None:
-        """The log holds the whole output of a step whose output CircleCI cut."""
+        """The log holds the whole output of a step whose output CircleCI truncated."""
         whole = "error: a.java:3: bad\r\n" + "x\r\n" * 20 + "exit 1\r\n"
         self.server.urls[self.raw] = whole
-        self.assertEqual(
-            rerun_failed_ci.circleci_job_output("gh/org/repo", 5).log,
-            whole + "\nExited with code exit status 1",
-        )
+        self.assertEqual(self.job_log(), (whole + "\nExited with code exit status 1", ""))
 
     def test_whole_output_unreadable(self) -> None:
-        """If the whole output cannot be read, the log holds the output that CircleCI cut."""
-        self.assertEqual(
-            rerun_failed_ci.circleci_job_output("gh/org/repo", 5).log,
-            "x\r\nexit 1\r\n\nExited with code exit status 1",
-        )
+        """If the whole output cannot be read, the log holds the truncated output."""
+        log, stderr = self.job_log()
+        self.assertEqual(log, "x\r\nexit 1\r\n\nExited with code exit status 1")
+        self.assertIn("examining only the last 11 characters", stderr)
+        self.assertIn("the whole output cannot be read", stderr)
 
-    def test_short_output(self) -> None:
-        """For an output shorter than the limit, this does not read the whole output."""
-        self.server.urls["https://logs/out-5"][0]["message"] = "exit 1"
-        rerun_failed_ci.circleci_job_output("gh/org/repo", 5)
+    def test_whole_output_mismatched(self) -> None:
+        """If the whole output does not end with the truncated output, the log holds the latter."""
+        self.server.urls[self.raw] = ""
+        log, stderr = self.job_log()
+        self.assertEqual(log, "x\r\nexit 1\r\n\nExited with code exit status 1")
+        self.assertIn(f"{self.raw} does not end with them", stderr)
+
+    def test_untruncated_output(self) -> None:
+        """For an output that CircleCI did not truncate, this does not read the whole output."""
+        self.server.urls["https://logs/out-5"][0]["truncated"] = False
+        self.assertEqual(self.job_log()[1], "")
         self.assertNotIn(f"GET {self.raw}", self.server.http_requests)
 
 

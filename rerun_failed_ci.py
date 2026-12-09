@@ -1318,10 +1318,6 @@ RUNNER_FAILURE_RE = re.compile(
 )
 # The status of a CircleCI workflow that waits for approval.
 CIRCLECI_ON_HOLD = "on_hold"
-# The most characters of a message, such as the output of a step's script, that the
-# "output_url" of an action of a CircleCI job gives.  For a longer message, it gives only
-# the last CIRCLECI_OUTPUT_LIMIT characters.
-CIRCLECI_OUTPUT_LIMIT = 400_000
 # The conclusions of a failed GitHub Actions job.
 GITHUB_FAILED = ("failure", "timed_out")
 # The conclusion of a cancelled GitHub Actions job, such as one whose runner shut down.
@@ -6536,13 +6532,14 @@ def circleci_job_output(slug: str, job: int) -> CircleciJobOutput:
 def circleci_action_output(slug: str, job: int, action: dict[str, Any]) -> list[str]:
     """Return the messages that CircleCI recorded for `action`, with each message whole.
 
-    The "output_url" of an action gives at most CIRCLECI_OUTPUT_LIMIT characters of each
-    message:  it keeps only the end of a longer one.  The beginning of a long output can
-    hold the error, as when a script reports its failures only at its end, after other
-    commands print much more.  So for an output message (of type "out") of
-    CIRCLECI_OUTPUT_LIMIT characters or more, this reads the whole output from the URL
-    that the CircleCI web app's link "Download the full output" uses.  If that URL cannot
-    be read, this keeps the message that "output_url" gives.
+    The "output_url" of an action gives at most 400,000 characters of each message:  it
+    keeps only the end of a longer one, and it marks the message as "truncated".  The
+    beginning of a long output can hold the error, as when a script reports its failures
+    only at its end, after other commands print much more.  So for a truncated output
+    message (of type "out"), this reads the whole output from the URL that the CircleCI
+    web app's link "Download the full output" uses.  If that URL cannot be read, or if
+    what it serves does not end with the truncated message, this keeps the truncated
+    message and prints a notice to standard error.
 
     Args:
         slug: the job's project slug, such as "gh/ORG/REPO".
@@ -6557,18 +6554,30 @@ def circleci_action_output(slug: str, job: int, action: dict[str, Any]) -> list[
     result = []
     for message in request_util.request("GET", action["output_url"]):
         text = message["message"]
-        if message.get("type") == "out" and len(text) >= CIRCLECI_OUTPUT_LIMIT:
+        if message.get("type") == "out" and message.get("truncated"):
             url = (
                 f"{ci_build.CIRCLECI_API}/private/output/raw/{slug}/{job}/output"
                 f"/{action['index']}/{action['step']}"
             )
             try:
-                text = request_util.http("GET", url, ci_build.circleci_headers()).decode(
+                whole = request_util.http("GET", url, ci_build.circleci_headers()).decode(
                     errors="replace"
                 )
             except request_util.REQUEST_ERRORS as e:
+                problem = f"the whole output cannot be read: {request_util.failure(e)}"
                 if isinstance(e, urllib.error.HTTPError):
                     e.close()
+            else:
+                problem = None if whole.endswith(text) else f"{url} does not end with them"
+            if problem is None:
+                text = whole
+            else:
+                print(
+                    f"{PROGRAM}: examining only the last {len(text):,} characters of the"
+                    f" output of step {action['step']} of CircleCI job {job} of {slug},"
+                    f" because {problem}",
+                    file=sys.stderr,
+                )
         result.append(text)
     return result
 
