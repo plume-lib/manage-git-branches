@@ -6562,10 +6562,13 @@ def circleci_action_output(slug: str, job: int, action: dict[str, Any]) -> list[
                 f"{ci_build.CIRCLECI_API}/private/output/raw/{slug}/{job}/output"
                 f"/{action['index']}/{action['step']}"
             )
-            with contextlib.suppress(*request_util.REQUEST_ERRORS):
+            try:
                 text = request_util.http("GET", url, ci_build.circleci_headers()).decode(
                     errors="replace"
                 )
+            except request_util.REQUEST_ERRORS as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    e.close()
         result.append(text)
     return result
 
