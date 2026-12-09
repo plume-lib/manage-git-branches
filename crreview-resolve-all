@@ -111,7 +111,11 @@
 # commits; the pull request's continuous integration does.  The setting
 # that turns off hooks, `core.hooksPath`, does not turn off a hook that the
 # configuration defines through `hook.<name>.command`, so no session runs
-# where the configuration defines one.
+# where the configuration defines one.  After the first session, this
+# command checks again before each git command that could run such a hook:
+# it pushes nothing for a session whose directories define one afterward,
+# as through a tracked file that the configuration includes, and it skips a
+# later pull request whose directory or related directories define one.
 #
 # After a session that succeeded, this command checks, in each of the
 # session's directories, that the session left no uncommitted changes, that
@@ -373,6 +377,16 @@ print_with_header() {
   fi
 }
 
+# Return 0 if the git configuration of the working copy directory $1
+# defines a hook through `hook.<name>.command`, which git runs although
+# `core.hooksPath` names no directory, or if git cannot read the
+# configuration.  Otherwise, return 1.
+config_defines_hook() {
+  # `git config --get-regexp` exits with status 1 if no key matches.
+  git -C "$1" config --get-regexp '^hook\..*\.command$' > /dev/null 2>&1
+  [ "$?" -ne 1 ]
+}
+
 # Run the crreview-resolve skill in a non-interactive Claude Code session in
 # the working copy directory $1, which can also edit the directories of the
 # related pull requests that the file $2 lists, and then push the session's
@@ -467,10 +481,8 @@ run_skill() {
   done < "${skill_related_file}"
   cut -f 2- "${skill_wcs}" > "${work}/skill-git-dirs"
   # disable_git_hooks cannot turn off a hook that the configuration defines.
-  # `git config --get-regexp` exits with status 1 if no key matches.
   while IFS= read -r skill_wc; do
-    git -C "${skill_wc}" config --get-regexp '^hook\..*\.command$' > /dev/null 2>&1
-    if [ "$?" -ne 1 ]; then
+    if config_defines_hook "${skill_wc}"; then
       echo "${SCRIPT_NAME}: not running the session, because the git configuration" \
         "of ${skill_wc} defines a hook (hook.<name>.command), which git would run" \
         "for the session's commits"
@@ -613,7 +625,15 @@ sorted_untracked_files() {
 # prints, which does not exist if the session printed none.  Return 1, after
 # printing a diagnostic, if a step fails; otherwise, return 0.
 #
-# The checks, of every directory before any push, are that the session left
+# Before it runs any other git command, this function checks that the git
+# configuration of no directory defines a hook (`hook.<name>.command`),
+# which git would run although the caller called disable_git_hooks.  The
+# session cannot edit a git directory, but it can edit a tracked file that
+# the configuration includes, as through `include.path`.  If a directory's
+# configuration defines a hook, this function pushes nothing and resolves no
+# review threads.
+#
+# The other checks, of every directory before any push, are that the session left
 # no uncommitted changes and no new untracked files other than AGENT-todo.md,
 # that it rewrote no commit that it did not make, as with `git commit
 # --amend`, and that its commits add no file that was untracked before it
@@ -632,6 +652,14 @@ sorted_untracked_files() {
 # $1, unless the session printed no comments or a dependent where the
 # session made commits is not pushed.
 finish_skill() {
+  while IFS="${tab}" read -r finish_kind finish_wc; do
+    if config_defines_hook "${finish_wc}"; then
+      echo "${SCRIPT_NAME}: after the session, the git configuration of ${finish_wc}" \
+        "defines a hook (hook.<name>.command), which git would run, so this command" \
+        "pushes nothing and resolves no review threads"
+      return 1
+    fi
+  done < "$2"
   finish_ok=true
   finish_n=0
   while IFS="${tab}" read -r finish_kind finish_wc; do
@@ -764,6 +792,10 @@ failed=""
 # script could not lock their working trees or those of their related pull
 # requests, as when another script was working in one of them, one per line.
 lock_failed_dirs=""
+# The directories in which crreview-resolve did not run after a session of
+# the skill, because the git configuration of their working trees or of
+# those of their related pull requests defines a hook, one per line.
+hook_failed_dirs=""
 # The directories where the user should address the comments in an
 # interactive session, because `crreview-resolve` refused to run Codex or
 # the non-interactive session of the skill failed, one per line.
@@ -875,6 +907,29 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
     echo "Would run crreview-resolve in ${dir} for ${url}${shown:+, which could also push to ${shown}}"
     continue
   fi
+  # After a session, git runs no hook, as disable_git_hooks arranges, except
+  # one that the configuration defines, which could run a program that the
+  # session wrote.  The loop splits ${run_dirs} on newlines only.
+  if [ -e "${work}/session-started" ]; then
+    hook_dir=""
+    while IFS= read -r run_dir; do
+      if [ -n "${run_dir}" ] && config_defines_hook "${run_dir}"; then
+        hook_dir="${run_dir}"
+        break
+      fi
+    done << EOF
+${run_dirs}
+EOF
+    if [ -n "${hook_dir}" ]; then
+      echo "${SCRIPT_NAME}: skipping ${dir}, because the git configuration of ${hook_dir}" \
+        "defines a hook (hook.<name>.command), which git would run, and an earlier session" \
+        "of the crreview-resolve skill could have written the program that it runs" >&2
+      hook_failed_dirs="${hook_failed_dirs}${dir}
+"
+      status=1
+      continue
+    fi
+  fi
   # Lock the working trees that the run can change, so that no run of
   # `git-push-to` or `git-pull-upstream` merges into them while the run, or
   # the session of the skill, edits and pushes them (see "Other scripts in
@@ -962,6 +1017,11 @@ done 3< "${work}/plan"
 if [ -n "${lock_failed_dirs}" ]; then
   echo "${SCRIPT_NAME}: crreview-resolve did not run in these directories, because this script could not lock their working trees or those of their related pull requests:" >&2
   printf '%s' "${lock_failed_dirs}" >&2
+fi
+
+if [ -n "${hook_failed_dirs}" ]; then
+  echo "${SCRIPT_NAME}: crreview-resolve did not run in these directories, because the git configuration of their working trees or of those of their related pull requests defines a hook:" >&2
+  printf '%s' "${hook_failed_dirs}" >&2
 fi
 
 if [ -n "${failed}" ]; then

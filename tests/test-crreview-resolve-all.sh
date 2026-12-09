@@ -78,10 +78,13 @@ sanitize_git_env "${work}"
 # the printed comments, as the crreview-resolve skill would by running that
 # command.  If ${FAKE_CLAUDE_TODO} is set, it appends it to the file
 # AGENT-todo.md in its directory, as the skill does with a question.  If
-# ${FAKE_CLAUDE_COMMIT} is set, it commits a new file fix.txt in the
-# directory ${scan}/${FAKE_CLAUDE_COMMIT}.  If ${FAKE_CLAUDE_COMMIT_ALL} is
+# ${FAKE_CLAUDE_COMMIT} is set, it commits a file fix.txt, whose contents
+# are ${FAKE_CLAUDE_FIX} (by default, "A fix"), in the directory
+# ${scan}/${FAKE_CLAUDE_COMMIT}.  If ${FAKE_CLAUDE_COMMIT_ALL} is
 # set, it commits every untracked file in the directory
-# ${scan}/${FAKE_CLAUDE_COMMIT_ALL}, as `git add -A` does.
+# ${scan}/${FAKE_CLAUDE_COMMIT_ALL}, as `git add -A` does.  If
+# ${FAKE_CLAUDE_HOOK_CONFIG} is set, it writes into that file, in git's
+# configuration format, a hook (hook.logger.command) for the event pre-push.
 # It also appends the line "session" to ${work}/hooks.log, to which the
 # git hooks of one test append their names, so that the test can tell which
 # hooks ran after the session started.
@@ -209,9 +212,13 @@ if [ -n "\${FAKE_CLAUDE_TODO:-}" ]; then
   echo "\${FAKE_CLAUDE_TODO}" >> AGENT-todo.md
 fi
 if [ -n "\${FAKE_CLAUDE_COMMIT:-}" ]; then
-  echo "A fix" > "${scan}/\${FAKE_CLAUDE_COMMIT}/fix.txt"
+  echo "\${FAKE_CLAUDE_FIX:-A fix}" > "${scan}/\${FAKE_CLAUDE_COMMIT}/fix.txt"
   git -C "${scan}/\${FAKE_CLAUDE_COMMIT}" add fix.txt
   git -C "${scan}/\${FAKE_CLAUDE_COMMIT}" commit -q -m "Fix in \${FAKE_CLAUDE_COMMIT}"
+fi
+if [ -n "\${FAKE_CLAUDE_HOOK_CONFIG:-}" ]; then
+  git config -f "\${FAKE_CLAUDE_HOOK_CONFIG}" hook.logger.event pre-push
+  git config -f "\${FAKE_CLAUDE_HOOK_CONFIG}" hook.logger.command "echo configured-hook >> '${work}/hooks.log'"
 fi
 if [ -n "\${FAKE_CLAUDE_COMMIT_ALL:-}" ]; then
   git -C "${scan}/\${FAKE_CLAUDE_COMMIT_ALL}" add -A
@@ -628,6 +635,66 @@ case "${output}" in
 esac
 if [ -s "${work}/claude.log" ]; then
   fail "claude ran although the configuration defines a hook: $(cat "${work}/claude.log")"
+fi
+
+# A session that defines a hook in a file that the git configuration
+# includes, which the session can edit, leads this command to push nothing,
+# to resolve no review threads, and to skip the later pull requests whose
+# directories include the file.
+git -C "${scan}/proj-branch-dependent-refuses" config include.path "${work}/included.gitconfig"
+pushed_wt="$(git -C "${work}/remote/someone/proj" rev-parse wt)"
+: > "${work}/resolve.log"
+: > "${work}/runs.log"
+output="$(FAKE_CLAUDE_HOOK_CONFIG="${work}/included.gitconfig" FAKE_CLAUDE_COMMIT=proj-branch-wt \
+  FAKE_CLAUDE_FIX="Another fix" \
+  "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+git -C "${scan}/proj-branch-dependent-refuses" config --unset include.path
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although the session defined a hook: ${output}"
+fi
+case "${output}" in
+  *"after the session, the git configuration of ${scan}/proj-branch-dependent-refuses defines a hook (hook.<name>.command)"*"pushes nothing"*) ;;
+  *) fail "the output does not report the hook that the session defined: ${output}" ;;
+esac
+case "${output}" in
+  *"skipping proj-branch-wt, because the git configuration of ${scan}/proj-branch-dependent-refuses defines a hook"*) ;;
+  *) fail "the output does not report the skipped run of a later pull request: ${output}" ;;
+esac
+if grep -q -x 'proj-branch-wt.*' "${work}/runs.log"; then
+  fail "crreview-resolve ran in a directory whose related directory defines a hook: $(cat "${work}/runs.log")"
+fi
+if [ "$(git -C "${work}/remote/someone/proj" rev-parse wt)" != "${pushed_wt}" ]; then
+  fail "the session's commit was pushed although the session defined a hook"
+fi
+if [ -s "${work}/resolve.log" ]; then
+  fail "review threads were resolved although the session defined a hook"
+fi
+git -C "${scan}/proj-branch-wt" reset -q --hard "${pushed_wt}"
+
+# After a session, a later pull request whose directory's git configuration
+# defines a hook is skipped, although its directory is not one of the
+# session's.
+git -C "${scan}/proj-fork-me-branch-forked" config hook.logger.event pre-push
+git -C "${scan}/proj-fork-me-branch-forked" config hook.logger.command "echo configured-hook >> '${work}/hooks.log'"
+: > "${work}/runs.log"
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+git -C "${scan}/proj-fork-me-branch-forked" config --unset hook.logger.event
+git -C "${scan}/proj-fork-me-branch-forked" config --unset hook.logger.command
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although a later directory defines a hook: ${output}"
+fi
+case "${output}" in
+  *"skipping proj-fork-me-branch-forked, because the git configuration of ${scan}/proj-fork-me-branch-forked defines a hook"*"did not run in these directories, because the git configuration"*"defines a hook:
+proj-fork-me-branch-forked"*) ;;
+  *) fail "the output does not report the skipped directory that defines a hook: ${output}" ;;
+esac
+if grep -q -x 'proj-fork-me-branch-forked.*' "${work}/runs.log"; then
+  fail "crreview-resolve ran after a session in a directory that defines a hook: $(cat "${work}/runs.log")"
+fi
+if ! grep -q -x 'proj-branch-feature.*' "${work}/runs.log"; then
+  fail "crreview-resolve did not run after a session in a directory that defines no hook: $(cat "${work}/runs.log")"
 fi
 
 # A session does not run in a directory that has uncommitted changes.

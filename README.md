@@ -383,7 +383,9 @@ The commands are:
   request's CI does.  The setting that turns off hooks, `core.hooksPath`,
   does not turn off a hook that your git configuration defines through
   `hook.<name>.command`, so no session runs where your configuration
-  defines one.
+  defines one, and after a session, this command pushes nothing and runs
+  `crreview-resolve` for no pull request where your configuration defines
+  one.
   After the session, this command checks the session's
   commits, pushes them, merges each fix into the branch of the pull request
   and into the branches of its dependents, and resolves the review threads.
