@@ -180,10 +180,14 @@ The commands are:
   the session did nothing worth continuing, and running `git-push-to` again,
   once the agent can run, asks the agent to do its task again.
 
-  It locks each directory before it first examines it, and holds the lock
-  until the chain ends; `git-pull-upstream` locks its directory until it
-  exits, `crreview-resolve-all` locks the directories of each run until the
-  run ends, and a script outside this package can lock a directory with
+  It locks each directory while it works there:  from when the chain reaches
+  the directory until it has pushed the directory into the next one, or,
+  with `--rebase`, until it has rebased the next one onto it, or, for the
+  last directory, until the chain ends.  Before it pushes anything, it
+  checks each directory's lock, so that the chain fails at once if another
+  script holds one.  `git-pull-upstream` locks its directory until it exits,
+  `crreview-resolve-all` locks the directories of each run until the run
+  ends, and a script outside this package can lock a directory with
   `working-tree-lock`.  While another script holds a directory's lock, as
   when that script's AI agent is resolving a merge's conflicts there,
   `git-push-to` refuses the directory, and the chain fails, with a
@@ -412,7 +416,9 @@ The commands are:
   directories, it holds their locks, as `git-push-to` does, so that no run
   of `git-push-to` or `git-pull-upstream` merges into them meanwhile.  It
   skips a pull request if it cannot take one of those locks, as when another
-  script holds it, and lists the skipped directories at the end.
+  script holds it, and lists the skipped directories at the end.  It also
+  skips a pull request, and lists it at the end, if an AI agent is working
+  in one of those directories (see `is-agent-working`).
 
   With `--dry-run`, it prints the directories, the pull requests, and the
   related pull requests' directories, but runs nothing.  `--agent` is passed
@@ -428,6 +434,19 @@ The commands are:
   a diagnostic, if another script holds one of them.  A script typically
   runs `working-tree-lock lock "$$" NAME .` when it starts, and
   `working-tree-lock unlock "$$" NAME .` in an EXIT trap.
+* [`is-agent-working`](is-agent-working) `[DIRECTORY]`:
+  Tests whether an AI agent, such as a Claude Code or Codex session, is
+  working in the working tree of DIRECTORY (by default, the current
+  directory), without starting an agent:  whether a process named `claude`
+  or `codex` has its current directory there.  It ignores the agent that
+  runs it.  It prints the process id and command name of each agent that it
+  finds, as in `4242 claude`.  Its exit status is 0 if an agent is working
+  there, 1 if none is, 2 if an agent whose current directory it cannot read
+  might be, 3 if DIRECTORY is not in a working tree, and 4 if it cannot
+  tell at all; it is 64 if it was invoked incorrectly.  A script runs it
+  before it starts an agent in a directory, as in
+  `is-agent-working > /dev/null; if [ "$?" -eq 1 ]; then claude ...; fi`,
+  which starts an agent only if it is sure that none is working there.
 * [`fix-ci-all`](fix-ci-all)
   `[--dry-run] [--no-pr-status] [-C DIR] [-- CLAUDE-OPTION...]`:
   Runs `pr-status --previous-arguments --no-change-report`, then runs
@@ -438,7 +457,9 @@ The commands are:
   request is one that depends on no other open pull request.  `fix-ci`
   reruns the CI jobs that failed for a transient reason, or else runs Claude
   Code to fix the failure, commit, and push; each CLAUDE-OPTION is passed to
-  `claude`.
+  `claude`.  It skips a pull request, and lists it at the end, if an AI
+  agent is working in any of its working copy directories (see
+  `is-agent-working`).
 
   With `--dry-run`, it prints the directories and pull requests but runs no
   `fix-ci`.  It still runs `pr-status`, with `--no-documents`, which updates
@@ -459,7 +480,8 @@ The commands are:
   to upgrade it, Claude explains that the CI cannot pass.
   A pull request whose CI is running or waits for a human to approve a
   check is skipped, as is one for which such a comment was posted at its
-  current head commit.  But if some check failed and others are still
+  current head commit, and one whose directory has an AI agent working in
+  it (see `is-agent-working`).  But if some check failed and others are still
   running, Claude runs if `rerun-failed-ci` reports that some job did not
   fail transiently.  The last thing that this
   command prints is a report, which a human should review.  It gives the
@@ -634,9 +656,14 @@ The commands are:
   commit for a GitHub Actions run of an event other than `pull_request`,
   `push`, `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
   commit for an Azure Pipelines build of a pull request, which builds a merge
-  commit, unless the clone holds that commit; if the error is in a submodule
-  or in another repository that the job cloned; and if the clone is shallow
-  and its history ends before the commit that last changed the line.
+  commit, unless the clone holds that commit.
+  It omits that commit, too, if the error is in a submodule or in another
+  repository that the job cloned, or if the clone is shallow and its
+  history ends before the commit that last changed the line.
+  If `ci-lint-diff` reported the error (it reports each diagnostic on a
+  changed line or near one), and the pull request's base branch holds the
+  commit that last changed the line, then the line says so, and says that
+  the pull request does not change that line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
@@ -657,8 +684,10 @@ The commands are:
   open pull request as `pr-status` determines it, because
   `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
   the failed and cancelled jobs.  For a blocked pull request, it prints one
-  line that counts the cancelled jobs of each build, rather than one line
-  for each cancelled job, so that the jobs that need a fix stand out.
+  line that counts the jobs of each build that were cancelled or that
+  failed because they started after a cancellation (such as `all_green`),
+  rather than one line for each such job, so that the jobs that need a fix
+  stand out.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a

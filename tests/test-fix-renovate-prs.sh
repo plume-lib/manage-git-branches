@@ -22,6 +22,8 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 FIX_RENOVATE_PRS="${TESTS_DIR}/../fix-renovate-prs"
 
 . "${TESTS_DIR}/lib-git-test-env.sh"
+# shellcheck source=common-test-functions.sh
+. "${TESTS_DIR}/common-test-functions.sh"
 
 if ! command -v jq > /dev/null 2>&1; then
   echo "${SCRIPT_NAME}: skipping, because jq is not installed"
@@ -39,9 +41,18 @@ if ! work="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")" || [ 
   echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
   exit 1
 fi
-trap 'rm -rf "${work}"' EXIT
-trap 'rm -rf "${work}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${work}"; trap - TERM; kill -s TERM "$$"' TERM
+# The process id of the stand-in AI agent while it runs.
+agent_pid=''
+# shellcheck disable=SC2329 # Is called from traps.
+cleanup() {
+  if [ -n "${agent_pid}" ]; then
+    kill "${agent_pid}" 2> /dev/null || true
+  fi
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -s INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -s TERM "$$"' TERM
 work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 
 sanitize_git_env "${work}"
@@ -545,6 +556,41 @@ case "$(cat "${work}/prompt.proj-branch-renovate-impossible")" in
 esac
 if [ "$(git -C "${scan}/proj-branch-renovate-impossible" rev-parse HEAD~1)" != "${oid_impossible}" ]; then
   fail "the directory was not reset to the new head commit: ${output}"
+fi
+
+# Claude does not run in a directory where an AI agent is working, and the
+# report says why.
+mkdir "${work}/agent-bin"
+make_stand_in_agent "${work}/agent-bin"
+if ! start_stand_in_agent "${scan}/proj-branch-renovate-impossible"; then
+  echo "${SCRIPT_NAME}: skipping the tests of an AI agent, because ps does not name the stand-in agent claude"
+else
+  : > "${work}/claude.log"
+  agent_head="$(git -C "${scan}/proj-branch-renovate-impossible" rev-parse HEAD)"
+  if output="$("${FIX_RENOVATE_PRS}" -C "${scan}" < /dev/null 2>&1)"; then
+    fail "the exit status is 0 although an AI agent is working in a directory: ${output}"
+  fi
+  dry_output="$("${FIX_RENOVATE_PRS}" --dry-run -C "${scan}" < /dev/null 2>&1)"
+  stop_stand_in_agent
+  agent_pid=''
+  if [ -s "${work}/claude.log" ]; then
+    fail "claude ran where an AI agent is working: $(cat "${work}/claude.log")"
+  fi
+  if [ "$(git -C "${scan}/proj-branch-renovate-impossible" rev-parse HEAD)" != "${agent_head}" ]; then
+    fail "the directory where an AI agent is working was changed: ${output}"
+  fi
+  expected="Could not handle; a human must look:
+https://github.com/someone/proj/pull/2  an AI agent is working in ${scan}/proj-branch-renovate-impossible, so claude did not run there"
+  if [ "$(printf '%s\n' "${output}" | tail -n 2)" != "${expected}" ]; then
+    fail "with an AI agent working, the report is:
+$(printf '%s\n' "${output}" | tail -n 2)
+not:
+${expected}"
+  fi
+  case "${dry_output}" in
+    *"Would not run claude for https://github.com/someone/proj/pull/2, because an AI agent is working in proj-branch-renovate-impossible"*) ;;
+    *) fail "--dry-run does not report the AI agent: ${dry_output}" ;;
+  esac
 fi
 
 # For a pull request whose CI jobs were rerun, the report names the directory

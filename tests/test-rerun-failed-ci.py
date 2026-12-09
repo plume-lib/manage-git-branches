@@ -240,6 +240,11 @@ class FakeServer:
             of `gh repo view`, with keys "owner" and "parent".
         pr_urls: a map from a pull request, as for pr_checks, to its URL, which
             `gh pr view` reports, or None if `gh pr view` reports no URL.
+        pr_bases: a map from a pull request, as for pr_checks, to the full hash of the
+            head commit of its base branch, which `gh pr view` reports as "baseRefOid".
+            If a pull request is absent, `gh pr view` fails for it.
+        pr_base_requests: the pull requests, as for pr_checks, for which `gh pr view`
+            was asked for "baseRefOid", in order.
         blocked: the lowercase URLs of the blocked pull requests, such as
             "https://github.com/org/repo/pull/5".
         reruns: the rerun requests, as strings.
@@ -264,6 +269,8 @@ class FakeServer:
         self.push = ""
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
         self.pr_urls: dict[str, str | None] = {}
+        self.pr_bases: dict[str, str] = {}
+        self.pr_base_requests: list[str] = []
         self.blocked: set[str] = set()
         self.reruns: list[str] = []
         self.http_requests: list[str] = []
@@ -355,6 +362,11 @@ class FakeServer:
             return json.dumps(checks)
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = "" if cmd[3].startswith("--") else cmd[3]
+            if cmd[-2:] == ["--json", "baseRefOid"]:
+                self.pr_base_requests.append(pr)
+                if pr not in self.pr_bases:
+                    raise subprocess.CalledProcessError(1, cmd, "", "no pull request")
+                return json.dumps({"baseRefOid": self.pr_bases[pr]})
             return json.dumps({"url": self.pr_urls[pr]})
         if cmd == ["git", "branch", "--show-current"]:
             return self.branch + "\n"
@@ -731,6 +743,70 @@ def failed_steps(test: RerunTestCase, expected_reruns: list[str], *args: str) ->
 ###########################################################################
 ### request_util.head
 ###
+
+
+class CircleciJobOutputTest(RerunTestCase):
+    """Tests for circleci_job_output."""
+
+    def setUp(self) -> None:
+        """Serve job 5, whose failed step's output CircleCI truncated."""
+        super().setUp()
+        self.server.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/5"] = {
+            "steps": [
+                {
+                    "actions": [
+                        {
+                            "status": "failed",
+                            "output_url": "https://logs/out-5",
+                            "index": 0,
+                            "step": 104,
+                        }
+                    ]
+                }
+            ]
+        }
+        self.server.urls["https://logs/out-5"] = [
+            {"type": "out", "message": "x\r\nexit 1\r\n", "truncated": True},
+            {"type": "error", "message": "Exited with code exit status 1", "truncated": False},
+        ]
+        self.raw = f"{CIRCLECI}/private/output/raw/gh/org/repo/5/output/0/104"
+
+    def job_log(self) -> tuple[str, str]:
+        """Return the log of job 5, and what reading it printed to standard error.
+
+        Returns:
+            The log, and the text that circleci_job_output printed to standard error.
+        """
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            log = rerun_failed_ci.circleci_job_output("gh/org/repo", 5).log
+        return log, stderr.getvalue()
+
+    def test_whole_output(self) -> None:
+        """The log holds the whole output of a step whose output CircleCI truncated."""
+        whole = "error: a.java:3: bad\r\n" + "x\r\n" * 20 + "exit 1\r\n"
+        self.server.urls[self.raw] = whole
+        self.assertEqual(self.job_log(), (whole + "\nExited with code exit status 1", ""))
+
+    def test_whole_output_unreadable(self) -> None:
+        """If the whole output cannot be read, the log holds the truncated output."""
+        log, stderr = self.job_log()
+        self.assertEqual(log, "x\r\nexit 1\r\n\nExited with code exit status 1")
+        self.assertIn("examining only the last 11 characters", stderr)
+        self.assertIn("the whole output cannot be read", stderr)
+
+    def test_whole_output_mismatched(self) -> None:
+        """If the whole output does not end with the truncated output, the log holds the latter."""
+        self.server.urls[self.raw] = ""
+        log, stderr = self.job_log()
+        self.assertEqual(log, "x\r\nexit 1\r\n\nExited with code exit status 1")
+        self.assertIn(f"{self.raw} does not end with them", stderr)
+
+    def test_untruncated_output(self) -> None:
+        """For an output that CircleCI did not truncate, this does not read the whole output."""
+        self.server.urls["https://logs/out-5"][0]["truncated"] = False
+        self.assertEqual(self.job_log()[1], "")
+        self.assertNotIn(f"GET {self.raw}", self.server.http_requests)
 
 
 class HeadTest(unittest.TestCase):
@@ -5194,7 +5270,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         self.repo = BlameRepository(self)
 
     def last_change(self, error: str, commit: str | None = None) -> str | None:
-        """Return what error_line_last_change returns for `error` at `commit`.
+        """Return the description of what error_line_last_change returns for `error` at `commit`.
 
         Args:
             error: a compiler's diagnostic, as compiler_error returns it.
@@ -5203,7 +5279,8 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         Returns:
             The description of the commit that last changed the error's line, or None.
         """
-        return rerun_failed_ci.error_line_last_change(error, commit or self.repo.built)
+        change = rerun_failed_ci.error_line_last_change(error, commit or self.repo.built)
+        return change.description() if change else None
 
     def test_last_change(self) -> None:
         """The description names the commit that last changed the line, as of the built commit."""
@@ -5222,9 +5299,31 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "e: file:///checkout/src/A.java:2:5 Unresolved reference: foo",
             "D:\\checkout\\src\\A.java:2: error: cannot find symbol",
             "[ERROR] /D:/checkout/src/A.java:[2,5] cannot find symbol",
+            # A name relative to a subdirectory, which git rejects as outside the
+            # repository.
+            "../src/A.java:2: error: cannot find symbol",
+            "../../build/../src/A.java:2: error: cannot find symbol",
+            "/checkout/build/../src/A.java:2: error: cannot find symbol",
+            # A name with a ".." component that follows a directory.
+            "src/sub/../A.java:2: error: cannot find symbol",
+            "/checkout/src/sub/../A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
                 self.assertEqual(self.last_change(error), expected)
+        # A ".." component resolves to the file in "mod", not to the file of the same name
+        # outside "mod".
+        (self.repo.directory / "mod" / "src").mkdir(parents=True)
+        (self.repo.directory / "mod" / "src" / "A.java").write_text("m1\nm2\n")
+        with_mod = self.repo.commit("Add mod")
+        for error in [
+            "mod/build/../src/A.java:2: error: x",
+            "/checkout/mod/build/../src/A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(
+                    self.last_change(error, with_mod),
+                    f"commit {with_mod[:10]} (Add mod) last changed line 2",
+                )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
             self.last_change("src/A.java:2: error: x", self.repo.later),
@@ -5246,6 +5345,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             ("src/B.java:1: error: x", self.repo.change),
             # A file name with one component matches no file unless it is relative.
             ("/checkout/Top.java:1: error: x", self.repo.built),
+            ("../Top.java:1: error: x", self.repo.built),
             # The repository does not hold the commit.
             ("src/A.java:2: error: x", "1" * 40),
             # The commit is not a full hash.
@@ -5267,10 +5367,10 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
         kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
         moved = self.repo.commit_on_root("src/A.java", "a0\na1\na2\na3\n", "Insert a0")
-        self.assertEqual(
-            rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: kept),
-            expected,
-        )
+        change = rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: kept)
+        self.assertIsNotNone(change)
+        assert change
+        self.assertEqual(change.description(), expected)
         for merged_base in [
             # The base changed the file, so the merge's line 2 can differ from the head's.
             moved,
@@ -5381,20 +5481,72 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertIsNone(self.last_change(error))
         # The job's own repository, if compiler_error has not removed its directory.
         self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
-        # A commit whose tree has a submodule "lib".
+        # A commit whose tree has a submodule "lib", whose commit the repository holds,
+        # and a submodule "absent", whose commit the repository does not hold.
         directory = str(self.repo.directory)
-        self.repo.git(
-            "-C", directory, "update-index", "--add", "--cacheinfo", f"160000,{self.repo.root},lib"
-        )
-        self.repo.git("-C", directory, "commit", "-q", "-m", "Add lib")
+        for submodule, commit in [("lib", self.repo.root), ("absent", "1" * 40)]:
+            self.repo.git(
+                *("-C", directory, "update-index", "--add"),
+                *("--cacheinfo", f"160000,{commit},{submodule}"),
+            )
+        self.repo.git("-C", directory, "commit", "-q", "-m", "Add submodules")
         with_lib = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
-        for error in ["lib/src/A.java:2: error: x", "/checkout/lib/src/A.java:2: error: x"]:
+        for error in [
+            "lib/src/A.java:2: error: x",
+            "/checkout/lib/src/A.java:2: error: x",
+            "absent/src/A.java:2: error: x",
+            "../absent/src/A.java:2: error: x",
+        ]:
             with self.subTest(error=error):
                 self.assertIsNone(self.last_change(error, with_lib))
         self.assertEqual(
             self.last_change("src/A.java:2: error: x", with_lib),
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
+
+    def test_base(self) -> None:
+        """The change is in the base if the base branch holds the commit that changed the line."""
+        error = "src/A.java:2: error: x"
+        commit = f"commit {self.repo.change[:10]} (Change a2)"
+        other = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
+        for base, in_base in [
+            # The base is the commit that last changed the line, or descends from it.
+            (self.repo.change, True),
+            (self.repo.later, True),
+            # The base does not descend from that commit.
+            (self.repo.root, False),
+            (other, False),
+            # The repository does not hold the base.
+            ("1" * 40, False),
+            # The base is not a full hash.
+            (self.repo.later[:10], False),
+            # The base is unknown.
+            (None, False),
+        ]:
+            with self.subTest(base=base):
+                change = rerun_failed_ci.error_line_last_change(
+                    error, self.repo.built, get_base=lambda base=base: base
+                )
+                self.assertIsNotNone(change)
+                assert change
+                self.assertEqual(change.in_base, in_base)
+                self.assertEqual(
+                    change.description(),
+                    (
+                        f"{commit}, which the pull request's base branch holds, last changed"
+                        " line 2, so the pull request does not change that line"
+                        if in_base
+                        else f"{commit} last changed line 2"
+                    ),
+                )
+        # The base is not asked for if git cannot name the commit that last changed the line.
+        get_base = mock.Mock(return_value=self.repo.later)
+        self.assertIsNone(
+            rerun_failed_ci.error_line_last_change(
+                "src/C.java:1: error: x", self.repo.built, get_base=get_base
+            )
+        )
+        get_base.assert_not_called()
 
     def test_suffix(self) -> None:
         """The description follows the error, and `fix-ci` still finds the file of diagnostics."""
@@ -5403,22 +5555,35 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"+ ci-lint-diff /tmp/w.txt\n/__w/repo/repo/{error}\n"
             "* What went wrong:\nExecution failed for task ':compileJava'.\n"
         )
-        last_change = self.last_change(error)
-        suffix = examination._replace(last_change=last_change).not_transient_suffix()
-        self.assertEqual(
-            suffix,
-            f"; error: {error}; ci-lint-diff reported it, from the diagnostics in /tmp/w.txt;"
-            f" {last_change}; Gradle task :compileJava failed",
+        last_change = rerun_failed_ci.error_line_last_change(error, self.repo.built)
+        assert last_change
+        in_base = last_change._replace(in_base=True)
+        nearby = (
+            ", and ci-lint-diff reported the error because the pull request changes a nearby line"
         )
         # The sed command with which `fix-ci` (in mernst/mdedots) extracts the file.
         fix_ci = re.compile(
             r"^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the"
             r" diagnostics in ([^ ;]+).*"
         )
-        match = fix_ci.match(f"  build: not transient{suffix}")
-        self.assertIsNotNone(match)
-        assert match
-        self.assertEqual(match[2], "/tmp/w.txt")
+        for change, explanation in [(last_change, ""), (in_base, nearby)]:
+            with self.subTest(in_base=change.in_base):
+                suffix = examination._replace(last_change=change).not_transient_suffix()
+                self.assertEqual(
+                    suffix,
+                    f"; error: {error}; ci-lint-diff reported it, from the diagnostics in"
+                    f" /tmp/w.txt; {change.description()}{explanation}; Gradle task"
+                    " :compileJava failed",
+                )
+                match = fix_ci.match(f"  build: not transient{suffix}")
+                self.assertIsNotNone(match)
+                assert match
+                self.assertEqual(match[2], "/tmp/w.txt")
+        # If ci-lint-diff did not report the error, the suffix does not say that it did.
+        suffix = examination._replace(lint_diff=None, last_change=in_base).not_transient_suffix()
+        self.assertEqual(
+            suffix, f"; error: {error}; {in_base.description()}; Gradle task :compileJava failed"
+        )
 
 
 class LastChangeRerunTest(RerunTestCase):
@@ -5483,6 +5648,56 @@ class LastChangeRerunTest(RerunTestCase):
         run["event"] = "push"
         output = self.assert_reruns([], url)
         self.assertIn(f"  a: {self.expected}", output)
+
+    def test_pr_base(self) -> None:
+        """A job's line says whether the pull request changes a line that ci-lint-diff reported."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        run["head_sha"] = self.repo.built
+        run["event"] = "push"
+        s.pr_checks["6"] = [
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+        ]  # fmt: skip
+        s.pr_bases["6"] = self.repo.later
+        error = f"/home/runner/work/repo/repo/{self.ERROR}"
+        commit = f"commit {self.repo.change[:10]} (Change a2)"
+        last_change = f"{commit} last changed line 2"
+        # A compiler's error that ci-lint-diff did not report needs no base.
+        s.gha_job(101, error)
+        output = self.assert_reruns([], "6")
+        self.assertIn(f"  a: {self.expected}", output)
+        self.assertEqual(s.pr_base_requests, [])
+        # The base branch holds the commit that last changed the line.
+        s.gha_job(101, f"+ ci-lint-diff /tmp/w.txt\n{error}")
+        output = self.assert_reruns([], "6")
+        self.assertIn(
+            f"  a: not transient; error: {self.ERROR}; ci-lint-diff reported it, from the"
+            f" diagnostics in /tmp/w.txt; {commit}, which the pull request's base branch"
+            " holds, last changed line 2, so the pull request does not change that line, and"
+            " ci-lint-diff reported the error because the pull request changes a nearby"
+            " line\n",
+            output,
+        )
+        self.assertEqual(s.pr_base_requests, ["6"])
+        # The base branch does not hold that commit, or `gh` cannot name the base.
+        for base in [self.repo.root, None]:
+            with self.subTest(base=base):
+                if base is None:
+                    del s.pr_bases["6"]
+                else:
+                    s.pr_bases["6"] = base
+                output = self.assert_reruns([], "6")
+                self.assertIn(
+                    f"  a: not transient; error: {self.ERROR}; ci-lint-diff reported it, from"
+                    f" the diagnostics in /tmp/w.txt; {last_change}\n",
+                    output,
+                )
+        # A URL names no pull request, so no base.
+        s.pr_base_requests.clear()
+        output = self.assert_reruns([], "https://github.com/org/repo/actions/runs/100")
+        self.assertIn(f"; {last_change}\n", output)
+        self.assertEqual(s.pr_base_requests, [])
 
     def test_azure(self) -> None:
         """An Azure Pipelines job's line names the commit that last changed the error's line."""
@@ -7076,6 +7291,25 @@ class BlockedTest(RerunTestCase):
         )
         self.assertNotIn("a: cancelled", output)
 
+    def test_blocked_listed_cancellation(self) -> None:
+        """Output says that a pull request is blocked even if it lists each cancelled job.
+
+        The line of a job that the run's concurrency group cancelled is not omitted, so
+        only the check in bucket "cancel" shows that the pull request might be blocked.
+        """
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "cancelled", [(101, "a", "cancelled"), (104, "d", "failure")])
+        s.gha_job(101, None, CONCURRENCY_CANCEL)
+        s.gha_job(104, "Test failed")
+        # No newer run replaces the run.
+        s.gh[NEWER_RUNS] = [{"workflow_runs": []}]
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn("  a: cancelled", output)
+        self.assertIn("  d: not transient", output)
+        self.assertNotIn("as when cancel-blocked-ci cancels", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+
     def test_blocked_cancellations_circleci(self) -> None:
         """One line summarizes the cancelled jobs of a blocked pull request's CircleCI workflow."""
         s = self.server
@@ -7097,12 +7331,14 @@ class BlockedTest(RerunTestCase):
         """One line summarizes the cancelled jobs of a blocked pull request's Azure build."""
         s = self.server
         s.blocked = {self.URL}
-        s.azure_build(500, "completed", "canceled")
+        s.azure_build(500, "completed", "failed")
         s.azure_timeline(
             500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "b", "canceled", None)
         )
+        # The build failed, so its check is in bucket "fail", though one of its jobs was
+        # cancelled.
         s.pr_checks["6"] = [
-            {"name": "p", "bucket": "cancel", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
+            {"name": "p", "bucket": "fail", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
         ]  # fmt: skip
         output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
         self.assertIn(
@@ -7112,6 +7348,7 @@ class BlockedTest(RerunTestCase):
             output,
         )
         self.assertNotIn("b: cancelled", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
 
     def test_blocked_case(self) -> None:
         """The URLs of blocked pull requests are compared without regard to case."""

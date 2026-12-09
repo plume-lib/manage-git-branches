@@ -17,6 +17,8 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 CRREVIEW_RESOLVE_ALL="${TESTS_DIR}/../crreview-resolve-all"
 
 . "${TESTS_DIR}/lib-git-test-env.sh"
+# shellcheck source=common-test-functions.sh
+. "${TESTS_DIR}/common-test-functions.sh"
 
 status=0
 
@@ -29,9 +31,18 @@ if ! work="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")" || [ 
   echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
   exit 1
 fi
-trap 'rm -rf "${work}"' EXIT
-trap 'rm -rf "${work}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${work}"; trap - TERM; kill -s TERM "$$"' TERM
+# The process id of the stand-in AI agent while it runs.
+agent_pid=''
+# shellcheck disable=SC2329 # Is called from traps.
+cleanup() {
+  if [ -n "${agent_pid}" ]; then
+    kill "${agent_pid}" 2> /dev/null || true
+  fi
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -s INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -s TERM "$$"' TERM
 work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 
 sanitize_git_env "${work}"
@@ -849,6 +860,54 @@ if [ "$(readlink "${holder_lock}")" != "${holder_pid} git-push-to ${place}" ]; t
   fail "crreview-resolve-all changed the lock that another script holds"
 fi
 rm -f "${holder_lock}"
+
+# A run is skipped if an AI agent is working in its working tree or in that
+# of a related pull request, and the exit status is 1.  The agent in
+# proj-branch-later, a dependent of the pull requests of proj-branch-feature
+# and proj-branch-current, keeps their runs from running too.  A run whose
+# directories hold no agent still runs.
+mkdir "${work}/agent-bin"
+make_stand_in_agent "${work}/agent-bin"
+for agent_dir in proj-branch-warns proj-branch-later; do
+  case "${agent_dir}" in
+    proj-branch-warns) control_dir=proj-branch-current ;;
+    *) control_dir=proj-branch-warns ;;
+  esac
+  if ! start_stand_in_agent "${scan}/${agent_dir}"; then
+    echo "${SCRIPT_NAME}: skipping the tests of an AI agent, because ps does not name the stand-in agent claude"
+    break
+  fi
+  : > "${work}/runs.log"
+  output="$(CDPATH='' cd -- "${scan}" \
+    && GH_REPO=someone/outer "${CRREVIEW_RESOLVE_ALL}" --agent codex < /dev/null 2>&1)"
+  run_status="$?"
+  stop_stand_in_agent
+  stopped_agent_pid="${agent_pid}"
+  agent_pid=''
+  if [ "${run_status}" -ne 1 ]; then
+    fail "with an AI agent in ${agent_dir}, the exit status is ${run_status}, not 1"
+  fi
+  if grep -q "^${agent_dir} " "${work}/runs.log"; then
+    fail "crreview-resolve ran in ${agent_dir}, where an AI agent is working"
+  fi
+  if ! grep -q "^${control_dir} " "${work}/runs.log"; then
+    fail "an AI agent in ${agent_dir} kept the run in ${control_dir} from running: $(cat "${work}/runs.log")"
+  fi
+  case "${output}" in
+    *"claude (process ${stopped_agent_pid}) is working in ${scan}/${agent_dir}"*"because an AI agent was working in them"*"
+${agent_dir}"*) ;;
+    *) fail "crreview-resolve-all did not report the AI agent in ${agent_dir}: ${output}" ;;
+  esac
+  if [ "${agent_dir}" = proj-branch-later ]; then
+    if grep -q -E '^proj-branch-(feature|current) ' "${work}/runs.log"; then
+      fail "crreview-resolve ran in a directory whose related directory has an AI agent working in it: $(cat "${work}/runs.log")"
+    fi
+    case "${output}" in
+      *"skipping proj-branch-feature, because an AI agent is working in ${scan}/proj-branch-later"*) ;;
+      *) fail "crreview-resolve-all did not report the AI agent in a related directory: ${output}" ;;
+    esac
+  fi
+done
 
 # --dry-run runs nothing.
 : > "${work}/runs.log"

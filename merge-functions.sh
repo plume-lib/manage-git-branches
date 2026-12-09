@@ -147,6 +147,44 @@ agent_processes_in() {
   return 0
 }
 
+## Usage: agent_working_in DIRECTORY
+## Returns 0 if an AI agent is working in the working tree of DIRECTORY, a
+## directory in a working tree (see `agent_processes_in`), after printing a
+## diagnostic for each such agent, such as
+## "fix-ci-all: claude (process 4242) is working in /home/me/myrepo".  Also
+## returns 0 if the current directory of some running AI agent cannot be
+## read, so that it might be working there, after printing a diagnostic.
+## Returns 1 otherwise.  If this function cannot tell at all whether an AI
+## agent is working there, as when DIRECTORY is not in a working tree, it
+## returns 1, after printing a diagnostic that says that it proceeds as if
+## none is.  A script calls it before it starts an AI agent in DIRECTORY, or
+## before it changes DIRECTORY, so that it does not disturb an agent that is
+## working there.  It runs git in the current directories of other
+## processes, so the script must first run `unset_git_location_variables`.
+agent_working_in() {
+  if ! awi_top="$(git -C "$1" rev-parse --show-toplevel 2> /dev/null)" \
+    || [ -z "${awi_top}" ] || ! awi_top="$(physical_path "${awi_top}")"; then
+    echo "${SCRIPT_NAME}: cannot find the working tree of $1; proceeding as if no AI agent is working there" >&2
+    return 1
+  fi
+  awi_found="$(agent_processes_in "${awi_top}")"
+  awi_status=$?
+  if [ -n "${awi_found}" ]; then
+    printf '%s\n' "${awi_found}" | while read -r awi_pid awi_command; do
+      echo "${SCRIPT_NAME}: ${awi_command} (process ${awi_pid}) is working in ${awi_top}" >&2
+    done
+    return 0
+  fi
+  case "${awi_status}" in
+    0) return 1 ;;
+    2) return 0 ;;
+    *)
+      echo "${SCRIPT_NAME}: proceeding as if no AI agent is working in ${awi_top}" >&2
+      return 1
+      ;;
+  esac
+}
+
 ## Usage: processes_in DIRECTORY [COMMAND...]
 ## Prints, one line per process in increasing order of process id, each
 ## process of the current user whose current directory is in the working

@@ -18,6 +18,8 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 FIX_CI_ALL="${TESTS_DIR}/../fix-ci-all"
 
 . "${TESTS_DIR}/lib-git-test-env.sh"
+# shellcheck source=common-test-functions.sh
+. "${TESTS_DIR}/common-test-functions.sh"
 
 status=0
 
@@ -30,9 +32,18 @@ if ! work="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")" || [ 
   echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
   exit 1
 fi
-trap 'rm -rf "${work}"' EXIT
-trap 'rm -rf "${work}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${work}"; trap - TERM; kill -s TERM "$$"' TERM
+# The process id of the stand-in AI agent while it runs.
+agent_pid=''
+# shellcheck disable=SC2329 # Is called from traps.
+cleanup() {
+  if [ -n "${agent_pid}" ]; then
+    kill "${agent_pid}" 2> /dev/null || true
+  fi
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -s INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -s TERM "$$"' TERM
 work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 
 sanitize_git_env "${work}"
@@ -170,6 +181,60 @@ expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/5, whic
 expect_output "https://github.com/someone/proj/pull/3 (in proj-branch-c-fails)"
 expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/9, which gh pr view shows in none of its working copy directories"
 expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/10, which has no working copy directory"
+
+# An AI agent that is working in the directory of PR 2 keeps fix-ci from
+# running there, with or without --dry-run, and makes the exit status 1.
+mkdir "${work}/agent-bin"
+make_stand_in_agent "${work}/agent-bin"
+if ! start_stand_in_agent "${scan}/proj-branch-b"; then
+  echo "${SCRIPT_NAME}: skipping the tests of an AI agent, because ps does not name the stand-in agent claude"
+else
+  run_fix_ci_all --no-pr-status
+  expected_runs="proj-branch-a2
+proj-branch-c-fails
+proj-fork-me-branch-upstream"
+  if [ "$(cat "${work}/runs.log")" != "${expected_runs}" ]; then
+    fail "with an AI agent in proj-branch-b, fix-ci ran in the wrong directories:
+$(cat "${work}/runs.log")"
+  fi
+  if [ "${run_status}" -ne 1 ]; then
+    fail "with an AI agent in proj-branch-b, exit status ${run_status}, not 1"
+  fi
+  expect_output "fix-ci-all: claude (process ${agent_pid}) is working in ${scan}/proj-branch-b"
+  expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/2, because an AI agent is working in proj-branch-b"
+  expect_output "https://github.com/someone/proj/pull/2 (in proj-branch-b)"
+  run_fix_ci_all --dry-run --no-pr-status
+  if [ "${run_status}" -ne 1 ]; then
+    fail "--dry-run with an AI agent in proj-branch-b, exit status ${run_status}, not 1"
+  fi
+  expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/2, because an AI agent is working in proj-branch-b"
+  stop_stand_in_agent
+  agent_pid=''
+fi
+
+# An AI agent that is working in a directory of a pull request other than
+# the one where fix-ci would run, here proj-branch-a of PR 1, keeps fix-ci
+# from running for the pull request.  proj-branch-a is also a directory of
+# PR 2, so PR 2 is skipped too.
+if ! start_stand_in_agent "${scan}/proj-branch-a"; then
+  echo "${SCRIPT_NAME}: skipping the tests of an AI agent, because ps does not name the stand-in agent claude"
+else
+  run_fix_ci_all --no-pr-status
+  expected_runs="proj-branch-c-fails
+proj-fork-me-branch-upstream"
+  if [ "$(cat "${work}/runs.log")" != "${expected_runs}" ]; then
+    fail "with an AI agent in proj-branch-a, fix-ci ran in the wrong directories:
+$(cat "${work}/runs.log")"
+  fi
+  if [ "${run_status}" -ne 1 ]; then
+    fail "with an AI agent in proj-branch-a, exit status ${run_status}, not 1"
+  fi
+  expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/1, because an AI agent is working in proj-branch-a"
+  expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/2, because an AI agent is working in proj-branch-a"
+  expect_output "https://github.com/someone/proj/pull/1 (in proj-branch-a)"
+  stop_stand_in_agent
+  agent_pid=''
+fi
 
 # An argument that is not an option of fix-ci-all, before "--", is a usage
 # error, even if it is a CLAUDE-OPTION or a misspelled option.

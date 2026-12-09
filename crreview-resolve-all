@@ -58,6 +58,12 @@
 # exists when the run starts, as when it was removed during an earlier run,
 # is not passed.
 #
+# A pull request is also skipped if an AI agent, such as a Claude Code
+# session, is working in its directory or in the directory of a related
+# pull request, as `is-agent-working` determines without starting an agent,
+# because the run could change the working tree under it.  This command lists
+# such directories at the end, and they make its exit status 1.
+#
 # `crreview-resolve` runs in one directory at a time, because each run can
 # start an AI agent session.  A run that finds no CodeRabbit comments to
 # address starts no session and prints nothing.  The output of each other run
@@ -154,10 +160,11 @@
 #
 # The exit status is 0 if every run of `crreview-resolve` succeeded and the
 # pull request of every working copy directory could be determined.  It is 1
-# if a run of `crreview-resolve` or of the skill failed or a pull request
-# could not be determined.  Otherwise, it is 3 if `crreview-resolve` refused
-# to run an agent in some directory and this command printed a command for
-# it.  It is 2 for a usage error.
+# if a run of `crreview-resolve` or of the skill failed, if a pull request
+# could not be determined, or if a pull request was skipped because an AI
+# agent was working in its directory or in a related directory.  Otherwise,
+# it is 3 if `crreview-resolve` refused to run an agent in some directory and
+# this command printed a command for it.  It is 2 for a usage error.
 
 SCRIPT_NAME="$(basename -- "$0")"
 
@@ -205,6 +212,8 @@ if [ ! -r "${SCRIPT_DIR}/common-functions.sh" ]; then
 fi
 # shellcheck source=common-functions.sh
 . "${SCRIPT_DIR}/common-functions.sh"
+# `agent_working_in` runs git in other directories.
+unset_git_location_variables
 
 usage() {
   echo "Usage: ${SCRIPT_NAME} [--dry-run] [--agent claude|codex] [-C DIR]"
@@ -788,6 +797,10 @@ agent_todo_state() {
 # The directories where `crreview-resolve` or the crreview-resolve skill
 # failed, one per line.
 failed=""
+# The directories in which crreview-resolve did not run, because an AI agent
+# was working in them or in the directories of their related pull requests,
+# one per line.
+agent_dirs=""
 # The directories in which crreview-resolve did not run, because this
 # script could not lock their working trees or those of their related pull
 # requests, as when another script was working in one of them, one per line.
@@ -903,6 +916,25 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
 "
     fi
   done < "${work}/related"
+  # Skip the pull request if an AI agent is working in a working tree that
+  # the run can change.  `agent_working_in` names each agent that it finds.
+  # The loop splits ${run_dirs} on newlines only.
+  agent_dir=""
+  while IFS= read -r run_dir; do
+    if [ -n "${run_dir}" ] && agent_working_in "${run_dir}"; then
+      agent_dir="${run_dir}"
+      break
+    fi
+  done << EOF
+${run_dirs}
+EOF
+  if [ -n "${agent_dir}" ]; then
+    echo "${SCRIPT_NAME}: skipping ${dir}, because an AI agent is working in ${agent_dir}" >&2
+    agent_dirs="${agent_dirs}${dir}
+"
+    status=1
+    continue
+  fi
   if [ "${dry_run}" = true ]; then
     echo "Would run crreview-resolve in ${dir} for ${url}${shown:+, which could also push to ${shown}}"
     continue
@@ -1013,6 +1045,11 @@ EOF
     unlock_working_tree "${locked_dir}"
   done
 done 3< "${work}/plan"
+
+if [ -n "${agent_dirs}" ]; then
+  echo "${SCRIPT_NAME}: crreview-resolve did not run in these directories, because an AI agent was working in them or in those of their related pull requests:" >&2
+  printf '%s' "${agent_dirs}" >&2
+fi
 
 if [ -n "${lock_failed_dirs}" ]; then
   echo "${SCRIPT_NAME}: crreview-resolve did not run in these directories, because this script could not lock their working trees or those of their related pull requests:" >&2
