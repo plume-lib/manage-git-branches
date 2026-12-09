@@ -320,7 +320,7 @@ class StatedPrerequisitesTest(unittest.TestCase):
             ("Land with #5\nFixes #7", (set(), set(), set(), {5}, set())),
             ("Land after #5 and #6\nFixes #7.", ({5, 6}, set(), set(), set(), set())),
             ("Do not merge\nLand after #5.\n\nBody.", ({5}, set(), set(), set(), set())),
-            ("Fixes #7\r\nLand before #5\r\n", (set(), set(), {5}, set(), set())),
+            ("Land before #5\r\nFixes #7\r\n", (set(), set(), {5}, set(), set())),
         ]:
             with self.subTest(body=body):
                 self.assertEqual(pr_status.stated_relations(body, self.repo), relations)

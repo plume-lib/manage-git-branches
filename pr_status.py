@@ -1197,15 +1197,15 @@ class ClosedPr(NamedTuple):
 
 
 def sentences(body: str) -> list[str]:
-    """Return the sentences of the given description of a PR.
+    """Return the sentences of body.
 
     A period or a semicolon followed by whitespace ends a sentence, and so does a blank line
-    that no URL follows.  A colon does not end a sentence, so "Merge with:" and the list that
-    follows it stay together.  A line that looks like a landing-order line, such as
-    "Land after #12", is a sentence by itself even if it lacks a final period.  So if the
-    line "Fixes #13." follows the line "Land after #12", #13 is not a prerequisite; and if
-    the line "Do not merge" precedes the line "Land after #12.", the negation does not apply
-    to "Land after #12.".
+    that no URL follows.  A colon does not end a sentence, so a heading such as "Merge with:"
+    and the list that follows it form one sentence.  A line that looks like a landing-order
+    line, such as "Land after #12", is a sentence by itself even if it lacks a final period.
+
+    Args:
+        body: a PR's description.
 
     Returns:
         The sentences of body, in order.
@@ -1239,6 +1239,9 @@ def stated_relations(body: str, repo: Repo) -> StatedRelations:
     pattern = re.compile(r"\b(" + "|".join(re.escape(k) for k in keywords) + r")\b", re.IGNORECASE)
     numbers, external, dependents = set(), set(), set()
     partners, external_partners = set(), set()
+    # Because a landing-order line is a sentence by itself, if the line "Fixes #13." follows
+    # the line "Land after #12", #13 is not a prerequisite; and if the line "Do not merge"
+    # precedes the line "Land after #12.", the negation does not apply to "Land after #12.".
     for sentence in sentences(body):
         for m in pattern.finditer(sentence):
             if NEGATION_RE.search(sentence[: m.start()]):
