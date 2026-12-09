@@ -4,7 +4,7 @@ A transient failure is one such as a network error or a rate limit, rather than 
 problem with the code.
 
 Usage:
-  rerun-failed-ci [--dry-run] [--max-attempts N] [--only-if-all-transient]
+  rerun-failed-ci [--dry-run] [--verbose] [--max-attempts N] [--only-if-all-transient]
                   [--stop-if-not-transient] [--exit-3-if-reran]
                   [--exit-4-if-not-transient] [--exit-5-if-blocked]
                   [--failed-steps-file FILE] [PR | BRANCH | URL]...
@@ -183,7 +183,13 @@ This command reruns no job of a build, workflow, or workflow run that is still i
 progress, because its jobs that have not completed might fail too.  It does examine and
 report the failed and cancelled jobs of such a build, workflow, or workflow run that
 have completed, so that a caller can learn that some job did not fail transiently
-without waiting for the other jobs (see `--exit-4-if-not-transient`).  This command
+without waiting for the other jobs (see `--exit-4-if-not-transient`).  For such a
+build, this command prints a line such as "  It has not finished (its status is
+inProgress), so rerun-failed-ci reruns none of its jobs now.", followed by advice to run
+this command again after the build finishes.  For a GitHub Actions workflow run, the
+parenthetical names the jobs that have not finished, as in "(job all_green is queued)",
+because GitHub gives a run the status "queued" while some job of it is queued, even if
+every other job of it has finished.  This command
 does nothing to a build, workflow, or workflow run that has been rerun since the
 failure.  It also does not rerun an Azure Pipelines stage, a CircleCI workflow, or a
 GitHub Actions job that has already been run N times in total, where N is given by
@@ -215,6 +221,11 @@ This command reports such a job as one that did not fail transiently (see
 runs failed in the same way", followed by why each of the two runs failed.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
+
+For each failed or cancelled job that it would rerun, this command prints a line such as
+"  build: transient" or "  build: cancelled".  With `--verbose`, the line for a job that
+failed transiently also gives the reason, such as the line of the job's log that shows
+the failure, as in "  build: transient: Connection reset by peer".
 
 With `--only-if-all-transient`, for each PR, BRANCH, or URL, this command reruns
 nothing unless it would rerun every failed or cancelled job that it examines for that
@@ -422,9 +433,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
 PROGRAM = Path(sys.argv[0]).name
-# The advice for a build that is still in progress.  Even if some completed job of the
-# build did not fail transiently, running again can rerun the build's other jobs.
-RUN_AGAIN = f"Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
+# The most unfinished jobs that the line about a GitHub Actions workflow run that is still
+# in progress names.
+MAX_UNFINISHED_JOBS = 3
 
 # The most requests, such as `gh` commands, that this program makes at once.  GitHub's
 # secondary rate limit allows at most 100 concurrent requests.
@@ -2995,6 +3006,53 @@ def circleci_failed_step(name: str | None, action: dict[str, Any]) -> FailedStep
     return FailedStep(name, CIRCLECI_DEFAULT_SHELL, command)
 
 
+def unfinished_text(why: str) -> str:
+    """Return the line that reports that a build is still in progress.
+
+    The line also gives the advice to run this command again after the build finishes.
+    Even if some completed job of the build did not fail transiently, running again can
+    rerun the build's other jobs.
+
+    Args:
+        why: what shows that the build has not finished, such as "its status is
+            inProgress" or "job all_green is queued".
+
+    Returns:
+        The line, such as "  It has not finished (its status is inProgress), so
+        rerun-failed-ci reruns none of its jobs now.  Run rerun-failed-ci again after it
+        finishes, to rerun its jobs that fail transiently."
+    """
+    return (
+        f"  It has not finished ({why}), so {PROGRAM} reruns none of its jobs now."
+        f"  Run {PROGRAM} again after it finishes, to rerun its jobs that fail transiently."
+    )
+
+
+def gha_unfinished_jobs_text(jobs: list[dict[str, Any]]) -> str | None:
+    """Return the text that names the jobs of `jobs` that have not finished.
+
+    Args:
+        jobs: the jobs of a GitHub Actions workflow run, as for gha_jobs.
+
+    Returns:
+        The text, such as "job all_green is queued" for one job, or "jobs a, b, and 2 more
+        have not finished" for several, naming at most MAX_UNFINISHED_JOBS jobs; or None
+        if every job of `jobs` has finished.
+    """
+    unfinished = [j for j in jobs if j["status"] != "completed"]
+    if not unfinished:
+        return None
+    if len(unfinished) == 1:
+        job = unfinished[0]
+        return f"job {job['name']} is {job['status'].replace('_', ' ')}"
+    names = [j["name"] for j in unfinished]
+    if len(names) > MAX_UNFINISHED_JOBS:
+        named = names[: MAX_UNFINISHED_JOBS - 1]
+        names = [*named, f"{len(unfinished) - len(named)} more"]
+    serial_comma = "," if len(names) > 2 else ""
+    return f"jobs {', '.join(names[:-1])}{serial_comma} and {names[-1]} have not finished"
+
+
 def rerun_label(reason: str | Cancelled) -> str:
     """Return the text that describes the given reason to rerun the job that it names.
 
@@ -3390,6 +3448,8 @@ class Rerunner:
         failed_steps: each failed step of each job that did not fail transiently, in the
             order in which this examined the jobs; or None if this does not record
             failed steps.
+        verbose: True if the line about a job that failed transiently gives the reason,
+            such as the line of the job's log that shows the failure.
     """
 
     def __init__(
@@ -3399,6 +3459,7 @@ class Rerunner:
         only_if_all_transient: bool,
         stop_if_not_transient: bool = False,
         records_failed_steps: bool = False,
+        verbose: bool = False,
     ) -> None:
         """Create a Rerunner.
 
@@ -3409,6 +3470,7 @@ class Rerunner:
             stop_if_not_transient: as the attribute, but it has effect only if
                 only_if_all_transient is True.
             records_failed_steps: True if this should record failed_steps.
+            verbose: as the attribute.
         """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
@@ -3427,6 +3489,22 @@ class Rerunner:
         self.stopped = False
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
+        self.verbose = verbose
+
+    def print_rerun_reason(self, job: str, reason: str | Cancelled) -> None:
+        """Print the line that reports that job `job` is to be rerun for `reason`.
+
+        The line is "  JOB: cancelled" or "  JOB: transient".  If verbose is True, a line
+        for a job that failed transiently also gives `reason`, as rerun_label does, as in
+        "  JOB: transient: Connection reset".
+
+        Args:
+            job: the name of a job, such as "build".
+            reason: why the job is to be rerun:  CANCELLED, or a description of the job's
+                transient failure, such as a line of its log.
+        """
+        label = rerun_label(reason) if self.verbose or reason is CANCELLED else "transient"
+        print(f"  {job}: {label}")
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -3695,7 +3773,7 @@ class Rerunner:
         # completed might fail too, but its completed jobs are examined.
         in_progress = build_json["status"] != "completed"
         if in_progress:
-            print(f"  Its status is {build_json['status']}.  {RUN_AGAIN}")
+            print(unfinished_text(f"its status is {build_json['status']}"))
             self.not_rerun(f"Azure Pipelines build {build_name} is still in progress")
         elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
@@ -3799,7 +3877,7 @@ class Rerunner:
                     return
                 result = "not transient"
             elif reason is not None:
-                print(f"  {job['name']}: {rerun_label(reason)}")
+                self.print_rerun_reason(job["name"], reason)
                 result = "cancelled" if reason is CANCELLED else "transient"
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
@@ -4057,7 +4135,7 @@ class Rerunner:
         # completed might fail too, but its completed jobs are examined.
         in_progress = wf["status"] not in {"failed", "error", CIRCLECI_CANCELLED}
         if in_progress:
-            print(f"  Its status is {wf['status']}.  {RUN_AGAIN}")
+            print(unfinished_text(f"its status is {wf['status']}"))
             self.not_rerun(f"CircleCI workflow {wf['name']} is still in progress")
 
         try:
@@ -4155,7 +4233,7 @@ class Rerunner:
                 all_transient = False
                 real_failure = real_failure or job["name"]
                 continue
-            print(f"  {job['name']}: {rerun_label(reason)}")
+            self.print_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
             if reason is not CANCELLED:
                 transient_jobs.append((job, reason))
@@ -4248,7 +4326,6 @@ class Rerunner:
         # might fail too, but its completed jobs are examined.
         in_progress = run_json["status"] != "completed"
         if in_progress:
-            print(f"  Its status is {run_json['status']}.  {RUN_AGAIN}")
             self.not_rerun(f"GitHub Actions workflow run {run_json['name']} is still in progress")
         elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
@@ -4264,12 +4341,22 @@ class Rerunner:
             latest_jobs = self.prefetcher.call(gha_jobs, repo, run, "latest")
             all_jobs = self.prefetcher.call(gha_jobs, repo, run, "all")
         except request_util.REQUEST_ERRORS as e:
+            if in_progress:
+                print(unfinished_text(f"its status is {run_json['status']}"))
             self.warn(
                 f"cannot read the jobs of GitHub Actions workflow run {run}:"
                 f" {request_util.failure(e)}",
                 in_progress=in_progress,
             )
             return
+        if in_progress:
+            # GitHub gives a run the status "queued" while some job of it is queued, even if
+            # every other job of it has finished.
+            print(
+                unfinished_text(
+                    gha_unfinished_jobs_text(latest_jobs) or f"its status is {run_json['status']}"
+                )
+            )
         # The failure annotations of each job whose annotations have been read, or None
         # for a job whose annotations cannot be read.
         annotations: dict[int, list[str] | None] = {}
@@ -4581,7 +4668,7 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 all_transient = False
                 continue
-            print(f"  {job['name']}: {rerun_label(reason)}")
+            self.print_rerun_reason(job["name"], reason)
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
@@ -6031,6 +6118,12 @@ def main() -> int:
         " transiently, and the scripts that they ran",
     )
     parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="for each job that failed transiently, print why, such as a line of its log",
+    )
+    parser.add_argument(
         "--classify", action="store_true", help="classify log files; contact no CI server"
     )
     parser.add_argument("args", nargs="*", metavar="PR | BRANCH | URL | LOG-FILE")
@@ -6051,6 +6144,7 @@ def main() -> int:
         args.only_if_all_transient,
         args.stop_if_not_transient,
         records_failed_steps=args.failed_steps_file is not None,
+        verbose=args.verbose,
     )
     try:
         if not args.args:
