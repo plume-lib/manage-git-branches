@@ -846,23 +846,55 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
 PR_STATES = {"OPEN": "open", "MERGED": "landed", "CLOSED": "closed"}
 
 
+# The state of a PR in another repository that GitHub cannot report, because the
+# repository is private or requires SSO authorization that the token lacks, or because
+# GitHub stays unreachable after the retries.
+UNKNOWN_STATE = "unknown"
+
+# Maps each PR "owner/repo#N" in another repository that external_state has looked up to
+# the result of external_state.
 EXTERNAL_STATE: dict[str, str | None] = {}
 
 
 def external_state(ref: str) -> str | None:
     """Return the state of a PR "owner/repo#N" in another repository.
 
+    If GitHub cannot report the state, prints a warning on standard error.
+
     Returns:
-        "open", "landed", "closed", or None.
+        "open", "landed", "closed", None (for an issue or a nonexistent number in a
+        repository that GitHub can read), or UNKNOWN_STATE (if GitHub cannot report the
+        state).
     """
     if ref not in EXTERNAL_STATE:
         gh, n = ref.split("#")
         try:
             j = json.loads(run(["gh", "pr", "view", n, "-R", gh, "--json", "state"]))
             EXTERNAL_STATE[ref] = PR_STATES.get(j["state"])
-        except subprocess.CalledProcessError:
-            EXTERNAL_STATE[ref] = None
+        except subprocess.CalledProcessError as e:
+            if "Could not resolve to a PullRequest" in (e.stderr or ""):
+                EXTERNAL_STATE[ref] = None
+            else:
+                print(
+                    f"pr-status: warning: cannot read the state of {ref}, so pr-status treats"
+                    f" it as open: {' '.join((e.stderr or '').split())}",
+                    file=sys.stderr,
+                )
+                EXTERNAL_STATE[ref] = UNKNOWN_STATE
     return EXTERNAL_STATE[ref]
+
+
+def external_blocks(ref: str) -> bool:
+    """Return True if `ref` blocks the PRs that depend on it.
+
+    Args:
+        ref: a PR in another repository, such as "owner/repo#5".
+
+    Returns:
+        True if the PR is open, or if GitHub cannot report its state (as external_state
+        determines); False if it has landed or been closed, or if it is not a PR.
+    """
+    return external_state(ref) in ("open", UNKNOWN_STATE)
 
 
 def external_link(model: Model, ref: str) -> str:
@@ -1073,7 +1105,8 @@ def query_pr_states(refs: Iterable[str]) -> dict[str, str | None]:
     Returns:
         A map from each ref to "open", "landed", "closed", or None (not a PR); or, after a
         warning on standard error, {} if GitHub cannot be asked, even after the retries
-        that run_retrying makes.
+        that run_retrying makes.  The map omits each ref whose repository GitHub cannot
+        read, such as a private repository, so that external_state looks it up again.
     """
     refs = sorted(set(refs))
     if not refs:
@@ -1101,7 +1134,10 @@ def query_pr_states(refs: Iterable[str]) -> dict[str, str | None]:
         return {}
     states = {}
     for i, ref in enumerate(refs):
-        pr = (data.get(f"r{i}") or {}).get("pullRequest")
+        repository = data.get(f"r{i}")
+        if repository is None:
+            continue
+        pr = repository.get("pullRequest")
         states[ref] = PR_STATES.get(pr["state"]) if pr else None
     return states
 
@@ -1437,13 +1473,11 @@ class Model:
             self.stated_closed[n] = sorted(
                 ClosedPr(m, state) for m in names - set(repo.prs) if (state := repo.state_of(m))
             )
-            self.external[n] = sorted(
-                e for e in s.external_prerequisites if external_state(e) == "open"
-            )
+            self.external[n] = sorted(e for e in s.external_prerequisites if external_blocks(e))
         for n, refs in rc.get("extra_external_dependencies", {}).items():
             if int(n) in open_prs:
                 self.external[int(n)] = sorted(
-                    set(self.external[int(n)]) | {e for e in refs if external_state(e) == "open"}
+                    set(self.external[int(n)]) | {e for e in refs if external_blocks(e)}
                 )
         # A stacked PR depends on the PR whose branch is its base branch:  its branch is
         # updated from that PR's branch.
@@ -2075,7 +2109,7 @@ def refresh_description_facts(model: Model, cfg: dict[str, Any], n: int) -> None
     )
     configured = cfg["repos"][r.name].get("extra_external_dependencies", {}).get(str(n), [])
     model.external[n] = sorted(
-        {ref for ref in s.external_prerequisites | set(configured) if external_state(ref) == "open"}
+        {ref for ref in s.external_prerequisites | set(configured) if external_blocks(ref)}
         | model.inherited_external.get(n, set())
     )
 

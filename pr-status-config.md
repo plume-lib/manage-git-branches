@@ -270,6 +270,8 @@ of the repository; an entry for a PR that is not open is ignored.
   string such as `"530"`, to a list of PRs in other repositories that the PR
   depends on, each given as `"ORG/REPO#N"`, such as
   `["codespecs/fjalar#95"]`.  A listed PR that is not open is ignored.
+  A listed PR whose state GitHub cannot report, such as one in a private
+  repository, counts as open, and `pr-status` warns about it.
 
 ### Optional keys that change how the documents describe a PR
 

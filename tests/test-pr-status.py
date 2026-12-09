@@ -512,6 +512,47 @@ class ModelTest(unittest.TestCase):
                 },
             )
 
+    def external_model(self, stderr):
+        """Build a model of PR 5, which says "Land after other/repo#9.", in a repository.
+
+        The look-up of other/repo#9 fails with the given standard error.
+
+        Returns:
+            The model, and what pr-status wrote on standard error.
+        """
+
+        def failing_run(cmd):
+            raise pr_status.CommandError(1, cmd, "", stderr)
+
+        with (
+            mock.patch.dict(pr_status.EXTERNAL_STATE, clear=True),
+            mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch.object(pr_status, "run", failing_run),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as err,
+        ):
+            model = self.model({5: "Land after other/repo#9.\n\nBody."}, set())
+        return model, err.getvalue()
+
+    def test_unreadable_external_prerequisite_is_kept(self):
+        """A PR in another repository whose state GitHub cannot report counts as open."""
+        model, err = self.external_model("HTTP 502: Bad Gateway\n")
+        self.assertEqual(model.external[5], ["other/repo#9"])
+        self.assertTrue(model.is_blocked(5))
+        self.assertEqual(self.updated_bodies(model), {5: "Land after other/repo#9.\n\nBody."})
+        self.assertIn("cannot read the state of other/repo#9", err)
+        self.assertIn("HTTP 502: Bad Gateway", err)
+
+    def test_external_issue_is_not_prerequisite(self):
+        """A number in another repository that is not a PR is no prerequisite."""
+        model, err = self.external_model(
+            "GraphQL: Could not resolve to a PullRequest with the number of 9."
+            " (repository.pullRequest)\n"
+        )
+        self.assertEqual(model.external[5], [])
+        self.assertFalse(model.is_blocked(5))
+        self.assertEqual(self.updated_bodies(model), {5: "Body."})
+        self.assertEqual(err, "")
+
     def test_fix_to_cycle_member_keeps_its_line(self):
         """A fix keeps its line that names its base PR, which is in a cycle.
 
@@ -1431,6 +1472,21 @@ class RunTest(unittest.TestCase):
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
         self.assertIn("cannot read the states of the PRs", written)
         self.assertIn("HTTP 401: Bad credentials", written)
+
+    def test_query_pr_states_omits_unreadable_repository(self):
+        """query_pr_states omits a PR whose repository GitHub cannot read."""
+        data = json.dumps(
+            {
+                "data": {"r0": None, "r1": {"pullRequest": None}},
+                "errors": [{"type": "NOT_FOUND", "path": ["r0"]}],
+            }
+        )
+        with (
+            mock.patch.object(pr_status.subprocess, "run", return_value=completed(1, data)),
+            mock.patch.object(pr_status, "GH_RETRIES_EXHAUSTED", False),
+        ):
+            states = pr_status.query_pr_states(["a/private#1", "o/r#2"])
+        self.assertEqual(states, {"o/r#2": None})
 
     def test_other_command_is_not_retried(self):
         """A command other than gh is not run again, whatever its error."""
