@@ -6513,6 +6513,25 @@ class BlockedTest(RerunTestCase):
         )
         self.assertNotIn("a: cancelled", output)
 
+    def test_blocked_listed_cancellation(self) -> None:
+        """Output says that a pull request is blocked even if it lists each cancelled job.
+
+        The line of a job that the run's concurrency group cancelled is not omitted, so
+        only the check in bucket "cancel" shows that the pull request might be blocked.
+        """
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "cancelled", [(101, "a", "cancelled"), (104, "d", "failure")])
+        s.gha_job(101, None, CONCURRENCY_CANCEL)
+        s.gha_job(104, "Test failed")
+        # No newer run replaces the run.
+        s.gh[NEWER_RUNS] = [{"workflow_runs": []}]
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn("  a: cancelled", output)
+        self.assertIn("  d: not transient", output)
+        self.assertNotIn("as when cancel-blocked-ci cancels", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+
     def test_blocked_cancellations_circleci(self) -> None:
         """One line summarizes the cancelled jobs of a blocked pull request's CircleCI workflow."""
         s = self.server

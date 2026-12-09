@@ -3759,7 +3759,7 @@ class Rerunner:
             rerun, and that prints so the first time; or None if no pull request's checks
             are being examined.  It is called only when some job would otherwise be
             rerun, or when some job is not to be rerun for another reason and some check
-            of the pull request was cancelled, because determining whether a pull
+            or job of the pull request was cancelled, because determining whether a pull
             request is blocked can take many seconds.  The function caches its result.
         pr_blocked_quietly: a function like pr_blocked that does not print that the pull
             request is blocked, or None if pr_blocked is None.  It is called also when a
@@ -3770,8 +3770,6 @@ class Rerunner:
         omitted_started_after: the number of jobs of the build that is being examined,
             each of which failed because it started after a cancellation, whose lines
             omit_blocked_cancellation omitted.
-        omitted_blocked: True if omit_blocked_cancellation omitted the line of some job
-            of the pull request whose checks pr_rerun_failed is examining.
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
@@ -3826,7 +3824,6 @@ class Rerunner:
         self.pr_blocked_quietly: Callable[[], bool] | None = None
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
-        self.omitted_blocked = False
         self.withheld = False
         self.unexamined = False
         self.stopped = False
@@ -3859,10 +3856,11 @@ class Rerunner:
         cancelled job of such a pull request would hide the jobs that need a fix.  This
         omits the line of every such job, including one that, say, a person or a matrix's
         fail-fast cancelled.  If this returns True, it increments omitted_cancelled or
-        omitted_started_after, so that print_omitted_cancellations counts the job, and it
-        sets omitted_blocked.  This omits the job's line only if `reason` is CANCELLED, not
-        an annotation that shows that the run's concurrency group cancelled the job,
-        which is not what cancel-blocked-ci does.
+        omitted_started_after, so that print_omitted_cancellations counts the job.  This
+        omits the job's line only if `reason` is CANCELLED, not an annotation that shows
+        that the run's concurrency group cancelled the job:  the job's line, which
+        includes that annotation, explains the cancellation, whereas the line of
+        print_omitted_cancellations attributes it to cancel-blocked-ci.
 
         Args:
             reason: why a job of the build that is being examined is to be rerun, as for
@@ -3884,7 +3882,6 @@ class Rerunner:
             self.omitted_started_after += 1
         else:
             self.omitted_cancelled += 1
-        self.omitted_blocked = True
         return True
 
     def print_omitted_cancellations(self, examined: int | None = None) -> None:
@@ -5365,15 +5362,17 @@ class Rerunner:
 
         self.pr_blocked = pr_blocked
         self.pr_blocked_quietly = pr_blocked_quietly
-        self.omitted_blocked = False
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
-        # blocked, so that it does not try to fix or rerun a job that cancel-blocked-ci
-        # cancelled.  A build that has both a failed job and a cancelled job can be a
-        # check whose bucket is "fail", so a check whose bucket is "cancel" is not the
-        # only sign of a cancelled job.
-        if self.not_all_transient is not None and (
-            self.omitted_blocked or any(check["bucket"] == "cancel" for check in failed)
+        # blocked, so that it does not try to fix or rerun a cancelled job.  If
+        # pr_blocked_quietly has already found that the pull request is blocked, then
+        # omit_blocked_cancellation omitted some job's line or pr_blocked printed the
+        # line, so calling pr_blocked costs nothing.  `gh pr checks` reports a build that
+        # has both a failed job and a cancelled job as a check in bucket "fail", so a
+        # check in bucket "cancel" is not the only sign of a cancelled job.
+        if (pr_blocked_quietly.cache_info().currsize and pr_blocked_quietly()) or (
+            self.not_all_transient is not None
+            and any(check["bucket"] == "cancel" for check in failed)
         ):
             pr_blocked()
 
