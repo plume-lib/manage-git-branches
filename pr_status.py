@@ -2024,8 +2024,10 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
     1's direct prerequisites do not include PR 3.
 
     A PR that the config excludes is still open, but the dependency analysis ignores it.  So
-    its description is not updated, no description gains a line that names it, and each
-    description keeps its lines that name it.
+    description_updates does not update the excluded PR's description, no description gains
+    a line that names the excluded PR, and each description keeps its lines that name the
+    excluded PR.  Because the analysis ignores each such line, description_updates prints a
+    warning to standard error about it.
 
     Returns:
         A DescriptionUpdate for each such PR description.
@@ -2041,7 +2043,18 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
                     file=sys.stderr,
                 )
             affected = model.cycle_affected
-            parsed = [p for line in body.splitlines() if (p := landing_line(line, model.repo.gh))]
+            # Each landing-order line of the description, and the result of landing_line on it.
+            lines = [
+                (line, p) for line in body.splitlines() if (p := landing_line(line, model.repo.gh))
+            ]
+            parsed = [p for _, p in lines]
+            for line, (_, ref) in lines:
+                if ref.startswith("#") and int(ref[1:]) in model.excluded & set(model.repo.prs):
+                    print(
+                        f"pr-status: warning: {model.repo.url(n)}: the dependency analysis"
+                        f" ignores a landing-order line that names an excluded PR: {line}",
+                        file=sys.stderr,
+                    )
             # The PRs in this repository that are open, including excluded ones, and that the
             # description's "Land after" lines and its "Land before" lines name.
             said = {

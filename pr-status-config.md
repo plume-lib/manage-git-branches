@@ -234,12 +234,15 @@ of the repository; an entry for a PR that is not open is ignored.
   * `"prs"`:  a list of PR numbers, such as `[512]`.  `pr-status` leaves
     each of these PRs out of the dependency analysis:  the PR appears in no
     table of PRs, in no dependency, in no generated command, and in no other
-    PR's textual conflicts, and its description is not updated.  Another
-    PR's description keeps each landing-order line, such as "Land after
-    #512.", that names it.  Its
-    working copy directories are still working copies of an open PR:
-    `pr-status` omits them from the "Other directories" section and renames
-    them as it renames other PRs' working copy directories.
+    PR's textual conflicts, and its description is not updated.  An
+    excluded PR's working copy directories are still working copies of an
+    open PR:  `pr-status` omits them from the "Other directories" section
+    and renames them as it renames other PRs' working copy directories.
+    Another PR's description keeps each landing-order line, such as "Land
+    after #512.", that names an excluded PR, but the dependency analysis
+    ignores that line, so `pr-status` does not treat the other PR as
+    blocked by the excluded PR.  `pr-status` prints a warning about each
+    such line.
     `cancel-blocked-ci` does not cancel the builds of an excluded PR.
   * `"reason"` (optional):  a sentence that explains why, such as `"#512 is
     an experiment that will not land."`.  If at least one of the excluded
