@@ -1077,6 +1077,97 @@ run_command 'a linked worktree whose nested worktree is gone' 0 \
 check_gone 'a linked worktree whose nested worktree is gone' \
   "${work}/myrepo-branch-wtouter"
 
+# A clone nested in a branch directory, such as one in an ignored directory,
+# is an untracked directory to the checks of the outer directory's own
+# repository.  Each nested clone is checked as if it were named, so removing
+# the outer directory is refused while a nested clone holds a commit that no
+# other ref holds, and `--force-unpushed` waives that refusal.
+
+## Usage: make_nested_clone DIRECTORY
+## Clones the remote's `main` into DIRECTORY/deps/inner, and prints the new
+## clone's directory.
+make_nested_clone() {
+  git clone -q -b main "${remote}" "$1/deps/inner"
+  printf '%s\n' "$1/deps/inner"
+}
+
+git -C "${work}/seed" push -q origin main:refs/heads/nestedclone
+nestedclone="$(make_clone nestedclone)"
+nestedclone_inner="$(make_nested_clone "${nestedclone}")"
+add_unpushed_commit "${nestedclone_inner}"
+run_command 'a clone that contains a clone with an unpushed commit' 1 \
+  "${nestedclone}"
+check_present 'a clone that contains a clone with an unpushed commit' \
+  "${nestedclone_inner}"
+check_message 'a clone that contains a clone with an unpushed commit' \
+  "refusing to remove ${nestedclone_inner}: 1 commit(s)"
+check_message 'a clone that contains a clone with an unpushed commit' \
+  "refusing to remove ${nestedclone}: it contains the repository ${nestedclone_inner}, which the check above refuses to remove"
+run_command 'a clone that contains a clone, with --force-unpushed' 0 \
+  --force-unpushed "${nestedclone}"
+check_gone 'a clone that contains a clone, with --force-unpushed' \
+  "${nestedclone}"
+check_message 'a clone that contains a clone, with --force-unpushed' \
+  "${nestedclone_inner}: --force-unpushed"
+
+# A nested clone that holds no work of its own does not stop the removal.
+git -C "${work}/seed" push -q origin main:refs/heads/nestedpushed
+nestedpushed="$(make_clone nestedpushed)"
+make_nested_clone "${nestedpushed}" > /dev/null
+run_command 'a clone that contains a clone with no unpushed work' 0 \
+  "${nestedpushed}"
+check_gone 'a clone that contains a clone with no unpushed work' \
+  "${nestedpushed}"
+
+# The same holds for a linked worktree, and for a directory that is no
+# repository at all.
+git -C "${wthost}" worktree add -q -b wtnestedclone "${work}/myrepo-branch-wtnestedclone"
+mark_created wtnestedclone
+wtnestedclone_inner="$(make_nested_clone "${work}/myrepo-branch-wtnestedclone")"
+add_unpushed_commit "${wtnestedclone_inner}"
+run_command 'a linked worktree that contains a clone with an unpushed commit' 1 \
+  "${work}/myrepo-branch-wtnestedclone"
+check_present 'a linked worktree that contains a clone with an unpushed commit' \
+  "${wtnestedclone_inner}"
+check_message 'a linked worktree that contains a clone with an unpushed commit' \
+  "it contains the repository ${wtnestedclone_inner}"
+
+mkdir "${work}/plain-nestedclone"
+plain_inner="$(make_nested_clone "${work}/plain-nestedclone")"
+add_unpushed_commit "${plain_inner}"
+run_command 'a plain directory that contains a clone with an unpushed commit' 1 \
+  "${work}/plain-nestedclone"
+check_present 'a plain directory that contains a clone with an unpushed commit' \
+  "${plain_inner}"
+check_message 'a plain directory that contains a clone with an unpushed commit' \
+  "it contains the repository ${plain_inner}"
+
+# A clone nested two levels deep is found too.
+mkdir "${work}/plain-deep"
+plain_deep_middle="$(make_nested_clone "${work}/plain-deep")"
+plain_deep_inner="$(make_nested_clone "${plain_deep_middle}")"
+add_unpushed_commit "${plain_deep_inner}"
+run_command 'a clone within a clone within a plain directory' 1 \
+  "${work}/plain-deep"
+check_present 'a clone within a clone within a plain directory' \
+  "${plain_deep_inner}"
+check_message 'a clone within a clone within a plain directory' \
+  "it contains the repository ${plain_deep_inner}"
+
+# A worktree of another repository, nested in a directory, would leave its
+# registration and its branch behind, so it must be removed by its own name
+# first, even with --force.
+mkdir "${work}/plain-nestedworktree"
+git clone -q -b main "${remote}" "${work}/otherhost"
+git -C "${work}/otherhost" worktree add -q -b otherwt \
+  "${work}/plain-nestedworktree/otherwt"
+run_command 'a directory that contains a worktree of another repository' 1 \
+  --force "${work}/plain-nestedworktree"
+check_present 'a directory that contains a worktree of another repository' \
+  "${work}/plain-nestedworktree/otherwt"
+check_message 'a directory that contains a worktree of another repository' \
+  "it contains the worktree ${work}/plain-nestedworktree/otherwt, which must be removed first"
+
 # A branch that git-new-branch and git-checkout-branch did not create, such
 # as `main` in a worktree that the user added by hand, outlives the worktree,
 # with its configuration, and a note says so.

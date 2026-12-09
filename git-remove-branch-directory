@@ -128,6 +128,14 @@
 #    would delete, and says how many of those are on a branch whose changes
 #    have landed and how many have saved changes.
 #
+# Both checks are also made of each repository nested in a DIRECTORY that is
+# not a bare repository, such as a clone in an ignored directory, as if a user
+# had named it, because the removal takes it too.  A nested repository is a
+# directory, at any depth, that holds a `.git` directory or file; a bare
+# repository is not looked for.  A submodule's working tree whose
+# superproject is in DIRECTORY is not checked this way, because the checks
+# above ask about the submodule.
+#
 # `--force` waives both.  Each refusal names the check, says what the removal
 # would delete, and quotes the flag that waives it; each waiver says on
 # standard error what it overrode, so that a user who forces a removal still
@@ -149,8 +157,13 @@
 #  * a linked worktree that is locked, whether or not its directory exists,
 #    since `git worktree lock` is the user's own statement that it must not
 #    be removed;
-#  * a directory that contains another worktree of its repository, which must
-#    be removed first, by its own name, so that it is checked;
+#  * a directory that contains another worktree of its repository, or a
+#    linked worktree of any other repository, which must be removed first,
+#    by its own name, so that it is checked and its registration and branch
+#    are removed with it;
+#  * a directory that contains a `.git` that git cannot use, or that git
+#    treats as part of some other working tree, since what it holds cannot
+#    be checked;
 #  * a copy of a linked worktree, made with `cp -R`, whose `.git` names the
 #    administrative directory of a worktree that still exists, since removing
 #    that administrative directory would break that worktree;
@@ -1658,8 +1671,107 @@ remove_tree() {
   return 1
 }
 
+# Asks, of each repository nested in the directory $1, the questions that
+# `remove_branch_directory` asks of $1, because `rm -rf` and
+# `git worktree remove --force` would take that repository along with $1.
+# Sets remove_refusals to 1 if the removal must not proceed.  $1 is a physical
+# pathname, as `physical_path` prints.
+#
+# The checks of $1 ask about $1's own repository, to which a nested repository
+# -- a clone in an ignored directory, say -- is merely an untracked directory,
+# so without this function `rm -rf` would take the nested repository's commits
+# unchecked.  A nested repository is a directory, other than $1, that holds a
+# `.git` directory or file.  A bare repository is not looked for.
+#
+# Each nested repository is checked as if a user had named it, with the same
+# `--force` flags, by `remove_branch_directory` with ${check_only} set to 1,
+# which removes nothing.  That call runs in a subshell, which keeps its
+# variables from overwriting this call's.  It does not look for repositories
+# nested in the nested one, because the search here finds them, at any depth.
+# Three kinds of nested repository are treated differently:
+#  * A submodule's working tree whose superproject is $1, or lies within $1,
+#    is skipped:  `check_submodules_unpushed` asks about it, for $1 or for the
+#    nested repository that is its superproject.
+#  * A linked worktree is refused, and no flag waives the refusal.  Removing
+#    its directory would leave behind its registration and its branch in its
+#    repository, which lies elsewhere, so it must be removed first, by its own
+#    name.  A linked worktree of $1's own repository never gets here:  the
+#    refusals in `remove_branch_directory` that concern linked worktrees have
+#    already refused $1.
+#  * A directory whose `.git` git cannot use, or uses as part of some other
+#    working tree, is refused, and no flag waives the refusal:  what it holds
+#    cannot be checked.
+#
+# The search reads every directory under $1, as `rm -rf` does.  If it fails,
+# as on a directory that cannot be read, the removal is refused, because the
+# answer is unknown.
+check_nested_repositories() {
+  if ! check_nested_found="$(find "$1" -name .git -prune -print)"; then
+    echo "${SCRIPT_NAME}: refusing to remove $1: cannot tell whether it contains other repositories" >&2
+    remove_refusals=1
+    return
+  fi
+  # The loop runs in a subshell, so it reports each refusal through its
+  # output, as a line "-", and its diagnostics go to standard error.
+  check_nested_refusals="$(printf '%s\n' "${check_nested_found}" \
+    | while IFS= read -r check_nested_git; do
+      case "${check_nested_git}" in
+        '' | "$1" | "$1/.git") continue ;;
+      esac
+      check_nested_dir="$(dirname -- "${check_nested_git}")"
+      check_nested_top="$(git -C "${check_nested_dir}" rev-parse \
+        --show-toplevel 2> /dev/null)"
+      if [ -n "${check_nested_top}" ]; then
+        check_nested_top="$(physical_path "${check_nested_top}" 2> /dev/null)"
+        if [ "${check_nested_top}" != "${check_nested_dir}" ]; then
+          echo "${SCRIPT_NAME}: refusing to remove $1: it contains ${check_nested_dir}, whose .git git does not use as a repository of its own; inspect it" >&2
+          echo '-'
+          continue
+        fi
+        check_nested_super="$(git -C "${check_nested_dir}" rev-parse \
+          --show-superproject-working-tree 2> /dev/null)"
+        if [ -n "${check_nested_super}" ]; then
+          check_nested_super="$(physical_path "${check_nested_super}" 2> /dev/null)"
+          case "${check_nested_super}" in
+            "$1" | "$1"/*) continue ;;
+          esac
+        fi
+        check_nested_gitdir="$(git -C "${check_nested_dir}" rev-parse \
+          --path-format=absolute --git-dir 2> /dev/null)"
+        check_nested_common="$(git -C "${check_nested_dir}" rev-parse \
+          --path-format=absolute --git-common-dir 2> /dev/null)"
+        if [ -z "${check_nested_super}" ] && [ -n "${check_nested_gitdir}" ] \
+          && [ "${check_nested_gitdir}" != "${check_nested_common}" ]; then
+          echo "${SCRIPT_NAME}: refusing to remove $1: it contains the worktree ${check_nested_dir}, which must be removed first" >&2
+          echo '-'
+          continue
+        fi
+      fi
+      # Git cannot use a `.git` whose top level it cannot find, and
+      # `remove_branch_directory` refuses such a directory and says why.
+      # Standard input is /dev/null, because the loop reads its own, and
+      # standard output is standard error, because the loop's output is for
+      # refusals alone.
+      if ! (check_only=1 && remove_branch_directory "${check_nested_dir}") \
+        < /dev/null >&2; then
+        echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which the check above refuses to remove" >&2
+        echo '-'
+      fi
+    done)"
+  if [ -n "${check_nested_refusals}" ]; then
+    remove_refusals=1
+  fi
+}
+
+# 1 while `check_nested_repositories` asks about a nested repository, and 0
+# otherwise.  While it is 1, `remove_branch_directory` makes its checks,
+# except the search for nested repositories, but removes nothing.
+check_only=0
+
 # Removes directory $1, unless one of the checks refuses.  Prints a diagnostic
-# and returns 1 if it does not remove the directory.
+# and returns 1 if it does not remove the directory.  If ${check_only} is 1,
+# makes the checks and removes nothing; then the return status is 0 if the
+# checks permit the removal.
 remove_branch_directory() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then
     remove_missing_worktree "$1"
@@ -1979,8 +2091,17 @@ remove_branch_directory() {
     check_submodules_unpushed "${remove_dir}"
   fi
 
+  # A bare repository holds no working tree, so nothing in it is another
+  # repository's.
+  if [ "${remove_kind}" != 'bare-repository' ] && [ "${check_only}" -eq 0 ]; then
+    check_nested_repositories "${remove_dir}"
+  fi
+
   if [ "${remove_refusals}" -ne 0 ]; then
     return 1
+  fi
+  if [ "${check_only}" -eq 1 ]; then
+    return 0
   fi
 
   if [ "${remove_kind}" = 'linked-worktree' ]; then

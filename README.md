@@ -525,6 +525,9 @@ The commands are:
   Removes a branch directory (a directory that holds a branch's working
   tree, or one that holds nothing of value, such as a directory that
   `git-orphaned-branches` reports), unless the removal would lose work.
+  It also checks each repository nested in the directory, such as a clone
+  in an ignored directory, because the removal would take that repository
+  too.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in
