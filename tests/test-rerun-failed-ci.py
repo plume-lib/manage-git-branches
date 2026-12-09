@@ -4239,8 +4239,8 @@ class ExamineLogTest(unittest.TestCase):
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).gradle, expected)
 
-    def test_failed_test_classes(self) -> None:
-        """examine_log names the classes of the tests that failed in a failed Gradle build."""
+    def test_failed_tests(self) -> None:
+        """examine_log names the tests that failed in a failed Gradle build."""
         report = (
             "> Task :framework:test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
             "* What went wrong:\nExecution failed for task ':framework:test'.\n"
@@ -4251,39 +4251,54 @@ class ExamineLogTest(unittest.TestCase):
             " file:///r/index.html"
         )
         for log, expected in [
-            # examine_log names each class once, in the order of its first failure.
+            # examine_log names each test once, in the order of its first failure, by its
+            # class and method if a Gradle test filter can select its method, and by its
+            # class alone otherwise.
             (
                 (
                     "ValueTest > [/src/tests/value] > run[/src/tests/value] FAILED\n"
                     "    java.lang.AssertionError: 438 out of 439 expected diagnostics were"
                     " found.\n"
                     "org.example.FooTest > testBar() FAILED\n"
+                    "RandoopSystemTest > runJDKTest FAILED\n"
+                    "org.example.FooTest > testBar() FAILED\n"
                     "ValueTest > testOther() FAILED\n"
+                    "SumTest > adds two numbers FAILED\n"
+                    "SumTest > testSum(int) > [1] 3 FAILED\n"
                     f"{report}"
                 ),
-                "failed test classes: ValueTest, org.example.FooTest",
+                (
+                    "failed tests: ValueTest, org.example.FooTest.testBar,"
+                    " RandoopSystemTest.runJDKTest, SumTest"
+                ),
             ),
-            # examine_log names at most MAX_FAILED_TEST_CLASSES classes.
+            # examine_log names a class alone, at its first failure, if a Gradle test
+            # filter cannot select some failed test of it by its method.
+            (
+                f"ATest > t() FAILED\nBTest > t() FAILED\nATest > run[1] FAILED\n{report}",
+                "failed tests: ATest, BTest.t",
+            ),
+            # examine_log names at most MAX_FAILED_TESTS tests.
             (
                 "".join(f"T{i}Test > t() FAILED\n" for i in range(12)) + report,
                 (
-                    "failed test classes: T0Test, T1Test, T2Test, T3Test, T4Test, T5Test,"
-                    " T6Test, T7Test, T8Test, T9Test, and 2 more"
+                    "failed tests: T0Test.t, T1Test.t, T2Test.t, T3Test.t, T4Test.t, T5Test.t,"
+                    " T6Test.t, T7Test.t, T8Test.t, T9Test.t, and 2 more"
                 ),
             ),
-            # examine_log names only as many classes as fit in 300 characters.
+            # examine_log names only as many tests as fit in 300 characters.
             (
                 "".join(f"{'x' * 70}{i}Test > t() FAILED\n" for i in range(6)) + report,
                 (
-                    "failed test classes: "
-                    + ", ".join(f"{'x' * 70}{i}Test" for i in range(3))
+                    "failed tests: "
+                    + ", ".join(f"{'x' * 70}{i}Test.t" for i in range(3))
                     + ", and 3 more"
                 ),
             ),
-            # examine_log omits a class whose failed test passed when the build retried it.
+            # examine_log omits a test that passed when the build retried it.
             (
                 "ATest > t() FAILED\nBTest > t() FAILED\nATest > t() PASSED\n" + report,
-                "failed test classes: BTest",
+                "failed tests: BTest.t",
             ),
             # examine_log omits a test that failed in an earlier run of Gradle by
             # gradlew-retry.
@@ -4293,7 +4308,7 @@ class ExamineLogTest(unittest.TestCase):
             # again, as in "./gradlew test || ./gradlew test".
             (
                 f"ATest > t() FAILED\n{report}\nBTest > t() FAILED\n{report}",
-                "failed test classes: BTest",
+                "failed tests: BTest.t",
             ),
             # examine_log omits a test that failed in an earlier build that succeeded.
             (f"ATest > t() FAILED\nBUILD SUCCESSFUL in 3s\n{report}", None),

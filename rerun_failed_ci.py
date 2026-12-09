@@ -325,10 +325,14 @@ none, the first of the report's details, as in "  typecheck: not transient; Grad
 report names no task, the suffix is "; Gradle build failed: " and the report's first
 line.  This suffix follows any "; formatting check failed: " and "; error: " suffixes.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo() FAILED",
-then the job's line ends with "; failed test classes: " and the distinct classes of the
-failed tests, at most 10 of them, as in "; failed test classes: ValueTest,
-ValueUncheckedDefaultsTest".  A caller can use these suffixes to learn which task (and
-which tests) to run to reproduce the failure, and which error to fix first.
+then the job's line ends with "; failed tests: " and the distinct failed tests, at most
+10 of them, as in "; failed tests: ValueTest.testFoo, ValueUncheckedDefaultsTest".  Each
+test is named as a Gradle test filter (the argument of `--tests`) names it:  by its class
+and its method, as in "ValueTest.testFoo", or by its class alone, as in
+"ValueUncheckedDefaultsTest", if Gradle names the test by something other than a method
+name, as for a parameterized test, so that the class alone selects every test that
+failed.  A caller can use these suffixes to learn which task (and which tests) to run to
+reproduce the failure, and which error to fix first.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -378,7 +382,7 @@ shows no transient failure but shows that a formatting check failed, that a comp
 reported an error, that `ci-lint-diff` printed a compiler's warning, or that a Gradle
 build failed, it prints "not transient" and the suffixes "; formatting check failed: ",
 "; error: ", "; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
-(or "; Gradle build failed: "), and "; failed test classes: " that are described above,
+(or "; Gradle build failed: "), and "; failed tests: " that are described above,
 as in "not transient; error: src/A.java:12: error: cannot find symbol".  It does not
 recognize a run that its concurrency group cancelled, because that requires asking
 GitHub about newer runs.  The exit status is 0 if every LOG-FILE shows a transient
@@ -530,8 +534,14 @@ GRADLE_FAILED_TASK_RE = re.compile(r"Execution failed for task '([^']+)'")
 # in "ValueTest", or by its fully qualified name, as in "org.example.FooTest".  Group 2 is
 # the rest of the test's name, as in "testBar()".  Group 3 is "FAILED" or "PASSED".
 GRADLE_TEST_RESULT_RE = re.compile(r"([A-Za-z_$][\w$.]*) > (.*) (FAILED|PASSED)\s*$")
-# The most classes that failed_test_classes names.
-MAX_FAILED_TEST_CLASSES = 10
+# Matches the rest of a test's name, after its class, in a line that
+# GRADLE_TEST_RESULT_RE matches, if it is a method's name that a Gradle test filter can
+# select, as in "testBar()" from JUnit 5 or "testBar" from JUnit 4, but not
+# "run[/src/tests/value]" or "testBar(String) > [1] x" from a parameterized test, nor a
+# display name such as "adds two numbers".  Group 1 is the method's name, as in "testBar".
+GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\(\))?")
+# The most tests that failed_tests names.
+MAX_FAILED_TESTS = 10
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
 # from javac or "src/a.c:3:5: error: expected ';'" from a C compiler, but not a warning.
 COMPILER_ERROR_RE = re.compile(r":\d+(?::\d+)?: error: ")
@@ -2330,8 +2340,8 @@ def gradle_failure(lines: list[str]) -> str | None:
     return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 
 
-def failed_test_classes(lines: list[str]) -> str | None:
-    """Return the classes of the tests that failed in the last failed build by Gradle in `lines`.
+def failed_tests(lines: list[str]) -> str | None:
+    """Return the tests that failed in the last failed build by Gradle in `lines`.
 
     This procedure examines only the output of the build that last_gradle_build returns,
     which is the build that gradle_failure describes.  A test failed if the last line that
@@ -2344,13 +2354,17 @@ def failed_test_classes(lines: list[str]) -> str | None:
             returns them.
 
     Returns:
-        "failed test classes: " and the distinct classes of the tests that failed, in the
-        order of the first lines that report their tests, separated by ", ", as in "failed
-        test classes: ValueTest, ValueUncheckedDefaultsTest"; or None if no test failed.
-        If naming every class would exceed MAX_FAILED_TEST_CLASSES classes or 300
-        characters, the text names only as many of the first classes as fit, followed by
-        ", and N more", as in "failed test classes: ATest, ..., JTest, and 2 more".  The
-        text names at least one class, and it is truncated to 300 characters.
+        "failed tests: " and the distinct tests that failed, in the order of the first
+        lines that report them, separated by ", ", as in "failed tests:
+        ValueTest.testFoo, org.example.FooTest"; or None if no test failed.  Each test is
+        named as a Gradle test filter names it:  by its class and its method, as in
+        "ValueTest.testFoo", if GRADLE_TEST_METHOD_RE matches the rest of its name;
+        otherwise by its class alone, as in "org.example.FooTest", which then also stands
+        for every other failed test of the class.  If naming every test would exceed
+        MAX_FAILED_TESTS tests or 300 characters, the text names only as many of the
+        first tests as fit, followed by ", and N more", as in "failed tests: ATest.t, ...,
+        JTest.t, and 2 more".  The text names at least one test, and it is truncated to
+        300 characters.
     """
     # Maps each test, by its class and the rest of its name, to the result in the last
     # line that reports the test, "FAILED" or "PASSED".
@@ -2358,26 +2372,43 @@ def failed_test_classes(lines: list[str]) -> str | None:
     for line in last_gradle_build(lines).output:
         if match := GRADLE_TEST_RESULT_RE.match(line):
             results[match[1], match[2]] = match[3]
-    classes = list(dict.fromkeys(cls for (cls, _), result in results.items() if result == "FAILED"))
-    if not classes:
+    # Maps each failed test, by its class and the rest of its name, to the name by which
+    # a Gradle test filter selects it by its method, as in "ValueTest.testFoo", or to None
+    # if a filter cannot select it by its method.
+    methods = {
+        (cls, rest): f"{cls}.{match[1]}"
+        if (match := GRADLE_TEST_METHOD_RE.fullmatch(rest))
+        else None
+        for (cls, rest), result in results.items()
+        if result == "FAILED"
+    }
+    # The classes of the failed tests that a filter cannot select by their methods.
+    whole_classes = {cls for (cls, _), method in methods.items() if method is None}
+    tests = list(
+        dict.fromkeys(
+            method if method is not None and cls not in whole_classes else cls
+            for (cls, _), method in methods.items()
+        )
+    )
+    if not tests:
         return None
 
     def text(count: int) -> str:
-        """Return the text that names the first `count` classes of `classes`.
+        """Return the text that names the first `count` tests of `tests`.
 
         Args:
-            count: how many classes to name.
+            count: how many tests to name.
 
         Returns:
-            "failed test classes: " and the classes, followed by ", and N more" if
-            `count` is less than the number of classes.
+            "failed tests: " and the tests, followed by ", and N more" if `count` is less
+            than the number of tests.
         """
-        more = len(classes) - count
-        return f"failed test classes: {', '.join(classes[:count])}" + (
+        more = len(tests) - count
+        return f"failed tests: {', '.join(tests[:count])}" + (
             f", and {more} more" if more > 0 else ""
         )
 
-    count = min(len(classes), MAX_FAILED_TEST_CLASSES)
+    count = min(len(tests), MAX_FAILED_TESTS)
     while count > 1 and len(text(count)) > 300:
         count -= 1
     return text(count)[:300]
@@ -2500,7 +2531,7 @@ class LogExamination(NamedTuple):
         lint_diff: the file of diagnostics, as lint_diff_files returns it, from which
             `ci-lint-diff` printed error, or None if error is None or if the log does
             not show that `ci-lint-diff` printed error.
-        tests: the classes of the tests that failed, as failed_test_classes returns them,
+        tests: the tests that failed, as failed_tests returns them,
             or None if gradle is None or if the log shows no failed test.
     """
 
@@ -2524,7 +2555,7 @@ class LogExamination(NamedTuple):
             violations:; error: src/A.java:12: error: cannot find symbol", "; Gradle task
             :framework:checkInterning failed: A.java:3: error: not.interned", or "; Gradle
             task :framework:test failed: There were failing tests. See the report at:
-            file:///r/index.html; failed test classes: ValueTest"; or "" if formatting,
+            file:///r/index.html; failed tests: ValueTest.testFoo"; or "" if formatting,
             error, gradle, and tests are None.
         """
         if not self.formatting:
@@ -2584,7 +2615,7 @@ def examine_log(log: str) -> LogExamination:
         lint_diff = lint_diff_files_of_lines[error_index]
     transient = None if formatting or error else transient_reason(lines)
     gradle = gradle_failure(lines)
-    tests = failed_test_classes(lines) if gradle else None
+    tests = failed_tests(lines) if gradle else None
     return LogExamination(transient, formatting, error, gradle, lint_diff, tests)
 
 
