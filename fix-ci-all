@@ -203,7 +203,7 @@ if ! printf '%s\n' "${unblocked}" | jq -r '
 fi
 if [ ! -s "${failing}" ]; then
   echo "${SCRIPT_NAME}: no unblocked pull request has failing CI"
-  exit 0
+  exit "${status}"
 fi
 
 # The GitHub login of the user, such as "octocat".

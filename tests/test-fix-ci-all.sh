@@ -280,4 +280,17 @@ ${output}
 $(cat "${work}/runs.log")"
 fi
 
+# pr-status fails after writing a snapshot that records no failing pull
+# request:  fix-ci-all runs no fix-ci, and still fails.
+cp "${work}/snapshot.json" "${scan}/.pr-status-snapshot.json"
+unblocked_pr 1 me "${a2_head}" passed proj-branch-a2 \
+  | jq -s '{time: "later", facts: {}, unblocked_prs: .}' > "${work}/new-snapshot.json"
+run_fix_ci_all
+if [ "${run_status}" -ne 1 ] || [ -s "${work}/runs.log" ]; then
+  fail "when pr-status failed after writing a snapshot with no failing pull request, status ${run_status}:
+${output}
+$(cat "${work}/runs.log")"
+fi
+expect_output "fix-ci-all: no unblocked pull request has failing CI"
+
 exit "${status}"
