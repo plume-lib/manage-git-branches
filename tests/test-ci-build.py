@@ -124,8 +124,9 @@ class CiBuildTest(unittest.TestCase):
             mock.patch.object(ci_build, "_azure_private_projects", set()),
         ):
             for _ in range(2):
-                with self.assertRaises(urllib.error.HTTPError):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
                     ci_build.azure_get(url)
+                raised.exception.close()
         self.assertEqual(calls, [False, True, False, True])
 
     def test_azure_token_expiration(self) -> None:
@@ -245,8 +246,9 @@ class CiBuildTest(unittest.TestCase):
             mock.patch.object(ci_build, "azure_headers", return_value={"Authorization": "x"}),
             mock.patch.object(ci_build, "_azure_private_projects", set()),
         ):
-            with self.assertRaises(urllib.error.HTTPError):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
                 ci_build.azure_get(url)
+            raised.exception.close()
             self.assertEqual(ci_build.azure_get(url), {})
         self.assertEqual(calls, [False, False])
 

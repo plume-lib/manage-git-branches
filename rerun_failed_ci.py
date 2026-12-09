@@ -200,10 +200,10 @@ does not do, and a GitHub Actions job that it does not rerun because the job has
 been run the maximum number of times.  This command determines whether a pull request is
 blocked only when it would otherwise rerun some job of it, which includes examining a
 cancelled job, or when some job of it is not to be rerun for another reason, such as a
-job that did not fail transiently, and some check of it was cancelled, because
-determining that can take many seconds.  In the latter case, a caller that fixes the
-failed jobs can learn from the output that the pull request is blocked, so that it does
-not try to fix or rerun the cancelled jobs.  If
+job that did not fail transiently, and some check of it, or some job of it that this
+command examined, was cancelled, because determining that can take many seconds.  In the
+latter case, a caller that fixes the failed jobs can learn from the output that the pull
+request is blocked, so that it does not try to fix or rerun the cancelled jobs.  If
 `pr-status` cannot determine the blocked pull
 requests, as when the running Python is older than 3.11 or the config is invalid, this
 command says so and treats the pull request as not blocked.  A URL of a build, workflow,
@@ -1742,7 +1742,8 @@ def server_serves_file(url: str) -> bool:
     """
     try:
         request_util.head(url)
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as e:
+        e.close()
         return False
     return True
 
@@ -4176,12 +4177,12 @@ class Rerunner:
             rerun, and that prints so the first time; or None if no pull request's checks
             are being examined.  It is called only when some job would otherwise be
             rerun, or when some job is not to be rerun for another reason and some check
-            of the pull request was cancelled, because determining whether a pull
+            or job of the pull request was cancelled, because determining whether a pull
             request is blocked can take many seconds.  The function caches its result.
-        pr_blocked_quietly: a function like pr_blocked that prints nothing, or None if
-            pr_blocked is None.  It is called also when a job of the pull request was
-            cancelled, so that omit_blocked_cancellation can omit the job's line.  The
-            function caches its result, which pr_blocked uses.
+        pr_blocked_quietly: a function like pr_blocked that does not print that the pull
+            request is blocked, or None if pr_blocked is None.  It is called also when a
+            job of the pull request was cancelled, so that omit_blocked_cancellation can
+            omit the job's line.  The function caches its result, which pr_blocked uses.
         omitted_cancelled: the number of cancelled jobs of the build that is being
             examined whose lines omit_blocked_cancellation omitted.
         omitted_started_after: the number of jobs of the build that is being examined,
@@ -4272,14 +4273,17 @@ class Rerunner:
     def omit_blocked_cancellation(
         self, reason: str | Cancelled, started_after: bool = False
     ) -> bool:
-        """Return True if this omits the line of a job, because cancel-blocked-ci cancelled the job.
+        """Return True if this omits the line of a cancelled job of a blocked pull request.
 
-        A cancelled job of a blocked pull request is one that cancel-blocked-ci cancels,
-        so listing each such job would hide the jobs that need a fix.  If this returns
-        True, it increments omitted_cancelled or omitted_started_after, so that
-        print_omitted_cancellations counts the job.  This omits the job's line only if
-        `reason` is CANCELLED, not an annotation that shows that the run's concurrency
-        group cancelled the job, which is not what cancel-blocked-ci does.
+        cancel-blocked-ci cancels the jobs of a blocked pull request, so listing each
+        cancelled job of such a pull request would hide the jobs that need a fix.  This
+        omits the line of every such job, including one that, say, a person or a matrix's
+        fail-fast cancelled.  If this returns True, it increments omitted_cancelled or
+        omitted_started_after, so that print_omitted_cancellations counts the job.  This
+        omits the job's line only if `reason` is CANCELLED, not an annotation that shows
+        that the run's concurrency group cancelled the job:  the job's line, which
+        includes that annotation, explains the cancellation, whereas the line of
+        print_omitted_cancellations attributes it to cancel-blocked-ci.
 
         Args:
             reason: why a job of the build that is being examined is to be rerun, as for
@@ -5861,10 +5865,15 @@ class Rerunner:
         self.pr_blocked_quietly = pr_blocked_quietly
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
-        # blocked, so that it does not try to fix or rerun a job that cancel-blocked-ci
-        # cancelled.
-        if self.not_all_transient is not None and any(
-            check["bucket"] == "cancel" for check in failed
+        # blocked, so that it does not try to fix or rerun a cancelled job.  If
+        # pr_blocked_quietly has already found that the pull request is blocked, then
+        # omit_blocked_cancellation omitted some job's line or pr_blocked printed the
+        # line, so calling pr_blocked costs nothing.  `gh pr checks` reports a build that
+        # has both a failed job and a cancelled job as a check in bucket "fail", so a
+        # check in bucket "cancel" is not the only sign of a cancelled job.
+        if (pr_blocked_quietly.cache_info().currsize and pr_blocked_quietly()) or (
+            self.not_all_transient is not None
+            and any(check["bucket"] == "cancel" for check in failed)
         ):
             pr_blocked()
 
