@@ -402,6 +402,21 @@ or in another repository that a GitHub Actions job cloned beside its own, as in
 if the clone is shallow and its history ends before the commit that last changed the
 line, so that git cannot name that commit.
 
+`ci-lint-diff` treats as changed each line near a line that the pull request changes
+(within 2 lines, by default), so it can print a diagnostic on a line that the pull
+request does not change.  If `ci-lint-diff` printed the error, this command is examining
+the checks of a pull request, and the clone holds the head commit of the pull request's
+base branch, as `gh pr view` names it, then this command determines whether that commit
+descends from the commit that last changed the line, so that the pull request's own
+commits do not change the line.  If so, then ", which the pull request's base branch
+holds," follows the commit's subject, and ", so the pull request does not change that
+line, and ci-lint-diff reported the error because the pull request changes a nearby
+line" follows the line number, as in "commit 94173a4b03 (Reformat), which the pull
+request's base branch holds, last changed line 2499, so the pull request does not change
+that line, and ci-lint-diff reported the error because the pull request changes a nearby
+line".  The base branch might have
+the same diagnostic, or a change of the pull request elsewhere might cause it.
+
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
@@ -2940,9 +2955,10 @@ class LogExamination(NamedTuple):
         test_failure: the first test that failed, and its failure message, as
             first_test_failure returns them, or None if tests is None.
         last_change: the commit that last changed the line of error, as
-            error_line_last_change returns it, such as "commit d3cf9464bf (Fix a bug)
-            last changed line 12", or None if error is None, if the commit that the
-            job built is unknown, or if error_line_last_change returns None.
+            error_line_last_change returns it, such as one whose description is "commit
+            d3cf9464bf (Fix a bug) last changed line 12", or None if error is None, if
+            the commit that the job built is unknown, or if error_line_last_change
+            returns None.
             examine_log always sets it to None, because a log does not show which commit
             its job built.
     """
@@ -2954,7 +2970,7 @@ class LogExamination(NamedTuple):
     lint_diff: str | None = None
     tests: str | None = None
     test_failure: str | None = None
-    last_change: str | None = None
+    last_change: LineLastChange | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2964,8 +2980,11 @@ class LogExamination(NamedTuple):
             (without a colon at its end if gradle is not None), followed by "; error: "
             and error, if error is not None, followed by "; ci-lint-diff reported it, from
             the diagnostics in " and lint_diff, if lint_diff is not None, followed by "; "
-            and last_change, if last_change is not None, followed by "; " and gradle, if
-            gradle is not None, followed by "; " and tests, if tests is not None, as in
+            and the description of last_change, if last_change is not None (followed by
+            ", and ci-lint-diff reported the error because the pull request changes a
+            nearby line", if lint_diff is not None and last_change.in_base is True),
+            followed by "; " and gradle, if gradle is not None, followed by "; " and
+            tests, if tests is not None, as in
             "; formatting check failed: The following files had format violations:;
             error: src/A.java:12: error: cannot find symbol", "; error: src/A.java:12:
             error: cannot find symbol; commit d3cf9464bf (Fix a bug) last changed line
@@ -2987,7 +3006,12 @@ class LogExamination(NamedTuple):
             if self.lint_diff
             else ""
         )
-        last_change = f"; {self.last_change}" if self.last_change else ""
+        last_change = f"; {self.last_change.description()}" if self.last_change else ""
+        if self.lint_diff and self.last_change and self.last_change.in_base:
+            last_change += (
+                ", and ci-lint-diff reported the error because the pull request changes a"
+                " nearby line"
+            )
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
         return formatting + error + lint_diff + last_change + gradle + tests
@@ -3200,10 +3224,50 @@ def tree_path(file: str, commit: str) -> str | None:
     return None
 
 
+class LineLastChange(NamedTuple):
+    """The commit that last changed the line of a compiler's diagnostic.
+
+    Attributes:
+        commit: the full hash of the commit, such as "d3cf9464bf...".
+        subject: the subject of the commit's message, such as "Fix a bug".
+        line: the number of the line, such as 12.
+        in_base: True if the pull request's base branch holds the commit, so that the
+            pull request's own commits do not change the line.
+    """
+
+    commit: str
+    subject: str
+    line: int
+    in_base: bool = False
+
+    def description(self) -> str:
+        """Return the description of this change, for a report of a job's failure.
+
+        Returns:
+            "commit ", the first 10 hexadecimal digits of the commit's hash, the subject
+            in parentheses, " last changed line ", and the line number, as in "commit
+            d3cf9464bf (Fix a bug) last changed line 12".  If in_base is True, then ",
+            which the pull request's base branch holds," follows the subject, and ", so
+            the pull request does not change that line" follows the line number, as in
+            "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
+            last changed line 12, so the pull request does not change that line".
+        """
+        if not self.in_base:
+            return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
+        return (
+            f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
+            f" branch holds, last changed line {self.line}, so the pull request does not"
+            " change that line"
+        )
+
+
 def error_line_last_change(
-    error: str, commit: str, get_merged_base: Callable[[], str | None] | None = None
-) -> str | None:
-    """Return the description of the commit that last changed the line of `error`.
+    error: str,
+    commit: str,
+    get_merged_base: Callable[[], str | None] | None = None,
+    get_base: Callable[[], str | None] | None = None,
+) -> LineLastChange | None:
+    """Return the commit that last changed the line of `error`.
 
     The line is the one that `error` names, in the file that tree_path returns, as of
     `commit`.  `git log -L`, run in the top-level directory of the repository of the
@@ -3218,6 +3282,10 @@ def error_line_last_change(
     returns None.  A call of `get_merged_base` can be costly, so this calls it only if
     tree_path finds the file and the clone is not shallow.
 
+    If `get_base` is not None, then this calls it, once git names the commit that last
+    changed the line, and the result's in_base is True if that commit is an ancestor of
+    the commit that `get_base` returns, in the repository of the current directory.
+
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
             "src/A.java:12: error: cannot find symbol".
@@ -3228,12 +3296,15 @@ def error_line_last_change(
             commit into which the CI job merged `commit`, such as "95251ff41f...", or
             None if it cannot tell which commit; or None if the job built `commit`
             itself.
+        get_base: a function of no arguments that returns the full hash of the head
+            commit of the base branch of the pull request that the CI job tested, such
+            as "95251ff41f...", or None if it cannot tell which commit; or None if the
+            job tested no pull request.
 
     Returns:
-        "commit ", the first 10 hexadecimal digits of the hash of the commit that last
-        changed the line, the subject of that commit's message in parentheses, " last
-        changed line ", and the line number, as in "commit d3cf9464bf (Fix a bug) last
-        changed line 12".  None if `commit` is not a full commit hash, if `error` names
+        The commit that last changed the line.  Its in_base is False if `get_base` is
+        None or returns None, or if the repository does not hold the commit that
+        `get_base` returns.  None if `commit` is not a full commit hash, if `error` names
         no line, if tree_path returns None, if the file has fewer lines than the line
         number, if git fails, if the clone is shallow and its history ends before the
         commit that last changed the line, so that git cannot name that commit, or if
@@ -3273,7 +3344,16 @@ def error_line_last_change(
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
         return None
-    return f"commit {hash_[:10]} ({summary}) last changed line {line}"
+    base = get_base() if get_base is not None else None
+    # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
+    # hash_ is not an ancestor of base, and with status 128 if the repository does not
+    # hold base.
+    in_base = (
+        base is not None
+        and COMMIT_HASH_RE.fullmatch(base) is not None
+        and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
+    )
+    return LineLastChange(hash_, summary, line, in_base)
 
 
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
@@ -4201,6 +4281,11 @@ class Rerunner:
             request is blocked, or None if pr_blocked is None.  It is called also when a
             job of the pull request was cancelled, so that omit_blocked_cancellation can
             omit the job's line.  The function caches its result, which pr_blocked uses.
+        pr_base: a function of no arguments that returns the full hash of the head commit
+            of the base branch of the pull request whose checks are being examined, as
+            pr_base_commit returns it, or None if no pull request's checks are being
+            examined.  It is called only for a compiler's diagnostic that `ci-lint-diff`
+            printed, because it costs a request.  The function caches its result.
         omitted_cancelled: the number of cancelled jobs of the build that is being
             examined whose lines omit_blocked_cancellation omitted.
         omitted_started_after: the number of jobs of the build that is being examined,
@@ -4262,6 +4347,7 @@ class Rerunner:
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
         self.pr_blocked_quietly: Callable[[], bool] | None = None
+        self.pr_base: Callable[[], str | None] | None = None
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
         self.withheld = False
@@ -4415,7 +4501,8 @@ class Rerunner:
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
         the line of examination.error, as error_line_last_change returns it for `commit`
-        and `get_merged_base`.  If examination.test_failure is not None, it follows on
+        and `get_merged_base`, and, if `ci-lint-diff` printed examination.error, for
+        pr_base.  If examination.test_failure is not None, it follows on
         another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
@@ -4435,7 +4522,12 @@ class Rerunner:
         """
         if commit and examination.error:
             examination = examination._replace(
-                last_change=error_line_last_change(examination.error, commit, get_merged_base)
+                last_change=error_line_last_change(
+                    examination.error,
+                    commit,
+                    get_merged_base,
+                    self.pr_base if examination.lint_diff else None,
+                )
             )
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
@@ -4616,8 +4708,8 @@ class Rerunner:
         A job is not to be rerun if not_rerun or warn was called since the previous
         call to this.  If a rerun request fails, this makes no further reruns.  This
         discards the deferred reruns and the reason that a job is not to be rerun, and it
-        sets stopped to False and pr_blocked and pr_blocked_quietly to None, so that the
-        next call considers only the builds that are examined after this one.  If
+        sets stopped to False and pr_blocked, pr_blocked_quietly, and pr_base to None, so
+        that the next call considers only the builds that are examined after this one.  If
         pr_blocked says that the pull request is blocked, this makes no rerun, and prints
         so for each deferred rerun.
         """
@@ -4626,6 +4718,7 @@ class Rerunner:
         self.stopped = False
         pr_blocked, self.pr_blocked = self.pr_blocked, None
         self.pr_blocked_quietly = None
+        self.pr_base = None
         if not deferred:
             return
         if reason is not None:
@@ -5881,6 +5974,7 @@ class Rerunner:
 
         self.pr_blocked = pr_blocked
         self.pr_blocked_quietly = pr_blocked_quietly
+        self.pr_base = functools.cache(lambda: pr_base_commit(pr))
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
         # blocked, so that it does not try to fix or rerun a cancelled job.  If
@@ -5984,6 +6078,25 @@ class Rerunner:
                 return False
         blocked = blocked_pr_numbers(match["gh"].lower())
         return blocked is not None and int(match["number"]) in blocked
+
+
+def pr_base_commit(pr: str | None) -> str | None:
+    """Return the head commit of the base branch of pull request `pr`.
+
+    Args:
+        pr: a pull request (a number, URL, or branch), or None for the pull request of
+            the current branch.
+
+    Returns:
+        The full hash of the commit, such as "95251ff41f...", as `gh pr view` reports it,
+        or None if `gh pr view` fails or reports no commit.
+    """
+    try:
+        view = request_util.run(["gh", "pr", "view", *([pr] if pr else []), "--json", "baseRefOid"])
+    except request_util.REQUEST_ERRORS:
+        return None
+    base = json.loads(view).get("baseRefOid")
+    return base if isinstance(base, str) else None
 
 
 # Matches the URL of a GitHub pull request, such as "https://github.com/ORG/REPO/pull/123",
