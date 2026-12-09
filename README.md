@@ -609,6 +609,10 @@ The commands are:
   current branch).  In a clone of a fork, the pull request for a branch can
   be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
+  It names the commit that each build tested.  When it works on the pull
+  request for the current branch, and the current directory's HEAD has moved
+  on from that commit, it lists the newest few commits since then, which
+  might already fix the build's failures.
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.

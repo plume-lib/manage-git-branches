@@ -28,6 +28,18 @@ or every failed job of the given workflow or run.
 The supported CI services are Azure Pipelines, CircleCI, and GitHub Actions.  A failed
 check from any other service is reported and skipped.
 
+The line that names each build, workflow, or workflow run that this command examines
+ends with the commit that the build tested, if the CI service reports it, as in
+"GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123 (commit
+02722dbcd)".  For a build of a pull request, that commit is the pull request's head,
+not the merge commit that Azure Pipelines and GitHub Actions build.  When no PR, BRANCH,
+or URL is given, so that the builds are those of the current branch's pull request, and
+the current directory's HEAD has moved on from that commit, because the commit is a
+proper ancestor of HEAD, then the next line says so, and the lines after it list the
+newest few commits since then on HEAD's first-parent chain, as in "    99113c713
+Reformat", because those commits might already fix the build's failures.  For another
+pull request or a URL, HEAD is not on the build's branch, so this lists no commits.
+
 A job's failure is transient if the log of its failed steps contains a message that
 TRANSIENT_PATTERNS below lists, such as a message about a network problem, an overloaded
 or rate-limited server, or a lost CI runner.  A job's failure is also transient if
@@ -520,6 +532,17 @@ MAX_CONCURRENT_REQUESTS = 8
 
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
+
+# The number of hexadecimal digits to which output abbreviates a commit's SHA, as in
+# "02722dbcd".
+SHORT_SHA_LENGTH = 9
+
+# The most commits that the lines about a HEAD that has moved on from a build's commit
+# list.
+MAX_COMMITS_SINCE = 5
+
+# Matches a commit's full or abbreviated SHA, such as "02722dbcd".
+SHA_RE = re.compile(r"[0-9a-f]{7,64}")
 
 # Regular expressions, each of which matches a line of a log that shows that the job's
 # runner failed:  the runner was lost, stopped responding, or never picked up the job.
@@ -4048,6 +4071,10 @@ class Rerunner:
             reason, if there is any, such as the line of the job's log that shows a
             transient failure, or the failure annotation of a job that its run's
             concurrency group cancelled.
+        lists_commits_since: True while this examines the checks of the current
+            branch's pull request, so that begin lists the commits since the commit that
+            each build tested.  The current directory's HEAD is not on the branch of
+            another pull request or of a build that a URL names.
     """
 
     def __init__(
@@ -4091,6 +4118,7 @@ class Rerunner:
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
+        self.lists_commits_since = False
 
     def print_rerun_reason(
         self, job: str, reason: str | Cancelled, label: str | None = None
@@ -4183,17 +4211,29 @@ class Rerunner:
             " pull request."
         )
 
-    def begin(self, header: str) -> None:
-        """Print the given line, which names the build that is examined next.
+    def begin(self, header: str, commit: str | None = None) -> None:
+        """Print `header`, which names the build that is examined next, and its commit.
+
+        If `commit` is not None, the printed line ends with the abbreviated commit, as
+        in "... (commit 02722dbcd)", and if lists_commits_since is True and HEAD has
+        moved on from the commit, this then prints the lines that moved_on_lines returns.
 
         Args:
             header: a line that names a build, workflow, or workflow run, such as
                 "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+            commit: the SHA of the commit that the build tested, such as
+                "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None if the CI service
+                does not report it.
         """
+        if commit:
+            header += f" (commit {commit[:SHORT_SHA_LENGTH]})"
         print(header)
         self.header = header
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
+        if commit and self.lists_commits_since:
+            for line in moved_on_lines(commit):
+                print(line)
 
     def not_rerun(self, reason: str) -> None:
         """Record that some job, build, or check is not to be rerun, for the given reason.
@@ -4467,7 +4507,12 @@ class Rerunner:
             self.warn(f"cannot read Azure Pipelines build {build_url}: {request_util.failure(e)}")
             return
         build_name = build_json["definition"]["name"]
-        self.begin(f"Azure Pipelines build {build_name}: {build_url}")
+        # For a pull request, sourceVersion is the merge commit that the build tested,
+        # which is not on the pull request's branch.
+        commit = (build_json.get("triggerInfo") or {}).get("pr.sourceSha") or build_json.get(
+            "sourceVersion"
+        )
+        self.begin(f"Azure Pipelines build {build_name}: {build_url}", commit)
         # A build that is in progress is not rerun, because its jobs that have not
         # completed might fail too, but its completed jobs are examined.
         in_progress = build_json["status"] != "completed"
@@ -4803,7 +4848,10 @@ class Rerunner:
         pipeline = (
             f"https://app.circleci.com/pipelines/{wf['project_slug']}/{wf['pipeline_number']}"
         )
-        self.begin(f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}")
+        self.begin(
+            f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}",
+            circleci_pipeline_commit(wf["pipeline_id"]),
+        )
 
         # The workflows of the pipeline that have the same name, oldest first.
         # Rerunning a workflow creates another one in the same pipeline.
@@ -5027,7 +5075,8 @@ class Rerunner:
             return
         self.begin(
             f"GitHub Actions workflow run {run_json['name']}:"
-            f" https://github.com/{repo}/actions/runs/{run}"
+            f" https://github.com/{repo}/actions/runs/{run}",
+            run_json.get("head_sha"),
         )
         if run_json["status"] in GITHUB_RUN_ACTION_REQUIRED:
             print(f"  Its status is {run_json['status']}; it requires action, such as approval.")
@@ -5593,6 +5642,24 @@ class Rerunner:
     def pr_rerun_failed(self, pr: str | None = None) -> None:
         """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
 
+        For the pull request of the current branch, this sets lists_commits_since while
+        it examines the checks.
+
+        Args:
+            pr: a pull request (a number, URL, or branch), or None for the pull request
+                of the current branch.
+        """
+        self.lists_commits_since = pr is None
+        try:
+            self.pr_checks_rerun_failed(pr)
+        finally:
+            self.lists_commits_since = False
+
+    def pr_checks_rerun_failed(self, pr: str | None) -> None:
+        """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
+
+        Unlike pr_rerun_failed, this does not set lists_commits_since.
+
         Args:
             pr: a pull request (a number, URL, or branch), or None for the pull request
                 of the current branch.
@@ -5617,7 +5684,7 @@ class Rerunner:
                 if parent_pr is not None:
                     branch_description = f"branch {pr}" if pr else "the current branch"
                     print(f"Pull request for {branch_description}: {parent_pr}")
-                    self.pr_rerun_failed(parent_pr)
+                    self.pr_checks_rerun_failed(parent_pr)
                     return
             self.warn(
                 f"cannot read the checks of pull request {description}: {request_util.failure(e)}"
@@ -5746,6 +5813,72 @@ class Rerunner:
 # and captures its repository's GitHub slug, such as "ORG/REPO", as "gh" and its number,
 # such as "123", as "number".
 PR_URL_RE = re.compile(r"https://github\.com/(?P<gh>[^/]+/[^/]+)/pull/(?P<number>\d+)")
+
+
+def moved_on_lines(commit: str) -> list[str]:
+    """Return the lines that say that HEAD has moved on from `commit`, or [] if it has not.
+
+    HEAD has moved on from `commit` if, in the repository of the current directory,
+    `commit` is a proper ancestor of HEAD.  The first line is "  HEAD has moved on from
+    that commit; the commits since then on its first-parent chain, newest first:", and
+    each later line names one of those commits, as in "    99113c713 Reformat", up to
+    MAX_COMMITS_SINCE of them and a line such as "    and 3 more" for the rest.  The list
+    follows the first-parent chain so that a merge of the upstream repository's default
+    branch appears as its merge commit, not as each commit that the merge brings in.  The
+    list includes only the commits that descend from `commit`, so if HEAD reaches `commit`
+    only through a merge's second parent, the oldest listed commit is the merge that
+    brought `commit` in, not a commit on the first-parent chain before that merge.
+
+    This returns [] if the current directory is not in a git repository, if the
+    repository does not have `commit`, or if `git` fails.
+
+    Args:
+        commit: the SHA of a commit, such as "02722dbcdf060eabed8ae179ffdf0b1be62073c3".
+
+    Returns:
+        The lines, without line terminators.
+    """
+    if not SHA_RE.fullmatch(commit):
+        return []
+    try:
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            capture_output=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+        log = subprocess.run(
+            [
+                "git",
+                "log",
+                "--first-parent",
+                "--ancestry-path",
+                f"--abbrev={SHORT_SHA_LENGTH}",
+                "--format=%h %s",
+                f"{commit}..HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    commits = log.stdout.splitlines()
+    if not commits:
+        return []
+    return [
+        (
+            "  HEAD has moved on from that commit; the commits since then on its"
+            " first-parent chain, newest first:"
+        ),
+        *(f"    {c}" for c in commits[:MAX_COMMITS_SINCE]),
+        *(
+            [f"    and {len(commits) - MAX_COMMITS_SINCE} more"]
+            if len(commits) > MAX_COMMITS_SINCE
+            else []
+        ),
+    ]
 
 
 def working_copies_directory() -> Path:
@@ -6105,6 +6238,26 @@ def azure_earlier_runs(
 
     attempts = sorted(job.get("previousAttempts") or [], key=lambda a: a.get("attempt") or 0)
     return [earlier_run(a) for a in (attempts[-1:] if latest_only else attempts)]
+
+
+def circleci_pipeline_commit(pipeline: str) -> str | None:
+    """Return the SHA of the commit that CircleCI pipeline `pipeline` tested.
+
+    Args:
+        pipeline: a pipeline's id, a UUID such as "5034460f-...".
+
+    Returns:
+        The commit's SHA, such as "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None
+        if CircleCI does not report it or cannot be read.
+    """
+    try:
+        pipeline_json = request_util.request_object(
+            "GET", f"{ci_build.CIRCLECI_API}/v2/pipeline/{pipeline}", ci_build.circleci_headers()
+        )
+    except request_util.REQUEST_ERRORS:
+        return None
+    revision = (pipeline_json.get("vcs") or {}).get("revision")
+    return revision if isinstance(revision, str) else None
 
 
 def circleci_job_details(slug: str, job: int) -> dict[str, Any]:
