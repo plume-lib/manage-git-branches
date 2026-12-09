@@ -5061,9 +5061,26 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "../src/A.java:2: error: cannot find symbol",
             "../../build/../src/A.java:2: error: cannot find symbol",
             "/checkout/build/../src/A.java:2: error: cannot find symbol",
+            # A name with a ".." component that follows a directory.
+            "src/sub/../A.java:2: error: cannot find symbol",
+            "/checkout/src/sub/../A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
                 self.assertEqual(self.last_change(error), expected)
+        # A ".." component resolves to the file in "mod", not to the file of the same name
+        # outside "mod".
+        (self.repo.directory / "mod" / "src").mkdir(parents=True)
+        (self.repo.directory / "mod" / "src" / "A.java").write_text("m1\nm2\n")
+        with_mod = self.repo.commit("Add mod")
+        for error in [
+            "mod/build/../src/A.java:2: error: x",
+            "/checkout/mod/build/../src/A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(
+                    self.last_change(error, with_mod),
+                    f"commit {with_mod[:10]} (Add mod) last changed line 2",
+                )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
             self.last_change("src/A.java:2: error: x", self.repo.later),

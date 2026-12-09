@@ -493,6 +493,7 @@ import itertools
 import json
 import operator
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -3055,9 +3056,11 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
-    The candidates are, in order:  `file` itself, if it is a relative name without a ".."
-    component; then each suffix of `file` that starts after a "/", after the last ".."
-    component if any, and that has at least two components (a directory and a file),
+    This function first resolves each ".." component of `file` that follows a directory,
+    as "mod/build/../src/A.java" becomes "mod/src/A.java".  The candidates are, in order:
+    the resolved name itself, if it is a relative name without a leading ".." component;
+    then each suffix of the resolved name that starts after a "/", after the leading ".."
+    components if any, and that has at least two components (a directory and a file),
     longest first, as "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
     name a file by its absolute name on a CI service's runner, whose prefix
@@ -3084,15 +3087,17 @@ def tree_path(file: str, commit: str) -> str | None:
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
         name = name[drive.end() :]
-    parts = [part for part in name.split("/") if part not in {"", "."}]
-    # True if `name` itself is a candidate:  a relative name without a ".." component.  A
-    # name with a ".." component, as "../src/A.java" from a compiler that runs in a
-    # subdirectory, names a file relative to an unknown directory, as an absolute name
-    # does.  git rejects a path that starts with "..", because the path is outside the
-    # repository, so the candidates start after the last "..".
+    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
+    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
+    parts = [part for part in posixpath.normpath(name).split("/") if part not in {"", "."}]
+    # True if `name` itself is a candidate:  a relative name without a leading ".."
+    # component.  A name with a leading ".." component, as "../src/A.java" from a compiler
+    # that runs in a subdirectory, names a file relative to an unknown directory, as an
+    # absolute name does.  git rejects a path that starts with "..", because the path is
+    # outside the repository, so the candidates start after the leading ".." components.
     name_is_candidate = not name.startswith("/") and ".." not in parts
-    if ".." in parts:
-        parts = parts[len(parts) - parts[::-1].index("..") :]
+    while parts and parts[0] == "..":
+        parts = parts[1:]
     candidates = ["/".join(parts)] if name_is_candidate and parts else []
     candidates += [
         "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
