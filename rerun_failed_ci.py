@@ -5321,6 +5321,9 @@ class Rerunner:
             )
             failed = [c for c in json.loads(checks) if c["bucket"] in PR_CHECK_FAILED]
         except request_util.REQUEST_ERRORS as e:
+            if is_no_checks_error(e):
+                print(f"No checks for pull request {description}.")
+                return
             if is_no_pr_error(e):
                 try:
                     parent_pr = fork_parent_pr(pr)
@@ -5583,6 +5586,24 @@ def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
         unknown("pr-status cannot read or analyze its open pull requests")
         return None
     return frozenset(n for model in models for n in model.blocked())
+
+
+def is_no_checks_error(error: BaseException) -> bool:
+    """Return True if `error` shows that `gh` found a pull request that has no checks.
+
+    `gh pr checks` reports that, as for a pull request whose CI has not started yet or a
+    repository that has no CI, by failing.
+
+    Args:
+        error: an error that a `gh pr checks` command raised.
+
+    Returns:
+        True if error is the failure of a `gh` command that reported, as in
+        "no checks reported on the 'BRANCH' branch", that the pull request has no checks.
+    """
+    return isinstance(error, subprocess.CalledProcessError) and "no checks reported" in (
+        error.stderr or ""
+    )
 
 
 def is_no_pr_error(error: BaseException) -> bool:

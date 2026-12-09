@@ -230,9 +230,9 @@ class FakeServer:
         gh: a map from the path of a `gh api` request to its response (which is
             converted to JSON unless it is a string, such as a job's whole log).
         gh_logs: a map from a GitHub Actions job id to the `--log-failed` output.
-        pr_checks: a map from a pull request to its checks.  The key "" is the pull
-            request that `gh` finds for the current branch; if it is absent, `gh` finds
-            none.
+        pr_checks: a map from a pull request to its checks, or to None if it has no
+            checks.  The key "" is the pull request that `gh` finds for the current
+            branch; if it is absent, `gh` finds none.
         branch: the current branch.
         push: the remote-tracking branch that the current branch is pushed to, such as
             "refs/remotes/origin/fix-timeout", or "" if it is unknown.
@@ -259,7 +259,7 @@ class FakeServer:
         self.urls: dict[str, Any] = {}
         self.gh: dict[str, Any] = {}
         self.gh_logs: dict[int, str] = {}
-        self.pr_checks: dict[str, list[dict[str, str]]] = {}
+        self.pr_checks: dict[str, list[dict[str, str]] | None] = {}
         self.branch = "feature"
         self.push = ""
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
@@ -348,7 +348,11 @@ class FakeServer:
             if pr not in self.pr_checks:
                 stderr = f'no pull requests found for branch "{pr or self.branch}"'
                 raise subprocess.CalledProcessError(1, cmd, "", stderr)
-            return json.dumps(self.pr_checks[pr])
+            checks = self.pr_checks[pr]
+            if checks is None:
+                stderr = f"no checks reported on the '{self.branch}' branch"
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
+            return json.dumps(checks)
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = "" if cmd[3].startswith("--") else cmd[3]
             return json.dumps({"url": self.pr_urls[pr]})
@@ -6352,6 +6356,12 @@ class PullRequestTest(RerunTestCase):
         ]  # fmt: skip
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "other")
         self.assertIn(f"Pull request for branch other: {url}", output)
+
+    def test_no_checks(self) -> None:
+        """A pull request that has no checks, such as one whose CI has not started."""
+        self.server.pr_checks[""] = None
+        output = self.assert_reruns([])
+        self.assertIn("No checks for pull request for the current branch.", output)
 
     def test_no_pr(self) -> None:
         """A clone that is not of a fork, and whose current branch has no pull request."""
