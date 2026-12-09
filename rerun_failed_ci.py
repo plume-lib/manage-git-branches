@@ -62,17 +62,17 @@ holds only a Java class name, such as `java.net.SocketTimeoutException` in a tes
 listing of the classes of the JDK, if the line before it or the line after it also holds
 only a Java class name.  Java prints only the class name of a thrown exception that has
 no message, but the lines around it, such as the name of the failed test and the
-exception's stack trace, are not class names.  This command ignores a warning that
-Python's `warnings` module prints, such as "tempfile.py:484: ResourceWarning:
-Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>", because a warning does
-not make a program fail; a test that exercises the handling of an HTTP error can cause
-that one.  A GitHub API response that a
-script of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a
-warning that the response yields no answer is ignored.  So are the line before the
-warning that names the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the
-lines that the script prints after that line, such as advice to authenticate and the
-messages of `wget`; those lines are ignored even if no warning about the response
-follows them.
+exception's stack trace, are not class names.  This command ignores a line that holds a
+Python warning, such as "tempfile.py:484: ResourceWarning: Implicitly cleaning up
+<HTTPError 503: 'Service Unavailable'>", which a test of the handling of an HTTP error
+can cause.  A warning that Python only prints does not make a program fail, and a
+warning that `-W error` or pytest's `filterwarnings = error` turns into an exception
+makes every run fail.  A GitHub API response that a script of plume-lib/plume-scripts,
+such as `set-ci-org-and-branch`, prints after a warning that the response yields no
+answer is ignored.  So are the line before the warning that names the HTTP status, such
+as "HTTP 429 (throttled or forbidden)", and the lines that the script prints after that
+line, such as advice to authenticate and the messages of `wget`; those lines are ignored
+even if no warning about the response follows them.
 After such a warning, the script usually finds the answer elsewhere and continues, so a
 message in the response, such as "API rate limit exceeded", did not cause a failure.
 The ignored lines are examined if the script then reports that it cannot determine the
@@ -692,13 +692,17 @@ GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
 # "java.net.SocketTimeoutException", and whitespace.
 JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\s*")
 
-# Matches a line that contains a warning that Python's `warnings` module prints, in the
-# form "FILE:LINE: CATEGORY: MESSAGE", as in "/usr/lib/python3.14/tempfile.py:484:
-# ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>".  A
-# test runner's progress output, such as unittest's dots, can precede it on the line.
-# A warning does not make a program fail; a warning that `-W error` turns into an
-# exception appears in a traceback, which does not have this form.
-PYTHON_WARNING_RE = re.compile(r"\.pyw?:\d+: [A-Z]\w*Warning: ")
+# Matches a line that contains a Python warning category, such as "ResourceWarning" or
+# "urllib3.exceptions.InsecureRequestWarning", followed by ": ", at the start of the line
+# or after whitespace.  The line can be a warning that Python's `warnings` module prints,
+# in the form "FILE:LINE: CATEGORY: MESSAGE", as in "/usr/lib/python3.14/tempfile.py:484:
+# ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>", where
+# FILE can also be a name such as "sys" or "<frozen importlib._bootstrap>" and a test
+# runner's progress output, such as unittest's dots, can precede FILE.  The line can
+# also be the last line of a traceback of a warning that `-W error` turns into an
+# exception, as in "ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service
+# Unavailable'>", possibly after a prefix such as pytest's "E   ".
+PYTHON_WARNING_RE = re.compile(r"(?:^|\s)(?:\w+\.)*[A-Z]\w*Warning: ")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -2239,10 +2243,9 @@ def transient_reason(lines: list[str]) -> str | None:
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if it matches TRANSIENT_RE,
     PYTHON_WARNING_RE does not match it, and is_recurring_git_refusal and
-    is_class_name_listing return False for it.  If no line
-    shows a transient failure, the result is as for slow_typechecking_reason or, if that
-    is None, as for missing_artifacts_reason or, if that is None, as for
-    maven_missing_artifacts_reason.
+    is_class_name_listing return False for it.  If no line shows a transient failure,
+    the result is as for slow_typechecking_reason or, if that is None, as for
+    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
