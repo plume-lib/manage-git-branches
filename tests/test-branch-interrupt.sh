@@ -139,13 +139,24 @@ INNER
   chmod +x "${FAKE_GIT_BIN}/git"
 }
 
+## Runs the command "$@" with SIGINT at its default disposition.  A shell
+## without job control starts a background command with SIGINT ignored, as
+## `fix-ci` and `tests/run-tests.sh &` do, and a shell cannot trap or reset a
+## signal that was ignored when it started.  If the branch scripts inherited
+## that, they would ignore the interrupts that this test sends them.  Perl can
+## reset the disposition before it runs the command.
+with_default_sigint() {
+  perl -e '$SIG{INT} = "DEFAULT"; exec { $ARGV[0] } @ARGV or die "cannot run $ARGV[0]: $!\n"' \
+    -- "$@"
+}
+
 ## Runs the given branch script on the given branch, in MAIN_DIR and with the
 ## given directory -- by default, the one that holds the interrupting `cp` --
 ## first on PATH.  Fails the test unless the script reports signal
 ## termination.
 run_interrupted() {
   status=0
-  (cd "${MAIN_DIR}" && PATH="${3:-${FAKE_BIN}}:${PATH}" "${COMMANDS_DIR}/$1" "$2") \
+  (cd "${MAIN_DIR}" && PATH="${3:-${FAKE_BIN}}:${PATH}" with_default_sigint "${COMMANDS_DIR}/$1" "$2") \
     > /dev/null 2>&1 || status="$?"
   # A shell reports a command killed by a signal with an exit status greater than 128.
   if [ "${status}" -le 128 ]; then
@@ -196,7 +207,7 @@ run_interrupted git-new-branch registered "${FAKE_GIT_BIN}"
 check_nothing_left registered 'after git worktree add'
 status=0
 (cd "${MAIN_DIR}" && PATH="${FAKE_GIT_BIN}:${PATH}" \
-  "${COMMANDS_DIR}/git-new-branch" --clean cleanregistered) > /dev/null 2>&1 \
+  with_default_sigint "${COMMANDS_DIR}/git-new-branch" --clean cleanregistered) > /dev/null 2>&1 \
   || status="$?"
 if [ "${status}" -le 128 ]; then
   fail "git-new-branch --clean exited with status ${status}, not greater than 128 (killed by a signal)"
