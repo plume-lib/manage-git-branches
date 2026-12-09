@@ -67,8 +67,10 @@
 #     makes in a clone of the repository, without changing the clone's
 #     working tree.  A clone whose name does not contain "-branch-" is
 #     preferred.  The directory must have no uncommitted changes to tracked
-#     files.  This command fetches the pull request's branch into it, and
-#     then:
+#     files, and it must have no AI agent, such as a Claude Code session,
+#     working in it, as `is-agent-working` determines without starting an
+#     agent; otherwise the pull request is skipped and reported.  This
+#     command fetches the pull request's branch into it, and then:
 #      * If its HEAD is the pull request's head commit or an ancestor of it,
 #        this command fast-forwards it to the head commit.
 #      * If its HEAD has commits on top of the head commit, such as those of
@@ -182,6 +184,8 @@ if [ ! -r "${SCRIPT_DIR}/common-functions.sh" ]; then
 fi
 # shellcheck source=common-functions.sh
 . "${SCRIPT_DIR}/common-functions.sh"
+# `agent_working_in` runs git in other directories.
+unset_git_location_variables
 
 usage() {
   echo "Usage: ${SCRIPT_NAME} [--dry-run] [-C DIR]"
@@ -570,7 +574,13 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid listed_ci <&3; do
 
   if [ "${dry_run}" = true ]; then
     case "${dir_state}" in
-      usable) echo "Would run claude in ${branch_dir} for ${url}" ;;
+      usable)
+        if agent_working_in "${branch_path}"; then
+          echo "Would not run claude for ${url}, because an AI agent is working in ${branch_dir}"
+        else
+          echo "Would run claude in ${branch_dir} for ${url}"
+        fi
+        ;;
       blocked) echo "Would not run claude for ${url}, because ${branch_dir} exists but does not push to the pull request's branch" ;;
       absent) echo "Would run claude in a new directory ${branch_dir}, made in ${clone}, for ${url}" ;;
     esac
@@ -654,6 +664,12 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid listed_ci <&3; do
   # Find or make the directory, and bring it to the pull request's head.
   if [ "${dir_state}" = blocked ]; then
     problem "${url}" "${branch_path} exists but does not push to the pull request's branch"
+    continue
+  fi
+  # `agent_working_in` names each agent that it finds.  A directory that
+  # this command makes has no agent in it.
+  if [ "${dir_state}" = usable ] && agent_working_in "${branch_path}"; then
+    problem "${url}" "an AI agent is working in ${branch_path}, so claude did not run there"
     continue
   fi
   if [ "${dir_state}" = absent ]; then
