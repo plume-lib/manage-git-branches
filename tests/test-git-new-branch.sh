@@ -890,6 +890,19 @@ case "${out}" in
   *) fail "unexpected message while a merge is in progress: ${out}" ;;
 esac
 check_nothing_left "${merging}" frommerging "a merge in progress"
+# An invalid branch name is reported as such, rather than as the merge, which
+# the user would otherwise conclude or abort only to learn that the name was
+# invalid.
+if out="$(cd "${merging}" && "${GIT_NEW_BRANCH}" bad..name 2>&1)"; then
+  fail "zero exit status for an invalid branch name while a merge is in progress"
+fi
+case "${out}" in
+  *"a merge is in progress"*)
+    fail "a merge in progress was reported before the invalid branch name: ${out}"
+    ;;
+  *"git-new-branch: ERROR: not a valid branch name: bad..name"*) ;;
+  *) fail "unexpected message for an invalid branch name while a merge is in progress: ${out}" ;;
+esac
 if out="$(cd "${merging}" && "${GIT_NEW_BRANCH}" --copy frommerging 2>&1)"; then
   fail "zero exit status for --copy while a merge is in progress"
 fi
