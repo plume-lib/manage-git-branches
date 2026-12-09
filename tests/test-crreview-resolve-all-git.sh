@@ -146,6 +146,7 @@ git -C "${tree}" config diff.conv.textconv "${tree}/textconv"
 echo "*.txt diff=conv" > "${tree}/.gitattributes"
 echo "Text for the hooks" >> "${tree}/file.txt"
 accepts "status with programs in the working tree" status
+accepts "status -s with programs in the working tree" status -s
 accepts "diff with programs in the working tree" diff
 accepts "add with programs in the working tree" add file.txt
 accepts "commit with programs in the working tree" commit -q -m "Third commit"
@@ -159,5 +160,30 @@ if [ -e "${work}/programs.log" ]; then
 fi
 rejects "--textconv" show --textconv HEAD
 rejects "an abbreviation of --textconv" log -p --textc -1
+# `git status -v` prints a diff, which runs textconv filters.
+echo "More text for the hooks" >> "${tree}/file.txt"
+accepts "add with programs in the working tree, for status -v" add file.txt
+rejects "status -v" status -v
+rejects "status -vv" status -vv
+rejects "status -sv" status -sv
+rejects "status --verbose" status --verbose
+rejects "an abbreviation of --verbose for status" status --verb
+if [ -e "${work}/programs.log" ]; then
+  fail "status -v ran programs in the working tree: $(cat "${work}/programs.log")"
+fi
+
+# Git does not let core.hooksPath turn off a hook that the configuration
+# defines, so this command rejects every command when the configuration
+# defines one.  A release of git that does not support such hooks ignores
+# the keys.
+git -C "${tree}" config hook.logger.event pre-commit
+git -C "${tree}" config hook.logger.command "echo configured-hook >> '${work}/programs.log'"
+rejects "a hook that the configuration defines" commit -q -m "Fourth commit"
+rejects "status with a hook that the configuration defines" status
+if [ -e "${work}/programs.log" ]; then
+  fail "git ran a hook that the configuration defines: $(cat "${work}/programs.log")"
+fi
+git -C "${tree}" config --unset hook.logger.event
+git -C "${tree}" config --unset hook.logger.command
 
 exit "${status}"
