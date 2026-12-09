@@ -610,6 +610,13 @@ The commands are:
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
   code and pushing the fix starts a new CI run.
+  Its line for such a job shows the compiler's first error.  If the current
+  directory is in a clone that holds the commit that the job built, the
+  line also names the commit that last changed the line of the error, as in
+  "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
+  reader can tell whether the pull request's own commits caused the error.
+  It omits that commit for a GitHub Actions run of a `pull_request` event,
+  which builds a merge commit that the run does not name.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some

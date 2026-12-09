@@ -335,6 +335,34 @@ compiler's error, then a compiler's warning that `ci-lint-diff` printed, such as
 "src/A.java:12: warning: [nullness:argument] ...", likewise shows that the job did not
 fail transiently, and the warning follows "; error: ".
 
+If the current directory is in a git repository that holds the commit that the job
+built, then after the "; error: " suffix (and its "; ci-lint-diff reported it, from the
+diagnostics in " suffix, if any) this command writes "; commit ", the first 10
+hexadecimal digits of the hash of the commit that last changed the line that the error
+names, that commit's subject in parentheses, " last changed line ", and the line number,
+as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
+d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git blame` on
+the commit that the job built to learn which commit last changed the line.  The suffix
+tells a reader whether the pull request's own commits caused the error, or another
+commit did, such as one that the pull request's branch merged from another branch.  If
+the error names its file by a relative name of a file in the built commit's tree, that
+is the file.  Otherwise, the file is the one in the tree whose name is the longest
+suffix of the error's name that starts after a "/" and that has at least two components
+(a directory and a file), as "src/A.java" for "/checkout/src/A.java", a name that
+CI_WORKSPACE_RE does not shorten.  The commit that the job built is the commit that an
+Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
+("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
+GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
+builds a merge of the pull request's head into its base, which the run does not name and
+which a clone rarely holds.  A change to the base can move the line within the file, so
+the line of that number in the head commit can differ from the line that the error
+names, and this command omits the suffix.  This command likewise omits the suffix for an
+Azure Pipelines build of a pull request, which also builds a merge commit, unless the
+clone holds that commit.  This command also omits the suffix if no file of the built
+commit's tree has the name, if the file has fewer lines than the line number, or if the
+clone is shallow and its history ends before the commit that last changed the line, so
+that git cannot name that commit.
+
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
@@ -415,8 +443,9 @@ build failed, it prints "not transient" and the suffixes "; formatting check fai
 (or "; Gradle build failed: "), and "; failed tests: " that are described above,
 as in "not transient; error: src/A.java:12: error: cannot find symbol".  It does not
 recognize a run that its concurrency group cancelled, because that requires asking
-GitHub about newer runs.  The exit status is 0 if every LOG-FILE shows a transient
-failure, and 1 otherwise.
+GitHub about newer runs.  It omits the "; commit " suffix, because a log file does not
+show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
+transient failure, and 1 otherwise.
 
 This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
@@ -664,6 +693,20 @@ CI_WORKSPACE_RE = re.compile(
     r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
     r")"
 )
+# Matches the start of the line number that follows the name of the source file in a
+# compiler's diagnostic, as in ":12" of "src/A.java:12: error: ...", ":3" of "e:
+# src/A.kt:3:5 ...", ": (3" of "e: src/A.kt: (3, 5): ...", or ":[12" of "[ERROR]
+# src/A.java:[12,5] ...".  The group "line" is the line number.
+LINE_NUMBER_RE = re.compile(r":\s?[(\[]?(?P<line>\d+)")
+# Matches a full commit hash (SHA-1 or SHA-256), as in "d3cf9464bf...", which a CI
+# service reports for the commit that a job built.
+COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Matches the drive letter at the start of a Windows file name in which "/" separates
+# directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
+WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
+# The longest time, in seconds, that this command waits for a git command that tells which
+# commit last changed the line of a compiler's error.
+GIT_TIMEOUT = 30
 
 # Matches a line in which git shows a message from the server, such as the server's
 # explanation of why it refused a request:  "remote: Permission to ORG/REPO.git denied to
@@ -1182,6 +1225,12 @@ GITHUB_RUN_NOT_FAILED = ("success", "neutral", "skipped", "stale", "action_requi
 # The statuses of a GitHub Actions workflow run that requires action, such as approval of a
 # deployment to an environment.
 GITHUB_RUN_ACTION_REQUIRED = ("waiting", "action_required")
+# The events for which a GitHub Actions workflow run builds, by default, the run's head
+# commit (its "head_sha").  A run for another event can build some other commit:  for
+# example, a run for "pull_request" builds a merge of the pull request's head into its
+# base, as "refs/pull/N/merge" names it, and a run for "pull_request_target" or
+# "workflow_run" builds the last commit of a branch.
+GITHUB_EVENTS_BUILDING_HEAD = ("push", "workflow_dispatch", "schedule", "merge_group")
 
 
 class Cancelled(enum.Enum):
@@ -2601,6 +2650,11 @@ class LogExamination(NamedTuple):
             not show that `ci-lint-diff` printed error.
         tests: the tests that failed, as failed_tests returns them,
             or None if gradle is None or if the log shows no failed test.
+        last_change: the commit that last changed the line of error, as
+            error_line_last_change returns it, such as "commit d3cf9464bf (Fix a bug)
+            last changed line 12", or None if error is None or if this is unknown.
+            examine_log always sets it to None, because a log does not show which commit
+            its job built.
     """
 
     transient: str | None
@@ -2609,6 +2663,7 @@ class LogExamination(NamedTuple):
     gradle: str | None
     lint_diff: str | None = None
     tests: str | None = None
+    last_change: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2618,9 +2673,12 @@ class LogExamination(NamedTuple):
             (without a colon at its end if gradle is not None), followed by "; error: "
             and error, if error is not None, followed by "; ci-lint-diff reported it, from
             the diagnostics in " and lint_diff, if lint_diff is not None, followed by "; "
-            and gradle, if gradle is not None, followed by "; " and tests, if tests is not
-            None, as in "; formatting check failed: The following files had format
-            violations:; error: src/A.java:12: error: cannot find symbol", "; Gradle task
+            and last_change, if last_change is not None, followed by "; " and gradle, if
+            gradle is not None, followed by "; " and tests, if tests is not None, as in
+            "; formatting check failed: The following files had format violations:;
+            error: src/A.java:12: error: cannot find symbol", "; error: src/A.java:12:
+            error: cannot find symbol; commit d3cf9464bf (Fix a bug) last changed line
+            12", "; Gradle task
             :framework:checkInterning failed: A.java:3: error: not.interned", or "; Gradle
             task :framework:test failed: There were failing tests. See the report at:
             file:///r/index.html; failed tests: ValueTest.testFoo"; or "" if formatting,
@@ -2638,9 +2696,10 @@ class LogExamination(NamedTuple):
             if self.lint_diff
             else ""
         )
+        last_change = f"; {self.last_change}" if self.last_change else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + error + lint_diff + gradle + tests
+        return formatting + error + lint_diff + last_change + gradle + tests
 
 
 def examine_log(log: str) -> LogExamination:
@@ -2685,6 +2744,162 @@ def examine_log(log: str) -> LogExamination:
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
     return LogExamination(transient, formatting, error, gradle, lint_diff, tests)
+
+
+class SourceLocation(NamedTuple):
+    """A line of a source file that a compiler's diagnostic names.
+
+    Attributes:
+        file: the file's name as the diagnostic gives it, such as "src/A.java" or
+            "/__w/REPO/OTHER/src/A.java".
+        line: the line number, an integer such as 12 in "src/A.java:12: error: ...".
+    """
+
+    file: str
+    line: int
+
+    @classmethod
+    def from_diagnostic(cls, diagnostic: str) -> SourceLocation | None:
+        """Return the location that `diagnostic` names.
+
+        Args:
+            diagnostic: a compiler's diagnostic, as compiler_error returns it, such as
+                "src/A.java:12: error: cannot find symbol".
+
+        Returns:
+            The location, or None if a regular expression of COMPILER_ERROR_RES or
+            COMPILER_WARNING_RE does not match `diagnostic`, or if no line number
+            follows the file's name, as when compiler_error truncated the diagnostic.
+        """
+        match = next(
+            (
+                m
+                for regex in [*COMPILER_ERROR_RES, COMPILER_WARNING_RE]
+                if (m := regex.match(diagnostic))
+            ),
+            None,
+        )
+        if not match:
+            return None
+        line = LINE_NUMBER_RE.match(diagnostic, match.end("file"))
+        return cls(match["file"], int(line["line"])) if line else None
+
+
+def git_output(args: list[str], stdin: str = "") -> str | None:
+    """Return the standard output of git, run in the current directory with arguments `args`.
+
+    Args:
+        args: arguments of git, such as ["rev-parse", "HEAD"].
+        stdin: the standard input of git.
+
+    Returns:
+        The standard output, or None if git cannot be run, exits with a nonzero status,
+        or runs longer than GIT_TIMEOUT seconds.
+    """
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            input=stdin,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def tree_path(file: str, commit: str) -> str | None:
+    """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
+
+    The candidates are, in order:  `file` itself, if it is a relative name; then each
+    suffix of `file` that starts after a "/" and that has at least two components (a
+    directory and a file), longest first, as "checkout/lib/src/A.java", "lib/src/A.java",
+    and "src/A.java" for "/checkout/lib/src/A.java".  A compiler can name a file by its
+    absolute name on a CI service's runner, whose prefix CI_WORKSPACE_RE does not match,
+    as in a container whose working directory is the repository.  This function ignores
+    a leading "file://" and a leading Windows drive letter, and it treats a backslash as
+    "/".
+
+    Args:
+        file: the name of a source file in a compiler's diagnostic, such as
+            "src/A.java" or "/checkout/src/A.java".
+        commit: the full hash of a commit, such as "d3cf9464bf...".
+
+    Returns:
+        The first candidate that names a file in the tree of `commit`, in the repository
+        of the current directory; or None if no candidate does, or if the current
+        directory is not in a git repository that holds `commit`.
+    """
+    name = file.removeprefix("file://").replace("\\", "/")
+    if drive := WINDOWS_DRIVE_RE.match(name):
+        name = name[drive.end() :]
+    absolute = name.startswith("/")
+    parts = [part for part in name.split("/") if part not in {"", "."}]
+    candidates = [] if absolute or not parts else ["/".join(parts)]
+    candidates += ["/".join(parts[i:]) for i in range(0 if absolute else 1, len(parts) - 1)]
+    if not candidates:
+        return None
+    output = git_output(
+        ["cat-file", "--batch-check=%(objecttype)"],
+        "".join(f"{commit}:{candidate}\n" for candidate in candidates),
+    )
+    if output is None:
+        return None
+    return next(
+        (c for c, kind in zip(candidates, output.splitlines()) if kind == "blob"),
+        None,
+    )
+
+
+def error_line_last_change(error: str, commit: str) -> str | None:
+    """Return a description of the commit that last changed the line of `error`.
+
+    The line is the one that `error` names, in the file that tree_path returns, as of
+    `commit`.  `git blame`, run in the current directory, names the commit that last
+    changed it.
+
+    Args:
+        error: a compiler's diagnostic, as compiler_error returns it, such as
+            "src/A.java:12: error: cannot find symbol".
+        commit: the full hash of the commit that the CI job that reported `error`
+            built, such as "d3cf9464bf...".
+
+    Returns:
+        "commit ", the first 10 hexadecimal digits of the hash of the commit that last
+        changed the line, the subject of that commit's message in parentheses, " last
+        changed line ", and the line number, as in "commit d3cf9464bf (Fix a bug) last
+        changed line 12".  None if `commit` is not a full commit hash, if `error` names
+        no line, if tree_path returns None, if the file has fewer lines than the line
+        number, if git fails, or if the clone is shallow and its history ends before the
+        commit that last changed the line, so that git cannot name that commit.
+    """
+    location = SourceLocation.from_diagnostic(error)
+    if not COMMIT_HASH_RE.fullmatch(commit) or not location:
+        return None
+    path = tree_path(location.file, commit)
+    if path is None:
+        return None
+    line = location.line
+    output = git_output(["blame", "--porcelain", "-L", f"{line},{line}", commit, "--", path])
+    if not output:
+        return None
+    # The first line of `git blame --porcelain` output starts with the commit's hash, and
+    # header lines such as "summary Fix a bug" follow it, up to the line of the file,
+    # which starts with a tab.
+    first, *rest = output.splitlines()
+    headers = list(itertools.takewhile(lambda h: not h.startswith("\t"), rest))
+    # git reports as a "boundary" a commit whose parents it did not examine:  a root
+    # commit, which did last change the line, or the oldest commit of a shallow clone,
+    # which need not have.
+    if "boundary" in headers and git_output(["rev-parse", "--is-shallow-repository"]) != (
+        "false\n"
+    ):
+        return None
+    summary = next((h.removeprefix("summary ") for h in headers if h.startswith("summary ")), "")
+    return f"commit {first[:10]} ({summary}) last changed line {line}"
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -3627,7 +3842,11 @@ class Rerunner:
             self.not_all_transient = reason
 
     def report_real_failure(
-        self, job: str, examination: LogExamination, timed_out: bool = False
+        self,
+        job: str,
+        examination: LogExamination,
+        timed_out: bool = False,
+        commit: str | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -3635,7 +3854,8 @@ class Rerunner:
         timed_out, followed by the suffix that examination.not_transient_suffix returns, as
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
-        symbol".
+        symbol".  If `commit` is not None, the suffix includes the commit that last changed
+        the line of examination.error, as error_line_last_change returns it.
 
         With stop_if_not_transient, this also prints "Examining no more jobs:  JOB did not
         fail transiently." and sets stopped.
@@ -3644,7 +3864,13 @@ class Rerunner:
             job: the name of a job, such as "build".
             examination: what the job's log shows, as examine_log returns it.
             timed_out: True if the job ran longer than its time limit.
+            commit: the full hash of the commit that the job built, such as
+                "d3cf9464bf...", or None if it is unknown.
         """
+        if commit and examination.error:
+            examination = examination._replace(
+                last_change=error_line_last_change(examination.error, commit)
+            )
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
@@ -3985,7 +4211,10 @@ class Rerunner:
                 if reason is not CANCELLED:
                     transient_jobs.setdefault(name, []).append((job, reason))
             elif log.read:
-                self.report_real_failure(job["name"], examination)
+                # The commit that the build built, which for a build of a pull request is a
+                # merge of the pull request's head into its base.
+                commit = build_json.get("sourceVersion")
+                self.report_real_failure(job["name"], examination, commit=commit)
                 self.record_failed_steps(
                     job["name"],
                     f"{build_url}&view=logs&j={job['id']}",
@@ -4298,7 +4527,9 @@ class Rerunner:
                 examination = examine_log(log)
                 reason = examination.transient
                 if reason is None:
-                    self.report_real_failure(job["name"], examination)
+                    self.report_real_failure(
+                        job["name"], examination, commit=details.get("vcs_revision")
+                    )
                     self.record_failed_steps(
                         job["name"],
                         f"{pipeline}/workflows/{workflow}/jobs/{job['job_number']}",
@@ -4742,7 +4973,12 @@ class Rerunner:
                     continue
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
-                    self.report_real_failure(job["name"], examination, timed_out)
+                    commit = (
+                        run_json.get("head_sha")
+                        if run_json.get("event") in GITHUB_EVENTS_BUILDING_HEAD
+                        else None
+                    )
+                    self.report_real_failure(job["name"], examination, timed_out, commit)
                     record_job_failed_steps()
                     if self.stopped:
                         return
