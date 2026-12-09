@@ -12,6 +12,12 @@
 #  * Outside a git repository, `git-pull-upstream` says so.
 #  * `git-push-to` holds the lock of the directory that it pushes, as a
 #    pre-push hook sees, and releases every lock when it exits.
+#  * In a chain, `git-push-to` holds the lock of a directory only while the
+#    chain works there, and with --rebase until it has rebased the next
+#    directory onto it.
+#  * A chain refuses its first directory if another script changes the
+#    directory after the check of every directory, before any pull, and
+#    before the chain reaches the directory.
 #  * Under bash, SIGINT releases the locks of a script that calls
 #    `make_temp_dir` before `init_working_tree_locks`.
 #
@@ -208,6 +214,126 @@ done
 if [ -n "$(ls "${workdir}/tmp")" ]; then
   fail "git-push-to left files in its temporary directory: $(ls "${workdir}/tmp")"
 fi
+
+# In a chain of three directories, `git-push-to` holds the lock of a
+# directory only while the chain works there.  Branch third adds third.txt
+# to feature, so that merging feature into third has no conflicts.
+git -C "${workdir}/seed" fetch -q
+git -C "${workdir}/seed" checkout -q -b third origin/feature
+echo third > "${workdir}/seed/third.txt"
+git -C "${workdir}/seed" add third.txt
+git -C "${workdir}/seed" commit -q -m "a change on third"
+git -C "${workdir}/seed" push -q -u origin third
+git -C "${workdir}/seed" checkout -q main
+git -C "${workdir}/seed" pull -q
+git clone -q -b main "${remote}" "${workdir}/chain-main"
+git clone -q -b feature "${remote}" "${workdir}/chain-feature"
+git clone -q -b third "${remote}" "${workdir}/chain-third"
+# The pre-push hook of chain-feature and of chain-third appends to a log a
+# line that says which of the chain's directories are locked, as in
+# "main=locked feature=locked third=unlocked".
+hook_body=''
+for dir in main feature third; do
+  git -C "${workdir}/chain-${dir}" config pull.rebase false
+  chain_lock="$(git -C "${workdir}/chain-${dir}" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+  hook_body="${hook_body}if [ -L '${chain_lock}' ]; then printf '${dir}=locked '; else printf '${dir}=unlocked '; fi; "
+done
+for dir in feature third; do
+  install_git_hook "${workdir}/chain-${dir}" pre-push \
+    "{ ${hook_body}echo; } | sed -e 's/ \$//' >> '${workdir}/locks-${dir}'"
+done
+# Prints line $2 of the log of the pre-push hook of chain-$1, or "none".
+hook_log_line() {
+  sed -n -e "$2p" "${workdir}/locks-$1" 2> /dev/null | grep . || echo none
+}
+# Adds a commit to main, so that each step of the chain pushes.
+change_main() {
+  echo "$1" > "${workdir}/seed/file.txt"
+  git -C "${workdir}/seed" commit -q -a -m "$1"
+  git -C "${workdir}/seed" push -q
+}
+
+change_main "a change on main for the chain"
+if ! TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-push-to" --no-llm --nocompile --noformat \
+  "${workdir}/chain-main" "${workdir}/chain-feature" "${workdir}/chain-third" \
+  > /dev/null 2> "${workdir}/errors"; then
+  fail "git-push-to failed in a chain of three directories"
+fi
+# While the chain pushes chain-feature, it has not reached chain-third.
+if [ "$(hook_log_line feature 1)" != "main=locked feature=locked third=unlocked" ]; then
+  fail "while git-push-to pushed chain-feature, the locks were: $(hook_log_line feature 1)"
+fi
+# While the chain pushes chain-third, it is done with chain-main.
+if [ "$(hook_log_line third 1)" != "main=unlocked feature=locked third=locked" ]; then
+  fail "while git-push-to pushed chain-third, the locks were: $(hook_log_line third 1)"
+fi
+
+# With --rebase, the rebases change every directory but the first again, so
+# the chain holds the lock of a directory until it has rebased the next one
+# onto it.
+: > "${workdir}/locks-feature"
+: > "${workdir}/locks-third"
+change_main "a change on main for the rebased chain"
+if ! TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-push-to" --rebase --no-llm --nocompile --noformat \
+  "${workdir}/chain-main" "${workdir}/chain-feature" "${workdir}/chain-third" \
+  > /dev/null 2> "${workdir}/errors"; then
+  fail "git-push-to --rebase failed in a chain of three directories"
+fi
+# The merge into chain-third, before any rebase.
+if [ "$(hook_log_line third 1)" != "main=locked feature=locked third=locked" ]; then
+  fail "while git-push-to --rebase merged into chain-third, the locks were: $(hook_log_line third 1)"
+fi
+# The rebase of chain-third, after the rebase of chain-feature onto chain-main.
+if [ "$(hook_log_line third 2)" != "main=unlocked feature=locked third=locked" ]; then
+  fail "while git-push-to --rebase rebased chain-third, the locks were: $(hook_log_line third 2)"
+fi
+for dir in main feature third; do
+  if [ -L "$(git -C "${workdir}/chain-${dir}" rev-parse --absolute-git-dir)/manage-git-branches-lock" ]; then
+    fail "git-push-to did not release the lock of chain-${dir}"
+  fi
+done
+if [ -n "$(ls "${workdir}/tmp")" ]; then
+  fail "git-push-to left files in its temporary directory: $(ls "${workdir}/tmp")"
+fi
+
+# Before any pull, a chain checks each directory for uncommitted changes and
+# releases the directory's lock, so another script can change the chain's
+# first directory before the chain reaches it.  The fsmonitor hook of
+# chain-feature, which `git status` runs when the chain checks chain-feature,
+# stands in for that script:  once, it edits a tracked file of chain-main,
+# which the chain has just checked.  It then fails, so that `git status`
+# examines the working tree itself.
+cat > "${workdir}/fsmonitor-hook" << EOF
+#!/bin/sh
+if [ ! -e '${workdir}/fsmonitor-edited' ]; then
+  : > '${workdir}/fsmonitor-edited'
+  echo 'an edit after the check' > '${workdir}/chain-main/file.txt'
+fi
+exit 1
+EOF
+chmod +x "${workdir}/fsmonitor-hook"
+git -C "${workdir}/chain-feature" config core.fsmonitor "${workdir}/fsmonitor-hook"
+main_head="$(git -C "${workdir}/chain-main" rev-parse HEAD)"
+feature_head="$(git -C "${remote}" rev-parse feature)"
+change_main "a change on main for the chain that another script edits"
+if TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-push-to" --no-llm --nocompile --noformat \
+  "${workdir}/chain-main" "${workdir}/chain-feature" > /dev/null 2> "${workdir}/errors"; then
+  fail "git-push-to succeeded from a directory that another script changed after the check"
+fi
+if [ ! -e "${workdir}/fsmonitor-edited" ]; then
+  fail "the fsmonitor hook of chain-feature did not edit chain-main"
+fi
+if ! grep -q "failed to push ${workdir}/chain-main into ${workdir}/chain-feature, while checking ${workdir}/chain-main for uncommitted changes" "${workdir}/errors"; then
+  fail "git-push-to did not say that it found uncommitted changes in chain-main"
+fi
+if [ "$(git -C "${workdir}/chain-main" rev-parse HEAD)" != "${main_head}" ]; then
+  fail "git-push-to pulled chain-main, which another script changed after the check"
+fi
+if [ "$(git -C "${remote}" rev-parse feature)" != "${feature_head}" ]; then
+  fail "git-push-to pushed from chain-main, which another script changed after the check"
+fi
+git -C "${workdir}/chain-feature" config --unset core.fsmonitor
+git -C "${workdir}/chain-main" checkout -q -- file.txt
 
 # Under bash, the /bin/sh of macOS, a script that calls `make_temp_dir`
 # before `init_working_tree_locks`, as `crreview-resolve-all` does, releases

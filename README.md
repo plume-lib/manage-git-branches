@@ -180,10 +180,14 @@ The commands are:
   the session did nothing worth continuing, and running `git-push-to` again,
   once the agent can run, asks the agent to do its task again.
 
-  It locks each directory before it first examines it, and holds the lock
-  until the chain ends; `git-pull-upstream` locks its directory until it
-  exits, `crreview-resolve-all` locks the directories of each run until the
-  run ends, and a script outside this package can lock a directory with
+  It locks each directory while it works there:  from when the chain reaches
+  the directory until it has pushed the directory into the next one, or,
+  with `--rebase`, until it has rebased the next one onto it, or, for the
+  last directory, until the chain ends.  Before it pushes anything, it
+  checks each directory's lock, so that the chain fails at once if another
+  script holds one.  `git-pull-upstream` locks its directory until it exits,
+  `crreview-resolve-all` locks the directories of each run until the run
+  ends, and a script outside this package can lock a directory with
   `working-tree-lock`.  While another script holds a directory's lock, as
   when that script's AI agent is resolving a merge's conflicts there,
   `git-push-to` refuses the directory, and the chain fails, with a

@@ -151,14 +151,23 @@
 
 # Other scripts in the same directory
 #
-# This script locks each directory of a chain before it first examines the
-# directory, and holds the lock until the chain ends.  `git-pull-upstream`
-# does the same for its directory, until it exits; `crreview-resolve-all`
-# does so for the directories of each of its runs, until the run ends; and a
-# script outside this package, such as `fix-ci`, can do so with
-# `working-tree-lock`.  While another script holds the lock of a directory,
-# this script refuses that directory, and the chain fails, with a diagnostic
-# that names the other script's process, such as
+# This script locks each directory of a chain while it works in the
+# directory, so that other scripts can work in the chain's other directories
+# meanwhile.  Before it pushes anything, it locks each directory, checks the
+# directory for uncommitted changes, and releases the lock, so that the chain
+# fails at once if another script holds a lock.  Then, when the chain reaches
+# the directory, this script locks it again, and holds the lock until the
+# chain is done with the directory:  until it has pushed the directory into
+# the next one, or, with "--rebase", until it has rebased the next one onto
+# it, or, for the last directory, until the chain ends.  The chain still
+# fails partway if another script takes a directory's lock after the check;
+# a rerun resumes the chain.  `git-pull-upstream` locks its directory until
+# it exits; `crreview-resolve-all` locks the directories of each of its
+# runs, until the run ends; and a script outside this package, such as
+# `fix-ci`, can lock a directory with `working-tree-lock`.  While another
+# script holds the lock of a directory, this script refuses that directory,
+# and the chain fails, with a diagnostic that names the other script's
+# process, such as
 #   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
 # This script otherwise leaves a refused directory alone:  it does not abort
 # or finish a merge in progress there, and does not note anything about it in
@@ -854,6 +863,20 @@ git_push_to() {
   (cd -- "${from_absolute}" && prune_agent_todo 0)
 
   if [ "$3" -eq 1 ]; then
+    # `push_chain` checked the first directory for uncommitted changes, but
+    # released its lock after the check, so another script might have
+    # changed the directory since.  As in `pull_only`, this function does not
+    # check a directory with a merge in progress:  `pull_resolving` refuses
+    # the merge, or aborts it if it is redundant and nobody has worked on it.
+    # Any other FROM_DIR has stayed locked since the step before checked it as
+    # TO_DIR.
+    if [ "$4" -eq 1 ] \
+      && ! git -C "${from_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+      push_step="checking ${from} for uncommitted changes"
+      if ! refuse_uncommitted_changes "${from_absolute}"; then
+        return 1
+      fi
+    fi
     push_step="pulling ${from}"
     if ! pull_resolving "${llm_agent}" "${from_absolute}"; then
       return 1
@@ -1334,18 +1357,22 @@ push_chain() {
       arg_step="failed to push ${prev} into ${arg}"
     fi
     # Before the check of uncommitted changes, which would report the edits
-    # of another script's AI agent as a person's.
+    # of another script's AI agent as a person's.  The lock lasts only for
+    # the check:  `git_push_to` locks the directory again when the chain
+    # reaches it, so that another script can work in the directory until
+    # then.
     if ! lock_working_tree "${arg_absolute}"; then
       chain_failed "${arg_step}, while locking ${arg}"
       return 1
     fi
-    if git -C "${arg_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
-      prev="$arg"
-      continue
-    fi
-    if ! refuse_uncommitted_changes "${arg_absolute}"; then
+    pc_acquired="${lwt_acquired}"
+    if ! git -C "${arg_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null \
+      && ! refuse_uncommitted_changes "${arg_absolute}"; then
       chain_failed "${arg_step}, while checking ${arg} for uncommitted changes"
       return 1
+    fi
+    if [ "${pc_acquired}" -eq 1 ]; then
+      unlock_working_tree "${arg_absolute}"
     fi
     prev="$arg"
   done
@@ -1358,6 +1385,12 @@ push_chain() {
       fi
       pull_from=1
       first_step=0
+      # The chain is done with the previous directory, unless the rebases
+      # below change it.  The current directory stays locked:  the next step
+      # pulls it and merges from it.
+      if [ "${rebase}" -eq 0 ]; then
+        unlock_working_tree "$(absolute_path "$prev")"
+      fi
     fi
     prev="$arg"
   done
@@ -1378,6 +1411,8 @@ push_chain() {
         chain_failed "failed to rebase $arg onto $prev"
         return 1
       fi
+      # The chain is done with the previous directory.
+      unlock_working_tree "$(absolute_path "$prev")"
     fi
     prev="$arg"
     old_prev_head="${arg_head}"

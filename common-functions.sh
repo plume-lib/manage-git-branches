@@ -393,9 +393,11 @@ lock_working_tree() {
 ## Removes the lock of the working tree that contains DIRECTORY (see
 ## `lock_working_tree`), if this script holds it, before this script exits.
 ## Does nothing if this script does not hold it, as when a process that runs
-## this script holds it.
+## this script holds it, or if DIRECTORY is empty.
 unlock_working_tree() {
-  if uwt_lock="$(working_tree_lock_path "$1")" \
+  # `git -C ""` would find the working tree of the current directory.
+  if [ -n "$1" ] \
+    && uwt_lock="$(working_tree_lock_path "$1")" \
     && [ "$(readlink -- "${uwt_lock}" 2> /dev/null)" = "${working_tree_lock_owner}" ]; then
     rm -f -- "${uwt_lock}"
   fi
