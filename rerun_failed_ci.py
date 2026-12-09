@@ -62,7 +62,11 @@ holds only a Java class name, such as `java.net.SocketTimeoutException` in a tes
 listing of the classes of the JDK, if the line before it or the line after it also holds
 only a Java class name.  Java prints only the class name of a thrown exception that has
 no message, but the lines around it, such as the name of the failed test and the
-exception's stack trace, are not class names.  A GitHub API response that a
+exception's stack trace, are not class names.  This command ignores a warning that
+Python's `warnings` module prints, such as "tempfile.py:484: ResourceWarning:
+Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>", because a warning does
+not make a program fail; a test that exercises the handling of an HTTP error can cause
+that one.  A GitHub API response that a
 script of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a
 warning that the response yields no answer is ignored.  So are the line before the
 warning that names the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the
@@ -687,6 +691,14 @@ GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
 # Matches a line that holds only a fully qualified Java class name, such as
 # "java.net.SocketTimeoutException", and whitespace.
 JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\s*")
+
+# Matches a line that contains a warning that Python's `warnings` module prints, in the
+# form "FILE:LINE: CATEGORY: MESSAGE", as in "/usr/lib/python3.14/tempfile.py:484:
+# ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>".  A
+# test runner's progress output, such as unittest's dots, can precede it on the line.
+# A warning does not make a program fail; a warning that `-W error` turns into an
+# exception appears in a traceback, which does not have this form.
+PYTHON_WARNING_RE = re.compile(r"\.pyw?:\d+: [A-Z]\w*Warning: ")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -2225,8 +2237,9 @@ def transient_reason(lines: list[str]) -> str | None:
     Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
-    Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
-    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    Of those lines, one shows a transient failure if it matches TRANSIENT_RE,
+    PYTHON_WARNING_RE does not match it, and is_recurring_git_refusal and
+    is_class_name_listing return False for it.  If no line
     shows a transient failure, the result is as for slow_typechecking_reason or, if that
     is None, as for missing_artifacts_reason or, if that is None, as for
     maven_missing_artifacts_reason.
@@ -2245,6 +2258,7 @@ def transient_reason(lines: list[str]) -> str | None:
     for i, line in enumerate(last_run):
         if (
             TRANSIENT_RE.search(line)
+            and not PYTHON_WARNING_RE.search(line)
             and not is_recurring_git_refusal(last_run, i)
             and not is_class_name_listing(last_run, i)
         ):
