@@ -1339,6 +1339,43 @@ for mode in '' --copy; do
   fi
 done
 
+# Whether a stale file in `build/` is deleted does not depend on the order in
+# which the stale files are examined.  The symbolic links are examined before
+# the other files, so `build/link` comes first, then `zz-link`, which is in no
+# such directory and so is kept, and then `build/out`, which is deleted like
+# `build/link`.
+order="${stale_parent}/order-branch-main"
+make_repo "${order}" || exit 1
+printf 'build/\nzz-link\n' > "${order}/.gitignore"
+git -C "${order}" add .gitignore
+git -C "${order}" commit -q -m 'Ignore build output and a link'
+order_top="$(git -C "${order}" rev-parse --show-toplevel)"
+mkdir "${order}/build" || exit 1
+ln -s "${order_top}/.gitignore" "${order}/build/link" || exit 1
+ln -s "${order_top}/.gitignore" "${order}/zz-link" || exit 1
+printf '%s/src\n' "${order_top}" > "${order}/build/out"
+order_new="${stale_parent}/order-branch-ordered"
+if ! out="$(cd "${order}" && "${GIT_NEW_BRANCH}" ordered 2>&1)"; then
+  fail "nonzero exit status with a stale file outside build/ between two in it: ${out}"
+fi
+for order_file in build/link build/out; do
+  if [ -e "${order_new}/${order_file}" ] || [ -L "${order_new}/${order_file}" ]; then
+    fail "did not delete ${order_file} after a stale file outside build/: ${out}"
+  fi
+  case "${out}" in
+    *"  ${order_file}
+"*) fail "named ${order_file} rather than deleting it: ${out}" ;;
+  esac
+done
+if [ ! -L "${order_new}/zz-link" ]; then
+  fail "deleted zz-link, which is in no build directory"
+fi
+case "${out}" in
+  *"  zz-link
+"*) ;;
+  *) fail "did not name zz-link, which is in no build directory: ${out}" ;;
+esac
+
 # Without `--verbose`, the files are deleted silently, but the stale files
 # that are not deleted are still named.
 for mode in '' --copy; do
