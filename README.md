@@ -652,9 +652,11 @@ The commands are:
   examination.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  For each log that shows no transient failure
-  but shows that a formatting check failed or that a compiler reported an
-  error, it prints "not transient" and the line that shows it, as in
-  "not transient; error: src/A.java:12: error: cannot find symbol".
+  but shows that a formatting check failed, that a pre-commit or prek hook
+  failed, or that a compiler reported an error, it prints "not transient"
+  and what failed, as in
+  "not transient; error: src/A.java:12: error: cannot find symbol" or
+  "not transient; failed hooks: ruff, shellcheck".
   This command needs Python 3.9 or later and `gh`; to tell whether a pull
   request is blocked, it needs Python 3.11 or later.
 * [`rerun-failed-ci-all`](rerun-failed-ci-all)

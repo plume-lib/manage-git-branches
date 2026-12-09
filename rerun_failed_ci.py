@@ -307,31 +307,33 @@ the pull request are still running.
 If the log of a failed job contains a line that shows that a formatting check failed,
 such as Spotless's "The following files had format violations:", then the job did not
 fail transiently, even if another line of its log shows a transient failure, because a
-rerun would fail the same way.  The job's line ends with "; formatting check failed: "
+rerun would fail the same way.  The job's line includes "; formatting check failed: "
 and the first line of the log that shows it, as in "  build: not transient; formatting
 check failed: The following files had format violations:".  FORMATTING_RE below matches
 such a line.  If instead a pre-commit or prek hook that formats code changed files, the
-job's line ends with "; formatting check failed: hook HOOK-ID modified files", as in
+job's line includes "; formatting check failed: hook HOOK-ID modified files", as in
 "hook ruff-format modified files".  A caller can use the suffix to tell that some
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
 
 If the log of a job that did not fail transiently shows that a pre-commit or prek hook
 failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
-the job's line ends with "; failed hooks: " and the id of each hook that failed, each
-id once, as in "  prek: not transient; formatting check failed: hook gradle-spotless modified files;
-failed hooks: gradle-spotless, shellcheck".  This suffix follows any "; formatting check
-failed: " suffix.  `gh run view`, from which this command reads the log of a GitHub
-Actions job, prints the escape character of a color code in caret notation, as in
-"^[[2m- hook id: ruff^[[0m"; this command ignores such color codes in the lines that
-show that a hook failed or changed files.
+the job's line includes "; failed hooks: " and the id of each hook that failed, each
+id once, as in "  prek: not transient; formatting check failed: hook gradle-spotless
+modified files; failed hooks: gradle-spotless, shellcheck".  If naming every hook would
+exceed 200 characters, the suffix names only as many of the first hooks as fit, followed
+by ", and N more".  This suffix follows any "; formatting check failed: " suffix and
+precedes the suffixes that are described below.  `gh run view`, from which this command
+reads the log of a GitHub Actions job, prints the escape character of a color code in
+caret notation, as in "^[[2m- hook id: ruff^[[0m"; this command ignores such color
+codes in the lines that show that a hook failed or changed files.
 
 If the log of a failed job contains a line in which a compiler reports an error in a
 source file, such as javac's "src/A.java:12: error: cannot find symbol", then the job
 did not fail transiently, even if another line of its log shows a transient failure,
 because a rerun would fail the same way.  Fixing the code, rather than rerunning the
-job, fixes such a failure, and pushing the fix starts a new CI run.  The job's line ends
-with "; error: " and the first such line of the log, as in "  build: not transient;
+job, fixes such a failure, and pushing the fix starts a new CI run.  The job's line
+includes "; error: " and the first such line of the log, as in "  build: not transient;
 error: src/A.java:12: error: cannot find symbol", so that a reader learns what failed
 without reading the log.  If the job's line also reports that a formatting check
 failed, then "; error: " follows that report.  The suffix omits the directory that holds
@@ -362,7 +364,7 @@ compiler's error, then a compiler's warning that `ci-lint-diff` printed, such as
 fail transiently, and the warning follows "; error: ".
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
-failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
+failed, which starts with "* What went wrong:", then the job's line includes "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
 none, the first of the report's details, as in "  typecheck: not transient; Gradle task
 :framework:checkInterning failed: /src/CFAbstractStore.java:1220: error:
@@ -2411,18 +2413,43 @@ def failed_hooks(lines: list[str]) -> str | None:
 
     Returns:
         "failed hooks: " and the id of each hook that failed, each id once and in the
-        order in which `lines` names the hooks, separated by ", " and truncated to 200
-        characters, as in "failed hooks: gradle-spotless, shellcheck"; or None if no hook failed.
+        order in which `lines` names the hooks, separated by ", ", as in "failed hooks:
+        gradle-spotless, shellcheck"; or None if no hook failed.  If naming every hook
+        would exceed 200 characters, the text names only as many of the first hooks as
+        fit, followed by ", and N more", as in "failed hooks: ruff, ..., shellcheck, and
+        2 more".  The text names at least one hook, and it is truncated to 200
+        characters.
     """
     uncolored = [CARET_COLOR_RE.sub("", line) for line in lines]
-    hooks = [
-        match[1]
-        for previous, line in zip(uncolored, uncolored[1:])
-        if HOOK_FAILED_RE.search(previous) and (match := HOOK_ID_RE.match(line))
-    ]
+    hooks = list(
+        dict.fromkeys(
+            match[1]
+            for previous, line in zip(uncolored, uncolored[1:])
+            if HOOK_FAILED_RE.search(previous) and (match := HOOK_ID_RE.match(line))
+        )
+    )
     if not hooks:
         return None
-    return f"failed hooks: {', '.join(dict.fromkeys(hooks))}"[:200]
+
+    def text(count: int) -> str:
+        """Return the text that names the first `count` hooks of `hooks`.
+
+        Args:
+            count: the number of hooks to name, at least 1.
+
+        Returns:
+            "failed hooks: " and the hooks, followed by ", and N more" if `count` is less
+            than the number of hooks.
+        """
+        more = len(hooks) - count
+        return f"failed hooks: {', '.join(hooks[:count])}" + (
+            f", and {more} more" if more > 0 else ""
+        )
+
+    count = len(hooks)
+    while count > 1 and len(text(count)) > 200:
+        count -= 1
+    return text(count)[:200]
 
 
 class GradleBuild(NamedTuple):

@@ -4374,6 +4374,11 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 "failed hooks: ruff",
             ),
+            # The text names only the hooks that fit in 200 characters, each id whole.
+            (
+                "".join(f"hook {i}.....Failed\n- hook id: hook-{i:02}\n" for i in range(1, 26)),
+                "failed hooks: " + ", ".join(f"hook-{i:02}" for i in range(1, 20)) + ", and 6 more",
+            ),
             # With `--verbose`, prek names a hook that passed, too.
             ("ruff..............Passed\n- hook id: ruff\n- duration: 0.1s\n", None),
             ("Test failed\n- hook id: ruff\n", None),
