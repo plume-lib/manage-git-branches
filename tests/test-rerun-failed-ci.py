@@ -5828,7 +5828,8 @@ Cleaning up orphan processes
         output = self.assert_reruns([], self.RUN, verbose=False)
         self.assertEqual(
             output,
-            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100"
+            " (commit abc)\n"
             f"  It has not finished (job all_green is queued), so {PROGRAM} reruns none of"
             f" its jobs now.  Run {PROGRAM} again after it finishes, to rerun its jobs"
             " that fail transiently.\n"
@@ -6222,7 +6223,8 @@ class BlockedTest(RerunTestCase):
         self.assertIn(
             "Pull request 6 is blocked by an open prerequisite, so cancel-blocked-ci cancels"
             " its CI jobs; rerunning none of them.\n"
-            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100"
+            " (commit abc)\n"
             "  Not rerunning the failed jobs:  the pull request is blocked.\n",
             output,
         )
@@ -6502,7 +6504,8 @@ class OnlyIfAllTransientTest(RerunTestCase):
         # The reruns follow the examination of the last build, each under its build's name.
         self.assertLess(output.index("c: transient"), output.index("Reran"))
         self.assertIn(
-            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100"
+            " (commit abc)\n"
             "  Reran the failed jobs.",
             output,
         )
@@ -6704,6 +6707,158 @@ class OnlyIfAllTransientTest(RerunTestCase):
         self.server.azure_build(500, "completed", "partiallySucceeded")
         output = self.assert_reruns([self.GHA_RERUN], "--only-if-all-transient", "5")
         self.assertNotIn(self.NOT_ALL, output)
+
+
+###########################################################################
+### The commit that a build tested
+###
+
+
+class TestedCommitTest(RerunTestCase):
+    """Tests for the commit that names each build, and the commits since then."""
+
+    RUN = "https://github.com/org/repo/actions/runs/100"
+
+    # The line that precedes the commits since the commit that a build tested.
+    MOVED_ON = (
+        "  HEAD has moved on from that commit; the commits since then on its first-parent"
+        " chain, newest first:\n"
+    )
+
+    def setUp(self) -> None:
+        """Serve run 100, whose failed job did not fail transiently, in a new repository.
+
+        The current directory is a new git repository whose first commit is self.first.
+        """
+        super().setUp()
+        self.server.gha_run("completed", "failure", [(101, "a", "failure")])
+        self.server.gha_job(101, "Test failed")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(directory.name)
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "A",
+                "GIT_AUTHOR_EMAIL": "a@example.com",
+                "GIT_COMMITTER_NAME": "A",
+                "GIT_COMMITTER_EMAIL": "a@example.com",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.git("init", "-q", "-b", "main")
+        self.first = self.commit("Initial")
+
+    @staticmethod
+    def git(*args: str) -> str:
+        """Run `git` with `args` in the current directory.
+
+        Returns:
+            The output, without leading or trailing whitespace.
+        """
+        return subprocess.run(
+            ["git", *args], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+    def commit(self, message: str) -> str:
+        """Make an empty commit with `message` on the current branch.
+
+        Returns:
+            The commit's SHA.
+        """
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def run_tested(self, sha: str) -> str:
+        """Run rerun-failed-ci on run 100, which tested the commit whose SHA is `sha`.
+
+        Returns:
+            The output.
+        """
+        self.server.gh["repos/org/repo/actions/runs/100"]["head_sha"] = sha
+        return self.rerun(self.RUN)
+
+    def test_moved_on(self) -> None:
+        """If HEAD has moved on from the tested commit, the output lists the commits since."""
+        fix = self.commit("Fix the build")
+        reformat = self.commit("Reformat")
+        output = self.run_tested(self.first)
+        self.assertIn(
+            f"GitHub Actions workflow run CI: {self.RUN} (commit {self.first[:9]})\n"
+            f"{self.MOVED_ON}"
+            f"    {reformat[:9]} Reformat\n"
+            f"    {fix[:9]} Fix the build\n"
+            "  a: not transient",
+            output,
+        )
+
+    def test_many_commits_and_merge(self) -> None:
+        """The list follows the first-parent chain and names at most a few commits."""
+        self.git("checkout", "-q", "-b", "side")
+        self.commit("Side")
+        self.git("checkout", "-q", "main")
+        for n in range(6):
+            self.commit(f"Change {n}")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge side", "side")
+        output = self.run_tested(self.first)
+        self.assertIn(self.MOVED_ON, output)
+        self.assertIn(" Merge side\n", output)
+        self.assertIn(" Change 5\n", output)
+        self.assertNotIn(" Change 1\n", output)
+        self.assertIn("    and 2 more\n", output)
+        self.assertNotIn(" Side\n", output)
+
+    def test_not_moved_on(self) -> None:
+        """If the tested commit is HEAD, or HEAD does not descend from it, nothing is listed."""
+        head = self.commit("Fix the build")
+        output = self.run_tested(head)
+        self.assertIn(f"{self.RUN} (commit {head[:9]})\n  a: not transient", output)
+        # A commit that the repository lacks.
+        output = self.run_tested("0123456789abcdef0123456789abcdef01234567")
+        self.assertIn(f"{self.RUN} (commit 012345678)\n  a: not transient", output)
+        # A commit on another branch.
+        self.git("checkout", "-q", "-b", "side", self.first)
+        side = self.commit("Side")
+        self.git("checkout", "-q", "main")
+        output = self.run_tested(side)
+        self.assertNotIn(self.MOVED_ON, output)
+
+    def test_not_a_repository(self) -> None:
+        """Outside a git repository, nothing is listed."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        os.chdir(directory.name)
+        self.assertEqual(rerun_failed_ci.moved_on_lines(self.first), [])
+
+    def test_azure_pull_request(self) -> None:
+        """For an Azure Pipelines build of a pull request, the commit is the pull request's head."""
+        build = f"{AZURE}/500"
+        self.server.azure_build(500, "completed", "failed")
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", "Test failed"))
+        url = "https://dev.azure.com/org/proj/_build/results?buildId=500"
+        self.server.urls[build]["sourceVersion"] = "fedcba9876543210"
+        output = self.rerun(url)
+        self.assertIn(f"{url} (commit fedcba987)\n", output)
+        self.server.urls[build]["triggerInfo"] = {"pr.sourceSha": self.first}
+        self.commit("Fix the build")
+        output = self.rerun(url)
+        self.assertIn(f"{url} (commit {self.first[:9]})\n{self.MOVED_ON}", output)
+
+    def test_circleci_pipeline(self) -> None:
+        """For a CircleCI workflow, the commit is its pipeline's revision, if CircleCI has it."""
+        self.server.circleci_workflow(1, "failed")
+        self.server.circleci_jobs(1, [(11, "failed")])
+        self.server.circleci_job(11, "Test failed")
+        url = f"https://app.circleci.com/workflow/{uuid(1)}"
+        output = self.rerun(url)
+        self.assertIn(f"/workflows/{uuid(1)}\n", output)
+        self.server.urls[f"{CIRCLECI}/v2/pipeline/pipe-1"] = {"vcs": {"revision": self.first}}
+        output = self.rerun(url)
+        self.assertIn(f"/workflows/{uuid(1)} (commit {self.first[:9]})\n", output)
 
 
 if __name__ == "__main__":
