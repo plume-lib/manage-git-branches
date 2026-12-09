@@ -341,8 +341,14 @@ task TASK failed" and the first compiler error message in the report, or if ther
 none, the first of the report's details, as in "  typecheck: not transient; Gradle task
 :framework:checkInterning failed: /src/CFAbstractStore.java:1220: error:
 [interning:not.interned] attempting to use a non-@Interned comparison operand".  If the
-report names no task, the suffix is "; Gradle build failed: " and the report's first
-line.  This suffix follows any "; formatting check failed: " and "; error: " suffixes.
+report shows no compiler error, but the build's output shows that javac failed because
+it issued a warning and the -Werror command-line option was given (as in "error:
+warnings found and -Werror specified"), then the first compiler warning in the report
+replaces the first of the report's details, as in "  build: not transient; Gradle task
+:compileJava failed: /src/A.java:12: warning: [ReferenceEquality] Comparison using
+reference equality instead of value equality".  If the report names no task, the suffix
+is "; Gradle build failed: " and the report's first line.  This suffix follows
+any "; formatting check failed: " and "; error: " suffixes.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -2355,13 +2361,17 @@ def gradle_failure(lines: list[str]) -> str | None:
         line, as in "Gradle build failed: Could not determine the dependencies of task
         ':test'."; then, without any period or colon at the end of the text so far, ": " and the
         block's first detail line that COMPILER_ERROR_RE matches,
+        or if none does and a line of the build's output matches WERROR_RE, the block's
+        first detail line that COMPILER_WARNING_RE matches, which reports a warning that
+        -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
         to 300 characters.  None if there is no such block, if the block has only
         blank lines, or if a later run of Gradle succeeded, as shown by a line after the
         report that GRADLE_SUCCESS_RE matches.
     """
-    report = last_gradle_build(lines).report
+    build = last_gradle_build(lines)
+    report = build.report
     if any(GRADLE_SUCCESS_RE.match(line) for line in report):
         return None
     blocks = failure_blocks(report)
@@ -2371,8 +2381,14 @@ def gradle_failure(lines: list[str]) -> str | None:
     task = GRADLE_FAILED_TASK_RE.match(block[0])
     summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
     details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
-    detail = next((line for line in details if COMPILER_ERROR_RE.search(line)), None) or next(
-        (line.removeprefix(">").strip() for line in details if line.startswith(">")), None
+    detail = (
+        next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
+        or (
+            next((line for line in details if COMPILER_WARNING_RE.match(line)), None)
+            if any(WERROR_RE.search(line) for line in build.output)
+            else None
+        )
+        or next((line.removeprefix(">").strip() for line in details if line.startswith(">")), None)
     )
     return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 

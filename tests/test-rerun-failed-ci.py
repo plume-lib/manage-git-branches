@@ -4255,6 +4255,10 @@ class ExamineLogTest(unittest.TestCase):
             "/src/CFAbstractStore.java:1220: error: [interning:not.interned] attempting to use"
             " a non-@Interned comparison operand"
         )
+        werror_warning = (
+            "/src/A.java:12: warning: [ReferenceEquality] Comparison using reference equality"
+            " instead of value equality"
+        )
         for log, expected in [
             # The compiler error, not the warning or the "> " line, is the detail.
             (
@@ -4268,6 +4272,35 @@ class ExamineLogTest(unittest.TestCase):
                     f"  {compiler_error}\n  2 errors\n\n* Try:\n> Run with --scan."
                 ),
                 f"Gradle task :framework:checkInterning failed: {compiler_error}",
+            ),
+            # A warning that -Werror made an error is the detail, as in a CircleCI job of
+            # randoop/randoop.
+            (
+                (
+                    f"{werror_warning}\n  if (a == b) {{\n"
+                    "error: warnings found and -Werror specified\n1 error\n1 warning\n\n"
+                    "> Task :compileJava FAILED\n\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava' (registered by plugin class"
+                    " 'org.gradle.api.plugins.JavaBasePlugin').\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    f"  {werror_warning}\n      if (a == b) {{\n"
+                    "      (see https://errorprone.info/bugpattern/ReferenceEquality)\n"
+                    "  1 error\n  1 warning\n\n* Try:\n> Run with --scan."
+                ),
+                f"Gradle task :compileJava failed: {werror_warning}",
+            ),
+            # Without -Werror, a warning is not the detail.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    f"  {werror_warning}\n  1 warning\n\n* Try:"
+                ),
+                (
+                    "Gradle task :compileJava failed: Compilation failed; see the compiler output"
+                    " below."
+                ),
             ),
             # Without a compiler error, the first "> " line is the detail.
             (
