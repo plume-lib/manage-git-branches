@@ -1205,12 +1205,6 @@ AZURE_BASH_RE = re.compile(r"(?:\[command\])?(\S*\bbash\b.*?)\s+\S+\.sh")
 # The command that runs a script of a CircleCI step whose script has no "#!" line, in
 # which "{0}" stands for the file that holds the script.
 CIRCLECI_DEFAULT_SHELL = "/bin/bash -eo pipefail {0}"
-# For Azure Pipelines and for GitHub Actions, regular expressions that match the start
-# and the end of the script that the CI service echoes before running a step.
-ECHOED_SCRIPTS = [
-    (AZURE_SCRIPT_START_RE, AZURE_SCRIPT_END_RE),
-    (GHA_STEP_START_RE, GHA_SCRIPT_END_RE),
-]
 
 # The scripts of plume-lib/plume-scripts, such as `set-ci-org-and-branch` and `ci-info`,
 # print a GitHub API response that yields no answer, as in:
@@ -1577,17 +1571,21 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
     """Return the lines of the given log that are examined for a transient failure, and comments.
 
     The result omits the scripts that Azure Pipelines (between "Script contents:" and
-    "Starting Command Output") and GitHub Actions (between "##[group]Run" and
-    "##[endgroup]") echo before running a step.  It includes the log's shell trace lines,
-    as `set -x` prints them.  This procedure marks as a comment each line that
-    COMMENT_LINE_RE matches, such as a shell comment, except for two kinds of tool
-    output:  the diagnostics that immediately follow a TAP line that reports a failed
-    test ("not ok"), up to the next line that COMMENT_LINE_RE does not match, and a Java
-    virtual machine's fatal error report up to the line that gives the JVM's version,
-    which follows the line that names the signal that crashed the JVM.  Other lines, such
-    as another process's output, can come between the lines of the report.  The result
-    omits the GitHub API responses that scripts of plume-lib/plume-scripts warn about, as
-    `omit_warned_responses` describes.
+    "Starting Command Output") and GitHub Actions (in a step's header, as
+    gha_step_header_end describes it) echo before running a step.  It includes a group
+    that a step's script opens, even one whose name starts with "Run ", as with
+    "::group::Run unit tests", because that group holds the script's output.  It omits
+    an empty group whose name starts with "Run ", such as the header of a step that runs
+    a local action that has no inputs, as in "##[group]Run ./.github/actions/check".  It
+    includes the log's shell trace lines, as `set -x` prints them.  This procedure marks
+    as a comment each line that COMMENT_LINE_RE matches, such as a shell comment, except
+    for two kinds of tool output:  the diagnostics that immediately follow a TAP line
+    that reports a failed test ("not ok"), up to the next line that COMMENT_LINE_RE does
+    not match, and a Java virtual machine's fatal error report up to the line that gives
+    the JVM's version, which follows the line that names the signal that crashed the JVM.
+    Other lines, such as another process's output, can come between the lines of the
+    report.  The result omits the GitHub API responses that scripts of
+    plume-lib/plume-scripts warn about, as `omit_warned_responses` describes.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -1596,19 +1594,36 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
         The examined lines.
     """
     result = []
-    end_of_echo = None
+    lines = omit_warned_responses(normalize_log(log).splitlines())
+    # True while the line is in a script that Azure Pipelines echoes.
+    in_azure_script = False
+    # The index of the "##[endgroup]" line of the GitHub Actions step header that the line
+    # is in or that the previous one ended, or -1 if no step header has started.
+    gha_header_end = -1
     # True if the line follows a TAP line that reports a failed test, and every line since
     # that one matches COMMENT_LINE_RE.
     in_tap_diagnostics = False
     # True if the line follows the start of a Java virtual machine's fatal error report
     # but does not follow the line that gives the JVM's version.
     in_jvm_report = False
-    for line in omit_warned_responses(normalize_log(log).splitlines()):
-        if end_of_echo:
-            if end_of_echo.match(line):
-                end_of_echo = None
+    for i, line in enumerate(lines):
+        if in_azure_script:
+            in_azure_script = not AZURE_SCRIPT_END_RE.match(line)
             continue
-        end_of_echo = next((end for start, end in ECHOED_SCRIPTS if start.match(line)), None)
+        if i <= gha_header_end:
+            continue
+        in_azure_script = bool(AZURE_SCRIPT_START_RE.match(line))
+        header_end = gha_step_header_end(lines, i)
+        if (
+            header_end is None
+            and GHA_STEP_START_RE.match(line)
+            and i + 1 < len(lines)
+            and GHA_SCRIPT_END_RE.match(lines[i + 1])
+        ):
+            # An empty group holds no output, whether or not it is a step's header.
+            header_end = i + 1
+        if header_end is not None:
+            gha_header_end = header_end
         is_comment = bool(COMMENT_LINE_RE.match(line))
         in_tap_diagnostics = is_comment and in_tap_diagnostics
         if JVM_FATAL_ERROR_RE.match(line):
@@ -1618,7 +1633,7 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
             in_jvm_report = False
         if TAP_NOT_OK_RE.match(line):
             in_tap_diagnostics = True
-        if not end_of_echo:
+        if not in_azure_script and header_end is None:
             result.append(ExaminedLine(line, is_comment and not is_output))
     return result
 
@@ -2053,14 +2068,16 @@ def timed_commands(log: str) -> dict[CommandKey, TimedCommand]:
     occurrences: collections.Counter[tuple[str | None, str | None, str]] = collections.Counter()
     step = None
     command = None
-    in_script = False
+    # The index of the "##[endgroup]" line of the last step header, as gha_step_header_end
+    # returns it, or -1 if no step header has started.
+    header_end = -1
     maven_failed = False
-    for line in normalize_log(log).splitlines():
-        if in_script:
-            in_script = not GHA_SCRIPT_END_RE.match(line)
+    lines = normalize_log(log).splitlines()
+    for i, line in enumerate(lines):
+        if i <= header_end:
             continue
-        if GHA_STEP_START_RE.match(line):
-            step, command, in_script = line.strip(), None, True
+        if (end := gha_step_header_end(lines, i)) is not None:
+            step, command, header_end = line.strip(), None, end
             continue
         if TRACE_LINE_RE.match(line):
             command = line.strip()
