@@ -473,19 +473,28 @@ class FakeServer:
             + [{"id": uuid(999), "name": "other", "created_at": "2026-01-09"}],
         }
 
-    def circleci_jobs(self, n: int, *pages: list[tuple[int, str]]) -> None:
+    def circleci_jobs(
+        self, n: int, *pages: list[tuple[int, str]] | list[tuple[int, str, list[int]]]
+    ) -> None:
         """Serve the jobs of the given CircleCI workflow.
 
         Args:
             n: a workflow's number, from which uuid makes its id.
-            pages: the pages of jobs; each job is a job number and a status.
+            pages: the pages of jobs; each job is a job number, a status, and optionally
+                the numbers of the jobs that it requires.
         """
         path = f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"
         for i, jobs in enumerate(pages):
             self.urls[path + (f"#page{i}" if i else "")] = {
                 "items": [
-                    {"job_number": j, "id": f"id{j}", "status": s, "name": f"job{j}"}
-                    for j, s in jobs
+                    {
+                        "job_number": job[0],
+                        "id": f"id{job[0]}",
+                        "status": job[1],
+                        "name": f"job{job[0]}",
+                        "dependencies": [f"id{d}" for d in job[2]] if len(job) > 2 else [],
+                    }
+                    for job in jobs
                 ],
                 "next_page_token": f"page{i + 1}" if i + 1 < len(pages) else None,
             }
@@ -3486,6 +3495,36 @@ class CircleciTest(RerunTestCase):
         self.assert_reruns(
             [f'POST {CIRCLECI}/v2/workflow/{uuid(3)}/rerun {{"from_failed": true}}'], url
         )
+
+    def test_not_run(self) -> None:
+        """The jobs that did not run because a job that they require failed are named."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        s.circleci_workflow(3, "failed")
+        s.circleci_jobs(
+            3,
+            [
+                (31, "failed"),
+                (32, "success"),
+                (33, "not_run", [31, 32]),
+                (34, "canceled"),
+                (35, "not_run", [33, 34]),
+                (36, "not_run", [31]),
+                (37, "not_run", [32]),
+            ],
+        )
+        s.circleci_job(31, "Test failed")
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because job31 did not succeed: job33, job36\n"
+            "  Not run, because job31, job34 did not succeed: job35\n"
+            "  Not run: job37\n",
+            output,
+        )
+        # A URL of a job names no job that did not run.
+        output = self.assert_reruns([], f"{url}/jobs/31")
+        self.assertIn("job31: not transient", output)
+        self.assertNotIn("Not run", output)
 
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""
