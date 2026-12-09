@@ -1712,54 +1712,77 @@ check_nested_repositories() {
     return
   fi
   # The loop runs in a subshell, so it reports each refusal through its
-  # output, as a line "-", and its diagnostics go to standard error.
-  check_nested_refusals="$(printf '%s\n' "${check_nested_found}" \
-    | while IFS= read -r check_nested_git; do
-      case "${check_nested_git}" in
-        '' | "$1" | "$1/.git") continue ;;
+  # output, as a line "-", and its diagnostics go to standard error.  Its last
+  # line is "checked", so that a loop that stops early, or that the shell
+  # cannot run, refuses the removal rather than permitting it.  The loop body
+  # is a function because bash 3.2, the /bin/sh of macOS, cannot parse a
+  # `case` pattern's ")" inside a command substitution, and it reports that
+  # only when it runs the command substitution.
+  check_nested_output="$(printf '%s\n' "${check_nested_found}" \
+    | {
+      while IFS= read -r check_nested_git; do
+        check_nested_repository "$1" "${check_nested_git}"
+      done
+      echo 'checked'
+    })"
+  case "${check_nested_output}" in
+    checked) ;;
+    *"
+checked") remove_refusals=1 ;;
+    *)
+      echo "${SCRIPT_NAME}: refusing to remove $1: cannot tell whether it contains other repositories" >&2
+      remove_refusals=1
+      ;;
+  esac
+}
+
+# Checks the repository whose `.git` is $2, which lies within the directory
+# $1, for `check_nested_repositories`, whose documentation describes the
+# checks.  Prints a line "-" if the removal of $1 must not proceed, and
+# diagnostics on standard error.  Prints nothing if $2 is empty or is $1's own
+# `.git`.
+check_nested_repository() {
+  case "$2" in
+    '' | "$1" | "$1/.git") return ;;
+  esac
+  check_nested_dir="$(dirname -- "$2")"
+  check_nested_top="$(git -C "${check_nested_dir}" rev-parse \
+    --show-toplevel 2> /dev/null)"
+  if [ -n "${check_nested_top}" ]; then
+    check_nested_top="$(physical_path "${check_nested_top}" 2> /dev/null)"
+    if [ "${check_nested_top}" != "${check_nested_dir}" ]; then
+      echo "${SCRIPT_NAME}: refusing to remove $1: it contains ${check_nested_dir}, whose .git git does not use as a repository of its own; inspect it" >&2
+      echo '-'
+      return
+    fi
+    check_nested_super="$(git -C "${check_nested_dir}" rev-parse \
+      --show-superproject-working-tree 2> /dev/null)"
+    if [ -n "${check_nested_super}" ]; then
+      check_nested_super="$(physical_path "${check_nested_super}" 2> /dev/null)"
+      case "${check_nested_super}" in
+        "$1" | "$1"/*) return ;;
       esac
-      check_nested_dir="$(dirname -- "${check_nested_git}")"
-      check_nested_top="$(git -C "${check_nested_dir}" rev-parse \
-        --show-toplevel 2> /dev/null)"
-      if [ -n "${check_nested_top}" ]; then
-        check_nested_top="$(physical_path "${check_nested_top}" 2> /dev/null)"
-        if [ "${check_nested_top}" != "${check_nested_dir}" ]; then
-          echo "${SCRIPT_NAME}: refusing to remove $1: it contains ${check_nested_dir}, whose .git git does not use as a repository of its own; inspect it" >&2
-          echo '-'
-          continue
-        fi
-        check_nested_super="$(git -C "${check_nested_dir}" rev-parse \
-          --show-superproject-working-tree 2> /dev/null)"
-        if [ -n "${check_nested_super}" ]; then
-          check_nested_super="$(physical_path "${check_nested_super}" 2> /dev/null)"
-          case "${check_nested_super}" in
-            "$1" | "$1"/*) continue ;;
-          esac
-        fi
-        check_nested_gitdir="$(git -C "${check_nested_dir}" rev-parse \
-          --path-format=absolute --git-dir 2> /dev/null)"
-        check_nested_common="$(git -C "${check_nested_dir}" rev-parse \
-          --path-format=absolute --git-common-dir 2> /dev/null)"
-        if [ -z "${check_nested_super}" ] && [ -n "${check_nested_gitdir}" ] \
-          && [ "${check_nested_gitdir}" != "${check_nested_common}" ]; then
-          echo "${SCRIPT_NAME}: refusing to remove $1: it contains the worktree ${check_nested_dir}, which must be removed first" >&2
-          echo '-'
-          continue
-        fi
-      fi
-      # Git cannot use a `.git` whose top level it cannot find, and
-      # `remove_branch_directory` refuses such a directory and says why.
-      # Standard input is /dev/null, because the loop reads its own, and
-      # standard output is standard error, because the loop's output is for
-      # refusals alone.
-      if ! (check_only=1 && remove_branch_directory "${check_nested_dir}") \
-        < /dev/null >&2; then
-        echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which the check above refuses to remove" >&2
-        echo '-'
-      fi
-    done)"
-  if [ -n "${check_nested_refusals}" ]; then
-    remove_refusals=1
+    fi
+    check_nested_gitdir="$(git -C "${check_nested_dir}" rev-parse \
+      --path-format=absolute --git-dir 2> /dev/null)"
+    check_nested_common="$(git -C "${check_nested_dir}" rev-parse \
+      --path-format=absolute --git-common-dir 2> /dev/null)"
+    if [ -z "${check_nested_super}" ] && [ -n "${check_nested_gitdir}" ] \
+      && [ "${check_nested_gitdir}" != "${check_nested_common}" ]; then
+      echo "${SCRIPT_NAME}: refusing to remove $1: it contains the worktree ${check_nested_dir}, which must be removed first" >&2
+      echo '-'
+      return
+    fi
+  fi
+  # Git cannot use a `.git` whose top level it cannot find, and
+  # `remove_branch_directory` refuses such a directory and says why.
+  # Standard input is /dev/null, because the loop reads its own, and
+  # standard output is standard error, because the loop's output is for
+  # refusals alone.
+  if ! (check_only=1 && remove_branch_directory "${check_nested_dir}") \
+    < /dev/null >&2; then
+    echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which the check above refuses to remove" >&2
+    echo '-'
   fi
 }
 
