@@ -1131,6 +1131,27 @@ class ClassifyTest(unittest.TestCase):
         output = GRADLE_PART_RE.sub("", output)
         return status, "" if output == "not transient" else output
 
+    def test_first_test_failure(self) -> None:
+        """A log of a failed Gradle test yields the first test that failed, on its own line."""
+        log = (
+            "ATest > t() FAILED\n    java.lang.AssertionError: expected 1\n"
+            "        at ATest.t(ATest.java:3)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        self.assertEqual(
+            self.classify(log),
+            (
+                1,
+                (
+                    "not transient; Gradle task :test failed: There were failing tests.;"
+                    " failed tests: ATest.t\n"
+                    "    first test failure: ATest > t(): java.lang.AssertionError: expected 1"
+                ),
+            ),
+        )
+
     def test_gradle_failure(self) -> None:
         """A log of a failed Gradle build yields the task that failed and the first error."""
         log = (
@@ -4472,6 +4493,16 @@ class ExamineLogTest(unittest.TestCase):
                 "ATest > t() FAILED\nBTest > t() FAILED\nATest > t() PASSED\n" + report,
                 "failed tests: BTest.t",
             ),
+            # examine_log names a test that failed in one task, even if a test of the same
+            # name passed later in another task, as of another subproject, and it names a
+            # test once if it failed in several tasks.
+            (
+                (
+                    "> Task :a:test\nATest > t() FAILED\n> Task :b:test\nATest > t() PASSED\n"
+                    f"BTest > t() FAILED\n> Task :c:test\nBTest > t() FAILED\n{report}"
+                ),
+                "failed tests: ATest.t, BTest.t",
+            ),
             # examine_log omits a test that failed in an earlier run of Gradle by
             # gradlew-retry.
             (f"ATest > t() FAILED\n{GRADLEW_RETRYING}\n{report}", None),
@@ -4564,6 +4595,46 @@ class ExamineLogTest(unittest.TestCase):
             (
                 "ATest > t() FAILED\n    java.lang.Error: x\n    BTest > t() PASSED\n" + report,
                 "ATest > t(): java.lang.Error: x",
+            ),
+            # examine_log stops at a line of a stack trace whose frame names a module's
+            # version, or a Kotlin method whose name has spaces.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: x\n"
+                    "        at org.junit.jupiter.api@5.10.0/org.junit.Assert.fail"
+                    f"(Assert.java:89)\n{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: x",
+            ),
+            (
+                (
+                    "ATest > adds two numbers() FAILED\n    java.lang.AssertionError: x\n"
+                    f"        at ATest.adds two numbers(ATest.kt:3)\n{report}"
+                ),
+                "ATest > adds two numbers(): java.lang.AssertionError: x",
+            ),
+            # examine_log names the test whose first failure comes first, even if an
+            # earlier line reports that another failed test passed.
+            (
+                "ATest > t() PASSED\nBTest > t() FAILED\n    b\nATest > t() FAILED\n    a\n"
+                + report,
+                "BTest > t(): b",
+            ),
+            # examine_log names a test that failed in one task, even if a test of the same
+            # name passed later in another task.
+            (
+                (
+                    "> Task :a:test\nATest > t() FAILED\n    boom\n"
+                    f"> Task :b:test\nATest > t() PASSED\n{report}"
+                ),
+                "ATest > t(): boom",
+            ),
+            # examine_log finds the build by the lines that are not comments, so a comment
+            # that resembles Gradle's report, as `set -o verbose` echoes it, does not hide
+            # the build's failed tests.
+            (
+                f"ATest > t() FAILED\n    a\n{report}\n# FAILURE: Build failed in an echoed script",
+                "ATest > t(): a",
             ),
             # examine_log reports no test if Gradle reports no failure.
             ("ATest > t() FAILED\n    message\nBUILD SUCCESSFUL in 3s", None),
