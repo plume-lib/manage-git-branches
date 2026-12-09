@@ -15,6 +15,9 @@
 #  * In a chain, `git-push-to` holds the lock of a directory only while the
 #    chain works there, and with --rebase until it has rebased the next
 #    directory onto it.
+#  * A chain refuses its first directory if another script changes the
+#    directory after the check of every directory, before any pull, and
+#    before the chain reaches the directory.
 #  * Under bash, SIGINT releases the locks of a script that calls
 #    `make_temp_dir` before `init_working_tree_locks`.
 #
@@ -292,6 +295,45 @@ done
 if [ -n "$(ls "${workdir}/tmp")" ]; then
   fail "git-push-to left files in its temporary directory: $(ls "${workdir}/tmp")"
 fi
+
+# Before any pull, a chain checks each directory for uncommitted changes and
+# releases the directory's lock, so another script can change the chain's
+# first directory before the chain reaches it.  The fsmonitor hook of
+# chain-feature, which `git status` runs when the chain checks chain-feature,
+# stands in for that script:  once, it edits a tracked file of chain-main,
+# which the chain has just checked.  It then fails, so that `git status`
+# examines the working tree itself.
+cat > "${workdir}/fsmonitor-hook" << EOF
+#!/bin/sh
+if [ ! -e '${workdir}/fsmonitor-edited' ]; then
+  : > '${workdir}/fsmonitor-edited'
+  echo 'an edit after the check' > '${workdir}/chain-main/file.txt'
+fi
+exit 1
+EOF
+chmod +x "${workdir}/fsmonitor-hook"
+git -C "${workdir}/chain-feature" config core.fsmonitor "${workdir}/fsmonitor-hook"
+main_head="$(git -C "${workdir}/chain-main" rev-parse HEAD)"
+feature_head="$(git -C "${remote}" rev-parse feature)"
+change_main "a change on main for the chain that another script edits"
+if TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-push-to" --no-llm --nocompile --noformat \
+  "${workdir}/chain-main" "${workdir}/chain-feature" > /dev/null 2> "${workdir}/errors"; then
+  fail "git-push-to succeeded from a directory that another script changed after the check"
+fi
+if [ ! -e "${workdir}/fsmonitor-edited" ]; then
+  fail "the fsmonitor hook of chain-feature did not edit chain-main"
+fi
+if ! grep -q "failed to push ${workdir}/chain-main into ${workdir}/chain-feature, while checking ${workdir}/chain-main for uncommitted changes" "${workdir}/errors"; then
+  fail "git-push-to did not say that it found uncommitted changes in chain-main"
+fi
+if [ "$(git -C "${workdir}/chain-main" rev-parse HEAD)" != "${main_head}" ]; then
+  fail "git-push-to pulled chain-main, which another script changed after the check"
+fi
+if [ "$(git -C "${remote}" rev-parse feature)" != "${feature_head}" ]; then
+  fail "git-push-to pushed from chain-main, which another script changed after the check"
+fi
+git -C "${workdir}/chain-feature" config --unset core.fsmonitor
+git -C "${workdir}/chain-main" checkout -q -- file.txt
 
 # Under bash, the /bin/sh of macOS, a script that calls `make_temp_dir`
 # before `init_working_tree_locks`, as `crreview-resolve-all` does, releases
