@@ -2019,10 +2019,15 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
     that depend on it, wrong; and their stated landing order is what must be corrected to
     break the cycle.  So the description of such a PR gains or loses no landing-order line,
     and no other description gains or loses a line that names such a PR, except that a line
-    that names a PR that is no longer open is removed.  A PR that the config excludes is
-    still open.  For example, if PRs 1 and 2 are in a cycle, and PR 3's description says
-    "Land before #1.", it keeps that line, even though PR 1's direct prerequisites do not
-    include PR 3.
+    that names a PR that is no longer open is removed.  For example, if PRs 1 and 2 are in a
+    cycle, and PR 3's description says "Land before #1.", it keeps that line, even though PR
+    1's direct prerequisites do not include PR 3.
+
+    A PR that the config excludes is still open, but the dependency analysis ignores it.  So
+    description_updates does not update the excluded PR's description, no description gains
+    a line that names the excluded PR, and each description keeps its lines that name the
+    excluded PR.  Because the analysis ignores each such line, description_updates prints a
+    warning to standard error about it.
 
     Returns:
         A DescriptionUpdate for each such PR description.
@@ -2038,7 +2043,18 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
                     file=sys.stderr,
                 )
             affected = model.cycle_affected
-            parsed = [p for line in body.splitlines() if (p := landing_line(line, model.repo.gh))]
+            # Each landing-order line of the description, and the result of landing_line on it.
+            lines = [
+                (line, p) for line in body.splitlines() if (p := landing_line(line, model.repo.gh))
+            ]
+            parsed = [p for _, p in lines]
+            for line, (_, ref) in lines:
+                if ref.startswith("#") and int(ref[1:]) in model.excluded & set(model.repo.prs):
+                    print(
+                        f"pr-status: warning: {model.repo.url(n)}: the dependency analysis"
+                        f" ignores a landing-order line that names an excluded PR: {line}",
+                        file=sys.stderr,
+                    )
             # The PRs in this repository that are open, including excluded ones, and that the
             # description's "Land after" lines and its "Land before" lines name.
             said = {
@@ -2052,8 +2068,12 @@ def description_updates(models: list[Model]) -> list[DescriptionUpdate]:
                 external = [e for e in model.external[n] if e in said_after]
             else:
                 unit = model.unit[n]
-                prerequisites = model.direct[n] - unit
-                dependents = (model.dependents[n] - affected - unit) | (said["before"] & affected)
+                prerequisites = (model.direct[n] - unit) | (said["after"] & model.excluded)
+                dependents = (
+                    (model.dependents[n] - affected - unit)
+                    | (said["before"] & affected)
+                    | (said["before"] & model.excluded)
+                )
                 external = model.external[n]
             updated = updated_pr_description(body, model.repo, prerequisites, dependents, external)
             if updated != body:
