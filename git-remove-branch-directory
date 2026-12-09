@@ -2160,7 +2160,11 @@ remove_branch_directory() {
     # copies of such commits, such as `refs/pr/123`, as `pull_holders`
     # decides.  A clone used for reviewing can hold hundreds of them.
     # `pull_holders` runs in this shell, not in a command substitution, so
-    # that what it learns from GitHub serves the next directory too.
+    # that what it learns from GitHub serves the next directory too.  The
+    # check of a nested repository runs in a subshell, as
+    # `check_nested_repositories` explains, so what `pull_holders` learns
+    # there serves neither the directory that contains it nor the next
+    # nested repository.
     remove_surviving="$(surviving_refs "${remove_kind}")"
     # shellcheck disable=SC2086 # The revisions are meant to be split.
     pull_holders "${remove_dir}" ${remove_surviving}
