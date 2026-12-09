@@ -1131,6 +1131,27 @@ class ClassifyTest(unittest.TestCase):
         output = GRADLE_PART_RE.sub("", output)
         return status, "" if output == "not transient" else output
 
+    def test_first_test_failure(self) -> None:
+        """A log of a failed Gradle test yields the first test that failed, on its own line."""
+        log = (
+            "ATest > t() FAILED\n    java.lang.AssertionError: expected 1\n"
+            "        at ATest.t(ATest.java:3)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        self.assertEqual(
+            self.classify(log),
+            (
+                1,
+                (
+                    "not transient; Gradle task :test failed: There were failing tests.;"
+                    " failed tests: ATest.t\n"
+                    "    first test failure: ATest > t(): java.lang.AssertionError: expected 1"
+                ),
+            ),
+        )
+
     def test_gradle_failure(self) -> None:
         """A log of a failed Gradle build yields the task that failed and the first error."""
         log = (
@@ -1240,6 +1261,16 @@ class ClassifyTest(unittest.TestCase):
             ),
             ("We stopped hearing from agent Azure Pipelines 3.", None),
             ("The runner has received a shutdown signal.", None),
+            # An HTTP error that a Python program did not handle, unlike one that only made
+            # Python warn when it cleaned up the error.
+            (
+                (
+                    "Traceback (most recent call last):\n"
+                    '  File "/src/fetch.py", line 9, in <module>\n'
+                    "urllib.error.HTTPError: HTTP Error 503: Service Unavailable"
+                ),
+                None,
+            ),
             # A JVM crash, in a test's output that Gradle indents.
             (
                 (
@@ -1554,6 +1585,39 @@ class ClassifyTest(unittest.TestCase):
                 "      java.net.UnknownHostException\n"
                 "      java.net.URI\n"
                 "BUILD FAILED in 7m 52s"
+            ),
+            # A test of the handling of an HTTP error made Python warn when it cleaned up the
+            # error, after unittest's progress dots, but no test failed.
+            (
+                "........../usr/lib/python3.14/tempfile.py:484: ResourceWarning: Implicitly"
+                " cleaning up <HTTPError 503: 'Service Unavailable'>\n"
+                "  _warnings.warn(self.warn_message, ResourceWarning)\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # Python warned at shutdown, when it cleaned up an HTTP error, so the warning
+            # names no Python source file.
+            (
+                "sys:1: ResourceWarning: Implicitly cleaning up"
+                " <HTTPError 503: 'Service Unavailable'>\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # Python warned in a frozen module, whose name is not a file name.
+            (
+                "<frozen importlib._bootstrap>:488: DeprecationWarning: Service Unavailable\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # `-W error` turned the warning into an exception, which fails every run.
+            (
+                "Traceback (most recent call last):\n"
+                '  File "/usr/lib/python3.14/tempfile.py", line 484, in _cleanup\n'
+                "ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>"
+            ),
+            # pytest's `filterwarnings = error` turned the warning into a test failure.
+            (
+                "E   pytest.PytestUnraisableExceptionWarning: Exception ignored in: <function>\n"
+                "E   ResourceWarning: Implicitly cleaning up"
+                " <HTTPError 503: 'Service Unavailable'>\n"
+                "FAILED tests/test_fetch.py::test_503 - pytest.PytestUnraisableExceptionWarning"
             ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
@@ -3654,6 +3718,28 @@ class CircleciTest(RerunTestCase):
         )
         self.assertIn("job42: not transient\n", output)
 
+    def test_first_test_failure(self) -> None:
+        """rerun-failed-ci reports the failure message of a job's first failed Gradle test."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(4)}"
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed")])
+        s.circleci_job(
+            41,
+            "ATest > t() FAILED\n    java.lang.AssertionError: expected 1\n"
+            "        at ATest.t(ATest.java:3)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:",
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "job41: not transient; Gradle task :test failed: There were failing tests.;"
+            " failed tests: ATest.t\n"
+            "    first test failure: ATest > t(): java.lang.AssertionError: expected 1\n",
+            output,
+        )
+
     def test_compiler_error(self) -> None:
         """A job whose log shows a compiler's error is reported with the error."""
         s = self.server
@@ -4450,6 +4536,16 @@ class ExamineLogTest(unittest.TestCase):
                 "ATest > t() FAILED\nBTest > t() FAILED\nATest > t() PASSED\n" + report,
                 "failed tests: BTest.t",
             ),
+            # examine_log names a test that failed in one task, even if a test of the same
+            # name passed later in another task, as of another subproject, and it names a
+            # test once if it failed in several tasks.
+            (
+                (
+                    "> Task :a:test\nATest > t() FAILED\n> Task :b:test\nATest > t() PASSED\n"
+                    f"BTest > t() FAILED\n> Task :c:test\nBTest > t() FAILED\n{report}"
+                ),
+                "failed tests: ATest.t, BTest.t",
+            ),
             # examine_log omits a test that failed in an earlier run of Gradle by
             # gradlew-retry.
             (f"ATest > t() FAILED\n{GRADLEW_RETRYING}\n{report}", None),
@@ -4471,6 +4567,123 @@ class ExamineLogTest(unittest.TestCase):
                 if expected:
                     self.assertEqual(examination.gradle, failure)
                     self.assertEqual(examination.not_transient_suffix(), f"; {failure}; {expected}")
+
+    def test_first_test_failure(self) -> None:
+        """examine_log names the first test that failed, and its failure message."""
+        report = (
+            "> Task :systemTest FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':systemTest'.\n"
+            "> There were failing tests. See the results at: file:///r/\n\n* Try:"
+        )
+        assertion = (
+            "    java.lang.AssertionError: Expected methods not covered (given lines adjust"
+            " goals in\n"
+            "    src/JDKTest.covgoals):\n"
+            "      java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25\n"
+            "        at org.junit.Assert.fail(Assert.java:89)\n"
+            "        at randoop.main.CoverageChecker.checkCoverage(CoverageChecker.java:491)\n"
+        )
+        message = (
+            "java.lang.AssertionError: Expected methods not covered (given lines adjust goals"
+            " in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals(java.lang.Object,"
+            " java.lang.Object) exclude25"
+        )
+        for log, expected in [
+            # examine_log reports the message up to the stack trace.
+            (
+                (
+                    f"ATest > t() PASSED\nRandoopSystemTest > runJDKTest FAILED\n{assertion}"
+                    f"BTest > t() FAILED\n    java.lang.AssertionError\n{report}"
+                ),
+                f"RandoopSystemTest > runJDKTest: {message}",
+            ),
+            # examine_log reports the message after the last report of the first test
+            # that failed, skipping a test that passed when the build retried it.
+            (
+                (
+                    "ATest > t() FAILED\n    old\nBTest > t() FAILED\n    first\n"
+                    "ATest > t() PASSED\nBTest > t() FAILED\n    second\n\n    later\n"
+                    f"{report}"
+                ),
+                "BTest > t(): second",
+            ),
+            # examine_log reports at most MAX_TEST_FAILURE_LINES lines of the message,
+            # and stops at a line that is not indented.
+            (
+                "ATest > t() FAILED\n" + "".join(f"    {i}\n" for i in range(9)) + report,
+                "ATest > t(): 0 1 2 3 4",
+            ),
+            ("ATest > t() FAILED\nnot indented\n" + report, "ATest > t()"),
+            # examine_log reports a line of the message that starts with "at" or "#", and
+            # stops at a line of a stack trace of any form.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: expected\n"
+                    "    at least 3 items\n    # of items: 2\n"
+                    "        at java.base/java.lang.Thread.run(Thread.java:1583)\n"
+                    f"{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: expected at least 3 items # of items: 2",
+            ),
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n        ... 3 more\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            # examine_log stops at a line that is indented less than the message's first
+            # line, and at an indented line that reports a test's result.
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n  other output\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n    BTest > t() PASSED\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            # examine_log stops at a line of a stack trace whose frame names a module's
+            # version, or a Kotlin method whose name has spaces.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: x\n"
+                    "        at org.junit.jupiter.api@5.10.0/org.junit.Assert.fail"
+                    f"(Assert.java:89)\n{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: x",
+            ),
+            (
+                (
+                    "ATest > adds two numbers() FAILED\n    java.lang.AssertionError: x\n"
+                    f"        at ATest.adds two numbers(ATest.kt:3)\n{report}"
+                ),
+                "ATest > adds two numbers(): java.lang.AssertionError: x",
+            ),
+            # examine_log names the test whose first failure comes first, even if an
+            # earlier line reports that another failed test passed.
+            (
+                "ATest > t() PASSED\nBTest > t() FAILED\n    b\nATest > t() FAILED\n    a\n"
+                + report,
+                "BTest > t(): b",
+            ),
+            # examine_log names a test that failed in one task, even if a test of the same
+            # name passed later in another task.
+            (
+                (
+                    "> Task :a:test\nATest > t() FAILED\n    boom\n"
+                    f"> Task :b:test\nATest > t() PASSED\n{report}"
+                ),
+                "ATest > t(): boom",
+            ),
+            # examine_log finds the build by the lines that are not comments, so a comment
+            # that resembles Gradle's report, as `set -o verbose` echoes it, does not hide
+            # the build's failed tests.
+            (
+                f"ATest > t() FAILED\n    a\n{report}\n# FAILURE: Build failed in an echoed script",
+                "ATest > t(): a",
+            ),
+            # examine_log reports no test if Gradle reports no failure.
+            ("ATest > t() FAILED\n    message\nBUILD SUCCESSFUL in 3s", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).test_failure, expected)
 
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""

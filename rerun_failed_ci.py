@@ -62,13 +62,17 @@ holds only a Java class name, such as `java.net.SocketTimeoutException` in a tes
 listing of the classes of the JDK, if the line before it or the line after it also holds
 only a Java class name.  Java prints only the class name of a thrown exception that has
 no message, but the lines around it, such as the name of the failed test and the
-exception's stack trace, are not class names.  A GitHub API response that a
-script of plume-lib/plume-scripts, such as `set-ci-org-and-branch`, prints after a
-warning that the response yields no answer is ignored.  So are the line before the
-warning that names the HTTP status, such as "HTTP 429 (throttled or forbidden)", and the
-lines that the script prints after that line, such as advice to authenticate and the
-messages of `wget`; those lines are ignored even if no warning about the response
-follows them.
+exception's stack trace, are not class names.  This command ignores a line that holds a
+Python warning, such as "tempfile.py:484: ResourceWarning: Implicitly cleaning up
+<HTTPError 503: 'Service Unavailable'>", which a test of the handling of an HTTP error
+can cause.  A warning that Python only prints does not make a program fail, and a
+warning that `-W error` or pytest's `filterwarnings = error` turns into an exception
+makes every run fail.  A GitHub API response that a script of plume-lib/plume-scripts,
+such as `set-ci-org-and-branch`, prints after a warning that the response yields no
+answer is ignored.  So are the line before the warning that names the HTTP status, such
+as "HTTP 429 (throttled or forbidden)", and the lines that the script prints after that
+line, such as advice to authenticate and the messages of `wget`; those lines are ignored
+even if no warning about the response follows them.
 After such a warning, the script usually finds the answer elsewhere and continues, so a
 message in the response, such as "API rate limit exceeded", did not cause a failure.
 The ignored lines are examined if the script then reports that it cannot determine the
@@ -364,7 +368,13 @@ argument of `--tests`) names it:  by its class and its method, as in
 Gradle names some failed test of the class by something other than a method name, as for
 a parameterized test or for a failure of the class's setup, so that the class alone
 selects every test that failed.  A caller can use these suffixes to learn which task
-(and which tests) to run to reproduce the failure, and which error to fix first.
+(and which tests) to run to reproduce the failure, and which error to fix first.  If
+some test failed, then after the job's line this command prints a line that starts with
+"    first test failure: " and names the first test that failed, followed by the first
+lines of its failure message, up to its stack trace, as in "    first test failure:
+RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not covered
+(given lines adjust goals in src/JDKTest.covgoals):
+java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
@@ -425,7 +435,8 @@ reported an error, that `ci-lint-diff` printed a compiler's warning, or that a G
 build failed, it prints "not transient" and the suffixes "; formatting check failed: ",
 "; error: ", "; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
 (or "; Gradle build failed: "), and "; failed tests: " that are described above,
-as in "not transient; error: src/A.java:12: error: cannot find symbol".  It does not
+as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
+line that starts with "    first test failure: " that is described above.  It does not
 recognize a run that its concurrency group cancelled, because that requires asking
 GitHub about newer runs.  The exit status is 0 if every LOG-FILE shows a transient
 failure, and 1 otherwise.
@@ -591,6 +602,28 @@ GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(\(\))?")
 GRADLE_CLASS_FAILURE_NAMES = frozenset({"classMethod", "initializationError"})
 # The most tests that failed_tests names.
 MAX_FAILED_TESTS = 10
+# Matches the line in which Gradle starts the output of a task, as in "> Task :checker:test"
+# or "> Task :checker:test FAILED".  Group 1 is the task's path, as in ":checker:test".
+GRADLE_TASK_RE = re.compile(r"\s*> Task (:\S*)")
+# Matches a line of a stack trace, as in "        at org.junit.Assert.fail(Assert.java:89)",
+# "        at java.base/java.lang.Thread.run(Thread.java:1583)",
+# "        at org.junit.jupiter.api@5.10.0/org.junit.Assert.fail(Assert.java:89)",
+# "        at ATest.adds two numbers(ATest.kt:3)" (a Kotlin method whose name has spaces),
+# "        at jdk.proxy2/jdk.proxy2.$Proxy5.run(Unknown Source)", or "        ... 3 more",
+# but not a line of a failure message that starts with "at", as in "    at least 3 items".
+# In a line of a stack trace, "at" is followed by the qualified name of the method's
+# class, which can follow names of a class loader and a module, each followed by "/", as
+# in "app//" or "java.base/"; then "." and the method's name, which does not start with a
+# space; then the frame's location in parentheses:  a file name and a line number, as in
+# "(Assert.java:89)", a file name alone, as in "(Assert.java)", "(Unknown Source)", or
+# "(Native Method)".
+STACK_TRACE_LINE_RE = re.compile(
+    r"\s+(?:at (?:[^\s/()]*/)*[\w$]+(?:\.[\w$]+)*\.(?:<\w+>|[^\s.()/;\[\]<>:\\][^.()/;\[\]<>:\\]*)"
+    r"\((?:[^()]*:\d+|[^()]*\.\w+|Unknown Source|Native Method)\)\s*$"
+    r"|\.\.\. \d+ more\s*$)"
+)
+# The most lines of a failure message that first_test_failure reports.
+MAX_TEST_FAILURE_LINES = 5
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
 # from javac or "src/a.c:3:5: error: expected ';'" from a C compiler, but not a warning.
 COMPILER_ERROR_RE = re.compile(r":\d+(?::\d+)?: error: ")
@@ -699,6 +732,18 @@ GIT_ERROR_MESSAGE_RE = re.compile(r"^\s*(error|fatal|send-pack|fetch-pack): ")
 # Matches a line that holds only a fully qualified Java class name, such as
 # "java.net.SocketTimeoutException", and whitespace.
 JAVA_CLASS_NAME_LINE_RE = re.compile(r"\s*[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+\s*")
+
+# Matches a line that contains a Python warning category, such as "ResourceWarning" or
+# "urllib3.exceptions.InsecureRequestWarning", followed by ": ", at the start of the line
+# or after whitespace.  The line can be a warning that Python's `warnings` module prints,
+# in the form "FILE:LINE: CATEGORY: MESSAGE", as in "/usr/lib/python3.14/tempfile.py:484:
+# ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>", where
+# FILE can also be a name such as "sys" or "<frozen importlib._bootstrap>" and a test
+# runner's progress output, such as unittest's dots, can precede FILE.  The line can
+# also be the last line of a traceback of a warning that `-W error` turns into an
+# exception, as in "ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service
+# Unavailable'>", possibly after a prefix such as pytest's "E   ".
+PYTHON_WARNING_RE = re.compile(r"(?:^|\s)(?:\w+\.)*[A-Z]\w*Warning: ")
 
 # Matches a line that contains the Checker Framework's warning that type-checking one
 # method or class took too long, as in "Foo.java:201: warning:
@@ -1435,29 +1480,37 @@ def omit_warned_responses(lines: list[str]) -> list[str]:
     return result
 
 
-def examined_lines(log: str, traces: bool = False) -> list[str]:
-    """Return the lines of the given log that are examined for a transient failure.
+class ExaminedLine(NamedTuple):
+    """A line of a log that examined_log_lines returns."""
 
-    Shell trace lines in the log are omitted unless `traces` is true, and so are the
-    scripts that Azure Pipelines (between "Script contents:" and "Starting Command
-    Output") and GitHub Actions (between "##[group]Run" and "##[endgroup]") echo before
-    running a step.  The lines that COMMENT_LINE_RE matches, such as shell comments, are
-    omitted too, except for two kinds of tool output:  the diagnostics that immediately
-    follow a TAP line that reports a failed test ("not ok"), up to the next line that
-    COMMENT_LINE_RE does not match, and a Java virtual machine's fatal error report up to
-    the line that gives the JVM's version, which follows the line that names the signal
-    that crashed the JVM.  Other lines, such as another process's output, can come
-    between the lines of the report.
-    The GitHub API responses that scripts of plume-lib/plume-scripts warn about are
-    omitted, as `omit_warned_responses` describes.
+    text: str
+    """The line, as `normalize-log` prints it."""
+    comment: bool
+    """True if COMMENT_LINE_RE matches the line and the line is not the output of a tool
+    that examined_log_lines recognizes."""
+
+
+def examined_log_lines(log: str) -> list[ExaminedLine]:
+    """Return the lines of the given log that are examined for a transient failure, and comments.
+
+    The result omits the scripts that Azure Pipelines (between "Script contents:" and
+    "Starting Command Output") and GitHub Actions (between "##[group]Run" and
+    "##[endgroup]") echo before running a step.  It includes the log's shell trace lines,
+    as `set -x` prints them.  This procedure marks as a comment each line that
+    COMMENT_LINE_RE matches, such as a shell comment, except for two kinds of tool
+    output:  the diagnostics that immediately follow a TAP line that reports a failed
+    test ("not ok"), up to the next line that COMMENT_LINE_RE does not match, and a Java
+    virtual machine's fatal error report up to the line that gives the JVM's version,
+    which follows the line that names the signal that crashed the JVM.  Other lines, such
+    as another process's output, can come between the lines of the report.  The result
+    omits the GitHub API responses that scripts of plume-lib/plume-scripts warn about, as
+    `omit_warned_responses` describes.
 
     Args:
         log: a log of the failed steps of a CI job.
-        traces: True if the result includes the log's shell trace lines, as `set -x`
-            prints them, except those in an omitted script.
 
     Returns:
-        The examined lines, as `normalize-log` prints them.
+        The examined lines.
     """
     result = []
     end_of_echo = None
@@ -1482,10 +1535,30 @@ def examined_lines(log: str, traces: bool = False) -> list[str]:
             in_jvm_report = False
         if TAP_NOT_OK_RE.match(line):
             in_tap_diagnostics = True
-        is_trace = bool(TRACE_LINE_RE.match(line)) and not traces
-        if not (end_of_echo or is_trace or (is_comment and not is_output)):
-            result.append(line)
+        if not end_of_echo:
+            result.append(ExaminedLine(line, is_comment and not is_output))
     return result
+
+
+def examined_lines(log: str, traces: bool = False) -> list[str]:
+    """Return the lines of the given log that are examined for a transient failure.
+
+    The result is the lines that examined_log_lines returns, without the lines that it
+    marks as comments, and without shell trace lines unless `traces` is true.
+
+    Args:
+        log: a log of the failed steps of a CI job.
+        traces: True if the result includes the log's shell trace lines, as `set -x`
+            prints them, except those in an omitted script.
+
+    Returns:
+        The examined lines, as `normalize-log` prints them.
+    """
+    return [
+        line.text
+        for line in examined_log_lines(log)
+        if not line.comment and (traces or not TRACE_LINE_RE.match(line.text))
+    ]
 
 
 def searched_locations(lines: list[str]) -> list[str]:
@@ -2237,11 +2310,11 @@ def transient_reason(lines: list[str]) -> str | None:
     Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
-    Of those lines, one shows a transient failure if it matches TRANSIENT_RE and
-    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
-    shows a transient failure, the result is as for slow_typechecking_reason or, if that
-    is None, as for missing_artifacts_reason or, if that is None, as for
-    maven_missing_artifacts_reason.
+    Of those lines, one shows a transient failure if it matches TRANSIENT_RE,
+    PYTHON_WARNING_RE does not match it, and is_recurring_git_refusal and
+    is_class_name_listing return False for it.  If no line shows a transient failure,
+    the result is as for slow_typechecking_reason or, if that is None, as for
+    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2257,6 +2330,7 @@ def transient_reason(lines: list[str]) -> str | None:
     for i, line in enumerate(last_run):
         if (
             TRANSIENT_RE.search(line)
+            and not PYTHON_WARNING_RE.search(line)
             and not is_recurring_git_refusal(last_run, i)
             and not is_class_name_listing(last_run, i)
         ):
@@ -2307,6 +2381,9 @@ class GradleBuild(NamedTuple):
     output: list[str]
     """The lines that the build printed before its report of failures, such as the lines
     in which Gradle reports that tests failed."""
+    start: int
+    """The index of output's first line in the lines that last_gradle_build examines,
+    or if output is empty, the index of report's first line."""
     report: list[str]
     """The lines from the line that GRADLE_REPORT_RE matches to the end of the last run of
     Gradle by `gradlew-retry`."""
@@ -2332,6 +2409,8 @@ def last_gradle_build(lines: list[str]) -> GradleBuild:
         report is all of the last run of Gradle.
     """
     last_run = last_gradle_run(lines)
+    # The index in `lines` of last_run's first line.
+    offset = len(lines) - len(last_run)
     report_start = max(
         (i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)), default=0
     )
@@ -2343,7 +2422,9 @@ def last_gradle_build(lines: list[str]) -> GradleBuild:
         ),
         default=0,
     )
-    return GradleBuild(last_run[build_start:report_start], last_run[report_start:])
+    return GradleBuild(
+        last_run[build_start:report_start], offset + build_start, last_run[report_start:]
+    )
 
 
 def gradle_failure(lines: list[str]) -> str | None:
@@ -2389,14 +2470,71 @@ def gradle_failure(lines: list[str]) -> str | None:
     return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 
 
+class GradleTest(NamedTuple):
+    """A test that a build by Gradle reports in a line that GRADLE_TEST_RESULT_RE matches."""
+
+    task: str | None
+    """The task that ran the test, as in ":checker:test", as the last earlier line that
+    GRADLE_TASK_RE matches names it, or None if no earlier line names a task."""
+    cls: str
+    """The test's class, by its simple name, as in "ValueTest", or by its fully
+    qualified name, as in "org.example.FooTest"."""
+    rest: str
+    """The rest of the test's name, after its class, as in "testFoo()"."""
+
+
+class GradleTestResult(NamedTuple):
+    """The result of a test, as the lines in which a build by Gradle reports the test give it."""
+
+    failed: bool
+    """True if the last line that reports the test reports "FAILED"."""
+    last: int
+    """The index of the last line that reports the test, as in the output that
+    gradle_test_results examines."""
+    first_failure: int | None
+    """The index of the first line that reports that the test failed, or None if no line
+    does."""
+
+
+def gradle_test_results(output: list[str]) -> dict[GradleTest, GradleTestResult]:
+    """Return the result of each test that `output` reports.
+
+    A test's result is that of the last line that GRADLE_TEST_RESULT_RE matches for the
+    test.  A plugin that retries a failed test, such as org.gradle.test-retry, reports
+    "PASSED" for the test if a retry passes, but only if the build logs the tests that
+    pass.  A test of one task is distinct from a test of the same name of another task,
+    as of another subproject, because one of them can fail while the other passes.
+
+    Args:
+        output: the output of a build by Gradle, as in the GradleBuild that
+            last_gradle_build returns.
+
+    Returns:
+        A map from each test to its result, in the order of the first lines that report
+        the tests.
+    """
+    results: dict[GradleTest, GradleTestResult] = {}
+    task = None
+    for i, line in enumerate(output):
+        if match := GRADLE_TASK_RE.match(line):
+            task = match[1]
+        elif match := GRADLE_TEST_RESULT_RE.match(line):
+            test = GradleTest(task, match[1], match[2])
+            failed = match[3] == "FAILED"
+            earlier = results.get(test)
+            first_failure = earlier.first_failure if earlier else None
+            if failed and first_failure is None:
+                first_failure = i
+            results[test] = GradleTestResult(failed, i, first_failure)
+    return results
+
+
 def failed_tests(lines: list[str]) -> str | None:
     """Return the tests that failed in the last failed build by Gradle in `lines`.
 
     This procedure examines only the output of the build that last_gradle_build returns,
-    which is the build that gradle_failure describes.  A test failed if the last line that
-    GRADLE_TEST_RESULT_RE matches for the test reports "FAILED".  A plugin that retries a
-    failed test, such as org.gradle.test-retry, reports "PASSED" for the test if a retry
-    passes, but only if the build logs the tests that pass.
+    which is the build that gradle_failure describes.  A test failed if its result, as
+    gradle_test_results returns it, says that it failed.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2421,17 +2559,12 @@ def failed_tests(lines: list[str]) -> str | None:
         as in "failed tests: ATest.t, ..., JTest.t, and 2 more".  The text names at
         least one test, and it is truncated to 300 characters.
     """
-    # Maps each test, by its class and the rest of its name, to the result in the last
-    # line that reports the test, "FAILED" or "PASSED".
-    results: dict[tuple[str, str], str] = {}
-    for line in last_gradle_build(lines).output:
-        if match := GRADLE_TEST_RESULT_RE.match(line):
-            results[match[1], match[2]] = match[3]
+    results = gradle_test_results(last_gradle_build(lines).output)
     # The classes of which Gradle names some test in the form of JUnit 5, as in "testFoo()".
     junit5_classes = {
-        cls
-        for cls, rest in results
-        if (match := GRADLE_TEST_METHOD_RE.fullmatch(rest)) and match[2]
+        test.cls
+        for test in results
+        if (match := GRADLE_TEST_METHOD_RE.fullmatch(test.rest)) and match[2]
     }
 
     def method_filter(cls: str, rest: str) -> str | None:
@@ -2454,20 +2587,20 @@ def failed_tests(lines: list[str]) -> str | None:
             return None
         return f"{cls}.{match[1]}"
 
-    # Maps each failed test, by its class and the rest of its name, to the name by which
-    # a Gradle test filter selects it by its method, as in "ValueTest.testFoo", or to None
-    # if a filter cannot select it by its method.
+    # Maps each failed test to the name by which a Gradle test filter selects it by its
+    # method, as in "ValueTest.testFoo", or to None if a filter cannot select it by its
+    # method.
     methods = {
-        (cls, rest): method_filter(cls, rest)
-        for (cls, rest), result in results.items()
-        if result == "FAILED"
+        test: method_filter(test.cls, test.rest)
+        for test, result in results.items()
+        if result.failed
     }
     # The classes of the failed tests that a filter cannot select by their methods.
-    whole_classes = {cls for (cls, _), method in methods.items() if method is None}
+    whole_classes = {test.cls for test, method in methods.items() if method is None}
     tests = list(
         dict.fromkeys(
-            method if method is not None and cls not in whole_classes else cls
-            for (cls, _), method in methods.items()
+            method if method is not None and test.cls not in whole_classes else test.cls
+            for test, method in methods.items()
         )
     )
     if not tests:
@@ -2492,6 +2625,76 @@ def failed_tests(lines: list[str]) -> str | None:
     while count > 1 and len(text(count)) > 300:
         count -= 1
     return text(count)[:300]
+
+
+def first_test_failure(lines: list[ExaminedLine]) -> str | None:
+    """Return the first test that failed in the last failed build by Gradle in `lines`, and why.
+
+    This procedure examines the same output, and finds the same failed tests, as
+    failed_tests does for the lines of `lines` that are not comments, but the output
+    includes the comments between them.  The first test that failed is the failed test
+    whose first report of a failure comes first.  The failure message of a test is the
+    indented lines that follow the last line that reports the test, up to the first
+    line that STACK_TRACE_LINE_RE matches, a blank line, a line that is indented less
+    than the message's first line, or a line that GRADLE_TEST_RESULT_RE matches after its
+    indentation, and at most MAX_TEST_FAILURE_LINES of them.  The message includes a line
+    of other output that comes between the lines of the message, if the line is indented
+    as much as the message's first line, as a test's printing can be.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_log_lines
+            returns them, without shell trace lines.  The lines include comments, so that
+            the message includes a line that starts with "#", as in "    # of items: 3".
+
+    Returns:
+        The first test that failed, as Gradle names it, as in "RandoopSystemTest >
+        runJDKTest", followed by ": " and its failure message, with the lines of the
+        message stripped of leading and trailing white space and separated by " ", as in
+        "RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not
+        covered"; or None if no test failed.  The text omits ": " if the failure message
+        is empty, and this procedure truncates the text to 300 characters.
+    """
+    # The index in `lines` of each line that is not a comment.
+    uncommented = [i for i, line in enumerate(lines) if not line.comment]
+    build = last_gradle_build([lines[i].text for i in uncommented])
+    # The output of the build, as indexes in `lines`:  from the line after the last line
+    # that is not a comment and precedes the build, to the first line that is not a
+    # comment and follows the build's output.
+    start = uncommented[build.start - 1] + 1 if build.start else 0
+    end = build.start + len(build.output)
+    output = [
+        line.text
+        for line in lines[start : uncommented[end] if end < len(uncommented) else len(lines)]
+    ]
+    results = gradle_test_results(output)
+    # Maps each failed test to the index in `output` of its first report of a failure.
+    first_failures = {
+        test: result.first_failure
+        for test, result in results.items()
+        if result.failed and result.first_failure is not None
+    }
+    if not first_failures:
+        return None
+    test = min(first_failures, key=first_failures.__getitem__)
+    message: list[str] = []
+    # The length of the indentation of the message's first line.
+    indentation = 0
+    for line in output[results[test].last + 1 :]:
+        stripped = line.lstrip()
+        if (
+            len(message) == MAX_TEST_FAILURE_LINES
+            or not stripped
+            or stripped == line
+            or (message and len(line) - len(stripped) < indentation)
+            or STACK_TRACE_LINE_RE.match(line)
+            or GRADLE_TEST_RESULT_RE.match(stripped)
+        ):
+            break
+        if not message:
+            indentation = len(line) - len(stripped)
+        message.append(stripped.rstrip())
+    name = f"{test.cls} > {test.rest}"
+    return (f"{name}: {' '.join(message)}" if message else name)[:300]
 
 
 def compiler_error_index(lines: list[str]) -> int | None:
@@ -2613,6 +2816,8 @@ class LogExamination(NamedTuple):
             not show that `ci-lint-diff` printed error.
         tests: the tests that failed, as failed_tests returns them,
             or None if gradle is None or if the log shows no failed test.
+        test_failure: the first test that failed, and its failure message, as
+            first_test_failure returns them, or None if tests is None.
     """
 
     transient: str | None
@@ -2621,6 +2826,7 @@ class LogExamination(NamedTuple):
     gradle: str | None
     lint_diff: str | None = None
     tests: str | None = None
+    test_failure: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2663,7 +2869,8 @@ def examine_log(log: str) -> LogExamination:
     some line of it matches TRANSIENT_RE, because the formatting check, the compiler, or
     `ci-lint-diff` fails the same way when the job is rerun.  The lines that
     `examined_lines` omits are ignored, except that shell trace lines show which lines
-    `ci-lint-diff` printed.
+    `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can be part
+    of a test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -2671,7 +2878,8 @@ def examine_log(log: str) -> LogExamination:
     Returns:
         What the log shows.
     """
-    traced_lines = examined_lines(log, traces=True)
+    log_lines = examined_log_lines(log)
+    traced_lines = [line.text for line in log_lines if not line.comment]
     # The index in traced_lines of each line that is not a shell trace line.
     untraced = [i for i, line in enumerate(traced_lines) if not TRACE_LINE_RE.match(line)]
     lines = [traced_lines[i] for i in untraced]
@@ -2696,7 +2904,12 @@ def examine_log(log: str) -> LogExamination:
     transient = None if formatting or error else transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
-    return LogExamination(transient, formatting, error, gradle, lint_diff, tests)
+    test_failure = (
+        first_test_failure([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
+        if tests
+        else None
+    )
+    return LogExamination(transient, formatting, error, gradle, lint_diff, tests, test_failure)
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -3380,7 +3593,8 @@ def classify(files: list[str]) -> int:
     "FILE: not transient" followed by the suffix that LogExamination.not_transient_suffix
     returns, as in "FILE: not transient; formatting check failed: The following files had
     format violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  For any other log, this prints nothing.
+    symbol".  If LogExamination.test_failure is not None, it follows on another line, after
+    "    first test failure: ".  For any other log, this prints nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
@@ -3407,6 +3621,8 @@ def classify(files: list[str]) -> int:
         suffix = examination.not_transient_suffix()
         if suffix:
             print(f"{name}: not transient{suffix}")
+        if examination.test_failure:
+            print(f"    first test failure: {examination.test_failure}")
     return status
 
 
@@ -3742,7 +3958,8 @@ class Rerunner:
         timed_out, followed by the suffix that examination.not_transient_suffix returns, as
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
-        symbol".
+        symbol".  If examination.test_failure is not None, it follows on another line,
+        after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -3755,6 +3972,8 @@ class Rerunner:
         """
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
+        if examination.test_failure:
+            print(f"    first test failure: {examination.test_failure}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
