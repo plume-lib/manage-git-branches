@@ -87,6 +87,9 @@ The commands are:
   its remote if compilation succeeds.  Each directory must be the top level
   of a working tree and must have an upstream branch.  You can also pass a
   list of directories: each is pushed into the subsequent one.
+  The push sends only TO_DIR's branch, to the branch that `git push` would
+  push it to, even when `git push` would push other branches too, as when
+  `push.default` is "matching".
 
   Before pushing, it reformats the files that TO_DIR's branch changes, with
   `compile-project --format`, which runs the formatter that the buildfile
@@ -206,9 +209,11 @@ The commands are:
   [--claude | --codex] [--summary FILE] FROM_DIR TO_DIR ...`:
   Runs `git-push-to` on the arguments, then rebases each branch onto the
   previous branch, to eliminate merge commits, and force-pushes each
-  branch.  This is useful for maintaining a stack of GitHub pull requests,
-  each of whose base is the previous one.  With `--squash`, each branch
-  becomes a single commit on top of the previous branch.
+  branch.  A force-push fails, rather than discarding commits, if the remote
+  branch has commits that the branch lacks.  This is useful for maintaining
+  a stack of GitHub pull requests, each of whose base is the previous one.
+  With `--squash`, each branch becomes a single commit on top of the
+  previous branch.
   The arguments may be slugs, as for `git-push-to`.
 * [`git-pull-from`](git-pull-from)
   `[--nocompile] [--noformat] [--llm | --no-llm] [--claude | --codex]
@@ -227,7 +232,7 @@ The commands are:
 
   It does not push a branch whose push destination is the default branch of
   the upstream repository, nor, in a fork, any branch of the upstream
-  repository.
+  repository.  It pushes only the current branch, as `git-push-to` does.
 
   It does not merge into a branch whose open pull request builds on another
   pull request:  one whose base branch is the branch of another open pull
@@ -541,6 +546,10 @@ The commands are:
   Removes a branch directory (a directory that holds a branch's working
   tree, or one that holds nothing of value, such as a directory that
   `git-orphaned-branches` reports), unless the removal would lose work.
+  It also checks each repository nested in the directory, such as a clone
+  in an ignored directory, because the removal would take that repository
+  too.  It does not check a nested repository that has no remote, such as
+  one that a test suite creates in build output.
   Removing a clone loses no commit that a tag or a remote-tracking ref holds,
   or whose changes have landed.  A remote-tracking ref counts only if its
   branch still exists in its remote:  `rm -rf` deletes the ref along with the
@@ -620,7 +629,9 @@ The commands are:
   It reruns no job of a blocked pull request, one that depends on another
   open pull request as `pr-status` determines it, because
   `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
-  the failed and cancelled jobs.
+  the failed and cancelled jobs.  For a blocked pull request, it prints one
+  line that counts the cancelled jobs of each build, rather than one line
+  for each cancelled job, so that the jobs that need a fix stand out.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a

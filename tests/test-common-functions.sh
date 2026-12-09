@@ -283,6 +283,43 @@ if [ "${remote}" != 'elsewhere' ]; then
   fail "push_remote reported [${remote}] for a clone whose sole remote is elsewhere"
 fi
 
+# `push_refspec_target` prints the ref that a plain `git push` pushes the
+# checked-out branch to, as `git push --dry-run --porcelain` reports it, for
+# each form of refspec in `remote.origin.push`.  The forms include ones for
+# which `%(push:remoteref)` prints nothing, such as "HEAD", and ones that do
+# not push the branch, for which both print nothing.
+git init -q --bare -b main "${WORK_DIR}/refspec-remote.git"
+git clone -q "${WORK_DIR}/refspec-remote.git" "${WORK_DIR}/refspec-clone" 2> /dev/null
+git -C "${WORK_DIR}/refspec-clone" commit -q --allow-empty -m 'first'
+git -C "${WORK_DIR}/refspec-clone" push -q origin main
+git -C "${WORK_DIR}/refspec-clone" switch -q -c feature
+git -C "${WORK_DIR}/refspec-clone" push -q -u origin feature
+git -C "${WORK_DIR}/refspec-clone" commit -q --allow-empty -m 'second'
+for refspec in HEAD HEAD:refs/for/main HEAD:other +HEAD:refs/heads/forced \
+  feature heads/feature refs/heads/feature feature:other feature:heads/other \
+  refs/heads/feature:other 'refs/heads/*' '+refs/heads/*' 'refs/heads/fe*' \
+  'refs/heads/*:refs/heads/*' 'refs/heads/f*:refs/heads/mine/f*' : \
+  refs/heads/main main:feature :refs/heads/gone \
+  '^refs/heads/feature refs/heads/*' '^refs/heads/f* HEAD'; do
+  git -C "${WORK_DIR}/refspec-clone" config --unset-all remote.origin.push || true
+  # A value with a space is two refspecs.  `set -f` keeps the shell from
+  # expanding a refspec's "*" as a pathname pattern.
+  set -f
+  # shellcheck disable=SC2086 # split ${refspec} at spaces
+  for one_refspec in ${refspec}; do
+    git -C "${WORK_DIR}/refspec-clone" config --add remote.origin.push "${one_refspec}"
+  done
+  set +f
+  actual="$(push_refspec_target "${WORK_DIR}/refspec-clone" origin refs/heads/feature)"
+  # A line of the porcelain output is a flag, a tab, "SOURCE:DESTINATION", a
+  # tab, and a summary.
+  expected="$(git -C "${WORK_DIR}/refspec-clone" push --dry-run --porcelain 2> /dev/null \
+    | awk -F '\t' '$2 ~ /^(HEAD|refs\/heads\/feature):/ { sub(/^[^:]*:/, "", $2); print $2 }')"
+  if [ "${actual}" != "${expected}" ]; then
+    fail "push_refspec_target printed [${actual}] for refspec [${refspec}], but git pushes to [${expected}]"
+  fi
+done
+
 # `push_destination` names the remote branch that `is_deleted_branch` asks
 # about.  After `git checkout -b BRANCH origin/OTHER`, `branch.BRANCH.merge`
 # names OTHER, someone else's branch, so a query about OTHER's pull requests

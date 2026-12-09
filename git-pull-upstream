@@ -76,9 +76,11 @@
 # pushes to the upstream repository's default branch, as a fork's `master`
 # that tracks `upstream/master` does, or if it is in a fork and pushes to any
 # branch of the upstream repository (the remote `upstream` or the fork's
-# parent), through any remote or URL, or if `git push` might push other
-# branches too, because `push.default` is "matching" or
-# `remote.REMOTE.mirror` or `remote.REMOTE.push` is set.
+# parent), through any remote or URL, or if `git push` would not push the
+# current branch, as when `push.default` is "nothing" or
+# `remote.REMOTE.mirror` is set.  It pushes only the current branch, even
+# when a plain `git push` would push other branches too, as when
+# `push.default` is "matching".
 # It fails after pulling, but without merging, if `git push --dry-run` shows
 # that the current branch cannot be pushed.
 #
@@ -398,20 +400,12 @@ if [ "${push_ref}" = "${upstream_ref}" ]; then
   echo "${SCRIPT_NAME}: the current branch pushes to ${upstream_ref#refs/remotes/}, the branch that this command merges from, so this command does not push it; if you mean to, run \`git push\`" >&2
   exit 1
 fi
-# The checks above are about the current branch, so refuse a `git push` that
-# would push other branches too:  "matching" pushes every branch that the
-# remote also has, `remote.REMOTE.mirror` pushes every ref, and refspecs in
-# `remote.REMOTE.push` replace the current branch with whatever they name.
-if [ "$(git config --get push.default)" = matching ]; then
-  echo "${SCRIPT_NAME}: push.default is \"matching\", so \`git push\` would push other branches too; this command does not push" >&2
-  exit 1
-fi
-if [ "$(git config --bool --get "remote.${push_remote_name}.mirror")" = true ]; then
-  echo "${SCRIPT_NAME}: remote.${push_remote_name}.mirror is set, so \`git push\` would push every ref; this command does not push" >&2
-  exit 1
-fi
-if [ -n "$(git config --get-all "remote.${push_remote_name}.push")" ]; then
-  echo "${SCRIPT_NAME}: remote.${push_remote_name}.push is set, so \`git push\` might push other branches too; this command does not push" >&2
+# Refuse a push that git would refuse or that would not push the current
+# branch, as when `push.default` is "nothing" (see `push_target`).
+# `merge_build_push` pushes only the current branch, even when a plain
+# `git push` would push other branches too, as when `push.default` is
+# "matching".
+if ! push_target .; then
   exit 1
 fi
 
@@ -455,13 +449,12 @@ if [ "${contains_upstream}" -eq 1 ] \
 fi
 
 # Find out now, rather than after the merge and the build, whether the push
-# can succeed.  `%(push)` is empty when git cannot name the destination
-# locally.  The push may fail then, as when `push.default` is "simple" and the
-# current branch's name differs from its upstream branch's, or it may succeed,
-# as when that branch pushes to a remote other than the one it pulls from.
-# Only the remote can tell.  Ask after the pull, because before it the remote
-# would reject a push of a branch that lacks the remote's new commits.
-if [ -z "${push_ref}" ] && ! git push --dry-run --quiet; then
+# can succeed.  `%(push)` is empty when no remote-tracking branch records the
+# destination, as when the remote is a URL.  Then only the remote can tell
+# whether it accepts the push.  Ask after the pull, because before it the
+# remote would reject a push of a branch that lacks the remote's new commits.
+if [ -z "${push_ref}" ] \
+  && ! git push --dry-run --quiet "${push_target_remote}" "${push_target_source}:${push_target_ref}"; then
   echo "${SCRIPT_NAME}: the current branch cannot be pushed, so this command does not merge it" >&2
   exit 1
 fi

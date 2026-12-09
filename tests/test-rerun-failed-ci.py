@@ -1131,6 +1131,27 @@ class ClassifyTest(unittest.TestCase):
         output = GRADLE_PART_RE.sub("", output)
         return status, "" if output == "not transient" else output
 
+    def test_first_test_failure(self) -> None:
+        """A log of a failed Gradle test yields the first test that failed, on its own line."""
+        log = (
+            "ATest > t() FAILED\n    java.lang.AssertionError: expected 1\n"
+            "        at ATest.t(ATest.java:3)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        self.assertEqual(
+            self.classify(log),
+            (
+                1,
+                (
+                    "not transient; Gradle task :test failed: There were failing tests.;"
+                    " failed tests: ATest.t\n"
+                    "    first test failure: ATest > t(): java.lang.AssertionError: expected 1"
+                ),
+            ),
+        )
+
     def test_gradle_failure(self) -> None:
         """A log of a failed Gradle build yields the task that failed and the first error."""
         log = (
@@ -1240,6 +1261,16 @@ class ClassifyTest(unittest.TestCase):
             ),
             ("We stopped hearing from agent Azure Pipelines 3.", None),
             ("The runner has received a shutdown signal.", None),
+            # An HTTP error that a Python program did not handle, unlike one that only made
+            # Python warn when it cleaned up the error.
+            (
+                (
+                    "Traceback (most recent call last):\n"
+                    '  File "/src/fetch.py", line 9, in <module>\n'
+                    "urllib.error.HTTPError: HTTP Error 503: Service Unavailable"
+                ),
+                None,
+            ),
             # A JVM crash, in a test's output that Gradle indents.
             (
                 (
@@ -1554,6 +1585,39 @@ class ClassifyTest(unittest.TestCase):
                 "      java.net.UnknownHostException\n"
                 "      java.net.URI\n"
                 "BUILD FAILED in 7m 52s"
+            ),
+            # A test of the handling of an HTTP error made Python warn when it cleaned up the
+            # error, after unittest's progress dots, but no test failed.
+            (
+                "........../usr/lib/python3.14/tempfile.py:484: ResourceWarning: Implicitly"
+                " cleaning up <HTTPError 503: 'Service Unavailable'>\n"
+                "  _warnings.warn(self.warn_message, ResourceWarning)\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # Python warned at shutdown, when it cleaned up an HTTP error, so the warning
+            # names no Python source file.
+            (
+                "sys:1: ResourceWarning: Implicitly cleaning up"
+                " <HTTPError 503: 'Service Unavailable'>\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # Python warned in a frozen module, whose name is not a file name.
+            (
+                "<frozen importlib._bootstrap>:488: DeprecationWarning: Service Unavailable\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # `-W error` turned the warning into an exception, which fails every run.
+            (
+                "Traceback (most recent call last):\n"
+                '  File "/usr/lib/python3.14/tempfile.py", line 484, in _cleanup\n'
+                "ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>"
+            ),
+            # pytest's `filterwarnings = error` turned the warning into a test failure.
+            (
+                "E   pytest.PytestUnraisableExceptionWarning: Exception ignored in: <function>\n"
+                "E   ResourceWarning: Implicitly cleaning up"
+                " <HTTPError 503: 'Service Unavailable'>\n"
+                "FAILED tests/test_fetch.py::test_503 - pytest.PytestUnraisableExceptionWarning"
             ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
@@ -3654,6 +3718,28 @@ class CircleciTest(RerunTestCase):
         )
         self.assertIn("job42: not transient\n", output)
 
+    def test_first_test_failure(self) -> None:
+        """rerun-failed-ci reports the failure message of a job's first failed Gradle test."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(4)}"
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed")])
+        s.circleci_job(
+            41,
+            "ATest > t() FAILED\n    java.lang.AssertionError: expected 1\n"
+            "        at ATest.t(ATest.java:3)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:",
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "job41: not transient; Gradle task :test failed: There were failing tests.;"
+            " failed tests: ATest.t\n"
+            "    first test failure: ATest > t(): java.lang.AssertionError: expected 1\n",
+            output,
+        )
+
     def test_compiler_error(self) -> None:
         """A job whose log shows a compiler's error is reported with the error."""
         s = self.server
@@ -4508,6 +4594,16 @@ class ExamineLogTest(unittest.TestCase):
                 "ATest > t() FAILED\nBTest > t() FAILED\nATest > t() PASSED\n" + report,
                 "failed tests: BTest.t",
             ),
+            # examine_log names a test that failed in one task, even if a test of the same
+            # name passed later in another task, as of another subproject, and it names a
+            # test once if it failed in several tasks.
+            (
+                (
+                    "> Task :a:test\nATest > t() FAILED\n> Task :b:test\nATest > t() PASSED\n"
+                    f"BTest > t() FAILED\n> Task :c:test\nBTest > t() FAILED\n{report}"
+                ),
+                "failed tests: ATest.t, BTest.t",
+            ),
             # examine_log omits a test that failed in an earlier run of Gradle by
             # gradlew-retry.
             (f"ATest > t() FAILED\n{GRADLEW_RETRYING}\n{report}", None),
@@ -4529,6 +4625,123 @@ class ExamineLogTest(unittest.TestCase):
                 if expected:
                     self.assertEqual(examination.gradle, failure)
                     self.assertEqual(examination.not_transient_suffix(), f"; {failure}; {expected}")
+
+    def test_first_test_failure(self) -> None:
+        """examine_log names the first test that failed, and its failure message."""
+        report = (
+            "> Task :systemTest FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':systemTest'.\n"
+            "> There were failing tests. See the results at: file:///r/\n\n* Try:"
+        )
+        assertion = (
+            "    java.lang.AssertionError: Expected methods not covered (given lines adjust"
+            " goals in\n"
+            "    src/JDKTest.covgoals):\n"
+            "      java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25\n"
+            "        at org.junit.Assert.fail(Assert.java:89)\n"
+            "        at randoop.main.CoverageChecker.checkCoverage(CoverageChecker.java:491)\n"
+        )
+        message = (
+            "java.lang.AssertionError: Expected methods not covered (given lines adjust goals"
+            " in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals(java.lang.Object,"
+            " java.lang.Object) exclude25"
+        )
+        for log, expected in [
+            # examine_log reports the message up to the stack trace.
+            (
+                (
+                    f"ATest > t() PASSED\nRandoopSystemTest > runJDKTest FAILED\n{assertion}"
+                    f"BTest > t() FAILED\n    java.lang.AssertionError\n{report}"
+                ),
+                f"RandoopSystemTest > runJDKTest: {message}",
+            ),
+            # examine_log reports the message after the last report of the first test
+            # that failed, skipping a test that passed when the build retried it.
+            (
+                (
+                    "ATest > t() FAILED\n    old\nBTest > t() FAILED\n    first\n"
+                    "ATest > t() PASSED\nBTest > t() FAILED\n    second\n\n    later\n"
+                    f"{report}"
+                ),
+                "BTest > t(): second",
+            ),
+            # examine_log reports at most MAX_TEST_FAILURE_LINES lines of the message,
+            # and stops at a line that is not indented.
+            (
+                "ATest > t() FAILED\n" + "".join(f"    {i}\n" for i in range(9)) + report,
+                "ATest > t(): 0 1 2 3 4",
+            ),
+            ("ATest > t() FAILED\nnot indented\n" + report, "ATest > t()"),
+            # examine_log reports a line of the message that starts with "at" or "#", and
+            # stops at a line of a stack trace of any form.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: expected\n"
+                    "    at least 3 items\n    # of items: 2\n"
+                    "        at java.base/java.lang.Thread.run(Thread.java:1583)\n"
+                    f"{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: expected at least 3 items # of items: 2",
+            ),
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n        ... 3 more\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            # examine_log stops at a line that is indented less than the message's first
+            # line, and at an indented line that reports a test's result.
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n  other output\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n    BTest > t() PASSED\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            # examine_log stops at a line of a stack trace whose frame names a module's
+            # version, or a Kotlin method whose name has spaces.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: x\n"
+                    "        at org.junit.jupiter.api@5.10.0/org.junit.Assert.fail"
+                    f"(Assert.java:89)\n{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: x",
+            ),
+            (
+                (
+                    "ATest > adds two numbers() FAILED\n    java.lang.AssertionError: x\n"
+                    f"        at ATest.adds two numbers(ATest.kt:3)\n{report}"
+                ),
+                "ATest > adds two numbers(): java.lang.AssertionError: x",
+            ),
+            # examine_log names the test whose first failure comes first, even if an
+            # earlier line reports that another failed test passed.
+            (
+                "ATest > t() PASSED\nBTest > t() FAILED\n    b\nATest > t() FAILED\n    a\n"
+                + report,
+                "BTest > t(): b",
+            ),
+            # examine_log names a test that failed in one task, even if a test of the same
+            # name passed later in another task.
+            (
+                (
+                    "> Task :a:test\nATest > t() FAILED\n    boom\n"
+                    f"> Task :b:test\nATest > t() PASSED\n{report}"
+                ),
+                "ATest > t(): boom",
+            ),
+            # examine_log finds the build by the lines that are not comments, so a comment
+            # that resembles Gradle's report, as `set -o verbose` echoes it, does not hide
+            # the build's failed tests.
+            (
+                f"ATest > t() FAILED\n    a\n{report}\n# FAILURE: Build failed in an echoed script",
+                "ATest > t(): a",
+            ),
+            # examine_log reports no test if Gradle reports no failure.
+            ("ATest > t() FAILED\n    message\nBUILD SUCCESSFUL in 3s", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).test_failure, expected)
 
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
@@ -6230,6 +6443,170 @@ class BlockedTest(RerunTestCase):
         )
         self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
         self.assert_reruns([], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5)
+
+    def blocked_cancelled_run(self, *extra_jobs: dict[str, Any]) -> None:
+        """Serve run 100 of blocked pull request 6, whose jobs cancel-blocked-ci cancelled.
+
+        Jobs a (101) and b (103) were cancelled, and job all_green (102) started after
+        the cancellation, and failed because the jobs that it needs were cancelled.  Each
+        job has a check of the pull request.
+
+        Args:
+            extra_jobs: other jobs of the run, each a dict with keys such as "id",
+                "name", and "conclusion".
+        """
+        s = self.server
+        s.blocked = {self.URL}
+        s.gha_run("completed", "cancelled", [])
+        jobs = [
+            {
+                "id": 101,
+                "name": "a",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T22:52:49Z",
+            },
+            {
+                "id": 102,
+                "name": "all_green",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T22:52:50Z",
+                "completed_at": "2026-11-26T22:52:53Z",
+            },
+            {
+                "id": 103,
+                "name": "b",
+                "conclusion": "cancelled",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T22:52:49Z",
+            },
+            *extra_jobs,
+        ]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [{"jobs": jobs}]
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [{"jobs": jobs}]
+        s.gh_logs.pop(101, None)
+        s.gha_job(101, None, "The run was canceled by @someone.")
+        s.gha_job(103, None, "The run was canceled by @someone.")
+        s.gha_job(
+            102,
+            "##[error]Process completed with exit code 1.",
+            "Process completed with exit code 1.",
+        )
+        s.pr_checks["6"] = [
+            {
+                "name": job["name"],
+                "bucket": "cancel" if job["conclusion"] == "cancelled" else "fail",
+                "link": f"https://github.com/org/repo/actions/runs/100/job/{job['id']}",
+            }
+            for job in jobs
+        ]
+
+    def test_blocked_cancellations_summarized(self) -> None:
+        """One line summarizes the jobs of a blocked pull request that were cancelled."""
+        self.blocked_cancelled_run()
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-5-if-blocked", "6", status=5
+        )
+        self.assertIn(
+            "GitHub Actions workflow run CI: https://github.com/org/repo/actions/runs/100\n"
+            "  Every failed or cancelled job (3 jobs) was cancelled or started after a"
+            " cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull"
+            " request.\n",
+            output,
+        )
+        self.assertNotIn("a: cancelled", output)
+        self.assertNotIn("all_green: transient", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        # The jobs of a pull request that is not blocked are listed.
+        self.server.blocked = set()
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "6")
+        self.assertIn("  a: cancelled\n", output)
+        self.assertIn("  all_green: transient: started after the run was cancelled\n", output)
+        self.assertNotIn("cancel-blocked-ci", output)
+
+    def test_blocked_cancellations_with_real_failure(self) -> None:
+        """A job of a blocked pull request that did not fail transiently is still listed."""
+        self.blocked_cancelled_run(
+            {
+                "id": 104,
+                "name": "c",
+                "conclusion": "failure",
+                "started_at": "2026-11-26T21:16:24Z",
+                "completed_at": "2026-11-26T21:20:00Z",
+            }
+        )
+        self.server.gha_job(104, "Test failed")
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-4-if-not-transient", "--exit-5-if-blocked",
+            "6", status=4,
+        )  # fmt: skip
+        self.assertIn(
+            "  c: not transient\n"
+            "  Each of the 3 other failed or cancelled jobs was cancelled or started after a"
+            " cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull"
+            " request.\n",
+            output,
+        )
+        self.assertNotIn("a: cancelled", output)
+        self.assertIn("Pull request 6 is blocked by an open prerequisite", output)
+        # With --stop-if-not-transient, the line summarizes the jobs examined before the stop.
+        output = self.assert_reruns([], "--only-if-all-transient", "--stop-if-not-transient", "6")
+        self.assertIn(
+            "  c: not transient\n"
+            "  Each of the 3 other failed or cancelled jobs was cancelled or started after a"
+            " cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull"
+            " request.\n"
+            "Examining no more jobs:  c did not fail transiently.\n",
+            output,
+        )
+
+    def test_blocked_cancellation_only(self) -> None:
+        """The line for a single cancelled job of a blocked pull request says so."""
+        self.server.blocked = {self.URL}
+        output = self.assert_reruns([], "6")
+        self.assertIn(
+            "  The only failed or cancelled job was cancelled, as when cancel-blocked-ci"
+            " cancels the jobs of a blocked pull request.\n",
+            output,
+        )
+        self.assertNotIn("a: cancelled", output)
+
+    def test_blocked_cancellations_circleci(self) -> None:
+        """One line summarizes the cancelled jobs of a blocked pull request's CircleCI workflow."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.circleci_workflow(3, "canceled")
+        s.circleci_jobs(3, [(31, "success"), (32, "canceled"), (33, "canceled")])
+        s.pr_checks["6"] = [
+            {"name": "c", "bucket": "cancel", "link": f"https://app.circleci.com/workflow/{uuid(3)}"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-5-if-blocked", "6", status=5)
+        self.assertIn(
+            "  Every failed or cancelled job (2 jobs) was cancelled, as when cancel-blocked-ci"
+            " cancels the jobs of a blocked pull request.\n",
+            output,
+        )
+        self.assertNotIn("job32: cancelled", output)
+
+    def test_blocked_cancellations_azure(self) -> None:
+        """One line summarizes the cancelled jobs of a blocked pull request's Azure build."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.azure_build(500, "completed", "canceled")
+        s.azure_timeline(
+            500, ("s1", 1, "a", "failed", "Test failed"), ("s2", 1, "b", "canceled", None)
+        )
+        s.pr_checks["6"] = [
+            {"name": "p", "bucket": "cancel", "link": "https://dev.azure.com/org/proj/_build/results?buildId=500"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn(
+            "  a: not transient\n"
+            "  One other failed or cancelled job was cancelled, as when cancel-blocked-ci"
+            " cancels the jobs of a blocked pull request.\n",
+            output,
+        )
+        self.assertNotIn("b: cancelled", output)
 
     def test_blocked_case(self) -> None:
         """The URLs of blocked pull requests are compared without regard to case."""
