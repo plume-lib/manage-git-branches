@@ -227,8 +227,12 @@ fi
 if grep -q -x claude "${STUB_LOG}"; then
   fail "pr-status-failed: a chain ran: $(cat "${STUB_LOG}")"
 fi
+# resolve-conflicts names the directory as `pwd` does, which differs from
+# ${case_dir} if ${TMPDIR} ends with "/", as on macOS.
+pwd_case_dir="$(cd "${case_dir}" && pwd)"
 case "${resolve_output}" in
-  *"--previous-arguments --no-change-report failed in ${case_dir}") ;;
+  *"No such file"*) fail "pr-status-failed: diagnostic about a missing file: ${resolve_output}" ;;
+  *"--previous-arguments --no-change-report failed in ${pwd_case_dir}") ;;
   *) fail "pr-status-failed: wrong output: ${resolve_output}" ;;
 esac
 

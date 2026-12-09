@@ -414,9 +414,9 @@ print_summary() {
 
 round=1
 while :; do
-  old_snapshot="$(cksum < "${snapshot}" 2> /dev/null)"
+  old_snapshot="$(cksum 2> /dev/null < "${snapshot}")"
   if ! "${pr_status}" --previous-arguments --no-change-report; then
-    if [ "$(cksum < "${snapshot}" 2> /dev/null)" = "${old_snapshot}" ]; then
+    if [ "$(cksum 2> /dev/null < "${snapshot}")" = "${old_snapshot}" ]; then
       print_summary
       echo "${SCRIPT_NAME}: ${pr_status} --previous-arguments --no-change-report failed in $(pwd)" >&2
       exit 1
