@@ -1524,16 +1524,19 @@ merge_build_push() {
   fi
 
   merge_build_push_step='pushing'
-  if ! git push --quiet; then
+  # Name the branch, so that the push pushes no other branch, as a plain
+  # `git push` does when `push.default` is "matching" (see `push_target`).
+  if ! push_target "$(pwd)"; then
+    return 1
+  fi
+  # shellcheck disable=SC2154 # set by `push_target`, in common-functions.sh
+  if ! git push --quiet "${push_target_remote}" "${push_target_source}:${push_target_ref}"; then
     echo "${SCRIPT_NAME}: problem pushing from $(pwd)" >&2
     return 1
   fi
   # No remote-tracking branch records the push if the remote is a URL, as
   # `branch.BRANCH.remote` can be.
-  if merge_push_branch="$(git symbolic-ref --quiet HEAD)" \
-    && merge_push_remote="$(git for-each-ref --format='%(push:remotename)' "${merge_push_branch}")" \
-    && [ -n "${merge_push_remote}" ] \
-    && is_built_remote "$(pwd)" "${merge_push_remote}" \
+  if is_built_remote "$(pwd)" "${push_target_remote}" \
     && merge_pushed_head="$(git rev-parse --verify HEAD)"; then
     record_built_head "$(pwd)" "${merge_pushed_head}"
   fi

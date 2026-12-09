@@ -349,23 +349,14 @@ fi
 git -C "${fork}" config --unset push.default
 git -C "${fork}" switch -q feature
 
-# A `git push` that might push other branches too is refused, before the pull.
-# The current branch's upstream branch has a new commit, which must not be
-# pulled.
+# A branch whose `git push` would push every ref, forcibly, is refused, before
+# the pull.  The current branch's upstream branch has a new commit, which must
+# not be pulled.
 git -C "${other}" switch -q feature
 git -C "${other}" pull -q --no-rebase
 commit_file "${other}" j.txt 'j'
 git -C "${other}" push -q origin feature
 before="$(git -C "${fork}" rev-parse HEAD)"
-git -C "${fork}" config push.default matching
-if pull_upstream_nocompile "${fork}"; then
-  fail "push.default=matching: succeeded"
-elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
-  fail "push.default=matching: pulled"
-elif ! grep -q 'push.default is "matching"' "${testdir}/errors"; then
-  fail "push.default=matching: wrong message: $(cat "${testdir}/errors")"
-fi
-git -C "${fork}" config --unset push.default
 git -C "${fork}" config remote.github.mirror true
 if pull_upstream_nocompile "${fork}"; then
   fail "remote.github.mirror: succeeded"
@@ -375,15 +366,6 @@ elif ! grep -q 'remote.github.mirror is set' "${testdir}/errors"; then
   fail "remote.github.mirror: wrong message: $(cat "${testdir}/errors")"
 fi
 git -C "${fork}" config --unset remote.github.mirror
-git -C "${fork}" config remote.github.push 'refs/heads/*:refs/heads/*'
-if pull_upstream_nocompile "${fork}"; then
-  fail "remote.github.push: succeeded"
-elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
-  fail "remote.github.push: pulled"
-elif ! grep -q 'remote.github.push is set' "${testdir}/errors"; then
-  fail "remote.github.push: wrong message: $(cat "${testdir}/errors")"
-fi
-git -C "${fork}" config --unset remote.github.push
 
 # In a triangular workflow, a branch that matches the branch it pulls from but
 # not the branch it pushes to is pushed, even though there is nothing to merge.
@@ -410,6 +392,34 @@ fi
 git -C "${fork}" config --unset push.default
 git -C "${fork}" config --unset branch.feature.pushRemote
 git -C "${fork}" remote remove push
+
+# Only the current branch is pushed, even when a plain `git push` would push
+# other branches too.  The fork's branch "side" has a commit that the fork's
+# remote lacks, so a plain `git push` would push it when `push.default` is
+# "matching" or when `remote.github.push` names every branch.
+git -C "${fork_remote}" branch side refs/heads/feature
+git -C "${fork}" fetch -q github
+git -C "${fork}" branch -q side github/side
+unpushed="$(git -C "${fork}" commit-tree -p side -m "not to be pushed" 'side^{tree}')"
+git -C "${fork}" update-ref refs/heads/side "${unpushed}"
+side_before="$(git -C "${fork_remote}" rev-parse refs/heads/side)"
+for setting in push.default remote.github.push; do
+  case "${setting}" in
+    push.default) git -C "${fork}" config push.default matching ;;
+    *) git -C "${fork}" config "${setting}" 'refs/heads/*:refs/heads/*' ;;
+  esac
+  commit_file "${fork}" "only-${setting}.txt" 'only the current branch'
+  if ! pull_upstream_nocompile "${fork}"; then
+    fail "${setting}: failed: $(cat "${testdir}/errors")"
+  elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
+    fail "${setting}: did not push the current branch"
+  elif [ "$(git -C "${fork_remote}" rev-parse refs/heads/side)" != "${side_before}" ]; then
+    fail "${setting}: pushed another branch"
+  fi
+  git -C "${fork}" config --unset "${setting}"
+done
+git -C "${fork}" branch -q -D side
+git -C "${fork_remote}" branch -q -D side
 
 # A branch that has no upstream branch fails with a diagnostic that says so.
 git -C "${fork}" switch -q -c no-upstream

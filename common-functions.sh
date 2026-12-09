@@ -1125,6 +1125,95 @@ fetch_remote() {
   printf '%s\n' "${remote_result}"
 }
 
+## Usage: push_target DIRECTORY
+## Sets ${push_target_remote} to the remote that a plain `git push` in
+## DIRECTORY pushes the branch checked out there to, which is a remote's name
+## such as "origin" or a URL such as "../myrepo.git"; sets
+## ${push_target_source} to that branch's full name, such as
+## "refs/heads/feature"; and sets ${push_target_ref} to the full name of the
+## remote's branch that the push updates, such as "refs/heads/feature".  So
+##   git push "${push_target_remote}" "${push_target_source}:${push_target_ref}"
+## pushes what a plain `git push` pushes for the checked-out branch, and
+## nothing else.  A plain `git push` can push other branches too:  every
+## branch that the remote also has when `push.default` is "matching", and
+## whatever the refspecs in `remote.REMOTE.push` name.
+##
+## Follows git's rules, which differ from those of `push_remote`.  The remote
+## is the one that `%(push:remotename)` names.  If `remote.REMOTE.push` is set,
+## the remote's branch is the one that its refspecs map the checked-out branch
+## to.  Otherwise, `push.default` determines it:  for "upstream", it is the
+## upstream branch; for "simple" (the default), "current", and "matching", it
+## is the branch of the same name.
+##
+## Returns 1, after printing a diagnostic, if a plain `git push` would not
+## push the checked-out branch:  if HEAD is detached, if no remote is
+## configured, if `push.default` is "nothing", if it is "upstream" and the
+## remote is not that of the upstream branch, if it is "simple", the remote
+## is that of the upstream branch, and the upstream branch has another name,
+## or if the refspecs of `remote.REMOTE.push` do not name the branch.  Also
+## returns 1 if `remote.REMOTE.mirror` is set:  then a plain `git push` pushes
+## every ref, forcibly, and git refuses to push a refspec.
+push_target() {
+  if ! push_target_source="$(git -C "$1" symbolic-ref --quiet HEAD)"; then
+    echo "${SCRIPT_NAME}: HEAD is detached in $1, so it has no branch to push" >&2
+    return 1
+  fi
+  push_target_branch="${push_target_source#refs/heads/}"
+  push_target_remote="$(git -C "$1" for-each-ref --format='%(push:remotename)' "${push_target_source}")"
+  push_target_ref=''
+  push_target_reason=''
+  if [ -z "${push_target_remote}" ]; then
+    push_target_reason='no remote is configured'
+  elif [ "$(git -C "$1" config --bool --get "remote.${push_target_remote}.mirror")" = true ]; then
+    push_target_reason="remote.${push_target_remote}.mirror is set, so \`git push\` would push every ref"
+  elif [ -n "$(git -C "$1" config --get-all "remote.${push_target_remote}.push")" ]; then
+    push_target_ref="$(git -C "$1" for-each-ref --format='%(push:remoteref)' "${push_target_source}")"
+    push_target_reason="remote.${push_target_remote}.push is set and does not name it"
+  else
+    push_target_merge="$(git -C "$1" config --get-all "branch.${push_target_branch}.merge")"
+    if [ "$(git -C "$1" config --get "branch.${push_target_branch}.remote")" = "${push_target_remote}" ]; then
+      push_target_triangular=0
+    else
+      push_target_triangular=1
+    fi
+    push_target_default="$(git -C "$1" config --get push.default)"
+    case "${push_target_default}" in
+      nothing)
+        push_target_reason='push.default is "nothing"'
+        ;;
+      current | matching)
+        push_target_ref="${push_target_source}"
+        ;;
+      upstream | tracking)
+        if [ "${push_target_triangular}" -eq 1 ]; then
+          push_target_reason="push.default is \"${push_target_default}\" and it pushes to ${push_target_remote}, which is not the remote of its upstream branch"
+        elif [ -z "${push_target_merge}" ]; then
+          push_target_reason='it has no upstream branch'
+        elif [ "$(printf '%s\n' "${push_target_merge}" | wc -l)" -gt 1 ]; then
+          push_target_reason='it has more than one upstream branch'
+        else
+          push_target_ref="${push_target_merge}"
+        fi
+        ;;
+      '' | simple)
+        if [ "${push_target_triangular}" -eq 1 ] \
+          || [ "${push_target_merge}" = "${push_target_source}" ]; then
+          push_target_ref="${push_target_source}"
+        else
+          push_target_reason='push.default is "simple" and its upstream branch has another name'
+        fi
+        ;;
+      *)
+        push_target_reason="push.default is \"${push_target_default}\", which git does not recognize"
+        ;;
+    esac
+  fi
+  if [ -z "${push_target_ref}" ]; then
+    echo "${SCRIPT_NAME}: branch ${push_target_branch} in $1 cannot be pushed:  ${push_target_reason}; this command does not push" >&2
+    return 1
+  fi
+}
+
 ## Usage: current_branch [DIRECTORY]
 ## Prints the name of the branch that is checked out in DIRECTORY, or in the
 ## current directory, such as "main".  Returns 1, printing nothing, if HEAD is
