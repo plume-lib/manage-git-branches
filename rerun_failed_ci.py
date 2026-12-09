@@ -185,10 +185,10 @@ does not do, and a GitHub Actions job that it does not rerun because the job has
 been run the maximum number of times.  This command determines whether a pull request is
 blocked only when it would otherwise rerun some job of it, which includes examining a
 cancelled job, or when some job of it is not to be rerun for another reason, such as a
-job that did not fail transiently, and some check of it was cancelled, because
-determining that can take many seconds.  In the latter case, a caller that fixes the
-failed jobs can learn from the output that the pull request is blocked, so that it does
-not try to fix or rerun the cancelled jobs.  If
+job that did not fail transiently, and some check of it, or some job of it that this
+command examined, was cancelled, because determining that can take many seconds.  In the
+latter case, a caller that fixes the failed jobs can learn from the output that the pull
+request is blocked, so that it does not try to fix or rerun the cancelled jobs.  If
 `pr-status` cannot determine the blocked pull
 requests, as when the running Python is older than 3.11 or the config is invalid, this
 command says so and treats the pull request as not blocked.  A URL of a build, workflow,
