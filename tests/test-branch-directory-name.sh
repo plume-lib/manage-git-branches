@@ -2,7 +2,9 @@
 
 # Tests that `git-new-branch` derives the branch directory name from the branch
 # name literally, rather than letting a shell's `echo` interpret the branch name
-# as an option or as backslash escapes.
+# as an option or as backslash escapes, and that `branch_dir_name`, which
+# computes it, does so for a name that `git-new-branch` rejects before using
+# it.
 #
 # Usage:
 #   tests/test-branch-directory-name
@@ -78,8 +80,22 @@ for shellname in sh dash bash ksh; do
   shell="$(command -v "${shellname}")" || continue
   # A branch name that every shell's `echo` treats as an option rather than as
   # data.  (A branch name containing a backslash would likewise be mangled by
-  # some shells' `echo`, but git's refname rules exclude backslashes.)
-  check_branch_directory '-n' '-n'
+  # some shells' `echo`, but git's refname rules exclude backslashes.)  Git
+  # rejects a branch name that begins with "-", and so does `git-new-branch`,
+  # before it computes the directory name, so `branch_dir_name` is called
+  # directly.
+  # shellcheck disable=SC2016 # The shell that -c starts expands "$1".
+  if ! dir_name="$("${shell}" -c '. "$1/clone-functions.sh" && branch_dir_name -n' \
+    _ "${REPO_DIR}" 2>&1)" || [ "${dir_name}" != '-n' ]; then
+    fail "${shell} branch_dir_name '-n' printed \"${dir_name}\", not \"-n\""
+  fi
+  if output="$(cd "${workdir}/repo" && "${shell}" "${REPO_DIR}/git-new-branch" -- -n 2>&1)"; then
+    fail "${shell} git-new-branch '-n' unexpectedly succeeded: ${output}"
+  fi
+  case "${output}" in
+    *"ERROR: not a valid branch name: -n") ;;
+    *) fail "${shell} git-new-branch '-n' was not rejected as an invalid name: ${output}" ;;
+  esac
   # A branch name containing a slash, which becomes a dash.
   check_branch_directory 'feature/one' 'feature-one'
 done

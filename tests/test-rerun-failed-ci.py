@@ -230,9 +230,9 @@ class FakeServer:
         gh: a map from the path of a `gh api` request to its response (which is
             converted to JSON unless it is a string, such as a job's whole log).
         gh_logs: a map from a GitHub Actions job id to the `--log-failed` output.
-        pr_checks: a map from a pull request to its checks.  The key "" is the pull
-            request that `gh` finds for the current branch; if it is absent, `gh` finds
-            none.
+        pr_checks: a map from a pull request to its checks, or to None if it has no
+            checks.  The key "" is the pull request that `gh` finds for the current
+            branch; if it is absent, `gh` finds none.
         branch: the current branch.
         push: the remote-tracking branch that the current branch is pushed to, such as
             "refs/remotes/origin/fix-timeout", or "" if it is unknown.
@@ -259,7 +259,7 @@ class FakeServer:
         self.urls: dict[str, Any] = {}
         self.gh: dict[str, Any] = {}
         self.gh_logs: dict[int, str] = {}
-        self.pr_checks: dict[str, list[dict[str, str]]] = {}
+        self.pr_checks: dict[str, list[dict[str, str]] | None] = {}
         self.branch = "feature"
         self.push = ""
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
@@ -348,7 +348,11 @@ class FakeServer:
             if pr not in self.pr_checks:
                 stderr = f'no pull requests found for branch "{pr or self.branch}"'
                 raise subprocess.CalledProcessError(1, cmd, "", stderr)
-            return json.dumps(self.pr_checks[pr])
+            checks = self.pr_checks[pr]
+            if checks is None:
+                stderr = f"no checks reported on the '{self.branch}' branch"
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
+            return json.dumps(checks)
         if cmd[:3] == ["gh", "pr", "view"]:
             pr = "" if cmd[3].startswith("--") else cmd[3]
             return json.dumps({"url": self.pr_urls[pr]})
@@ -2800,10 +2804,12 @@ class SlowRunnerTest(unittest.TestCase):
         reference_log = gha_log(
             "##[group]Run ./gradlew assemble",
             "./gradlew assemble",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "BUILD SUCCESSFUL in 40s",
             "##[group]Run ./checks.sh",
             "./checks.sh",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "+ ./gradlew javadoc",
             "BUILD SUCCESSFUL in 30s",
@@ -2815,14 +2821,17 @@ class SlowRunnerTest(unittest.TestCase):
         log = gha_log(
             "##[group]Run ./gradlew spotlessCheck",
             "./gradlew spotlessCheck",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "BUILD SUCCESSFUL in 5m",
             "##[group]Run ./gradlew assemble",
             "./gradlew assemble",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "BUILD SUCCESSFUL in 41s",
             "##[group]Run ./checks.sh",
             "./checks.sh",
+            "shell: /usr/bin/bash -e {0}",
             "##[endgroup]",
             "+ ./gradlew checkstyle",
             "BUILD SUCCESSFUL in 1m 40s",
@@ -2837,6 +2846,22 @@ class SlowRunnerTest(unittest.TestCase):
             rerun_failed_ci.slow_runner_reason(log, reference_log, "URL"),
             "BUILD SUCCESSFUL in 2m (versus BUILD SUCCESSFUL in 40s in URL); each of 2"
             " builds took at least 3.0 times as long",
+        )
+
+    def test_script_group_named_run(self) -> None:
+        """A build in a group that a step's script opens is timed, even a group named "Run ..."."""
+        log = gha_log(
+            "##[group]Run ./ci.sh",
+            "./ci.sh",
+            "shell: /usr/bin/bash -e {0}",
+            "##[endgroup]",
+            "##[group]Run unit tests",
+            "BUILD SUCCESSFUL in 40s",
+            "##[endgroup]",
+        )
+        self.assertEqual(
+            list(rerun_failed_ci.timed_commands(log)),
+            [rerun_failed_ci.CommandKey("##[group]Run ./ci.sh", None, "Gradle", 0)],
         )
 
 
@@ -4337,7 +4362,7 @@ class ExamineLogTest(unittest.TestCase):
             (
                 (
                     "##[group]Run ./gradlew spotlessCheck || echo 'had format violations'\n"
-                    "##[endgroup]\nTest failed"
+                    "shell: /usr/bin/bash -e {0}\n##[endgroup]\nTest failed"
                 ),
                 None,
             ),
@@ -4397,6 +4422,40 @@ class ExamineLogTest(unittest.TestCase):
             "; formatting check failed: hook gradle-spotless modified files"
             "; failed hooks: gradle-spotless",
         )
+
+    def test_script_group_named_run(self) -> None:
+        """A group that a step's script opens is examined, even a group named "Run ..."."""
+        header = "##[group]Run ./ci.sh\n./ci.sh\nshell: /usr/bin/bash -e {0}\n##[endgroup]\n"
+        exit_status = "##[error]Process completed with exit code 1.\n"
+        for group in ["##[group]Unit tests", "##[group]Run unit tests"]:
+            with self.subTest(group=group):
+                log = (
+                    f"{header}{group}\nCould not resolve host: repo.maven.apache.org\n{exit_status}"
+                )
+                self.assertEqual(
+                    rerun_failed_ci.examine_log(log).transient,
+                    "Could not resolve host: repo.maven.apache.org",
+                )
+                log = f"{header}{group}\nsrc/A.java:3: error: cannot find symbol\n{exit_status}"
+                self.assertEqual(
+                    rerun_failed_ci.examine_log(log).error,
+                    "src/A.java:3: error: cannot find symbol",
+                )
+                log = f"{header}{group}\nFooTest > testBar() FAILED\nBUILD FAILED\n{exit_status}"
+                self.assertFalse(rerun_failed_ci.gha_only_exit_status(log))
+        # The step's header itself is not examined.
+        self.assertTrue(rerun_failed_ci.gha_only_exit_status(header + exit_status))
+
+    def test_empty_group_named_run(self) -> None:
+        """An empty group named "Run ...", as for a local action without inputs, is not examined."""
+        log = (
+            "##[group]Run ./.github/actions/check\n##[endgroup]\n"
+            "##[error]Process completed with exit code 1.\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.examined_lines(log), ["##[error]Process completed with exit code 1."]
+        )
+        self.assertTrue(rerun_failed_ci.gha_only_exit_status(log))
 
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
@@ -4917,7 +4976,10 @@ class ExamineLogTest(unittest.TestCase):
             # A shell trace line, and an echoed script.
             ("+ echo 'src/A.java:12: error: x'", None),
             (
-                "##[group]Run echo 'src/A.java:12: error: x'\n##[endgroup]\nTest failed",
+                (
+                    "##[group]Run echo 'src/A.java:12: error: x'\n"
+                    "shell: /usr/bin/bash -e {0}\n##[endgroup]\nTest failed"
+                ),
                 None,
             ),
         ]:
@@ -4971,7 +5033,7 @@ class ExamineLogTest(unittest.TestCase):
             # A script that GitHub Actions echoes before running it is not a trace.
             (
                 "##[group]Run ci-lint-diff /tmp/w.txt\n+ ci-lint-diff /tmp/w.txt\n"
-                "##[endgroup]\n" + error,
+                "shell: /usr/bin/bash -e {0}\n##[endgroup]\n" + error,
                 None,
             ),
         ]:
@@ -5082,6 +5144,47 @@ class BlameRepository:
         self.git("-C", str(self.directory), "commit", "-q", "-m", message)
         return self.git("-C", str(self.directory), "rev-parse", "HEAD").strip()
 
+    def commit_on_root(self, path: str, text: str, message: str) -> str:
+        """Return a new commit whose parent is the commit "Add A", and that writes `path`.
+
+        The new commit is on no branch, and this leaves the working tree as it was.
+
+        Args:
+            path: the name of a file, relative to the working tree, such as "Top.java".
+            text: the new contents of the file.
+            message: a commit message.
+
+        Returns:
+            The hash of the new commit.
+        """
+        directory = str(self.directory)
+        self.git("-C", directory, "checkout", "-q", "--detach", self.root)
+        (self.directory / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.directory / path).write_text(text)
+        commit = self.commit(message)
+        self.git("-C", directory, "checkout", "-q", "-")
+        return commit
+
+    def rename_on_root(self, source: str, target: str, message: str) -> str:
+        """Return a new commit whose parent is the commit "Add A", and that renames `source`.
+
+        The new commit is on no branch, and this leaves the working tree as it was.
+
+        Args:
+            source: the name of a file, relative to the working tree, such as "Top.java".
+            target: the new name of the file, such as "src/T.java".
+            message: a commit message.
+
+        Returns:
+            The hash of the new commit.
+        """
+        directory = str(self.directory)
+        self.git("-C", directory, "checkout", "-q", "--detach", self.root)
+        self.git("-C", directory, "mv", source, target)
+        commit = self.commit(message)
+        self.git("-C", directory, "checkout", "-q", "-")
+        return commit
+
 
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
@@ -5157,6 +5260,75 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             self.last_change("Top.java:1: error: x"),
             f"commit {self.repo.root[:10]} (Add A) last changed line 1",
         )
+
+    def test_merged_base(self) -> None:
+        """For a merge, the description names the commit only if the merge kept the file."""
+        error = "src/A.java:2: error: x"
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
+        moved = self.repo.commit_on_root("src/A.java", "a0\na1\na2\na3\n", "Insert a0")
+        self.assertEqual(
+            rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: kept),
+            expected,
+        )
+        for merged_base in [
+            # The base changed the file, so the merge's line 2 can differ from the head's.
+            moved,
+            # The base changed the file since the merge base, which is the head.
+            self.repo.later,
+            # The repository does not hold the base.
+            "1" * 40,
+            # The base is not a full hash.
+            kept[:10],
+            # The base is unknown.
+            None,
+        ]:
+            with self.subTest(merged_base=merged_base):
+                self.assertIsNone(
+                    rerun_failed_ci.error_line_last_change(
+                        error, self.repo.built, lambda merged_base=merged_base: merged_base
+                    )
+                )
+
+    def test_merged_base_rename(self) -> None:
+        """For a merge, the description is None if the base changed a file the head renamed."""
+        renamed = self.repo.rename_on_root("Top.java", "src/T.java", "Rename Top.java")
+        inserted = self.repo.commit_on_root("Top.java", "t0\nt1\n", "Insert t0")
+        # The merge's src/T.java has the base's line t0 as its line 1.
+        self.assertIsNone(
+            rerun_failed_ci.error_line_last_change(
+                "src/T.java:1: error: x", renamed, lambda: inserted
+            )
+        )
+
+    def test_merged_base_other_file(self) -> None:
+        """For a merge, the description is None if the merge resolves the file differently."""
+        error = "/checkout/lib/src/A.java:2: error: x"
+        # The head resolves the name to src/A.java, but the merge resolves it to the base's
+        # lib/src/A.java.
+        added = self.repo.commit_on_root("lib/src/A.java", "l1\nl2\n", "Add lib/src/A.java")
+        self.assertIsNone(
+            rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: added)
+        )
+
+    def test_merged_base_not_needed(self) -> None:
+        """For a merge, the description does not ask for the base if it cannot use it."""
+        get_merged_base = mock.Mock(return_value=self.repo.root)
+        # The built commit has no such file.
+        self.assertIsNone(
+            rerun_failed_ci.error_line_last_change(
+                "src/C.java:1: error: x", self.repo.built, get_merged_base
+            )
+        )
+        shallow = self.repo.directory.parent / "shallow"
+        self.repo.git("clone", "-q", "--depth", "2", f"file://{self.repo.directory}", str(shallow))
+        os.chdir(shallow)
+        self.assertIsNone(
+            rerun_failed_ci.error_line_last_change(
+                "src/A.java:2: error: x", self.repo.later, get_merged_base
+            )
+        )
+        get_merged_base.assert_not_called()
 
     def test_not_in_repository(self) -> None:
         """The description is None if the current directory is not in a git repository."""
@@ -5281,9 +5453,33 @@ class LastChangeRerunTest(RerunTestCase):
         run["head_sha"] = self.repo.built
         s.gha_job(101, f"/home/runner/work/repo/repo/{self.ERROR}")
         url = "https://github.com/org/repo/actions/runs/100"
-        # A run for a pull_request event built a merge commit, not the head commit.
+        unknown = f"  a: not transient; error: {self.ERROR}\n"
+        # A run for a pull_request event built a merge commit, not the head commit, and
+        # the GitHub API serves no log that names the merge's base.
         output = self.assert_reruns([], url)
-        self.assertIn(f"  a: not transient; error: {self.ERROR}\n", output)
+        self.assertIn(unknown, output)
+
+        def checkout_log(head: str, base: str) -> None:
+            """Serve a whole log of job 101 that shows a checkout of a merge of `head`."""
+            s.gh["repos/org/repo/actions/jobs/101/logs"] = (
+                "\ufeff2026-12-03T13:36:00.4940402Z HEAD is now at 1234567"
+                f" Merge {head} into {base}\r\n2026-12-03T13:36:01.4940402Z Done\r\n"
+            )
+
+        # The base did not change src/A.java, so the merge's line 2 is the head's.
+        kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
+        checkout_log(self.repo.built, kept)
+        output = self.assert_reruns([], url)
+        self.assertIn(f"  a: {self.expected}", output)
+        # The base changed src/A.java.
+        moved = self.repo.commit_on_root("src/A.java", "a0\na1\na2\na3\n", "Insert a0")
+        checkout_log(self.repo.built, moved)
+        output = self.assert_reruns([], url)
+        self.assertIn(unknown, output)
+        # The log shows a merge of a commit other than the run's head.
+        checkout_log(self.repo.change, kept)
+        output = self.assert_reruns([], url)
+        self.assertIn(unknown, output)
         run["event"] = "push"
         output = self.assert_reruns([], url)
         self.assertIn(f"  a: {self.expected}", output)
@@ -6335,7 +6531,7 @@ Cleaning up orphan processes
         self.server.gha_job(
             103,
             "##[group]Run ./gradlew build || grep -q 'Connection reset' build.log\n"
-            "##[endgroup]\nerror: cannot find symbol",
+            "shell: /usr/bin/bash -e {0}\n##[endgroup]\nerror: cannot find symbol",
         )
         self.assert_reruns(["gh run rerun --repo org/repo --job 101"], self.RUN)
 
@@ -6428,6 +6624,7 @@ Cleaning up orphan processes
                             "failure",
                             [
                                 "##[group]Run ./gradlew build",
+                                "shell: /usr/bin/bash -e {0}",
                                 "##[endgroup]",
                                 *lines,
                                 "##[error]Process completed with exit code 1.",
@@ -6705,6 +6902,18 @@ class PullRequestTest(RerunTestCase):
         ]  # fmt: skip
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], "other")
         self.assertIn(f"Pull request for branch other: {url}", output)
+
+    def test_no_checks(self) -> None:
+        """A pull request that has no checks, such as one whose CI has not started."""
+        self.server.pr_checks[""] = None
+        output = self.assert_reruns([])
+        self.assertIn("No checks for pull request for the current branch.", output)
+
+    def test_no_checks_named_pr(self) -> None:
+        """A pull request, named on the command line, that has no checks."""
+        self.server.pr_checks["123"] = None
+        output = self.assert_reruns([], "123")
+        self.assertIn("No checks for pull request 123.", output)
 
     def test_no_pr(self) -> None:
         """A clone that is not of a fork, and whose current branch has no pull request."""
