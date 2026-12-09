@@ -100,7 +100,7 @@ done | sort -k1,1nr -k2 | cut -d ' ' -f 2- | tr '\n' '\0' \
 # contains a wildcard.  Unlike a pipeline, the loop runs in this shell, so its
 # assignments to `status` and `failed_tests` persist.
 status=0
-# The names of the tests that failed, each on its own line.
+# The names of the tests that failed, each indented by two spaces and on its own line.
 failed_tests=''
 while IFS= read -r test_script; do
   if [ -z "${test_script}" ]; then continue; fi
