@@ -31,9 +31,18 @@ if ! work="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")" || [ 
   echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
   exit 1
 fi
-trap 'rm -rf "${work}"' EXIT
-trap 'rm -rf "${work}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${work}"; trap - TERM; kill -s TERM "$$"' TERM
+# The process id of the stand-in AI agent while it runs.
+agent_pid=''
+# shellcheck disable=SC2329 # Is called from traps.
+cleanup() {
+  if [ -n "${agent_pid}" ]; then
+    kill "${agent_pid}" 2> /dev/null || true
+  fi
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -s INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -s TERM "$$"' TERM
 work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 
 sanitize_git_env "${work}"
@@ -873,6 +882,8 @@ for agent_dir in proj-branch-warns proj-branch-later; do
     && GH_REPO=someone/outer "${CRREVIEW_RESOLVE_ALL}" --agent codex < /dev/null 2>&1)"
   run_status="$?"
   stop_stand_in_agent
+  stopped_agent_pid="${agent_pid}"
+  agent_pid=''
   if [ "${run_status}" -ne 1 ]; then
     fail "with an AI agent in ${agent_dir}, the exit status is ${run_status}, not 1"
   fi
@@ -883,7 +894,7 @@ for agent_dir in proj-branch-warns proj-branch-later; do
     fail "an AI agent in ${agent_dir} kept the run in ${control_dir} from running: $(cat "${work}/runs.log")"
   fi
   case "${output}" in
-    *"claude (process ${agent_pid}) is working in ${scan}/${agent_dir}"*"because an AI agent was working in them"*"
+    *"claude (process ${stopped_agent_pid}) is working in ${scan}/${agent_dir}"*"because an AI agent was working in them"*"
 ${agent_dir}"*) ;;
     *) fail "crreview-resolve-all did not report the AI agent in ${agent_dir}: ${output}" ;;
   esac

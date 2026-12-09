@@ -41,9 +41,18 @@ if ! work="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")" || [ 
   echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
   exit 1
 fi
-trap 'rm -rf "${work}"' EXIT
-trap 'rm -rf "${work}"; trap - INT; kill -s INT "$$"' INT
-trap 'rm -rf "${work}"; trap - TERM; kill -s TERM "$$"' TERM
+# The process id of the stand-in AI agent while it runs.
+agent_pid=''
+# shellcheck disable=SC2329 # Is called from traps.
+cleanup() {
+  if [ -n "${agent_pid}" ]; then
+    kill "${agent_pid}" 2> /dev/null || true
+  fi
+  rm -rf "${work}"
+}
+trap cleanup EXIT
+trap 'cleanup; trap - INT; kill -s INT "$$"' INT
+trap 'cleanup; trap - TERM; kill -s TERM "$$"' TERM
 work="$(CDPATH='' cd -- "${work}" && pwd -P)"
 
 sanitize_git_env "${work}"
@@ -563,6 +572,7 @@ else
   fi
   dry_output="$("${FIX_RENOVATE_PRS}" --dry-run -C "${scan}" < /dev/null 2>&1)"
   stop_stand_in_agent
+  agent_pid=''
   if [ -s "${work}/claude.log" ]; then
     fail "claude ran where an AI agent is working: $(cat "${work}/claude.log")"
   fi

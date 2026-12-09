@@ -439,9 +439,10 @@ The commands are:
   finds, as in `4242 claude`.  Its exit status is 0 if an agent is working
   there, 1 if none is, 2 if an agent whose current directory it cannot read
   might be, 3 if DIRECTORY is not in a working tree, and 4 if it cannot
-  tell at all.  A script runs it before it starts an agent in a directory,
-  as in `is-agent-working > /dev/null; if [ "$?" -eq 1 ]; then claude ...;
-  fi`, which starts an agent only if it is sure that none is working there.
+  tell at all; it is 64 if it was invoked incorrectly.  A script runs it
+  before it starts an agent in a directory, as in
+  `is-agent-working > /dev/null; if [ "$?" -eq 1 ]; then claude ...; fi`,
+  which starts an agent only if it is sure that none is working there.
 * [`fix-ci-all`](fix-ci-all)
   `[--dry-run] [--no-pr-status] [-C DIR] [-- CLAUDE-OPTION...]`:
   Runs `pr-status --previous-arguments --no-change-report`, then runs
@@ -453,7 +454,8 @@ The commands are:
   reruns the CI jobs that failed for a transient reason, or else runs Claude
   Code to fix the failure, commit, and push; each CLAUDE-OPTION is passed to
   `claude`.  It skips a pull request, and lists it at the end, if an AI
-  agent is working in its directory (see `is-agent-working`).
+  agent is working in any of its working copy directories (see
+  `is-agent-working`).
 
   With `--dry-run`, it prints the directories and pull requests but runs no
   `fix-ci`.  It still runs `pr-status`, with `--no-documents`, which updates

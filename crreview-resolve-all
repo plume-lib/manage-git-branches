@@ -162,9 +162,9 @@
 # pull request of every working copy directory could be determined.  It is 1
 # if a run of `crreview-resolve` or of the skill failed, if a pull request
 # could not be determined, or if a pull request was skipped because an AI
-# agent was working in its directory or in a related directory.  Otherwise, it is 3 if `crreview-resolve` refused
-# to run an agent in some directory and this command printed a command for
-# it.  It is 2 for a usage error.
+# agent was working in its directory or in a related directory.  Otherwise,
+# it is 3 if `crreview-resolve` refused to run an agent in some directory and
+# this command printed a command for it.  It is 2 for a usage error.
 
 SCRIPT_NAME="$(basename -- "$0")"
 
