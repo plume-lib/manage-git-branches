@@ -530,6 +530,12 @@ The commands are:
   Removes a branch directory (a directory that holds a branch's working
   tree, or one that holds nothing of value, such as a directory that
   `git-orphaned-branches` reports), unless the removal would lose work.
+  Removing a clone loses no commit that a tag or a remote-tracking ref holds,
+  or whose changes have landed.  A remote-tracking ref counts only if its
+  branch still exists in its remote:  `rm -rf` deletes the ref along with the
+  clone, so a ref whose branch was deleted holds nothing that survives.
+  When the command cannot ask a remote, as when the computer is offline, only
+  the remote's default branch counts.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in
@@ -538,7 +544,7 @@ The commands are:
   same condition.
 
 * [`git-outgoing`](git-outgoing)
-  `[--only-branch BRANCH]... [--omitted | GIT-LOG-ARGS]`:
+  `[--only-branch BRANCH]... [--ignore-ref REF]... [--omitted | GIT-LOG-ARGS]`:
   Shows the commits on local branches that have not been pushed.
   Unlike `git log --branches --not --remotes`, it omits a branch whose
   changes are already in a remote's default branch, as after a squash-merge.

@@ -733,8 +733,8 @@ next_landed_candidate() {
 # HEAD must be the remote branch's commit, not
 # merely its ancestor:  a remote branch that is ahead of HEAD holds commits
 # that the first command would delete from the remote, and that
-# `git-remove-branch-directory`, which examines only local refs, would not
-# protect.
+# `git-remove-branch-directory` would not protect, because it asks which
+# commits the clone holds, not which commits a remote branch holds.
 #
 # The remote branch is deleted first, which deletes its remote-tracking ref
 # too, so that `git-remove-branch-directory` then refuses if no other ref
