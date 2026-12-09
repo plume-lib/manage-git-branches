@@ -110,7 +110,8 @@ for branch in clean dirty unpushed both several1 several2 host inside \
   squashed empty landedwaived landedforced savedchange partlysaved deletion \
   chmodded localsaved submodulesaved manytags savedcommit reverted copied \
   overwritten partlysavedcommits stashsaved stashuntracked subignored \
-  deletedunlanded deletedsquashed otherdeleted unaskable; do
+  deletedunlanded deletedsquashed otherdeleted unaskable unaskableclean \
+  unaskablesquashed stalelanded; do
   git -C "${work}/seed" push -q origin "main:refs/heads/${branch}"
 done
 
@@ -497,7 +498,8 @@ run_command "a stale remote-tracking ref of another's branch" 0 "${otherdeleted}
 check_gone "a stale remote-tracking ref of another's branch" "${otherdeleted}"
 
 # A remote that cannot be asked might no longer have any of the branches of
-# its remote-tracking refs, so none of them holds commits.
+# its remote-tracking refs, other than its default branch, so none of them
+# holds commits.
 unaskable="$(make_clone unaskable)"
 echo "pushed work" > "${unaskable}/unaskable.txt"
 git -C "${unaskable}" add unaskable.txt
@@ -507,7 +509,53 @@ git -C "${unaskable}" remote set-url origin "${work}/no-such-repository.git"
 run_command 'a remote that cannot be asked' 1 "${unaskable}"
 check_present 'a remote that cannot be asked' "${unaskable}"
 check_message 'a remote that cannot be asked' \
-  "git-remove-branch-directory: ${unaskable}: cannot ask remote origin which branches it has, so none of its remote-tracking refs counts as holding commits: "
+  "git-remove-branch-directory: ${unaskable}: cannot ask remote origin which branches it has, so of its remote-tracking refs only its default branch, origin/main, counts as holding commits: "
+check_line 'a remote that cannot be asked' \
+  "git-remove-branch-directory: ${unaskable}: remote-tracking ref(s) origin/unaskable hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+
+# A clone whose commits a remote's default branch holds is removed without
+# asking the remote anything, so a remote that cannot be asked does not
+# matter.
+unaskableclean="$(make_clone unaskableclean)"
+git -C "${unaskableclean}" remote set-url origin "${work}/no-such-repository.git"
+run_command 'a remote that cannot be asked, a clean clone' 0 "${unaskableclean}"
+check_gone 'a remote that cannot be asked, a clean clone' "${unaskableclean}"
+check_no_message 'a remote that cannot be asked, a clean clone' 'cannot ask remote'
+
+# The default branch of a remote that cannot be asked still holds commits,
+# so a branch whose changes landed there is removed.
+unaskablesquashed="$(make_clone unaskablesquashed)"
+echo "work to land" > "${unaskablesquashed}/unaskablesquashed.txt"
+git -C "${unaskablesquashed}" add unaskablesquashed.txt
+git -C "${unaskablesquashed}" commit -q -m "Work to squash-merge"
+git -C "${unaskablesquashed}" push -q origin unaskablesquashed
+squash_merge "${unaskablesquashed}"
+git -C "${unaskablesquashed}" remote set-url origin \
+  "${work}/no-such-repository.git"
+run_command 'a remote that cannot be asked, a squash-merged branch' 0 \
+  "${unaskablesquashed}"
+check_gone 'a remote that cannot be asked, a squash-merged branch' \
+  "${unaskablesquashed}"
+check_message 'a remote that cannot be asked, a squash-merged branch' \
+  "git-remove-branch-directory: ${unaskablesquashed}: cannot ask remote origin which branches it has, so of its remote-tracking refs only its default branch, origin/main, counts as holding commits: "
+
+# A refusal names only a stale remote-tracking ref that holds some of the
+# commits that the removal would lose, not one that holds only the commits
+# of a branch whose changes have landed.
+stalelanded="$(make_clone stalelanded)"
+echo "work to land" > "${stalelanded}/stalelanded.txt"
+git -C "${stalelanded}" add stalelanded.txt
+git -C "${stalelanded}" commit -q -m "Work to squash-merge"
+git -C "${stalelanded}" push -q origin stalelanded
+squash_merge "${stalelanded}"
+git --git-dir="${remote}" branch -q -D stalelanded
+git -C "${stalelanded}" checkout -q -b stalelanded-other origin/main
+add_unpushed_commit "${stalelanded}"
+run_command 'a stale ref of a landed branch' 1 "${stalelanded}"
+check_present 'a stale ref of a landed branch' "${stalelanded}"
+check_message 'a stale ref of a landed branch' \
+  "refusing to remove ${stalelanded}: 1 commit(s) are on no remote-tracking ref or tag, nor on a branch whose changes have landed, and 1 more on such a branch; re-run with --force-unpushed"
+check_no_message 'a stale ref of a landed branch' 'remote-tracking ref(s)'
 
 # A waiver reports every commit that it deletes, including those whose
 # changes have landed.

@@ -620,6 +620,14 @@ omitted="$(cd "${clone}" && "${GIT_OUTGOING}" --only-branch stalesq \
 if [ "${omitted}" != refs/heads/stalesq ] || [ -s "${testdir}/errors" ]; then
   fail "--ignore-ref: printed [${omitted}], expected [refs/heads/stalesq]: $(cat "${testdir}/errors")"
 fi
+# Ignoring the ref that `origin/HEAD` names ignores `origin/HEAD` too, so no
+# remote has a default branch, and no branch is omitted.
+omitted="$(cd "${clone}" && "${GIT_OUTGOING}" --only-branch stalesq \
+  --ignore-ref refs/remotes/origin/stalesq --ignore-ref refs/remotes/origin/main \
+  --omitted 2> "${testdir}/errors")"
+if [ -n "${omitted}" ] || [ -s "${testdir}/errors" ]; then
+  fail "--ignore-ref of the default branch: printed [${omitted}], expected nothing: $(cat "${testdir}/errors")"
+fi
 # Without `--omitted`, the ignored ref does not hide the commits of a branch
 # that is not omitted.
 commit_file "${testdir}/myrepo-branch-stalesq" stale.txt 'stale2' 'Later stale commit'

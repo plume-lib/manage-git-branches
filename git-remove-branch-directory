@@ -63,9 +63,15 @@
 #    A stale ref -- one left behind when the branch was deleted in the
 #    remote, as after a pull request is closed without landing, until the
 #    clone prunes -- holds commits that the remote might no longer have, and
-#    `rm -rf` deletes it.  Every remote-tracking ref of a remote that cannot
-#    be asked counts as stale too.  A refusal names the stale refs that hold
-#    some of the commits.  A stale ref's own commits are not asked about,
+#    `rm -rf` deletes it.  When this command cannot ask a remote, as when the
+#    computer is offline, it counts the remote's default branch
+#    (`REMOTE/HEAD`) as live, since a remote rarely deletes its default
+#    branch, and every other remote-tracking ref of the remote as stale, and
+#    it says so.  This command asks no remote if a tag or a remote's default
+#    branch holds every commit of the clone and no tracked file has
+#    uncommitted changes, since then no stale ref can matter.  A refusal
+#    names the stale refs that hold some of the commits that the removal
+#    would lose.  This command does not ask about a stale ref's own commits,
 #    since a remote-tracking ref holds no work of the user's own.
 #    A bare repository is asked the same question:  it holds no working tree,
 #    so the first check has nothing to ask about, but its objects are its own.
@@ -324,7 +330,12 @@ line_count() {
 # whose changes are saved in the commits that the arguments after the first
 # `--not` in REV-LIST-ARGS name, as `saved_commits` decides; those arguments
 # are ref options such as `--remotes --tags`.  Sets ${count_unlanded_saved}
-# to the number of the saved commits, which excludes the landed ones.
+# to the number of the saved commits, which excludes the landed ones, and
+# ${count_unlanded_saved_list} to their hashes, one per line.  Where it asks
+# which commits are saved, it sets ${count_unlanded_graph} to the commits that
+# it asks about, those that the arguments list other than the landed ones, as
+# `git rev-list --topo-order --parents` prints them; the lost commits are
+# those of ${count_unlanded_graph} other than the saved ones.
 # ${count_unlanded_lost} equals ${count_unlanded_listed} wherever
 # `count_unlanded` neither asks which branches have landed nor finds a saved
 # commit.  LANDABLE names the local branches that might have landed:  `--all`
@@ -361,6 +372,8 @@ count_unlanded() {
   shift 2
   count_unlanded_lost=''
   count_unlanded_saved=0
+  count_unlanded_saved_list=''
+  count_unlanded_graph=''
   if count_unlanded_listed="$(git -C "${count_unlanded_dir}" rev-list \
     --count "$@" 2> /dev/null)"; then
     count_unlanded_lost="${count_unlanded_listed}"
@@ -422,8 +435,9 @@ count_unlanded() {
       count_unlanded_past_not=1
     fi
   done
-  count_unlanded_saved="$(line_count "$(saved_commits "${count_unlanded_dir}" \
-    "${count_unlanded_graph}" "$@")")"
+  count_unlanded_saved_list="$(saved_commits "${count_unlanded_dir}" \
+    "${count_unlanded_graph}" "$@")"
+  count_unlanded_saved="$(line_count "${count_unlanded_saved_list}")"
   count_unlanded_lost=$((count_unlanded_lost - count_unlanded_saved))
 }
 
@@ -873,17 +887,23 @@ github_git() (
 # Usage: find_stale_tracking_refs DIRECTORY
 # Sets ${stale_tracking_refs} to the full names of the stale remote-tracking
 # refs of the repository of a directory DIRECTORY, one per line, such as
-# "refs/remotes/origin/feature", and ${stale_tracking_unasked} to a line
-# "REMOTE: ERROR" for each remote that could not be asked, such as
-# "origin: fatal: repository 'https://github.com/me/proj/' not found".
+# "refs/remotes/origin/feature", and sets ${stale_tracking_asked} to 1.
+# Does nothing if ${stale_tracking_asked} is already 1, so that a caller can
+# call it wherever it needs the answer; the main loop sets it to 0 before
+# each directory.  For each remote that it cannot ask, it prints a note on
+# standard error.  DIRECTORY is used for diagnostics too.
 #
 # A remote-tracking ref is live if one of the repository's remotes has, as
 # `git ls-remote` says now, a ref that the remote's fetch refspecs map to the
 # remote-tracking ref.  A symbolic ref, such as `refs/remotes/origin/HEAD`, is
-# live if the ref that it names is live.  Every other remote-tracking ref is
-# stale:  one whose branch was deleted in its remote, one of a remote that
-# cannot be asked, and one that no remote's fetch refspecs produce, such as
-# one of a remote that was renamed.
+# live if the ref that it names is live.  The ref that the `REMOTE/HEAD` of a
+# remote that this function cannot ask names, such as
+# `refs/remotes/origin/main`, is live too, because a remote rarely deletes
+# its default branch, and refusing to remove every clone while offline would
+# make this command useless there.  Every other remote-tracking ref is stale:
+# one whose branch was deleted in its remote, one of a remote that this
+# function cannot ask, and one that no remote's fetch refspecs produce, such
+# as one of a remote that was renamed.
 #
 # `git fetch` keeps a remote-tracking ref after its branch is deleted in the
 # remote, unless it prunes, so a stale ref holds commits that the remote
@@ -892,14 +912,17 @@ github_git() (
 # along with the clone's other refs, so a stale ref does not count as holding
 # commits.
 #
-# A remote whose fetch refspecs produce no remote-tracking ref is not asked.
-# A remote whose fetch refspecs take only branches, as the default refspec
-# does, is asked for its branches by `remote_heads`, which remembers each
-# answer for the next directory; any other remote is asked for all of its
-# refs, such as `refs/pull/123/head`.
+# This function does not ask a remote whose fetch refspecs produce no
+# remote-tracking ref.  It asks a remote whose fetch refspecs take only
+# branches, as the default refspec does, for its branches, through
+# `remote_heads`, which remembers each answer for the next directory; it asks
+# any other remote for all of its refs, such as `refs/pull/123/head`.
 find_stale_tracking_refs() {
+  if [ "${stale_tracking_asked}" -eq 1 ]; then
+    return 0
+  fi
+  stale_tracking_asked=1
   stale_tracking_refs=''
-  stale_tracking_unasked=''
   # Each line is "REFNAME SYMREF", where SYMREF, the ref that REFNAME names,
   # is empty unless REFNAME is a symbolic ref.
   stale_tracking_all="$(git -C "$1" for-each-ref \
@@ -932,8 +955,8 @@ find_stale_tracking_refs() {
           "$(remote_heads_key "$1" "${stale_tracking_remote}")"; then
           stale_tracking_answer="${remote_heads_output}"
         else
-          stale_tracking_unasked="${stale_tracking_unasked}${stale_tracking_remote}: $(printf '%s\n' "${remote_heads_error}" | head -n 1)
-"
+          stale_tracking_unaskable "$1" "${stale_tracking_remote}" \
+            "${remote_heads_error}"
           continue
         fi
         ;;
@@ -943,8 +966,8 @@ find_stale_tracking_refs() {
           stale_tracking_answer="${git_batch_ssh_capture_output}"
         else
           # shellcheck disable=SC2154 # set by `git_batch_ssh_capture`, in common-functions.sh
-          stale_tracking_unasked="${stale_tracking_unasked}${stale_tracking_remote}: $(printf '%s\n' "${git_batch_ssh_capture_error}" | head -n 1)
-"
+          stale_tracking_unaskable "$1" "${stale_tracking_remote}" \
+            "${git_batch_ssh_capture_error}"
           continue
         fi
         ;;
@@ -1013,33 +1036,97 @@ stale_tracking_options() {
     }'
 }
 
-# Usage: report_stale_tracking_refs DIRECTORY REV-LIST-ARGS...
+# Usage: stale_tracking_unaskable DIRECTORY REMOTE ERROR
+# For `find_stale_tracking_refs`, which cannot ask a remote REMOTE, such as
+# "origin", which branches it has:  adds the ref that REMOTE's `REMOTE/HEAD`
+# names, if any, to ${stale_tracking_live}, and prints on standard error a
+# note that says which of REMOTE's remote-tracking refs count as holding
+# commits.  DIRECTORY is a directory to remove, and ERROR is git's message,
+# of which the note quotes the first line; both are used for diagnostics.
+stale_tracking_unaskable() {
+  stale_tracking_default="$(printf '%s\n' "${stale_tracking_all}" \
+    | awk -v head="refs/remotes/$2/HEAD" '$1 == head && $2 != "" { print $2 }')"
+  stale_tracking_error="$(printf '%s\n' "$3" | head -n 1)"
+  if [ -n "${stale_tracking_default}" ]; then
+    stale_tracking_live="${stale_tracking_live}${stale_tracking_default}
+"
+    echo "${SCRIPT_NAME}: $1: cannot ask remote $2 which branches it has, so of its remote-tracking refs only its default branch, ${stale_tracking_default#refs/remotes/}, counts as holding commits: ${stale_tracking_error}" >&2
+  else
+    echo "${SCRIPT_NAME}: $1: cannot ask remote $2 which branches it has, so none of its remote-tracking refs counts as holding commits: ${stale_tracking_error}" >&2
+  fi
+}
+
+# Usage: held_by_default_branches DIRECTORY
+# Returns 0 if a tag or a ref that a remote's `REMOTE/HEAD` names, such as
+# `refs/remotes/origin/main`, holds every commit that HEAD or a ref other
+# than a remote-tracking ref holds, in the repository of a directory
+# DIRECTORY, and 1 otherwise, including when git fails.
+#
+# When it returns 0, no stale remote-tracking ref can hold a commit that the
+# removal would lose, provided that each remote still has its default branch,
+# as `find_stale_tracking_refs` assumes of a remote that it cannot ask.  So
+# the removal need not ask the remotes which branches they have, which takes
+# a network round trip for each remote.
+held_by_default_branches() {
+  held_by_default_refs="$(git -C "$1" for-each-ref \
+    --format='%(refname) %(symref)' refs/remotes 2> /dev/null \
+    | awk '$1 ~ /\/HEAD$/ && $2 != "" { print $2 }')" || return 1
+  # shellcheck disable=SC2086 # A ref name contains no space and no glob character.
+  held_by_default_rest="$(git -C "$1" rev-list -n 1 \
+    '--exclude=refs/remotes/*' --all --not ${held_by_default_refs} --tags \
+    2> /dev/null)" || return 1
+  [ -z "${held_by_default_rest}" ]
+}
+
+# Usage: report_stale_tracking_refs DIRECTORY
 # Prints on standard error a note that names each ref of
-# ${stale_tracking_refs} that holds some of the commits that
-# `git rev-list REV-LIST-ARGS` lists in the repository of a directory
-# DIRECTORY, and that says that it does not count as holding them, and a note
-# for each remote of ${stale_tracking_unasked}.  DIRECTORY is used for
-# diagnostics too.  The `^REF` that excludes a ref's commits comes before
-# REV-LIST-ARGS, in which a `--not` would make it positive.
+# ${stale_tracking_refs} that holds some of the commits that the last call of
+# `count_unlanded`, for the repository of a directory DIRECTORY, counted as
+# lost, and that says that the ref does not count as holding them.
+# DIRECTORY is used for diagnostics too.
+#
+# The commits that `count_unlanded` counted are those of
+# ${count_unlanded_graph}, other than those of ${count_unlanded_saved_list}.
+# A ref that holds one of them also holds a bottom one:  one of them that has
+# no parent among them.  So one `git for-each-ref --contains` for the bottom
+# commits finds the refs, with one walk of the history for all of the stale
+# refs.  `xargs` splits the bottom commits among several commands if they do
+# not fit on one command line.
 report_stale_tracking_refs() {
-  report_stale_dir="$1"
-  shift
-  printf '%s' "${stale_tracking_unasked}" \
-    | while IFS= read -r report_stale_line; do
-      echo "${SCRIPT_NAME}: ${report_stale_dir}: cannot ask remote ${report_stale_line%%: *} which branches it has, so none of its remote-tracking refs counts as holding commits: ${report_stale_line#*: }" >&2
-    done
-  report_stale_count="$(git -C "${report_stale_dir}" rev-list --count "$@" \
-    2> /dev/null)" || return 0
-  report_stale_held=''
-  for report_stale_ref in ${stale_tracking_refs}; do
-    report_stale_without="$(git -C "${report_stale_dir}" rev-list --count \
-      "^${report_stale_ref}" "$@" 2> /dev/null)" || continue
-    if [ "${report_stale_without}" -lt "${report_stale_count}" ]; then
-      report_stale_held="${report_stale_held:+${report_stale_held}, }${report_stale_ref#refs/remotes/}"
-    fi
-  done
+  [ -n "${stale_tracking_refs}" ] || return 0
+  report_stale_bottoms="$({
+    printf '%s\n' "${count_unlanded_saved_list}" | sed 's/^/S /'
+    printf '%s\n' "${count_unlanded_graph}" | sed 's/^/G /'
+  } | awk '
+    $1 == "S" { saved[$2]; next }
+    $1 == "G" && NF >= 2 && !($2 in saved) { line[++n] = $0; lost[$2] }
+    END {
+      for (i = 1; i <= n; i++) {
+        k = split(line[i], field, " ")
+        bottom = 1
+        for (j = 3; j <= k; j++) if (field[j] in lost) bottom = 0
+        if (bottom) print field[2]
+      }
+    }')"
+  [ -n "${report_stale_bottoms}" ] || return 0
+  report_stale_holders="$(printf '%s\n' "${report_stale_bottoms}" \
+    | sed 's/^/--contains=/' \
+    | xargs git -C "$1" for-each-ref --format='%(refname)' refs/remotes \
+      2> /dev/null)" || return 0
+  # The stale refs that hold some of the commits, in the order of
+  # ${stale_tracking_refs}, without `refs/remotes/`, separated by ", ".
+  report_stale_held="$({
+    printf '%s\n' "${report_stale_holders}" | sed 's/^/H /'
+    printf '%s\n' "${stale_tracking_refs}" | sed 's/^/S /'
+  } | awk '
+    $1 == "H" { holder[$2]; next }
+    $1 == "S" && ($2 in holder) {
+      sub(/^refs\/remotes\//, "", $2)
+      printf "%s%s", sep, $2
+      sep = ", "
+    }')"
   if [ -n "${report_stale_held}" ]; then
-    echo "${SCRIPT_NAME}: ${report_stale_dir}: remote-tracking ref(s) ${report_stale_held} hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs" >&2
+    echo "${SCRIPT_NAME}: $1: remote-tracking ref(s) ${report_stale_held} hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs" >&2
   fi
 }
 
@@ -2057,14 +2144,6 @@ remove_branch_directory() {
   # afterward the information is gone.
   remove_refusals=0
 
-  # `rm -rf` deletes the remote-tracking refs of a clone or a bare
-  # repository, so ask which of them are stale and hold nothing that a
-  # remote still has.
-  if [ "${remove_kind}" = 'working-tree' ] \
-    || [ "${remove_kind}" = 'bare-repository' ]; then
-    find_stale_tracking_refs "${remove_dir}"
-  fi
-
   # The branch that removing a linked worktree deletes, if any.
   remove_doomed=''
   if [ "${remove_kind}" = 'linked-worktree' ]; then
@@ -2108,6 +2187,11 @@ remove_branch_directory() {
     # lists and `saved_changes` prints is discounted.
     if [ "${remove_status_failed}" -eq 0 ] && [ "${remove_modified_count}" -gt 0 ] \
       && [ "${force_uncommitted}" -eq 0 ]; then
+      # `rm -rf` deletes the remote-tracking refs of a clone, so ask which of
+      # them are stale and save nothing that a remote still has.
+      if [ "${remove_kind}" = 'working-tree' ]; then
+        find_stale_tracking_refs "${remove_dir}"
+      fi
       # shellcheck disable=SC2046 # surviving_refs is meant to be split.
       remove_saved="$(saved_changes "${remove_dir}" \
         $(surviving_refs "${remove_kind}" "${remove_doomed}"))"
@@ -2155,9 +2239,11 @@ remove_branch_directory() {
     # `git branch --delete`'s merged-into-upstream test.  A remote-tracking
     # ref counts as holding the commits if it is live, which is right:  those
     # commits are in the remote.  A stale one does not, as
-    # `find_stale_tracking_refs` explains, and its own commits are not asked
-    # about, since a remote-tracking ref holds no work of the user's own:
-    # `--exclude` keeps `--all` from naming it.
+    # `find_stale_tracking_refs` explains, and this check does not ask about
+    # a remote-tracking ref's own commits, since such a ref holds no work of
+    # the user's own:  `--exclude` keeps `--all` from naming it.  The check
+    # asks the remotes which refs are stale only if the answer can matter, as
+    # `held_by_default_branches` explains.
     # So does a remote's default branch that holds the changes of their
     # branch, as `count_unlanded` explains.  The removal takes every branch,
     # so `count_unlanded` asks about every one.
@@ -2169,20 +2255,20 @@ remove_branch_directory() {
     # decides.  A clone used for reviewing can hold hundreds of them.
     # `pull_holders` runs in this shell, not in a command substitution, so
     # that what it learns from GitHub serves the next directory too.
+    if ! held_by_default_branches "${remove_dir}"; then
+      find_stale_tracking_refs "${remove_dir}"
+    fi
     remove_surviving="$(surviving_refs "${remove_kind}")"
-    remove_stale_excludes="$(stale_tracking_options --exclude= '')"
     # shellcheck disable=SC2086 # The revisions are meant to be split.
     pull_holders "${remove_dir}" ${remove_surviving}
     # shellcheck disable=SC2086 # The revisions are meant to be split.
-    count_unlanded "${remove_dir}" --all ${remove_stale_excludes} --all \
+    count_unlanded "${remove_dir}" --all '--exclude=refs/remotes/*' --all \
       --not ${remove_surviving} ${pull_holders_result}
     report_unlanded "${remove_dir}" "${count_unlanded_listed}" \
       "${count_unlanded_lost}" 'remote-tracking ref or tag' '' '' \
       "${count_unlanded_saved}"
     if [ -n "${count_unlanded_lost}" ] && [ "${count_unlanded_lost}" -gt 0 ]; then
-      # shellcheck disable=SC2086 # The revisions are meant to be split.
-      report_stale_tracking_refs "${remove_dir}" ${remove_stale_excludes} \
-        --all --not ${remove_surviving} ${pull_holders_result}
+      report_stale_tracking_refs "${remove_dir}"
     fi
   fi
 
@@ -2257,9 +2343,10 @@ remove_branch_directory() {
 
 status=0
 for directory in "$@"; do
-  # Only the removal of a clone or a bare repository sets these.
+  # Only the removal of a clone or a bare repository sets these, through
+  # `find_stale_tracking_refs`.
   stale_tracking_refs=''
-  stale_tracking_unasked=''
+  stale_tracking_asked=0
   if ! remove_branch_directory "${directory}"; then
     status=1
   fi

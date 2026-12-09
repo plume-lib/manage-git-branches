@@ -22,12 +22,14 @@
 #
 # `--ignore-ref REF`, which can be repeated and can appear anywhere before a
 # `--`, makes this command act as though the remote-tracking ref REF, a full
-# ref name such as `refs/remotes/origin/feature`, did not exist.  Its commits
-# then count as on no remote branch, unless another remote-tracking ref holds
-# them.  `git-remove-branch-directory` passes the remote-tracking refs whose
-# branches no longer exist in their remotes, so that a branch whose pull
-# request was squash-merged is examined, and omitted, although a leftover
-# remote-tracking ref still holds its commits.
+# ref name such as `refs/remotes/origin/feature`, did not exist, nor any
+# symbolic ref that names REF, such as `refs/remotes/origin/HEAD` for
+# `refs/remotes/origin/main`.  REF's commits then count as on no remote
+# branch, unless another remote-tracking ref holds them.
+# `git-remove-branch-directory` passes the remote-tracking refs whose branches
+# no longer exist in their remotes, so that this command examines, and omits,
+# a branch whose pull request was squash-merged, although a leftover
+# remote-tracking ref still holds the branch's commits.
 #
 # Unlike `git log --branches --not --remotes`, this command omits a branch
 # whose changes are already in some remote's default branch (`REMOTE/HEAD`),
@@ -371,10 +373,29 @@ common_ancestor() {
 # is "COMMIT TREE" for one remote's default branch, without duplicates.  A
 # remote name may contain a slash, so the refs are matched against the remote
 # names.
-# A remote's default branch that `--ignore-ref` names is left out.
+# This command leaves out a remote's default branch that `--ignore-ref`
+# names, directly or through the symbolic ref `REMOTE/HEAD`.
 git remote > "${tmpdir}/remotes" || exit 1
+# Each line is "REFNAME COMMIT TREE SYMREF", where SYMREF, the ref that
+# REFNAME names, is empty unless REFNAME is a symbolic ref.
+git for-each-ref --format='%(refname) %(objectname) %(tree) %(symref)' refs/remotes > "${tmpdir}/remote-refs" || exit 1
+# `--ignore-ref` also ignores each symbolic ref, such as
+# `refs/remotes/origin/HEAD`, that names an ignored ref, such as
+# `refs/remotes/origin/main`:  otherwise `--remotes` would still name the
+# ignored ref's commit through the symbolic ref.
+if [ -n "${ignored_refs}" ]; then
+  printf '%s' "${ignored_refs}" > "${tmpdir}/ignored-refs" || die "cannot write ${tmpdir}/ignored-refs"
+  ignored_symrefs="$(awk '
+    FILENAME == ARGV[1] { ignored[$0]; next }
+    $4 != "" && ($4 in ignored) && !($1 in ignored) { print $1 }
+  ' "${tmpdir}/ignored-refs" "${tmpdir}/remote-refs")" || die "awk failed"
+  for ignored_ref in ${ignored_symrefs}; do
+    ignored_refs="${ignored_refs}${ignored_ref}
+"
+    remote_excludes="${remote_excludes} --exclude=${ignored_ref#refs/remotes/}"
+  done
+fi
 printf '%s' "${ignored_refs}" > "${tmpdir}/ignored-refs" || die "cannot write ${tmpdir}/ignored-refs"
-git for-each-ref --format='%(refname) %(objectname) %(tree)' refs/remotes > "${tmpdir}/remote-refs" || exit 1
 awk '
   FILENAME == ARGV[1] { ignored[$0]; next }
   FILENAME == ARGV[2] { if (!(("refs/remotes/" $0 "/HEAD") in ignored)) want["refs/remotes/" $0 "/HEAD"]; next }
