@@ -172,12 +172,23 @@ it does not find that a pull request is blocked because it lands with a pull req
 another repository that has an open prerequisite.  This command
 still examines and reports the failed and cancelled jobs of a blocked pull request, so
 that a caller can learn that some job did not fail transiently and needs a fix (see
-`--exit-4-if-not-transient`).  This command determines whether a pull request is
-blocked only when it would otherwise rerun some job of it, or when some job of it is not
-to be rerun for another reason, such as a job that did not fail transiently, and some
-check of it was cancelled, because determining that can take many seconds.  In the
-latter case, a caller that fixes the failed jobs can learn from the output that the pull
-request is blocked, so that it does not try to fix or rerun the cancelled jobs.  If
+`--exit-4-if-not-transient`).  But this command lists no job of a blocked pull request
+that was cancelled, nor one that failed because it started after a cancellation, as a
+job that checks the results of the jobs that it needs does, because `cancel-blocked-ci`
+cancels such jobs and listing them would hide the jobs that need a fix.  Instead, after
+the other jobs of the build, workflow, or workflow run, it prints one line that counts
+them, such as "  Every failed or cancelled job (25 jobs) was cancelled or started after
+a cancellation, as when cancel-blocked-ci cancels the jobs of a blocked pull request."
+or "  Each of the 3 other failed or cancelled jobs was cancelled, as when ...".  It
+still lists a job that a run's concurrency group cancelled, which `cancel-blocked-ci`
+does not do, and a GitHub Actions job that it does not rerun because the job has already
+been run the maximum number of times.  This command determines whether a pull request is
+blocked only when it would otherwise rerun some job of it, which includes examining a
+cancelled job, or when some job of it is not to be rerun for another reason, such as a
+job that did not fail transiently, and some check of it was cancelled, because
+determining that can take many seconds.  In the latter case, a caller that fixes the
+failed jobs can learn from the output that the pull request is blocked, so that it does
+not try to fix or rerun the cancelled jobs.  If
 `pr-status` cannot determine the blocked pull
 requests, as when the running Python is older than 3.11 or the config is invalid, this
 command says so and treats the pull request as not blocked.  A URL of a build, workflow,
@@ -229,7 +240,8 @@ With `--dry-run`, this command reports what it would rerun but does not rerun an
 For each failed or cancelled job that it would rerun if nothing prevented a rerun, this
 command prints a line such as "  build: transient" or "  build: cancelled", even if it
 does not rerun the job, as when the job has already been run the maximum number of times
-or the job's build has not finished.  The line for a GitHub Actions job also
+or the job's build has not finished.  (For a blocked pull request, one line summarizes
+the cancelled jobs, as described above.)  The line for a GitHub Actions job also
 says when the job timed out on a slow runner, as in "  build: transient: slow runner",
 or failed because it started after a cancellation, as in
 "  all_green: transient: started after a job was cancelled".  With `--verbose`, the line
@@ -3749,6 +3761,15 @@ class Rerunner:
             rerun, or when some job is not to be rerun for another reason and some check
             of the pull request was cancelled, because determining whether a pull
             request is blocked can take many seconds.  The function caches its result.
+        pr_blocked_quietly: a function like pr_blocked that prints nothing, or None if
+            pr_blocked is None.  It is called also when a job of the pull request was
+            cancelled, so that omit_blocked_cancellation can omit the job's line.  The
+            function caches its result, which pr_blocked uses.
+        omitted_cancelled: the number of cancelled jobs of the build that is being
+            examined whose lines omit_blocked_cancellation omitted.
+        omitted_started_after: the number of jobs of the build that is being examined,
+            each of which failed because it started after a cancellation, whose lines
+            omit_blocked_cancellation omitted.
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
@@ -3800,6 +3821,9 @@ class Rerunner:
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
+        self.pr_blocked_quietly: Callable[[], bool] | None = None
+        self.omitted_cancelled = 0
+        self.omitted_started_after = 0
         self.withheld = False
         self.unexamined = False
         self.stopped = False
@@ -3823,6 +3847,81 @@ class Rerunner:
         """
         print(f"  {job}: {rerun_label(reason, label, self.verbose)}")
 
+    def omit_blocked_cancellation(
+        self, reason: str | Cancelled, started_after: bool = False
+    ) -> bool:
+        """Return True if this omits the line of a job, because cancel-blocked-ci cancelled the job.
+
+        A cancelled job of a blocked pull request is one that cancel-blocked-ci cancels,
+        so listing each such job would hide the jobs that need a fix.  If this returns
+        True, it increments omitted_cancelled or omitted_started_after, so that
+        print_omitted_cancellations counts the job.  This omits the job's line only if
+        `reason` is CANCELLED, not an annotation that shows that the run's concurrency
+        group cancelled the job, which is not what cancel-blocked-ci does.
+
+        Args:
+            reason: why a job of the build that is being examined is to be rerun, as for
+                rerun_label.
+            started_after: True if the job failed because it started after a
+                cancellation, and False if the job was cancelled.
+
+        Returns:
+            True if `reason` is CANCELLED and pr_blocked_quietly says that the pull
+            request is blocked.
+        """
+        if (
+            reason is not CANCELLED
+            or self.pr_blocked_quietly is None
+            or not self.pr_blocked_quietly()
+        ):
+            return False
+        if started_after:
+            self.omitted_started_after += 1
+        else:
+            self.omitted_cancelled += 1
+        return True
+
+    def print_omitted_cancellations(self, examined: int | None = None) -> None:
+        """Print the line that summarizes the jobs whose lines omit_blocked_cancellation omitted.
+
+        The line is, for example, "  Every failed or cancelled job (25 jobs) was cancelled
+        or started after a cancellation, as when cancel-blocked-ci cancels the jobs of a
+        blocked pull request.", or, if some other job was examined, "  Each of the 3 other
+        failed or cancelled jobs was cancelled, as when ...".  This prints nothing if no
+        line was omitted.  It sets omitted_cancelled and omitted_started_after to 0.
+
+        Args:
+            examined: the number of failed or cancelled jobs of the build that this
+                examined, or None if this stopped examining the build's jobs.
+        """
+        cancelled, self.omitted_cancelled = self.omitted_cancelled, 0
+        started_after, self.omitted_started_after = self.omitted_started_after, 0
+        omitted = cancelled + started_after
+        if omitted == 0:
+            return
+        if cancelled and started_after:
+            what = "was cancelled or started after a cancellation"
+        elif cancelled:
+            what = "was cancelled"
+        else:
+            what = "started after a cancellation"
+        if omitted == examined:
+            jobs = (
+                "The only failed or cancelled job"
+                if omitted == 1
+                else f"Every failed or cancelled job ({omitted} jobs)"
+            )
+        else:
+            jobs = (
+                "One other failed or cancelled job"
+                if omitted == 1
+                else f"Each of the {omitted} other failed or cancelled jobs"
+            )
+        print(
+            f"  {jobs} {what}, as when cancel-blocked-ci cancels the jobs of a blocked"
+            " pull request."
+        )
+
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
 
@@ -3832,6 +3931,8 @@ class Rerunner:
         """
         print(header)
         self.header = header
+        self.omitted_cancelled = 0
+        self.omitted_started_after = 0
 
     def not_rerun(self, reason: str) -> None:
         """Record that some job, build, or check is not to be rerun, for the given reason.
@@ -3854,8 +3955,9 @@ class Rerunner:
         symbol".  If examination.test_failure is not None, it follows on another line,
         after "    first test failure: ".
 
-        With stop_if_not_transient, this also prints "Examining no more jobs:  JOB did not
-        fail transiently." and sets stopped.
+        With stop_if_not_transient, this also prints the line of
+        print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
+        not fail transiently.", and it sets stopped.
 
         Args:
             job: the name of a job, such as "build".
@@ -3869,6 +3971,7 @@ class Rerunner:
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
+            self.print_omitted_cancellations()
             print(f"Examining no more jobs:  {job} did not fail transiently.")
             self.stopped = True
 
@@ -3933,6 +4036,7 @@ class Rerunner:
         self.not_rerun(f"job {job} failed in the same way in its last two runs")
         self.real_failure = True
         if self.stop_if_not_transient:
+            self.print_omitted_cancellations()
             print(f"Examining no more jobs:  {job} did not fail transiently.")
             self.stopped = True
         return True
@@ -4039,14 +4143,16 @@ class Rerunner:
         A job is not to be rerun if not_rerun or warn was called since the previous
         call to this.  If a rerun request fails, this makes no further reruns.  This
         discards the deferred reruns and the reason that a job is not to be rerun, and it
-        sets stopped to False and pr_blocked to None, so that the next call considers only
-        the builds that are examined after this one.  If pr_blocked says that the pull
-        request is blocked, this makes no rerun, and prints so for each deferred rerun.
+        sets stopped to False and pr_blocked and pr_blocked_quietly to None, so that the
+        next call considers only the builds that are examined after this one.  If
+        pr_blocked says that the pull request is blocked, this makes no rerun, and prints
+        so for each deferred rerun.
         """
         deferred, self.deferred = self.deferred, []
         reason, self.not_all_transient = self.not_all_transient, None
         self.stopped = False
         pr_blocked, self.pr_blocked = self.pr_blocked, None
+        self.pr_blocked_quietly = None
         if not deferred:
             return
         if reason is not None:
@@ -4197,7 +4303,8 @@ class Rerunner:
                     return
                 result = "not transient"
             elif reason is not None:
-                self.print_rerun_reason(job["name"], reason)
+                if not self.omit_blocked_cancellation(reason):
+                    self.print_rerun_reason(job["name"], reason)
                 result = "cancelled" if reason is CANCELLED else "transient"
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
@@ -4220,6 +4327,7 @@ class Rerunner:
                 )
                 result = "unreadable"
             stage_results.setdefault(name, set()).add(result)
+        self.print_omitted_cancellations(len(failed_jobs))
         if not stage_results:
             print("  It has no failed or cancelled job.")
             if not in_progress and build_json["result"] == "failed":
@@ -4550,11 +4658,13 @@ class Rerunner:
                 all_transient = False
                 real_failure = real_failure or job["name"]
                 continue
-            self.print_rerun_reason(job["name"], reason)
+            if not self.omit_blocked_cancellation(reason):
+                self.print_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
             if reason is not CANCELLED:
                 transient_jobs.append((job, reason))
 
+        self.print_omitted_cancellations(len(failed_jobs))
         if in_progress:
             return
         # Rerunning the workflow from its failed jobs, as this does below if every failed
@@ -4837,8 +4947,11 @@ class Rerunner:
         # The jobs that remain to be examined.  If only_job is not None, the loop adds the
         # run's other failed or cancelled jobs if it decides to rerun every failed job.
         to_examine = collections.deque(failed_jobs)
+        # The number of jobs that the loop has examined.
+        examined = 0
         while to_examine:
             job = to_examine.popleft()
+            examined += 1
             log_failed = self.prefetcher.call(
                 gha_log_failed, repo, run, job["id"], None, not in_progress
             )
@@ -4993,7 +5106,10 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 all_transient = False
                 continue
-            self.print_rerun_reason(job["name"], reason, label)
+            if attempts >= self.max_attempts or not self.omit_blocked_cancellation(
+                reason, started_after
+            ):
+                self.print_rerun_reason(job["name"], reason, label)
             if attempts >= self.max_attempts:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
@@ -5013,6 +5129,7 @@ class Rerunner:
                     to_examine.extend(j for j in run_failed_jobs if j["id"] != only_job)
                 needs_cancelled = needs_cancelled or job["name"]
 
+        self.print_omitted_cancellations(examined)
         if in_progress:
             return
         if rerun_ids and (
@@ -5228,9 +5345,11 @@ class Rerunner:
             return
         self.prefetch_checks(failed)
 
+        pr_blocked_quietly = functools.cache(lambda: self.is_blocked(pr, description))
+
         @functools.cache
         def pr_blocked() -> bool:
-            if not self.is_blocked(pr, description):
+            if not pr_blocked_quietly():
                 return False
             print(
                 f"Pull request {description} is blocked by an open prerequisite, so"
@@ -5239,6 +5358,7 @@ class Rerunner:
             return True
 
         self.pr_blocked = pr_blocked
+        self.pr_blocked_quietly = pr_blocked_quietly
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
         # blocked, so that it does not try to fix or rerun a job that cancel-blocked-ci
