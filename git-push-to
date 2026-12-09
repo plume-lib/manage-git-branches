@@ -863,6 +863,19 @@ git_push_to() {
   (cd -- "${from_absolute}" && prune_agent_todo 0)
 
   if [ "$3" -eq 1 ]; then
+    # `push_chain` checked the first directory for uncommitted changes, but
+    # released its lock after the check, so another script might have
+    # changed the directory since.  As in `pull_only`, a directory with a
+    # merge in progress is not checked:  `pull_resolving` refuses the merge,
+    # or aborts it if it is redundant and nobody has worked on it.  Any other
+    # FROM_DIR has stayed locked since the step before checked it as TO_DIR.
+    if [ "$4" -eq 1 ] \
+      && ! git -C "${from_absolute}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+      push_step="checking ${from} for uncommitted changes"
+      if ! refuse_uncommitted_changes "${from_absolute}"; then
+        return 1
+      fi
+    fi
     push_step="pulling ${from}"
     if ! pull_resolving "${llm_agent}" "${from_absolute}"; then
       return 1

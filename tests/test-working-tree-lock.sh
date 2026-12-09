@@ -12,6 +12,9 @@
 #  * Outside a git repository, `git-pull-upstream` says so.
 #  * `git-push-to` holds the lock of the directory that it pushes, as a
 #    pre-push hook sees, and releases every lock when it exits.
+#  * In a chain, `git-push-to` holds the lock of a directory only while the
+#    chain works there, and with --rebase until it has rebased the next
+#    directory onto it.
 #  * Under bash, SIGINT releases the locks of a script that calls
 #    `make_temp_dir` before `init_working_tree_locks`.
 #
