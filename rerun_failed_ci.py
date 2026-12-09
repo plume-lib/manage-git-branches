@@ -28,6 +28,18 @@ or every failed job of the given workflow or run.
 The supported CI services are Azure Pipelines, CircleCI, and GitHub Actions.  A failed
 check from any other service is reported and skipped.
 
+The line that names each build, workflow, or workflow run that this command examines
+ends with the commit that the build tested, if the CI service reports it, as in
+"GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123 (commit
+02722dbcd)".  For a build of a pull request, that commit is the pull request's head,
+not the merge commit that Azure Pipelines and GitHub Actions build.  When no PR, BRANCH,
+or URL is given, so that the builds are those of the current branch's pull request, and
+the current directory's HEAD has moved on from that commit, because the commit is a
+proper ancestor of HEAD, then the next line says so, and the lines after it list the
+newest few commits since then on HEAD's first-parent chain, as in "    99113c713
+Reformat", because those commits might already fix the build's failures.  For another
+pull request or a URL, HEAD is not on the build's branch, so this lists no commits.
+
 A job's failure is transient if the log of its failed steps contains a message that
 TRANSIENT_PATTERNS below lists, such as a message about a network problem, an overloaded
 or rate-limited server, or a lost CI runner.  A job's failure is also transient if
@@ -351,6 +363,41 @@ compiler's error, then a compiler's warning that `ci-lint-diff` printed, such as
 "src/A.java:12: warning: [nullness:argument] ...", likewise shows that the job did not
 fail transiently, and the warning follows "; error: ".
 
+If the current directory is in a git repository that holds the commit that the job
+built, then after the "; error: " suffix (and its "; ci-lint-diff reported it, from the
+diagnostics in " suffix, if any) this command writes "; commit ", the first 10
+hexadecimal digits of the hash of the commit that last changed the line that the error
+names, that commit's subject in parentheses, " last changed line ", and the line number,
+as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
+d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git log -L` on
+the commit that the job built to learn which commit last changed the line.  The suffix
+tells a reader whether the pull request's own commits caused the error, or another
+commit did, such as one that the pull request's branch merged from another branch.  If
+the error names its file by a relative name of a file in the built commit's tree, that
+is the file.  Otherwise, the file is the one in the tree whose name is the longest
+suffix of the error's name that starts after a "/" and that has at least two components
+(a directory and a file), as "src/A.java" for "/checkout/src/A.java", a name that
+CI_WORKSPACE_RE does not shorten.  The commit that the job built is the commit that an
+Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
+("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
+GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
+builds a merge of the pull request's head into its base, which a clone rarely holds.  The
+log of the job's checkout step names the base, and this command reads the job's whole log
+to learn it, if the clone holds the head commit.  If the base has the same file as the
+merge base of the head and the base has, then the merge has the same file as the head
+has, and this command names the commit that last changed the line of that number in the
+head commit.  Otherwise, a change to the base can have moved the line within the file, so
+that the line of that number in the head commit differs from the line that the error
+names, and this command omits the suffix.  It also omits the suffix if the log names no
+base, or if the clone does not hold the base or is shallow.  This command likewise omits
+the suffix for an Azure Pipelines build of a pull request, which also builds a merge
+commit, unless the clone holds that commit.  This command also omits the suffix if no
+file of the built commit's tree has the name; if the error names a file in a submodule,
+or in another repository that a GitHub Actions job cloned beside its own, as in
+"/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer lines than the line number; or
+if the clone is shallow and its history ends before the commit that last changed the
+line, so that git cannot name that commit.
+
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
@@ -438,8 +485,9 @@ build failed, it prints "not transient" and the suffixes "; formatting check fai
 as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
 line that starts with "    first test failure: " that is described above.  It does not
 recognize a run that its concurrency group cancelled, because that requires asking
-GitHub about newer runs.  The exit status is 0 if every LOG-FILE shows a transient
-failure, and 1 otherwise.
+GitHub about newer runs.  It omits the "; commit " suffix, because a log file does not
+show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
+transient failure, and 1 otherwise.
 
 This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
@@ -489,6 +537,17 @@ MAX_CONCURRENT_REQUESTS = 8
 
 # The `normalize-log` command, which is in the same directory as this script.
 NORMALIZE_LOG = Path(__file__).resolve().parent / "normalize-log"
+
+# The number of hexadecimal digits to which output abbreviates a commit's SHA, as in
+# "02722dbcd".
+SHORT_SHA_LENGTH = 9
+
+# The most commits that the lines about a HEAD that has moved on from a build's commit
+# list.
+MAX_COMMITS_SINCE = 5
+
+# Matches a commit's full or abbreviated SHA, such as "02722dbcd".
+SHA_RE = re.compile(r"[0-9a-f]{7,64}")
 
 # Regular expressions, each of which matches a line of a log that shows that the job's
 # runner failed:  the runner was lost, stopped responding, or never picked up the job.
@@ -709,6 +768,39 @@ CI_WORKSPACE_RE = re.compile(
     r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
     r")"
 )
+# Matches the start of the name of a file in another repository that a GitHub Actions job
+# cloned beside its own, in a name in which "/" separates directories, such as
+# "/__w/REPO/OTHER-REPO/" or "D:/a/REPO/OTHER-REPO/".  CI_WORKSPACE_RE matches the
+# directory of the job's own repository, such as "/__w/REPO/REPO/".
+SIBLING_CLONE_RE = re.compile(
+    r"(?:/home/runner/work|/Users/runner/work|/__w|/(?:[^\s:]*/)?_work"
+    r"|/?[A-Za-z]:/(?:a|(?:[^\s:]*/)?_work))"
+    r"/(?P<repo>[^/]+)/(?!(?P=repo)/)[^/]+/"
+)
+# Matches the start of the line number that follows the name of the source file in a
+# compiler's diagnostic, as in ":12" of "src/A.java:12: error: ...", ":3" of "e:
+# src/A.kt:3:5 ...", ": (3" of "e: src/A.kt: (3, 5): ...", or ":[12" of "[ERROR]
+# src/A.java:[12,5] ...".  The group "line" is the line number.
+LINE_NUMBER_RE = re.compile(r":\s?[(\[]?(?P<line>\d+)")
+# Matches a full commit hash (SHA-1 or SHA-256), as in "d3cf9464bf...", which a CI
+# service reports for the commit that a job built.
+COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Matches the drive letter at the start of a Windows file name in which "/" separates
+# directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
+WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
+# Matches the line in which actions/checkout reports that it checked out the merge commit
+# that GitHub made of a pull request's head and its base, as in "HEAD is now at a21711c
+# Merge 15e992bb40b68824cf9dce75fb168ac3c839a7ed into
+# 95251ff41f90739d7dfbf29d8423cbe28af6ead9" (after the log line's time).  Group "head" is
+# the full hash of the pull request's head commit, and group "base" is the full hash of
+# the base commit into which GitHub merged it.
+GHA_CHECKOUT_MERGE_RE = re.compile(
+    r"HEAD is now at [0-9a-f]+ Merge (?P<head>[0-9a-f]{40}) into (?P<base>[0-9a-f]{40})\r?$",
+    re.MULTILINE,
+)
+# The longest time, in seconds, that this command waits for a git command that tells which
+# commit last changed the line of a compiler's error.
+GIT_TIMEOUT = 30
 
 # Matches a line in which git shows a message from the server, such as the server's
 # explanation of why it refused a request:  "remote: Permission to ORG/REPO.git denied to
@@ -1128,12 +1220,6 @@ AZURE_BASH_RE = re.compile(r"(?:\[command\])?(\S*\bbash\b.*?)\s+\S+\.sh")
 # The command that runs a script of a CircleCI step whose script has no "#!" line, in
 # which "{0}" stands for the file that holds the script.
 CIRCLECI_DEFAULT_SHELL = "/bin/bash -eo pipefail {0}"
-# For Azure Pipelines and for GitHub Actions, regular expressions that match the start
-# and the end of the script that the CI service echoes before running a step.
-ECHOED_SCRIPTS = [
-    (AZURE_SCRIPT_START_RE, AZURE_SCRIPT_END_RE),
-    (GHA_STEP_START_RE, GHA_SCRIPT_END_RE),
-]
 
 # The scripts of plume-lib/plume-scripts, such as `set-ci-org-and-branch` and `ci-info`,
 # print a GitHub API response that yields no answer, as in:
@@ -1239,6 +1325,12 @@ GITHUB_RUN_NOT_FAILED = ("success", "neutral", "skipped", "stale", "action_requi
 # The statuses of a GitHub Actions workflow run that requires action, such as approval of a
 # deployment to an environment.
 GITHUB_RUN_ACTION_REQUIRED = ("waiting", "action_required")
+# The events for which a GitHub Actions workflow run builds, by default, the run's head
+# commit (its "head_sha").  A run for another event can build some other commit:  for
+# example, a run for "pull_request" builds a merge of the pull request's head into its
+# base, as "refs/pull/N/merge" names it (see gha_merged_base), and a run for
+# "pull_request_target" or "workflow_run" builds the last commit of a branch.
+GITHUB_EVENTS_BUILDING_HEAD = ("push", "workflow_dispatch", "schedule", "merge_group")
 
 
 class Cancelled(enum.Enum):
@@ -1494,17 +1586,21 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
     """Return the lines of the given log that are examined for a transient failure, and comments.
 
     The result omits the scripts that Azure Pipelines (between "Script contents:" and
-    "Starting Command Output") and GitHub Actions (between "##[group]Run" and
-    "##[endgroup]") echo before running a step.  It includes the log's shell trace lines,
-    as `set -x` prints them.  This procedure marks as a comment each line that
-    COMMENT_LINE_RE matches, such as a shell comment, except for two kinds of tool
-    output:  the diagnostics that immediately follow a TAP line that reports a failed
-    test ("not ok"), up to the next line that COMMENT_LINE_RE does not match, and a Java
-    virtual machine's fatal error report up to the line that gives the JVM's version,
-    which follows the line that names the signal that crashed the JVM.  Other lines, such
-    as another process's output, can come between the lines of the report.  The result
-    omits the GitHub API responses that scripts of plume-lib/plume-scripts warn about, as
-    `omit_warned_responses` describes.
+    "Starting Command Output") and GitHub Actions (in a step's header, as
+    gha_step_header_end describes it) echo before running a step.  It includes a group
+    that a step's script opens, even one whose name starts with "Run ", as with
+    "::group::Run unit tests", because that group holds the script's output.  It omits
+    an empty group whose name starts with "Run ", such as the header of a step that runs
+    a local action that has no inputs, as in "##[group]Run ./.github/actions/check".  It
+    includes the log's shell trace lines, as `set -x` prints them.  This procedure marks
+    as a comment each line that COMMENT_LINE_RE matches, such as a shell comment, except
+    for two kinds of tool output:  the diagnostics that immediately follow a TAP line
+    that reports a failed test ("not ok"), up to the next line that COMMENT_LINE_RE does
+    not match, and a Java virtual machine's fatal error report up to the line that gives
+    the JVM's version, which follows the line that names the signal that crashed the JVM.
+    Other lines, such as another process's output, can come between the lines of the
+    report.  The result omits the GitHub API responses that scripts of
+    plume-lib/plume-scripts warn about, as `omit_warned_responses` describes.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -1513,19 +1609,36 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
         The examined lines.
     """
     result = []
-    end_of_echo = None
+    lines = omit_warned_responses(normalize_log(log).splitlines())
+    # True while the line is in a script that Azure Pipelines echoes.
+    in_azure_script = False
+    # The index of the "##[endgroup]" line of the GitHub Actions step header that the line
+    # is in or that the previous one ended, or -1 if no step header has started.
+    gha_header_end = -1
     # True if the line follows a TAP line that reports a failed test, and every line since
     # that one matches COMMENT_LINE_RE.
     in_tap_diagnostics = False
     # True if the line follows the start of a Java virtual machine's fatal error report
     # but does not follow the line that gives the JVM's version.
     in_jvm_report = False
-    for line in omit_warned_responses(normalize_log(log).splitlines()):
-        if end_of_echo:
-            if end_of_echo.match(line):
-                end_of_echo = None
+    for i, line in enumerate(lines):
+        if in_azure_script:
+            in_azure_script = not AZURE_SCRIPT_END_RE.match(line)
             continue
-        end_of_echo = next((end for start, end in ECHOED_SCRIPTS if start.match(line)), None)
+        if i <= gha_header_end:
+            continue
+        in_azure_script = bool(AZURE_SCRIPT_START_RE.match(line))
+        header_end = gha_step_header_end(lines, i)
+        if (
+            header_end is None
+            and GHA_STEP_START_RE.match(line)
+            and i + 1 < len(lines)
+            and GHA_SCRIPT_END_RE.match(lines[i + 1])
+        ):
+            # An empty group holds no output, whether or not it is a step's header.
+            header_end = i + 1
+        if header_end is not None:
+            gha_header_end = header_end
         is_comment = bool(COMMENT_LINE_RE.match(line))
         in_tap_diagnostics = is_comment and in_tap_diagnostics
         if JVM_FATAL_ERROR_RE.match(line):
@@ -1535,7 +1648,7 @@ def examined_log_lines(log: str) -> list[ExaminedLine]:
             in_jvm_report = False
         if TAP_NOT_OK_RE.match(line):
             in_tap_diagnostics = True
-        if not end_of_echo:
+        if not in_azure_script and header_end is None:
             result.append(ExaminedLine(line, is_comment and not is_output))
     return result
 
@@ -1970,14 +2083,16 @@ def timed_commands(log: str) -> dict[CommandKey, TimedCommand]:
     occurrences: collections.Counter[tuple[str | None, str | None, str]] = collections.Counter()
     step = None
     command = None
-    in_script = False
+    # The index of the "##[endgroup]" line of the last step header, as gha_step_header_end
+    # returns it, or -1 if no step header has started.
+    header_end = -1
     maven_failed = False
-    for line in normalize_log(log).splitlines():
-        if in_script:
-            in_script = not GHA_SCRIPT_END_RE.match(line)
+    lines = normalize_log(log).splitlines()
+    for i, line in enumerate(lines):
+        if i <= header_end:
             continue
-        if GHA_STEP_START_RE.match(line):
-            step, command, in_script = line.strip(), None, True
+        if (end := gha_step_header_end(lines, i)) is not None:
+            step, command, header_end = line.strip(), None, end
             continue
         if TRACE_LINE_RE.match(line):
             command = line.strip()
@@ -2818,6 +2933,12 @@ class LogExamination(NamedTuple):
             or None if gradle is None or if the log shows no failed test.
         test_failure: the first test that failed, and its failure message, as
             first_test_failure returns them, or None if tests is None.
+        last_change: the commit that last changed the line of error, as
+            error_line_last_change returns it, such as "commit d3cf9464bf (Fix a bug)
+            last changed line 12", or None if error is None, if the commit that the
+            job built is unknown, or if error_line_last_change returns None.
+            examine_log always sets it to None, because a log does not show which commit
+            its job built.
     """
 
     transient: str | None
@@ -2827,6 +2948,7 @@ class LogExamination(NamedTuple):
     lint_diff: str | None = None
     tests: str | None = None
     test_failure: str | None = None
+    last_change: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2836,9 +2958,12 @@ class LogExamination(NamedTuple):
             (without a colon at its end if gradle is not None), followed by "; error: "
             and error, if error is not None, followed by "; ci-lint-diff reported it, from
             the diagnostics in " and lint_diff, if lint_diff is not None, followed by "; "
-            and gradle, if gradle is not None, followed by "; " and tests, if tests is not
-            None, as in "; formatting check failed: The following files had format
-            violations:; error: src/A.java:12: error: cannot find symbol", "; Gradle task
+            and last_change, if last_change is not None, followed by "; " and gradle, if
+            gradle is not None, followed by "; " and tests, if tests is not None, as in
+            "; formatting check failed: The following files had format violations:;
+            error: src/A.java:12: error: cannot find symbol", "; error: src/A.java:12:
+            error: cannot find symbol; commit d3cf9464bf (Fix a bug) last changed line
+            12", "; Gradle task
             :framework:checkInterning failed: A.java:3: error: not.interned", or "; Gradle
             task :framework:test failed: There were failing tests. See the report at:
             file:///r/index.html; failed tests: ValueTest.testFoo"; or "" if formatting,
@@ -2856,9 +2981,10 @@ class LogExamination(NamedTuple):
             if self.lint_diff
             else ""
         )
+        last_change = f"; {self.last_change}" if self.last_change else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + error + lint_diff + gradle + tests
+        return formatting + error + lint_diff + last_change + gradle + tests
 
 
 def examine_log(log: str) -> LogExamination:
@@ -2910,6 +3036,290 @@ def examine_log(log: str) -> LogExamination:
         else None
     )
     return LogExamination(transient, formatting, error, gradle, lint_diff, tests, test_failure)
+
+
+class SourceLocation(NamedTuple):
+    """A line of a source file that a compiler's diagnostic names.
+
+    Attributes:
+        file: the file's name as the diagnostic gives it, such as "src/A.java" or
+            "/__w/REPO/OTHER/src/A.java".
+        line: the line number, an integer such as 12 in "src/A.java:12: error: ...".
+    """
+
+    file: str
+    line: int
+
+    @classmethod
+    def from_diagnostic(cls, diagnostic: str) -> SourceLocation | None:
+        """Return the location that `diagnostic` names.
+
+        Args:
+            diagnostic: a compiler's diagnostic, as compiler_error returns it, such as
+                "src/A.java:12: error: cannot find symbol".
+
+        Returns:
+            The location, or None if a regular expression of COMPILER_ERROR_RES or
+            COMPILER_WARNING_RE does not match `diagnostic`, or if no line number
+            follows the file's name, as when compiler_error truncated the diagnostic.
+        """
+        match = next(
+            (
+                m
+                for regex in [*COMPILER_ERROR_RES, COMPILER_WARNING_RE]
+                if (m := regex.match(diagnostic))
+            ),
+            None,
+        )
+        if not match:
+            return None
+        line = LINE_NUMBER_RE.match(diagnostic, match.end("file"))
+        return cls(match["file"], int(line["line"])) if line else None
+
+
+def git_output(args: list[str], stdin: str = "") -> str | None:
+    """Return the standard output of git, run in the current directory with arguments `args`.
+
+    git neither prompts for credentials nor fetches an object that a partial clone lacks.
+
+    Args:
+        args: a list of arguments of git, such as ["rev-parse", "HEAD"].
+        stdin: the text that git reads from its standard input.
+
+    Returns:
+        The standard output, or None if git cannot be run, exits with a nonzero status,
+        or runs longer than GIT_TIMEOUT seconds.
+    """
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            input=stdin,
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def tree_path(file: str, commit: str) -> str | None:
+    """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
+
+    The candidates are, in order:  `file` itself, if it is a relative name; then each
+    suffix of `file` that starts after a "/" and that has at least two components (a
+    directory and a file), longest first, as "checkout/lib/src/A.java", "lib/src/A.java",
+    and "src/A.java" for "/checkout/lib/src/A.java".  A compiler can name a file by its
+    absolute name on a CI service's runner, whose prefix CI_WORKSPACE_RE does not match,
+    as in a container whose working directory is the repository.  This function ignores
+    a leading "file://" and a leading Windows drive letter, and it treats a backslash as
+    "/".
+
+    Args:
+        file: the name of a source file in a compiler's diagnostic, such as
+            "src/A.java" or "/checkout/src/A.java".
+        commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
+
+    Returns:
+        The first candidate that names a file in the tree of `commit`, in the repository
+        of the current directory.  None if no candidate does; if, before that
+        candidate, a candidate names a file in a submodule of the tree, as
+        "lib/src/A.java" does if "lib" is a submodule; if `file` names a file in
+        another repository that a GitHub Actions job cloned beside its own, as
+        SIBLING_CLONE_RE determines; or if the current directory is not in a git
+        repository that holds `commit`.
+    """
+    name = file.removeprefix("file://").replace("\\", "/")
+    if SIBLING_CLONE_RE.match(name):
+        return None
+    if drive := WINDOWS_DRIVE_RE.match(name):
+        name = name[drive.end() :]
+    absolute = name.startswith("/")
+    parts = [part for part in name.split("/") if part not in {"", "."}]
+    candidates = [] if absolute or not parts else ["/".join(parts)]
+    candidates += ["/".join(parts[i:]) for i in range(0 if absolute else 1, len(parts) - 1)]
+    if not candidates:
+        return None
+    # Each candidate, preceded by each of its directories, as "src" and then "src/A.java".
+    queries = list(
+        dict.fromkeys(
+            "/".join(components[:end])
+            for candidate in candidates
+            for components in [candidate.split("/")]
+            for end in range(1, len(components) + 1)
+        )
+    )
+    output = git_output(
+        ["cat-file", "--batch-check=%(objecttype)"],
+        "".join(f"{commit}:{query}\n" for query in queries),
+    )
+    if output is None:
+        return None
+    # cat-file writes "blob" for a file, "tree" for a directory, and, for a submodule,
+    # "commit" if the repository holds the submodule's commit and "HASH submodule" if not.
+    kinds = dict(zip(queries, output.splitlines()))
+    for candidate in candidates:
+        directories = candidate.split("/")[:-1]
+        if any(
+            kind == "commit" or kind.endswith(" submodule")
+            for end in range(1, len(directories) + 1)
+            for kind in [kinds.get("/".join(directories[:end]), "")]
+        ):
+            return None
+        if kinds.get(candidate) == "blob":
+            return candidate
+    return None
+
+
+def error_line_last_change(
+    error: str, commit: str, get_merged_base: Callable[[], str | None] | None = None
+) -> str | None:
+    """Return the description of the commit that last changed the line of `error`.
+
+    The line is the one that `error` names, in the file that tree_path returns, as of
+    `commit`.  `git log -L`, run in the top-level directory of the repository of the
+    current directory, names the commit that last changed it.  Unlike `git blame`, `git
+    log` does not skip the commits that the git configuration variable
+    blame.ignoreRevsFile lists.
+
+    If `get_merged_base` is not None, then the CI job built a merge of `commit` into the
+    commit that `get_merged_base` returns, and the line that `error` names is a line of
+    that merge.  That line is the line of the same number in `commit` if the merge has
+    the same file as `commit` has, as merge_keeps_file determines.  If it does not, this
+    returns None.  A call of `get_merged_base` can be costly, so this calls it only if
+    tree_path finds the file and the clone is not shallow.
+
+    Args:
+        error: a compiler's diagnostic, as compiler_error returns it, such as
+            "src/A.java:12: error: cannot find symbol".
+        commit: the full hash of the commit that the CI job that reported `error`
+            built, or of the head commit that the job merged into the commit that
+            `get_merged_base` returns, such as "d3cf9464bf...".
+        get_merged_base: a function of no arguments that returns the full hash of the
+            commit into which the CI job merged `commit`, such as "95251ff41f...", or
+            None if it cannot tell which commit; or None if the job built `commit`
+            itself.
+
+    Returns:
+        "commit ", the first 10 hexadecimal digits of the hash of the commit that last
+        changed the line, the subject of that commit's message in parentheses, " last
+        changed line ", and the line number, as in "commit d3cf9464bf (Fix a bug) last
+        changed line 12".  None if `commit` is not a full commit hash, if `error` names
+        no line, if tree_path returns None, if the file has fewer lines than the line
+        number, if git fails, if the clone is shallow and its history ends before the
+        commit that last changed the line, so that git cannot name that commit, or if
+        `get_merged_base` is not None and the clone is shallow, `get_merged_base`
+        returns None, or merge_keeps_file returns False.
+    """
+    location = SourceLocation.from_diagnostic(error)
+    if not COMMIT_HASH_RE.fullmatch(commit) or not location:
+        return None
+    path = tree_path(location.file, commit)
+    if path is None:
+        return None
+    repository = git_output(["rev-parse", "--show-toplevel", "--is-shallow-repository"])
+    if repository is None:
+        return None
+    top_level, shallow = repository.splitlines()
+    if get_merged_base is not None:
+        if shallow != "false":
+            return None
+        merged_base = get_merged_base()
+        if merged_base is None or not merge_keeps_file(commit, merged_base, location.file, path):
+            return None
+    line = location.line
+    # `git log -L` resolves the file's name from the current directory.
+    output = git_output(
+        [
+            *("-C", top_level, "log", "-1", "--no-show-signature"),
+            *("--format=%H%x00%P%x00%s", "-L", f"{line},{line}:{path}", commit),
+        ]
+    )
+    if not output:
+        return None
+    # The first line holds the commit's hash, its parents' hashes, and its subject; the
+    # diff of the line follows.
+    hash_, parents, summary = output.split("\n", 1)[0].split("\0", 2)
+    # A commit without parents is a root commit, which did last change the line, or the
+    # oldest commit of a shallow clone, which need not have.
+    if not parents and shallow != "false":
+        return None
+    return f"commit {hash_[:10]} ({summary}) last changed line {line}"
+
+
+def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
+    """Return True if a merge of `head` into `base` has the same file `path` as `head` has.
+
+    The merge is the one that `git merge-tree --write-tree` makes, in the repository of
+    the current directory.  Like the merge that GitHub makes for a pull request, it
+    detects renames, so it can change `path` even if `base` has no file `path`, as when
+    `head` renamed a file to `path` and `base` changed that file under its old name.  If
+    `head` and `base` have more than one merge base, as after criss-cross merges, git and
+    GitHub can merge them in different ways, so this returns False.  This also returns
+    False if tree_path resolves `file` in the merge to a path other than `path`, as it
+    does if `base` added a file whose name is a longer suffix of `file`.
+
+    Args:
+        head: the full hash of a commit, such as "d3cf9464bf...".
+        base: the full hash of the commit into which a merge merged `head`.
+        file: the name of a source file in a compiler's diagnostic, such as
+            "/checkout/src/A.java".
+        path: the name to which tree_path resolves `file` in the tree of `head`, such as
+            "src/A.java".
+
+    Returns:
+        True if tree_path resolves `file` to `path` in the merge and the merge has the
+        same file `path` as `head` has.  False if it might not, if the merge has
+        conflicts, if git is older than 2.38, which introduced `git merge-tree
+        --write-tree`, or if the repository does not hold `head` or `base`.
+    """
+    if not COMMIT_HASH_RE.fullmatch(base):
+        return False
+    merge_bases = git_output(["merge-base", "--all", head, base])
+    if merge_bases is None or len(merge_bases.split()) != 1:
+        return False
+    # `git merge-tree` exits with status 1, so git_output returns None, if the merge has
+    # conflicts.  Otherwise it writes only the hash of the merge's tree.
+    merged = git_output(["merge-tree", "--write-tree", head, base])
+    if merged is None or tree_path(file, merged.strip()) != path:
+        return False
+    # `git diff --quiet` exits with status 1, so git_output returns None, if the file
+    # differs.
+    unchanged = git_output(["diff", "--quiet", head, merged.strip(), "--", f":(top,literal){path}"])
+    return unchanged is not None
+
+
+def gha_merged_base(repo: str, job: int, head: str) -> str | None:
+    """Return the commit into which GitHub Actions job `job` merged commit `head`.
+
+    A workflow run for a "pull_request" event builds the merge commit that GitHub made of
+    the pull request's head and its base, which "refs/pull/N/merge" names.  The run names
+    only the head commit (its "head_sha"), and the base can have changed since the run.
+    actions/checkout names both commits in the log of the job's checkout step, a step
+    that usually succeeds, so this reads the job's whole log from the GitHub API.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of a run of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+        head: the full hash of the head commit of the job's run, such as "d3cf9464bf...".
+
+    Returns:
+        The full hash of the base commit, as in the line that GHA_CHECKOUT_MERGE_RE
+        matches, or None if the GitHub API does not serve the job's log or if the log
+        shows no checkout of a merge of `head`.
+    """
+    try:
+        log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    except request_util.REQUEST_ERRORS:
+        return None
+    return next(
+        (match["base"] for match in GHA_CHECKOUT_MERGE_RE.finditer(log) if match["head"] == head),
+        None,
+    )
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -3787,6 +4197,10 @@ class Rerunner:
             reason, if there is any, such as the line of the job's log that shows a
             transient failure, or the failure annotation of a job that its run's
             concurrency group cancelled.
+        lists_commits_since: True while this examines the checks of the current
+            branch's pull request, so that begin lists the commits since the commit that
+            each build tested.  The current directory's HEAD is not on the branch of
+            another pull request or of a build that a URL names.
     """
 
     def __init__(
@@ -3830,6 +4244,7 @@ class Rerunner:
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
+        self.lists_commits_since = False
 
     def print_rerun_reason(
         self, job: str, reason: str | Cancelled, label: str | None = None
@@ -3922,17 +4337,29 @@ class Rerunner:
             " pull request."
         )
 
-    def begin(self, header: str) -> None:
-        """Print the given line, which names the build that is examined next.
+    def begin(self, header: str, commit: str | None = None) -> None:
+        """Print `header`, which names the build that is examined next, and its commit.
+
+        If `commit` is not None, the printed line ends with the abbreviated commit, as
+        in "... (commit 02722dbcd)", and if lists_commits_since is True and HEAD has
+        moved on from the commit, this then prints the lines that moved_on_lines returns.
 
         Args:
             header: a line that names a build, workflow, or workflow run, such as
                 "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123".
+            commit: the SHA of the commit that the build tested, such as
+                "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None if the CI service
+                does not report it.
         """
+        if commit:
+            header += f" (commit {commit[:SHORT_SHA_LENGTH]})"
         print(header)
         self.header = header
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
+        if commit and self.lists_commits_since:
+            for line in moved_on_lines(commit):
+                print(line)
 
     def not_rerun(self, reason: str) -> None:
         """Record that some job, build, or check is not to be rerun, for the given reason.
@@ -3944,7 +4371,12 @@ class Rerunner:
             self.not_all_transient = reason
 
     def report_real_failure(
-        self, job: str, examination: LogExamination, timed_out: bool = False
+        self,
+        job: str,
+        examination: LogExamination,
+        timed_out: bool = False,
+        commit: str | None = None,
+        get_merged_base: Callable[[], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -3952,8 +4384,10 @@ class Rerunner:
         timed_out, followed by the suffix that examination.not_transient_suffix returns, as
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
-        symbol".  If examination.test_failure is not None, it follows on another line,
-        after "    first test failure: ".
+        symbol".  If `commit` is not None, the suffix includes the commit that last changed
+        the line of examination.error, as error_line_last_change returns it for `commit`
+        and `get_merged_base`.  If examination.test_failure is not None, it follows on
+        another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -3963,7 +4397,17 @@ class Rerunner:
             job: the name of a job, such as "build".
             examination: what the job's log shows, as examine_log returns it.
             timed_out: True if the job ran longer than its time limit.
+            commit: the full hash of the commit that the job built, or of the head commit
+                that the job merged into the commit that `get_merged_base` returns, such as
+                "d3cf9464bf...", or None if it is unknown.
+            get_merged_base: a function of no arguments that returns the full hash of the
+                commit into which the job merged `commit`, or None if it cannot tell
+                which commit; or None if the job built `commit` itself.
         """
+        if commit and examination.error:
+            examination = examination._replace(
+                last_change=error_line_last_change(examination.error, commit, get_merged_base)
+            )
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
         if examination.test_failure:
@@ -4194,7 +4638,12 @@ class Rerunner:
             self.warn(f"cannot read Azure Pipelines build {build_url}: {request_util.failure(e)}")
             return
         build_name = build_json["definition"]["name"]
-        self.begin(f"Azure Pipelines build {build_name}: {build_url}")
+        # For a pull request, sourceVersion is the merge commit that the build tested,
+        # which is not on the pull request's branch.
+        commit = (build_json.get("triggerInfo") or {}).get("pr.sourceSha") or build_json.get(
+            "sourceVersion"
+        )
+        self.begin(f"Azure Pipelines build {build_name}: {build_url}", commit)
         # A build that is in progress is not rerun, because its jobs that have not
         # completed might fail too, but its completed jobs are examined.
         in_progress = build_json["status"] != "completed"
@@ -4311,7 +4760,10 @@ class Rerunner:
                 if reason is not CANCELLED:
                     transient_jobs.setdefault(name, []).append((job, reason))
             elif log.read:
-                self.report_real_failure(job["name"], examination)
+                # The commit that the build built, which for a build of a pull request is a
+                # merge of the pull request's head into its base.
+                commit = build_json.get("sourceVersion")
+                self.report_real_failure(job["name"], examination, commit=commit)
                 self.record_failed_steps(
                     job["name"],
                     f"{build_url}&view=logs&j={job['id']}",
@@ -4527,7 +4979,10 @@ class Rerunner:
         pipeline = (
             f"https://app.circleci.com/pipelines/{wf['project_slug']}/{wf['pipeline_number']}"
         )
-        self.begin(f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}")
+        self.begin(
+            f"CircleCI workflow {wf['name']}: {pipeline}/workflows/{workflow}",
+            circleci_pipeline_commit(wf["pipeline_id"]),
+        )
 
         # The workflows of the pipeline that have the same name, oldest first.
         # Rerunning a workflow creates another one in the same pipeline.
@@ -4625,7 +5080,9 @@ class Rerunner:
                 examination = examine_log(log)
                 reason = examination.transient
                 if reason is None:
-                    self.report_real_failure(job["name"], examination)
+                    self.report_real_failure(
+                        job["name"], examination, commit=details.get("vcs_revision")
+                    )
                     self.record_failed_steps(
                         job["name"],
                         f"{pipeline}/workflows/{workflow}/jobs/{job['job_number']}",
@@ -4749,7 +5206,8 @@ class Rerunner:
             return
         self.begin(
             f"GitHub Actions workflow run {run_json['name']}:"
-            f" https://github.com/{repo}/actions/runs/{run}"
+            f" https://github.com/{repo}/actions/runs/{run}",
+            run_json.get("head_sha"),
         )
         if run_json["status"] in GITHUB_RUN_ACTION_REQUIRED:
             print(f"  Its status is {run_json['status']}; it requires action, such as approval.")
@@ -5074,7 +5532,21 @@ class Rerunner:
                     continue
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
-                    self.report_real_failure(job["name"], examination, timed_out)
+                    commit = run_json.get("head_sha")
+                    get_merged_base = None
+                    if run_json.get("event") == "pull_request":
+                        if commit:
+                            # gha_merged_base reads the job's whole log, which costs a
+                            # request, so error_line_last_change calls it only if it can
+                            # use the base.
+                            get_merged_base = functools.partial(
+                                gha_merged_base, repo, job["id"], commit
+                            )
+                    elif run_json.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
+                        commit = None
+                    self.report_real_failure(
+                        job["name"], examination, timed_out, commit, get_merged_base
+                    )
                     record_job_failed_steps()
                     if self.stopped:
                         return
@@ -5310,6 +5782,24 @@ class Rerunner:
     def pr_rerun_failed(self, pr: str | None = None) -> None:
         """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
 
+        For the pull request of the current branch, this sets lists_commits_since while
+        it examines the checks.
+
+        Args:
+            pr: a pull request (a number, URL, or branch), or None for the pull request
+                of the current branch.
+        """
+        self.lists_commits_since = pr is None
+        try:
+            self.pr_checks_rerun_failed(pr)
+        finally:
+            self.lists_commits_since = False
+
+    def pr_checks_rerun_failed(self, pr: str | None) -> None:
+        """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
+
+        Unlike pr_rerun_failed, this does not set lists_commits_since.
+
         Args:
             pr: a pull request (a number, URL, or branch), or None for the pull request
                 of the current branch.
@@ -5321,6 +5811,9 @@ class Rerunner:
             )
             failed = [c for c in json.loads(checks) if c["bucket"] in PR_CHECK_FAILED]
         except request_util.REQUEST_ERRORS as e:
+            if is_no_checks_error(e):
+                print(f"No checks for pull request {description}.")
+                return
             if is_no_pr_error(e):
                 try:
                     parent_pr = fork_parent_pr(pr)
@@ -5334,7 +5827,7 @@ class Rerunner:
                 if parent_pr is not None:
                     branch_description = f"branch {pr}" if pr else "the current branch"
                     print(f"Pull request for {branch_description}: {parent_pr}")
-                    self.pr_rerun_failed(parent_pr)
+                    self.pr_checks_rerun_failed(parent_pr)
                     return
             self.warn(
                 f"cannot read the checks of pull request {description}: {request_util.failure(e)}"
@@ -5465,6 +5958,72 @@ class Rerunner:
 PR_URL_RE = re.compile(r"https://github\.com/(?P<gh>[^/]+/[^/]+)/pull/(?P<number>\d+)")
 
 
+def moved_on_lines(commit: str) -> list[str]:
+    """Return the lines that say that HEAD has moved on from `commit`, or [] if it has not.
+
+    HEAD has moved on from `commit` if, in the repository of the current directory,
+    `commit` is a proper ancestor of HEAD.  The first line is "  HEAD has moved on from
+    that commit; the commits since then on its first-parent chain, newest first:", and
+    each later line names one of those commits, as in "    99113c713 Reformat", up to
+    MAX_COMMITS_SINCE of them and a line such as "    and 3 more" for the rest.  The list
+    follows the first-parent chain so that a merge of the upstream repository's default
+    branch appears as its merge commit, not as each commit that the merge brings in.  The
+    list includes only the commits that descend from `commit`, so if HEAD reaches `commit`
+    only through a merge's second parent, the oldest listed commit is the merge that
+    brought `commit` in, not a commit on the first-parent chain before that merge.
+
+    This returns [] if the current directory is not in a git repository, if the
+    repository does not have `commit`, or if `git` fails.
+
+    Args:
+        commit: the SHA of a commit, such as "02722dbcdf060eabed8ae179ffdf0b1be62073c3".
+
+    Returns:
+        The lines, without line terminators.
+    """
+    if not SHA_RE.fullmatch(commit):
+        return []
+    try:
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            capture_output=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+        log = subprocess.run(
+            [
+                "git",
+                "log",
+                "--first-parent",
+                "--ancestry-path",
+                f"--abbrev={SHORT_SHA_LENGTH}",
+                "--format=%h %s",
+                f"{commit}..HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    commits = log.stdout.splitlines()
+    if not commits:
+        return []
+    return [
+        (
+            "  HEAD has moved on from that commit; the commits since then on its"
+            " first-parent chain, newest first:"
+        ),
+        *(f"    {c}" for c in commits[:MAX_COMMITS_SINCE]),
+        *(
+            [f"    and {len(commits) - MAX_COMMITS_SINCE} more"]
+            if len(commits) > MAX_COMMITS_SINCE
+            else []
+        ),
+    ]
+
+
 def working_copies_directory() -> Path:
     """Return the directory that holds the working copy directories.
 
@@ -5583,6 +6142,24 @@ def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
         unknown("pr-status cannot load the repository")
         return None
     return frozenset(n for model in models for n in model.blocked())
+
+
+def is_no_checks_error(error: BaseException) -> bool:
+    """Return True if `error` shows that `gh` found a pull request that has no checks.
+
+    `gh pr checks` fails when a pull request has no checks, as when the pull request's CI
+    has not started yet or its repository has no CI.
+
+    Args:
+        error: an error that a `gh pr checks` command raised.
+
+    Returns:
+        True if error is the failure of a `gh` command that reported, as in
+        "no checks reported on the 'BRANCH' branch", that the pull request has no checks.
+    """
+    return isinstance(error, subprocess.CalledProcessError) and "no checks reported" in (
+        error.stderr or ""
+    )
 
 
 def is_no_pr_error(error: BaseException) -> bool:
@@ -5822,6 +6399,26 @@ def azure_earlier_runs(
 
     attempts = sorted(job.get("previousAttempts") or [], key=lambda a: a.get("attempt") or 0)
     return [earlier_run(a) for a in (attempts[-1:] if latest_only else attempts)]
+
+
+def circleci_pipeline_commit(pipeline: str) -> str | None:
+    """Return the SHA of the commit that CircleCI pipeline `pipeline` tested.
+
+    Args:
+        pipeline: a pipeline's id, a UUID such as "5034460f-...".
+
+    Returns:
+        The commit's SHA, such as "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None
+        if CircleCI does not report it or cannot be read.
+    """
+    try:
+        pipeline_json = request_util.request_object(
+            "GET", f"{ci_build.CIRCLECI_API}/v2/pipeline/{pipeline}", ci_build.circleci_headers()
+        )
+    except request_util.REQUEST_ERRORS:
+        return None
+    revision = (pipeline_json.get("vcs") or {}).get("revision")
+    return revision if isinstance(revision, str) else None
 
 
 def circleci_job_details(slug: str, job: int) -> dict[str, Any]:

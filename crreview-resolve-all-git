@@ -25,7 +25,10 @@
 # prek.toml or .pre-commit-config.yaml.  The session that runs this command
 # can edit such a file, so the command could run any program.  A clean or
 # smudge filter that the configuration names, as `filter.lfs.clean` does,
-# still runs for add, commit, and status.
+# still runs for add, commit, and status.  Git does not let `core.hooksPath`
+# turn off a hook that the configuration defines through
+# `hook.<name>.command`, so this command rejects every command when the
+# configuration defines such a hook.
 #
 # This command rejects:
 #  * for commit, any argument other than -a, --all, -q, --quiet, -m MESSAGE,
@@ -41,6 +44,8 @@
 #    (--textconv); or that reads names of files from a file
 #    (--pathspec-from-file).  It also rejects an abbreviation of one of these
 #    options, as for --no-inde.
+#  * for status, -v and --verbose, also in a group of short options such as
+#    -sv, because `git status -v` prints a diff, which runs textconv filters.
 #  * for add, status, diff, log, and show, an argument that names an
 #    existing file or directory outside the working tree, or a symbolic
 #    link, which could point outside it.  Given such a file, `git diff`
@@ -145,6 +150,12 @@ case "${subcommand}" in
           --ou* | --no-in* | --ext* | --textc* | --pathspec-f*)
             reject "this option is not allowed: ${arg}"
             ;;
+          --v* | -v* | -[!-]*v*)
+            if [ "${subcommand}" = status ]; then
+              reject "for status, this option is not allowed: ${arg}"
+            fi
+            continue
+            ;;
           -*) continue ;;
         esac
       fi
@@ -157,6 +168,13 @@ case "${subcommand}" in
   *)
     reject "only the git subcommands status, diff, log, show, add, and commit are allowed"
     ;;
+esac
+
+# `git config --get-regexp` exits with status 1 if no key matches.
+git -C "${dir}" config --get-regexp '^hook\..*\.command$' > /dev/null 2>&1
+case "$?" in
+  1) ;;
+  *) reject "the git configuration of ${dir} defines a hook (hook.<name>.command), which git would run although core.hooksPath names no directory" ;;
 esac
 
 # An empty `core.fsmonitor` means no monitor, also for git before 2.36,

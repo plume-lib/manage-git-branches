@@ -87,7 +87,7 @@ facts that an earlier run recorded about it.  The exit status is then 1, after p
 does the rest of its work.  The exit status is also 1 if GitHub rejects an update of a
 PR's description.
 
-pr-status needs Python 3.10 or later, and the programs that pr-merge-analysis needs.
+pr-status needs Python 3.11 or later, and the programs that pr-merge-analysis needs.
 """
 
 from __future__ import annotations

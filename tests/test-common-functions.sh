@@ -1809,6 +1809,25 @@ rm -f "${pat_merge_head}"
 prune_todo 1
 check_todo "rerun advice, build succeeded" "${pat_preamble}" "${pat_build_rerun_other}"
 
+# An entry about a build that already failed before the merges, whose task
+# `merge_build_push` words differently, is removed in the same way.
+pat_build_before_rerun="## Fix the build, which already failed at commit 1a2b3c4 before merging branch 'main' (git-push-to, 2026-11-11 09:04:00)
+
+The build failed in ${pat_dir}.
+claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
+pat_build_before_session="## Fix the build, which already failed at commit 1a2b3c4 before the merges (git-push-to, 2026-11-11 09:05:00)
+
+\`\`\`sh
+${pat_cd} 2c7e9b14-6d3a-4f58-a0e1-8b5d2f9c3e67
+\`\`\`"
+write_todo "${pat_preamble}" "${pat_build_before_rerun}" "${pat_build_before_session}" "${pat_person}"
+prune_todo 0 build
+check_todo "already failed, rerun advice, build" "${pat_preamble}" "${pat_build_before_session}" \
+  "${pat_person}"
+write_todo "${pat_preamble}" "${pat_build_before_rerun}" "${pat_build_before_session}" "${pat_person}"
+prune_todo 1
+check_todo "already failed, build succeeded" "${pat_preamble}" "${pat_person}"
+
 # A file whose last entry is removed ends with that entry's predecessor, with
 # no blank line after it.
 write_todo "${pat_preamble}" "${pat_person}" "${pat_build}"
