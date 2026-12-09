@@ -1120,6 +1120,10 @@ LANDING_START_RE = re.compile(
     r" (#\d+|[\w.-]+/[\w.-]+#\d+|https://github\.com/[\w.-]+/[\w.-]+/pull/\d+)\b"
 )
 
+# Matches the start of a line that looks like a landing-order line, such as "Land after #12."
+# or the malformed "Land after #12 and #13.", whether or not it is one.
+LANDING_LIKE_START_RE = re.compile(r"Land (after|with|before)\b")
+
 
 class PrRefs(NamedTuple):
     """The PRs that a text names.
@@ -1192,6 +1196,39 @@ class ClosedPr(NamedTuple):
     state: str
 
 
+def sentences(body: str) -> list[str]:
+    """Return the sentences of body.
+
+    A period or a semicolon followed by whitespace ends a sentence, and so does a blank line
+    that no URL follows.  A colon does not end a sentence, so a heading such as "Merge with:"
+    and the list that follows it form one sentence.  A line that looks like a landing-order
+    line, such as "Land after #12", is a sentence by itself even if it lacks a final period.
+
+    Args:
+        body: a PR's description.
+
+    Returns:
+        The sentences of body, in order.
+    """
+    # The text since the last line that looks like a landing-order line, and the texts in
+    # which re.split finds the sentences.
+    chunk: list[str] = []
+    chunks = []
+    for line in body.splitlines(keepends=True):
+        if LANDING_LIKE_START_RE.match(line):
+            chunks += ["".join(chunk), line]
+            chunk = []
+        else:
+            chunk.append(line)
+    chunks.append("".join(chunk))
+    return [
+        sentence
+        for text in chunks
+        for sentence in re.split(r"(?<=[.;])\s+|\n\s*\n(?!\s*https?://)", text)
+        if sentence
+    ]
+
+
 def stated_relations(body: str, repo: Repo) -> StatedRelations:
     """Return the PRs that the given description of a PR in repo names as related to the PR.
 
@@ -1202,8 +1239,10 @@ def stated_relations(body: str, repo: Repo) -> StatedRelations:
     pattern = re.compile(r"\b(" + "|".join(re.escape(k) for k in keywords) + r")\b", re.IGNORECASE)
     numbers, external, dependents = set(), set(), set()
     partners, external_partners = set(), set()
-    # A colon does not end a sentence, so "Merge with:" and the list that follows stay together.
-    for sentence in re.split(r"(?<=[.;])\s+|\n\s*\n(?!\s*https?://)", body):
+    # Because a landing-order line is a sentence by itself, if the line "Fixes #13." follows
+    # the line "Land after #12", #13 is not a prerequisite; and if the line "Do not merge"
+    # precedes the line "Land after #12.", the negation does not apply to "Land after #12.".
+    for sentence in sentences(body):
         for m in pattern.finditer(sentence):
             if NEGATION_RE.search(sentence[: m.start()]):
                 continue  # "This PR does not depend on #N" names no relationship
@@ -1282,7 +1321,7 @@ def malformed_landing_lines(body: str, repo: Repo) -> list[str]:
     return [
         line
         for line in body.splitlines()
-        if re.match(r"Land (after|with|before)\b", line) and not landing_line(line, repo.gh)
+        if LANDING_LIKE_START_RE.match(line) and not landing_line(line, repo.gh)
     ]
 
 
