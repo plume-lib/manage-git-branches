@@ -247,6 +247,70 @@ pushdefaultabsent="${testdir}/myrepo-branch-pushdefaultabsent"
 git clone -q -b dead "${remote}" "${pushdefaultabsent}"
 git -C "${pushdefaultabsent}" config remote.pushDefault absent-fork
 
+## Working trees whose remote fetches from one repository and pushes to
+## another, as a clone that fetches from an upstream repository and pushes to
+## a fork does by setting `remote.<name>.pushurl`.
+## * The branch of "pushurl-live" exists only in the repository that it
+##   pushes to.
+## * The branch of "pushurl-upstream" exists only in the repository that it
+##   fetches from, as an upstream branch that `git clone -b` set up does; it
+##   is "live", which this test never deletes from that repository.
+## * The branch of "pushurl-gone" was pushed and then deleted from the
+##   repository that it pushes to, and the repository that it fetches from
+##   never had it.
+## * "pushurl-two" has two push URLs; the first names no repository, and the
+##   second names the one that has the branch.
+## * The push URL of "pushurl-secret" holds a password and names no
+##   repository, and the repository that it fetches from lacks its branch.
+## * The push URL of "pushurl-insteadof" is rewritten by `url.<base>.insteadOf`
+##   to the URL of a repository that has the branch, which another
+##   `url.<base>.insteadOf` would rewrite to name no repository.  `git push`
+##   rewrites a URL only once.
+pushurlfork="${testdir}/myrepo-pushurl-fork.git"
+git init -q --bare -b main "${pushurlfork}"
+pushurllive="${testdir}/myrepo-branch-pushurl-live"
+git clone -q "${remote}" "${pushurllive}"
+git -C "${pushurllive}" config remote.origin.pushurl "${pushurlfork}"
+git -C "${pushurllive}" checkout -q -b pushurl-live
+git -C "${pushurllive}" push -q -u origin pushurl-live
+pushurlupstream="${testdir}/myrepo-branch-pushurl-upstream"
+git clone -q -b live "${remote}" "${pushurlupstream}"
+git -C "${pushurlupstream}" config remote.origin.pushurl "${pushurlfork}"
+pushurlgone="${testdir}/myrepo-branch-pushurl-gone"
+git clone -q "${remote}" "${pushurlgone}"
+git -C "${pushurlgone}" config remote.origin.pushurl "${pushurlfork}"
+git -C "${pushurlgone}" checkout -q -b pushurl-gone
+git -C "${pushurlgone}" push -q -u origin pushurl-gone
+git -C "${pushurlgone}" push -q origin :pushurl-gone
+pushurltwo="${testdir}/myrepo-branch-pushurl-two"
+git clone -q "${remote}" "${pushurltwo}"
+git -C "${pushurltwo}" config remote.origin.pushurl "${pushurlfork}"
+git -C "${pushurltwo}" checkout -q -b pushurl-two
+git -C "${pushurltwo}" push -q -u origin pushurl-two
+git -C "${pushurltwo}" config --unset-all remote.origin.pushurl
+git -C "${pushurltwo}" config --add remote.origin.pushurl \
+  "${testdir}/myrepo-no-such-fork.git"
+git -C "${pushurltwo}" config --add remote.origin.pushurl "${pushurlfork}"
+pushurlsecret="${testdir}/myrepo-branch-pushurl-secret"
+git clone -q "${remote}" "${pushurlsecret}"
+git -C "${pushurlsecret}" config remote.origin.pushurl \
+  "file://user:s3cret@${testdir}/myrepo-no-such-fork.git"
+git -C "${pushurlsecret}" checkout -q -b pushurl-secret
+git -C "${pushurlsecret}" config branch.pushurl-secret.remote origin
+git -C "${pushurlsecret}" config branch.pushurl-secret.merge \
+  refs/heads/pushurl-secret
+pushurlinsteadof="${testdir}/myrepo-branch-pushurl-insteadof"
+git clone -q "${remote}" "${pushurlinsteadof}"
+git -C "${pushurlinsteadof}" config remote.origin.pushurl \
+  "${testdir}/myrepo-alias-a/fork.git"
+git -C "${pushurlinsteadof}" config \
+  "url.${testdir}/myrepo-alias-b/.insteadOf" "${testdir}/myrepo-alias-a/"
+git -C "${pushurlinsteadof}" config \
+  "url.${testdir}/myrepo-alias-c/.insteadOf" "${testdir}/myrepo-alias-b/"
+git init -q --bare -b main "${testdir}/myrepo-alias-b/fork.git"
+git -C "${pushurlinsteadof}" checkout -q -b pushurl-insteadof
+git -C "${pushurlinsteadof}" push -q -u origin pushurl-insteadof
+
 ## A working tree whose branch was never pushed and was started from another
 ## remote branch, the one that is deleted below.  `git checkout -b BRANCH
 ## origin/OTHER` sets `branch.BRANCH.merge` to OTHER, someone else's branch,
@@ -573,6 +637,29 @@ expect_status 3 "${mirrorrefspec}" \
   'never-pushed branch whose fetch refspec maps the branch to itself'
 expect_status 0 "${pushdefaultabsent}" \
   'branch whose remote.pushDefault names a remote that the clone lacks'
+expect_status 1 "${pushurllive}" \
+  'branch that exists only at the push URL that remote.NAME.pushurl sets'
+expect_status 1 "${pushurlupstream}" \
+  'branch that exists at the fetch URL but not at the push URL'
+expect_status 0 "${pushurlgone}" \
+  'branch that was deleted at the push URL and never existed at the fetch URL'
+expect_status 1 "${pushurlinsteadof}" \
+  'branch at a push URL that url.BASE.insteadOf rewrites'
+pushurl_stderr="${testdir}/pushurl-stderr"
+"${IS_DELETED_BRANCH}" "${pushurltwo}" > /dev/null 2> "${pushurl_stderr}"
+actual="$?"
+if [ "${actual}" -ne 1 ]; then
+  fail "branch at the second of two push URLs: expected status 1, got ${actual}"
+fi
+if [ -s "${pushurl_stderr}" ]; then
+  fail "branch at the second of two push URLs: expected no warning, got [$(cat "${pushurl_stderr}")]"
+fi
+expect_failure_message "${IS_DELETED_BRANCH}" "${pushurlsecret}" \
+  'branch whose push URL holds a password and names no repository'
+"${IS_DELETED_BRANCH}" "${pushurlsecret}" > /dev/null 2> "${pushurl_stderr}"
+if grep -q 's3cret' "${pushurl_stderr}"; then
+  fail "branch whose push URL holds a password: the warning shows the password: [$(cat "${pushurl_stderr}")]"
+fi
 expect_status 3 "${otherbranch}" \
   'never-pushed branch started from another remote branch that was deleted'
 expect_status 0 "${testdir}/myrepo-branch-renamed-dead" \
@@ -874,7 +961,8 @@ sorted_orphans="$(printf '%s\n' "${orphans}" | sort)"
 expected_orphans="$(
   for orphan in myrepo-branch-dead myrepo-branch-notracking-dead \
     myrepo-branch-customrefspec myrepo-branch-pushremote \
-    myrepo-branch-pushdefaultabsent myrepo-branch-renamed-dead; do
+    myrepo-branch-pushdefaultabsent myrepo-branch-pushurl-gone \
+    myrepo-branch-renamed-dead; do
     # `cd` prints its own diagnostic on failure.
     (CDPATH='' cd -- "${testdir}/${orphan}" && pwd -P)
   done | sort

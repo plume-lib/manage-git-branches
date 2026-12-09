@@ -587,13 +587,26 @@ note_landed_candidate() {
   [ -z "${nlc_changes}" ] || return 0
   nlc_commit="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
   pr_repositories "$1" "${nlc_branch}" || return 0
-  nlc_key="$(remote_heads_key "$1" "${pr_head_remote}")"
-  remote_heads "$1" "${pr_head_remote}" "${nlc_key}" || return 0
-  # Each line of the listing is "SHA<TAB>refname".
-  if printf '%s\n' "${remote_heads_output}" | cut -f 2 \
-    | grep -q -x -F -- "refs/heads/${pr_head_branch}"; then
-    return 0
-  fi
+  # Ask each repository where a branch of the remote can be, as
+  # `is_deleted_branch` does.  A pathname or a URL cannot contain a newline.
+  nlc_targets="$(branch_targets "$1" "${pr_head_remote}")"
+  nlc_saved_ifs="${IFS}"
+  IFS='
+'
+  set -f
+  for nlc_target in ${nlc_targets}; do
+    IFS="${nlc_saved_ifs}"
+    set +f
+    # Status 0 is a branch of that name, and status 2 is a remote that could
+    # not be asked.
+    if remote_has_ref "$1" "${nlc_target}" "refs/heads/${pr_head_branch}"; then
+      return 0
+    else
+      [ "$?" -eq 1 ] || return 0
+    fi
+  done
+  IFS="${nlc_saved_ifs}"
+  set +f
   nlc_dir="$(absolute_path "$1")" || return 0
   case "${nlc_dir}" in
     *'
@@ -745,8 +758,9 @@ next_landed_candidate() {
 # The first command holds a lease on COMMIT, so that git refuses the deletion
 # unless the branch still names COMMIT where the push goes.  Otherwise the
 # deletion would lose commits that were pushed to the branch after the scan
-# asked, and commits of a branch at a push URL (`remote.<name>.pushurl`) that
-# differs from the URL that the scan asked.
+# asked, and, for a remote that has several push URLs
+# (`remote.<name>.pushurl`), commits of the branch at a push URL other than
+# the one whose answer the scan used.
 removal_commands() {
   [ -n "$4" ] || return 0
   rc_head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0

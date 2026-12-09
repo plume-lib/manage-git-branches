@@ -286,33 +286,46 @@ source_without_pathname() {
   printf '%s%s\n' "${source_path_description}" "${source_path_path##*/}"
 }
 
-## Usage: fetch_head_location URL
-## Prints URL, a repository's URL, as `git fetch URL` names it in FETCH_HEAD
-## and therefore in a merge message:  without the user name and password
-## that precede an "@", and without trailing slashes and then without a
-## trailing ".git".  For example, prints "github.com:org/proj" for
-## "git@github.com:org/proj.git", and "https://github.com/org/proj" for
-## "https://user:token@github.com/org/proj.git".  Unlike `git fetch`, does
-## not first rewrite URL by `url.BASE.insteadOf`.
-fetch_head_location() {
-  fetch_head_url="$1"
+## Usage: url_without_userinfo URL
+## Prints URL, a repository's URL, without the user name and password that
+## precede an "@", as git does when it names a URL in FETCH_HEAD or in a
+## message.  For example, prints "github.com:org/proj.git" for
+## "git@github.com:org/proj.git", and "https://github.com/org/proj.git" for
+## "https://user:token@github.com/org/proj.git".  Prints a remote's name,
+## such as "origin", or a pathname unchanged.
+url_without_userinfo() {
+  url_without_userinfo_url="$1"
   # Git removes the text through the first "@", if that "@" is in the part of
   # the URL that names the host:  after the scheme and before the first "/"
   # of a URL with a scheme, or before the first ":" of an scp-style URL such
   # as "git@github.com:org/proj.git".
-  case "${fetch_head_url}" in
+  case "${url_without_userinfo_url}" in
     *://*)
-      fetch_head_rest="${fetch_head_url#*://}"
-      case "${fetch_head_rest%%/*}" in
-        *@*) fetch_head_url="${fetch_head_url%%://*}://${fetch_head_rest#*@}" ;;
+      url_without_userinfo_rest="${url_without_userinfo_url#*://}"
+      case "${url_without_userinfo_rest%%/*}" in
+        *@*) url_without_userinfo_url="${url_without_userinfo_url%%://*}://${url_without_userinfo_rest#*@}" ;;
       esac
       ;;
     *:*)
-      case "${fetch_head_url%%:*}" in
-        *@*) fetch_head_url="${fetch_head_url#*@}" ;;
+      case "${url_without_userinfo_url%%:*}" in
+        *@*) url_without_userinfo_url="${url_without_userinfo_url#*@}" ;;
       esac
       ;;
   esac
+  printf '%s\n' "${url_without_userinfo_url}"
+}
+
+## Usage: fetch_head_location URL
+## Prints URL, a repository's URL, as `git fetch URL` names it in FETCH_HEAD
+## and therefore in a merge message:  without the user name and password
+## that precede an "@" (see `url_without_userinfo`), and without trailing
+## slashes and then without a trailing ".git".  For example, prints
+## "github.com:org/proj" for "git@github.com:org/proj.git", and
+## "https://github.com/org/proj" for
+## "https://user:token@github.com/org/proj.git".  Unlike `git fetch`, does
+## not first rewrite URL by `url.BASE.insteadOf`.
+fetch_head_location() {
+  fetch_head_url="$(url_without_userinfo "$1")"
   fetch_head_url="${fetch_head_url%"${fetch_head_url##*[!/]}"}"
   printf '%s\n' "${fetch_head_url%.git}"
 }

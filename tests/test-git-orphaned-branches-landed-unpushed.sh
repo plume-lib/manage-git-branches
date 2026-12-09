@@ -179,6 +179,17 @@ git -C "${work}/seed" push -q origin "main:refs/heads/feature"
 expect_not_listed "when the remote has the branch" FAKE_GH_PRS="${pr_merge}"
 git -C "${work}/seed" push -q origin ":refs/heads/feature"
 
+# `remote.origin.pushurl` names another repository, which has the branch,
+# although the repository that the remote fetches from does not.  `git push`
+# updates that other repository, so the branch might be someone else's work in
+# progress.  The remote's URL still names the head repository on GitHub.
+git init -q --bare -b main "${work}/push.git"
+git -C "${work}/seed" push -q "${work}/push.git" "main:refs/heads/feature"
+git -C "${dir}" config remote.origin.pushurl "${work}/push.git"
+expect_not_listed "when the repository at the push URL has the branch" \
+  FAKE_GH_PRS="${pr_merge}"
+git -C "${dir}" config --unset remote.origin.pushurl
+
 make_dir "${last}"
 expect_listed "at the last commit of a merged pull request" FAKE_GH_PRS="${pr_merge}"
 expect_listed "at the last commit, while the merge commit is the tip of the default branch" \
