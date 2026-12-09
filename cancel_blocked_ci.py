@@ -18,8 +18,8 @@ another open PR are not cancelled.
 
 The script also cancels the builds that cancel-stale-ci cancels, in every
 repository that the config describes.  See `cancel_stale_ci.py`.  In a repository
-whose open PRs pr-status cannot read or analyze, the script cancels only the stale
-builds, and it reports the failure.
+that pr-status cannot load (see pr_status.load_models), the script cancels only the
+stale builds, and it reports the failure.
 
 The supported CI systems are Azure Pipelines, CircleCI, and GitHub Actions.  For
 Azure Pipelines and CircleCI, only the builds of each blocked PR's head commit
@@ -102,10 +102,10 @@ def blocked_prs(cfg: dict[str, Any]) -> list[RepoBlockedPrs]:
 
     Returns:
         A list of the RepoBlockedPrs of each repository, in the order that cfg gives.  For a
-        repository whose open PRs pr-status cannot read or analyze, this function reports
-        the failure, which makes the exit status 1, and the RepoBlockedPrs names no blocked
-        PR.  If cancel_stale_ci cannot read that repository's open PRs either, the list
-        omits the repository.
+        repository that pr_status.load_models omits, this function reports the failure,
+        which makes the exit status 1, and the RepoBlockedPrs names no blocked PR.  If
+        cancel_stale_ci cannot read that repository's open PRs either, the list omits the
+        repository.
     """
     models = pr_status.load_models(cfg, pairwise=False)
     omitted = pr_status.omitted_repositories(cfg, models)

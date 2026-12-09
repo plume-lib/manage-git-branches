@@ -96,7 +96,12 @@ done
 ## Otherwise, it fails unless it is given "--previous-arguments", without
 ## which it would discard the highlights of the previous run, and
 ## "--no-change-report", without which a person's next run of pr-status would
-## not report the changes before this run.
+## not report the changes before this run.  After it records the chains, it
+## writes a snapshot that differs from the previous one.  If
+## ${STUB_PR_STATUS_FAIL} is "before-snapshot" or "after-snapshot", it exits
+## with status 1 before it records anything or after it writes the snapshot.
+STUB_PR_STATUS_FAIL=''
+export STUB_PR_STATUS_FAIL
 cat > "${WORK_DIR}/commands/pr-status" << 'EOF'
 #!/bin/sh
 if [ "$1" = --print-conflicting-push-chains ]; then
@@ -108,12 +113,15 @@ if [ "$*" != "--previous-arguments --no-change-report" ]; then
   exit 2
 fi
 echo pr-status >> "${STUB_LOG}"
+if [ "${STUB_PR_STATUS_FAIL}" = before-snapshot ]; then exit 1; fi
 if grep -q -x pr-status-ran "${STUB_LOG}"; then
   : > chains
 else
   echo pr-status-ran >> "${STUB_LOG}"
   if [ -n "${STUB_CHAINS}" ]; then printf '%s\n' "${STUB_CHAINS}"; fi > chains
 fi
+echo "run $(grep -c -x pr-status "${STUB_LOG}")" > .pr-status-snapshot.json
+if [ "${STUB_PR_STATUS_FAIL}" = after-snapshot ]; then exit 1; fi
 EOF
 chmod +x "${WORK_DIR}/test-bin/claude" "${WORK_DIR}/commands/pr-status"
 
@@ -182,6 +190,46 @@ fi
 case "${resolve_output}" in
   *"no dependency chain has conflicts"*) ;;
   *) fail "no chain: wrong output: ${resolve_output}" ;;
+esac
+
+## If pr-status fails after it records the chains, as when it cannot load one
+## of the repositories, the chains still run, but resolve-conflicts fails.
+setup_case pr-status-recorded
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature')"
+STUB_PR_STATUS_FAIL=after-snapshot
+resolve_conflicts
+STUB_PR_STATUS_FAIL=''
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "pr-status-recorded: resolve-conflicts succeeded: ${resolve_output}"
+fi
+if [ "$(grep -c -x pr-status "${STUB_LOG}")" -ne 2 ] || [ "$(grep -c -x claude "${STUB_LOG}")" -ne 1 ]; then
+  fail "pr-status-recorded: expected pr-status twice and claude once, but ran: $(cat "${STUB_LOG}")"
+fi
+case "${resolve_output}" in
+  *"but it recorded the chains with conflicts; continuing"*"no dependency chain has conflicts, but "*"pr-status failed; see its warnings above") ;;
+  *) fail "pr-status-recorded: wrong output: ${resolve_output}" ;;
+esac
+expected="$(printf '%s\n' one two-feature two-main three)"
+if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
+  fail "pr-status-recorded: the resolved merge was not pushed"
+fi
+
+## If pr-status fails before it records the chains, resolve-conflicts runs
+## no chain.
+setup_case pr-status-failed
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature')"
+STUB_PR_STATUS_FAIL=before-snapshot
+resolve_conflicts
+STUB_PR_STATUS_FAIL=''
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "pr-status-failed: resolve-conflicts succeeded: ${resolve_output}"
+fi
+if grep -q -x claude "${STUB_LOG}"; then
+  fail "pr-status-failed: a chain ran: $(cat "${STUB_LOG}")"
+fi
+case "${resolve_output}" in
+  *"--previous-arguments --no-change-report failed in ${case_dir}") ;;
+  *) fail "pr-status-failed: wrong output: ${resolve_output}" ;;
 esac
 
 ## Of several chains, each runs, even after one fails; a directory whose name

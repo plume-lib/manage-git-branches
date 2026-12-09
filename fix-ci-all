@@ -26,8 +26,8 @@
 # the pull request's head commit is preferred, because a directory whose HEAD
 # is an older commit would make commits that the push rejects.  If
 # `pr-status` exits with a failure status after recording the pull requests,
-# as it does when it cannot update a pull request's description, this command
-# continues.
+# as it does when it cannot load one of the repositories or cannot update a
+# pull request's description, this command continues.
 #
 # A pull request is skipped if someone else opened it, or if `gh pr view`
 # shows it in none of its working copy directories.  Fixing another person's
@@ -160,8 +160,9 @@ status=0
 pr_status="${SCRIPT_DIR}/pr-status"
 if [ "${run_pr_status}" = true ]; then
   # pr-status fails after writing the snapshot, which records the pull
-  # requests, only when it could not update a description.  The snapshot is
-  # then current.
+  # requests, only when it could not load one of the repositories or could
+  # not update a description.  The snapshot is then current, except about the
+  # pull requests of a repository that it could not load.
   snapshot="${base}/.pr-status-snapshot.json"
   old_snapshot="$(cksum < "${snapshot}" 2> /dev/null)"
   if [ "${dry_run}" = true ]; then

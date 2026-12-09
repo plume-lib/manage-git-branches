@@ -16,7 +16,9 @@
 #    records the dependency chains with conflicts (the chains of the
 #    document's section "Dependency chains with conflicts", which omit a PR
 #    whose head commit is old; see "dormant_after_days" in
-#    pr-status-config.md),
+#    pr-status-config.md); if `pr-status` fails after recording them, as it
+#    does when it cannot load one of the repositories or cannot update a pull
+#    request's description, this script continues, but it fails at the end,
 #  * run `git-push-to` on each chain that `pr-status
 #    --print-conflicting-push-chains` prints, adding the "--claude" option (or
 #    "--codex"; see `git-push-to`, under "Asking an AI agent") and any
@@ -44,7 +46,8 @@
 #    into that directory, so the chain runs only up to the directory before
 #    it, and not at all if that directory is the chain's first one,
 #  * if every chain succeeded, start over, until no chain has conflicts.
-# It fails if a chain or a pull fails, if a chain stops at a busy directory,
+# It fails if `pr-status` fails, if a chain or a pull fails, if a chain
+# stops at a busy directory,
 # or if chains with conflicts remain after ${max_rounds} rounds.  It ends
 # with a summary of the chains and pulls that were skipped, that failed, or
 # that have changes by an AI agent or by a hook to review, each with what
@@ -115,6 +118,13 @@ unset_git_location_variables
 
 # The number of times to run `pr-status` and the chains that it lists.
 max_rounds=3
+# The file in which `pr-status` records the chains with conflicts, among other
+# facts.  It records the time of the run, so it changes whenever `pr-status`
+# writes it.
+snapshot='.pr-status-snapshot.json'
+# 1 if a run of `pr-status` failed after it recorded the chains with
+# conflicts, otherwise 0.
+pr_status_failed=0
 
 usage() {
   echo "Usage: ${SCRIPT_NAME} [--nocompile] [--noformat] [--claude | --codex] [-C DIR]" >&2
@@ -404,10 +414,16 @@ print_summary() {
 
 round=1
 while :; do
+  old_snapshot="$(cksum < "${snapshot}" 2> /dev/null)"
   if ! "${pr_status}" --previous-arguments --no-change-report; then
-    print_summary
-    echo "${SCRIPT_NAME}: ${pr_status} --previous-arguments --no-change-report failed in $(pwd)" >&2
-    exit 1
+    if [ "$(cksum < "${snapshot}" 2> /dev/null)" = "${old_snapshot}" ]; then
+      print_summary
+      echo "${SCRIPT_NAME}: ${pr_status} --previous-arguments --no-change-report failed in $(pwd)" >&2
+      exit 1
+    fi
+    echo "${SCRIPT_NAME}: ${pr_status} --previous-arguments --no-change-report failed in $(pwd)," \
+      "but it recorded the chains with conflicts; continuing" >&2
+    pr_status_failed=1
   fi
   # One chain per line, its directories separated by tabs.
   if ! chains="$("${pr_status}" --print-conflicting-push-chains)"; then
@@ -426,6 +442,10 @@ while :; do
 
   if [ "${num_chains}" -eq 0 ]; then
     print_summary
+    if [ "${pr_status_failed}" -ne 0 ]; then
+      echo "${SCRIPT_NAME}: no dependency chain has conflicts, but ${pr_status} failed; see its warnings above" >&2
+      exit 1
+    fi
     echo "${SCRIPT_NAME}: no dependency chain has conflicts"
     exit 0
   fi
