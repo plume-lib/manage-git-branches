@@ -131,6 +131,7 @@ class UpdatedPrDescriptionTest(unittest.TestCase):
         model = types.SimpleNamespace(
             repo=repo,
             open={1, 2},
+            excluded=set(),
             direct={1: {2}, 2: set()},
             dependents={1: set(), 2: {1}},
             unit={1: {1, 2}, 2: {1, 2}},
@@ -470,6 +471,31 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.cyclic, [])
         self.assertEqual(model.lands_into, {2: 1, 3: 1})
         self.assertEqual(self.updated_bodies(model), bodies)
+
+    def test_keeps_landing_lines_that_name_an_excluded_pr(self):
+        """A description keeps its landing-order lines that name a PR that the config excludes.
+
+        PRs 7 and 8 are excluded but still open.  PR 5's lines that name them are kept, though
+        the analysis ignores them; PR 5's other lines are updated.  PR 7's description, which
+        names PR 6, is not updated, and PR 6 gains no line that names PR 7.
+        """
+        bodies = {
+            5: "Land after #7.\nLand after #9.\nLand before #8.\n\nBody.",
+            6: "Land after #5.",
+            7: "Land after #6.",
+            8: "",
+        }
+        with mock.patch.object(pr_status, "query_pr_states", return_value={}):
+            model = self.model(bodies, set(), config={"excluded": {"prs": [7, 8]}})
+            self.assertEqual(model.cyclic, [])
+            self.assertEqual(model.blocked(), [6])
+            self.assertEqual(
+                self.updated_bodies(model),
+                {
+                    5: "Land after #7.\nLand before #6.\nLand before #8.\n\nBody.",
+                    6: "Land after #5.",
+                },
+            )
 
     def test_cycle_keeps_landing_lines(self):
         """No description gains or loses a line about a PR in or after a cycle.
