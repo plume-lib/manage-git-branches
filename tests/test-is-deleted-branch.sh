@@ -247,6 +247,26 @@ pushdefaultabsent="${testdir}/myrepo-branch-pushdefaultabsent"
 git clone -q -b dead "${remote}" "${pushdefaultabsent}"
 git -C "${pushdefaultabsent}" config remote.pushDefault absent-fork
 
+## A working tree whose branch was never pushed and was started from another
+## remote branch, the one that is deleted below.  `git checkout -b BRANCH
+## origin/OTHER` sets `branch.BRANCH.merge` to OTHER, someone else's branch,
+## whose deletion says nothing about this one.  The working tree holds a file
+## that is not yet added, which removing the directory would lose.
+otherbranch="${testdir}/myrepo-branch-otherbranch"
+git clone -q "${remote}" "${otherbranch}"
+git -C "${otherbranch}" checkout -q -b otherbranch origin/dead
+echo 'new' > "${otherbranch}/new.txt"
+
+## Working trees whose branches were pushed under another name, with
+## `git push -u origin BRANCH:OTHER`.  The first remote branch is deleted
+## below, and the second one is not.
+for renamed in renamed-dead renamed-live; do
+  git clone -q "${remote}" "${testdir}/myrepo-branch-${renamed}"
+  git -C "${testdir}/myrepo-branch-${renamed}" checkout -q -b "${renamed}"
+  git -C "${testdir}/myrepo-branch-${renamed}" push -q -u origin \
+    "${renamed}:${renamed}-remote"
+done
+
 ## Make the remote's "live" branch have a commit that the working tree lacks.
 ## A `git pull` in the working tree would fetch this commit.
 (
@@ -280,8 +300,9 @@ git -C "${superproject}" -c protocol.file.allow=always submodule add -q \
 git -C "${superproject}" commit -q -m 'Add the submodule'
 submodule="${superproject}/sub"
 
-## Delete the "dead" branch in the remote.
-git -C "${testdir}/setup" push -q origin --delete dead
+## Delete the "dead" branch in the remote, and the remote branch that
+## "renamed-dead" was pushed to.
+git -C "${testdir}/setup" push -q origin --delete dead renamed-dead-remote
 
 ## Pruning the working tree above deletes its remote-tracking ref for the
 ## deleted branch, and the ref's reflog along with it.
@@ -523,6 +544,12 @@ expect_status 3 "${mirrorrefspec}" \
   'never-pushed branch whose fetch refspec maps the branch to itself'
 expect_status 0 "${pushdefaultabsent}" \
   'branch whose remote.pushDefault names a remote that the clone lacks'
+expect_status 3 "${otherbranch}" \
+  'never-pushed branch started from another remote branch that was deleted'
+expect_status 0 "${testdir}/myrepo-branch-renamed-dead" \
+  'branch that was pushed under another name, which was deleted in the remote'
+expect_status 1 "${testdir}/myrepo-branch-renamed-live" \
+  'branch that was pushed under another name, which exists in the remote'
 expect_status 3 "${testdir}/myrepo-branch-detached" 'working tree with a detached HEAD'
 expect_status 3 "${testdir}/myrepo-branch-unborn" 'working tree whose branch has no commit'
 expect_status 1 "${testdir}/myrepo-branch-tag-upstream" \
@@ -814,7 +841,7 @@ sorted_orphans="$(printf '%s\n' "${orphans}" | sort)"
 expected_orphans="$(
   for orphan in myrepo-branch-dead myrepo-branch-notracking-dead \
     myrepo-branch-customrefspec myrepo-branch-pushremote \
-    myrepo-branch-pushdefaultabsent; do
+    myrepo-branch-pushdefaultabsent myrepo-branch-renamed-dead; do
     # `cd` prints its own diagnostic on failure.
     (CDPATH='' cd -- "${testdir}/${orphan}" && pwd -P)
   done | sort

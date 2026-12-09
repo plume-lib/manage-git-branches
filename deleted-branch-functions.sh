@@ -102,6 +102,56 @@ is_deleted_branch_was_pushed() {
   return "${is_deleted_branch_was_pushed_result}"
 }
 
+## Usage: is_deleted_branch_own_refs DIRECTORY REMOTE BRANCH MERGE-REFS
+## Prints, one per line, each ref of MERGE-REFS that the clone in DIRECTORY
+## shows to be BRANCH's own ref in REMOTE, rather than another branch's.
+## MERGE-REFS is the value of `branch.BRANCH.merge`, which names refs in
+## REMOTE, one per line, such as "refs/heads/BRANCH".
+##
+## A ref "refs/heads/OTHER", where OTHER is not BRANCH, is BRANCH's own only
+## if a reflog entry records a push to a remote-tracking ref for it, as
+## `git push -u REMOTE BRANCH:OTHER` leaves.  Git also sets
+## `branch.BRANCH.merge` to such a ref when `git checkout -b BRANCH
+## REMOTE/OTHER` starts BRANCH from another branch, by default, and then OTHER
+## is someone else's branch, whose deletion says nothing about BRANCH.  A
+## remote-tracking ref at BRANCH's commit is no sign either way:  BRANCH
+## starts at OTHER's commit.
+##
+## Every other ref is BRANCH's own:  "refs/heads/BRANCH", and a ref outside
+## refs/heads/, such as "refs/tags/v1", which no command but `git config`
+## sets as an upstream ref.
+##
+## The variables below are prefixed with an abbreviation of this function's
+## name, as `is_deleted_branch_tracking_refs`'s are, so that they cannot
+## collide with a sourcing script's variables.
+is_deleted_branch_own_refs() {
+  own_refs_saved_ifs="${IFS}"
+  # A ref name cannot contain a newline.
+  IFS='
+'
+  set -f
+  for own_refs_ref in $4; do
+    case "${own_refs_ref}" in
+      "refs/heads/$3") ;;
+      refs/heads/*)
+        for own_refs_tracking_ref in $(is_deleted_branch_tracking_refs "$1" \
+          "$2" "${own_refs_ref}"); do
+          if git -C "$1" reflog show "${own_refs_tracking_ref}" 2> /dev/null \
+            | grep -q ': update by push$'; then
+            printf '%s\n' "${own_refs_ref}"
+            break
+          fi
+        done
+        continue
+        ;;
+      *) ;;
+    esac
+    printf '%s\n' "${own_refs_ref}"
+  done
+  set +f
+  IFS="${own_refs_saved_ifs}"
+}
+
 ## Usage: remote_location DIRECTORY REMOTE
 ## Prints the location of the repository that REMOTE names in DIRECTORY.
 ## REMOTE is a remote of the clone in DIRECTORY, or a URL or a pathname, which
@@ -658,9 +708,9 @@ warn_cannot_list_branches() {
 ##
 ## Also sets the variable `is_deleted_branch_unpushed` to a nonempty value
 ## (true) if this returns status 3 because the branch has no upstream
-## configuration and the clone shows no sign that it was pushed, and to the
-## empty string (false) otherwise.  The variable lets a caller ask some other
-## source, such as GitHub, about such a branch.
+## configuration of its own and the clone shows no sign that it was pushed,
+## and to the empty string (false) otherwise.  The variable lets a caller ask
+## some other source, such as GitHub, about such a branch.
 ##
 ## The body lives here rather than in the command so that the other commands
 ## of this package can ask the question directly.
@@ -815,26 +865,39 @@ is_deleted_branch() {
   # name.  `branch.BRANCH.merge` names refs in `branch.BRANCH.remote`, so it
   # describes no other remote, and Git ignores it when `branch.BRANCH.remote`
   # is unset (`git pull` then reports "no tracking information").
+  #
+  # Nor does `branch.BRANCH.merge` always name the branch's own ref:  after
+  # `git checkout -b BRANCH REMOTE/OTHER`, it names OTHER, which is someone
+  # else's branch.  The branch itself was never pushed, so OTHER's deletion
+  # does not make it deleted.  `is_deleted_branch_own_refs` keeps only the
+  # refs that are the branch's own, and a branch with none is judged as if it
+  # had no upstream configuration.
   is_deleted_branch_configured=0
   is_deleted_branch_upstream_refs="refs/heads/${is_deleted_branch_branch}"
   if [ -n "${is_deleted_branch_merge_refs}" ] \
     && [ "${is_deleted_branch_remote}" = "${is_deleted_branch_branch_remote}" ]; then
-    is_deleted_branch_configured=1
-    is_deleted_branch_upstream_refs="${is_deleted_branch_merge_refs}"
+    is_deleted_branch_own="$(is_deleted_branch_own_refs \
+      "${is_deleted_branch_dir}" "${is_deleted_branch_remote}" \
+      "${is_deleted_branch_branch}" "${is_deleted_branch_merge_refs}")"
+    if [ -n "${is_deleted_branch_own}" ]; then
+      is_deleted_branch_configured=1
+      is_deleted_branch_upstream_refs="${is_deleted_branch_own}"
+    fi
   fi
 
   if [ "${is_deleted_branch_configured}" -eq 0 ] \
     && ! is_deleted_branch_was_pushed "${is_deleted_branch_dir}" \
       "${is_deleted_branch_remote}" "${is_deleted_branch_branch}" \
       "${is_deleted_branch_ref}" "${is_deleted_branch_commit}"; then
-    # The branch has no upstream configuration and no sign of having been
-    # pushed, so it was probably never pushed, and a branch that was never
-    # pushed was not deleted.  Contacting the remote could not settle the
-    # question:  a branch of this name in the remote might be someone else's,
-    # and the absence of one is what a never-pushed branch and a deleted
-    # branch both look like.  Answering without the network also keeps a scan
-    # of many never-pushed branches, such as `git-orphaned-branches` performs,
-    # from making one network request per branch.
+    # The branch has no upstream configuration of its own and no sign of
+    # having been pushed, so it was probably never pushed, and a branch that
+    # was never pushed was not deleted.  Contacting the remote could not
+    # settle the question:  a branch of this name in the remote might be
+    # someone else's, and the absence of one is what a never-pushed branch and
+    # a deleted branch both look like.  Answering without the network also
+    # keeps a scan of many never-pushed branches, such as
+    # `git-orphaned-branches` performs, from making one network request per
+    # branch.
     # shellcheck disable=SC2034 # Callers read it; see the documentation above.
     is_deleted_branch_unpushed=1
     return 3
