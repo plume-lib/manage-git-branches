@@ -549,17 +549,34 @@ fi
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false)"
 [ -z "${err}" ] || fail "warned with no pull request: [${err}]"
 
-# A branch whose upstream has another name:  the pull requests asked about
-# are those of the upstream.
+# A branch that was pushed under another name, with
+# `git push -u origin feature:renamed`:  the pull requests asked about are
+# those of the remote branch that it was pushed to.
+git -C "${dir}" push -q -u origin feature:renamed
+: > "${work}/gh.log"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')"
+if ! grep -q -F -- '-f b0=renamed' "${work}/gh.log"; then
+  fail "gh api graphql did not ask about the upstream renamed: $(cat "${work}/gh.log")"
+fi
+case "${err}" in
+  *"warning: not listing ${dir}:  every pull request for branch renamed of someone/proj is closed or merged"*) ;;
+  *) fail "unexpected warning for a branch pushed under another name: [${err}]" ;;
+esac
+git -C "${dir}" push -q origin --delete renamed
+
+# A branch whose upstream is another branch that it never pushed to, as
+# `git checkout -b feature origin/feature2` leaves:  that upstream is someone
+# else's branch, so the pull requests asked about are those of the branch's
+# own name.
 git -C "${dir}" config branch.feature.merge refs/heads/feature2
 : > "${work}/gh.log"
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj')"
-if ! grep -q -F -- '-f b0=feature2' "${work}/gh.log"; then
-  fail "gh api graphql did not ask about the upstream feature2: $(cat "${work}/gh.log")"
+if ! grep -q -F -- '-f b0=feature ' "${work}/gh.log"; then
+  fail "gh api graphql did not ask about the branch feature: $(cat "${work}/gh.log")"
 fi
 case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch feature2 of someone/proj is closed or merged"*) ;;
-  *) fail "unexpected warning for an upstream of another name: [${err}]" ;;
+  *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged"*) ;;
+  *) fail "unexpected warning for an upstream that is another branch: [${err}]" ;;
 esac
 git -C "${dir}" config branch.feature.merge refs/heads/feature
 

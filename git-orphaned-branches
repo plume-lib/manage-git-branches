@@ -27,9 +27,9 @@
 # directory's HEAD.  Such a directory is what checking out a branch, or the
 # commit that landed it, leaves behind after the pull request has landed:
 # `is-deleted-branch` cannot tell it from a new branch that is not yet pushed.
-# The branch was never pushed if it has no upstream configuration and the
-# clone shows no sign of a push, as `is_deleted_branch` decides.  The pull
-# request landed with HEAD if it was merged and HEAD is either its last
+# The branch was never pushed if it has no upstream configuration of its own
+# and the clone shows no sign of a push, as `is_deleted_branch` decides.  The
+# pull request landed with HEAD if it was merged and HEAD is either its last
 # commit or its merge commit, the commit that GitHub records as the result of
 # landing it, such as the commit that squash-merging it creates.  HEAD counts
 # as the merge commit only once the base repository's default branch has moved

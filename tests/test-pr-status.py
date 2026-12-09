@@ -131,6 +131,7 @@ class UpdatedPrDescriptionTest(unittest.TestCase):
         model = types.SimpleNamespace(
             repo=repo,
             open={1, 2},
+            excluded=set(),
             direct={1: {2}, 2: set()},
             dependents={1: set(), 2: {1}},
             unit={1: {1, 2}, 2: {1, 2}},
@@ -313,6 +314,18 @@ class StatedPrerequisitesTest(unittest.TestCase):
             ({5}, set(), set(), set(), set()),
         )
 
+    def test_landing_line_is_a_sentence(self):
+        """A landing-order line without a final period is a sentence by itself."""
+        for body, relations in [
+            ("Land after #5\nFixes #7.", ({5}, set(), set(), set(), set())),
+            ("Land with #5\nFixes #7", (set(), set(), set(), {5}, set())),
+            ("Land after #5 and #6\nFixes #7.", ({5, 6}, set(), set(), set(), set())),
+            ("Do not merge\nLand after #5.\n\nBody.", ({5}, set(), set(), set(), set())),
+            ("Land before #5\r\nFixes #7\r\n", (set(), set(), {5}, set(), set())),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(pr_status.stated_relations(body, self.repo), relations)
+
 
 class ModelTest(unittest.TestCase):
     """Tests for Model."""
@@ -350,6 +363,7 @@ class ModelTest(unittest.TestCase):
             contains=contains,
             closed_state={},
             state_of=lambda _: None,
+            url=lambda n: f"https://github.com/{gh}/pull/{n}",
         )
         return pr_status.Model(repo, {"repos": {gh: config or {}}})
 
@@ -383,6 +397,18 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.cyclic, [])
         self.assertEqual(model.blocked(), [2])
         self.assertEqual(self.updated_bodies(model), {1: "Land before #2.", 2: "Land after #1."})
+
+    def test_landing_line_without_period(self):
+        """The line after a landing-order line, or before it, does not change its meaning.
+
+        PR 1's "Do not merge" does not negate its "Land after #5", and its "Fixes #7" names
+        no prerequisite.  So PR 1's description keeps its line, and PR 7's gains none.
+        """
+        bodies = {1: "Do not merge\nLand after #5\nFixes #7.", 5: "", 7: ""}
+        with mock.patch.object(pr_status, "query_pr_states", return_value={}):
+            model = self.model(bodies, set())
+        self.assertEqual(model.direct[1], {5})
+        self.assertEqual(self.updated_bodies(model), bodies | {5: "Land before #1."})
 
     def test_fix_lands_before_base_pr(self):
         """A stacked PR that says to land before its base PR is a fix to that PR."""
@@ -471,6 +497,42 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.lands_into, {2: 1, 3: 1})
         self.assertEqual(self.updated_bodies(model), bodies)
 
+    def test_keeps_landing_lines_that_name_an_excluded_pr(self):
+        """A description keeps its landing-order lines that name a PR that the config excludes.
+
+        PRs 7 and 8 are excluded but still open.  PR 5's lines that name them are kept, though
+        the analysis ignores them, and description_updates warns about each such line.  PR 5's
+        other lines are updated; in particular, PR 5 loses its line that names PR 10, which the
+        config excludes but which is not open.  PR 7's description, which names PR 6, is not
+        updated, and PR 6 gains no line that names PR 7.
+        """
+        bodies = {
+            5: "Land after #7.\nLand after #9.\nLand after #10.\nLand before #8.\n\nBody.",
+            6: "Land after #5.",
+            7: "Land after #6.",
+            8: "",
+        }
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch("sys.stderr", stderr),
+        ):
+            model = self.model(bodies, set(), config={"excluded": {"prs": [7, 8, 10]}})
+            self.assertEqual(model.cyclic, [])
+            self.assertEqual(model.blocked(), [6])
+            self.assertEqual(
+                self.updated_bodies(model),
+                {
+                    5: "Land after #7.\nLand before #6.\nLand before #8.\n\nBody.",
+                    6: "Land after #5.",
+                },
+            )
+        warnings = stderr.getvalue().splitlines()
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("owner/repo/pull/5: ", warnings[0])
+        self.assertTrue(warnings[0].endswith("names an excluded PR: Land after #7."))
+        self.assertTrue(warnings[1].endswith("names an excluded PR: Land before #8."))
+
     def test_cycle_keeps_landing_lines(self):
         """No description gains or loses a line about a PR in or after a cycle.
 
@@ -495,9 +557,11 @@ class ModelTest(unittest.TestCase):
             "extra_external_dependencies": {"1": ["other/repo#8"]},
         }
         states = {"other/repo#5": "open", "other/repo#6": "closed", "other/repo#8": "open"}
+        stderr = io.StringIO()
         with (
             mock.patch.dict(pr_status.EXTERNAL_STATE, states),
             mock.patch.object(pr_status, "query_pr_states", return_value={}),
+            mock.patch("sys.stderr", stderr),
         ):
             model = self.model(bodies, set(), config=config)
             self.assertEqual(model.cyclic, [1, 2])
@@ -511,6 +575,9 @@ class ModelTest(unittest.TestCase):
                     5: "Land before #6.",
                 },
             )
+        warnings = stderr.getvalue().splitlines()
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].endswith("names an excluded PR: Land after #7."))
 
     def test_fix_to_cycle_member_keeps_its_line(self):
         """A fix keeps its line that names its base PR, which is in a cycle.

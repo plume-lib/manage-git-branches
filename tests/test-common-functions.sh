@@ -283,6 +283,36 @@ if [ "${remote}" != 'elsewhere' ]; then
   fail "push_remote reported [${remote}] for a clone whose sole remote is elsewhere"
 fi
 
+# `push_destination` names the remote branch that `is_deleted_branch` asks
+# about.  After `git checkout -b BRANCH origin/OTHER`, `branch.BRANCH.merge`
+# names OTHER, someone else's branch, so a query about OTHER's pull requests
+# would describe the wrong branch.  After `git push -u origin BRANCH:OTHER`,
+# the branch is in OTHER.  The remote's URL names GitHub only after the
+# pushes, which need a repository that exists; `push_destination` does not
+# contact the remote.
+git init -q --bare -b main "${WORK_DIR}/pd-origin.git"
+git clone -q "${WORK_DIR}/pd-origin.git" "${WORK_DIR}/pd-setup" 2> /dev/null
+git -C "${WORK_DIR}/pd-setup" commit -q --allow-empty -m 'Initial commit'
+git -C "${WORK_DIR}/pd-setup" push -q origin HEAD:main HEAD:other
+git clone -q "${WORK_DIR}/pd-origin.git" "${WORK_DIR}/pd-clone"
+git -C "${WORK_DIR}/pd-clone" checkout -q -b renamed
+git -C "${WORK_DIR}/pd-clone" push -q -u origin renamed:renamed-remote
+git -C "${WORK_DIR}/pd-clone" checkout -q -b started origin/other
+git -C "${WORK_DIR}/pd-clone" remote set-url origin \
+  https://github.com/example-org/example-repo.git
+push_destination_branch=
+push_destination "${WORK_DIR}/pd-clone" started \
+  || fail 'push_destination failed for a branch started from origin/other'
+if [ "${push_destination_branch}" != 'started' ]; then
+  fail "push_destination reported [${push_destination_branch}] for a branch started from origin/other"
+fi
+push_destination_branch=
+push_destination "${WORK_DIR}/pd-clone" renamed \
+  || fail 'push_destination failed for a branch pushed to renamed-remote'
+if [ "${push_destination_branch}" != 'renamed-remote' ]; then
+  fail "push_destination reported [${push_destination_branch}] for a branch pushed to renamed-remote"
+fi
+
 ## Usage: check_url_key URL EXPECTED
 ## Checks that `url_key`, in ${WORK_DIR}, prints EXPECTED for URL.
 check_url_key() {
