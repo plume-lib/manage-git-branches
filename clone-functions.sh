@@ -7,6 +7,16 @@
 # `common-functions.sh` sources this file.  A script uses these functions by
 # sourcing that file, which says what the script must set first.
 
+## Usage: is_branch_name NAME
+## Succeeds if NAME is a valid name for a new branch, such as "feature" or
+## "fix/typo", and fails for a name that git rejects, such as "bad..name",
+## "foo.lock", or "-x".  A name that `git check-ref-format --branch` rewrites,
+## such as "@{-1}", refers to a branch rather than naming one, so it fails too.
+is_branch_name() {
+  [ -n "$1" ] \
+    && [ "$(git check-ref-format --branch "$1" 2> /dev/null)" = "$1" ]
+}
+
 ## Usage: branch_dir_name BRANCH
 ## Prints BRANCH as it appears in the name of a branch directory, with each
 ## "/" replaced by "-".
@@ -176,10 +186,8 @@ enter_slug_clone() {
   fi
   # Reject a bad branch name, such as one that contains another ":" or starts
   # with "-", before the caller does anything in the clone, rather than when
-  # the branch is used.  A name that `--branch` rewrites, such as "@{-1}", is a
-  # reference to a branch rather than a branch's name.
-  if [ -z "${slug_branch}" ] \
-    || [ "$(git check-ref-format --branch "${slug_branch}" 2> /dev/null)" != "${slug_branch}" ]; then
+  # the branch is used.
+  if ! is_branch_name "${slug_branch}"; then
     echo "${SCRIPT_NAME}: ERROR: not a valid branch name: ${slug_branch}" >&2
     return 2
   fi

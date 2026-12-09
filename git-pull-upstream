@@ -126,7 +126,7 @@
 # `pr_repositories` in clone-functions.sh describes, except that their base
 # repository is the upstream repository, whose default branch this script
 # merges.  A "Land after" line is one that `pr-status --print-land-after`
-# reports.  `pr-status` needs Python 3.10 or later; if `python3` is older,
+# reports.  `pr-status` needs Python 3.11 or later; if `python3` is older,
 # this script runs `pr-status` with a Python that `uv` provides, if `uv` is
 # installed (see "Python version" in README.md), and otherwise it says so and
 # ignores the "Land after" lines.  This script asks GitHub before pulling.  The check is
@@ -191,15 +191,15 @@ unset_git_location_variables
 
 # Usage: run_pr_status ARGUMENT...
 # Runs `pr-status` with the ARGUMENTs and with a Python that is new enough
-# for it:  `python3`, if it is Python 3.10 or later, as `pr-status` requires,
+# for it:  `python3`, if it is Python 3.11 or later, as `pr-status` requires,
 # and otherwise a Python that `uv` provides, if `uv` is installed, as
 # "Python version" in README.md describes.
 run_pr_status() {
-  if python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2> /dev/null \
+  if python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2> /dev/null \
     || ! command -v uv > /dev/null 2>&1; then
     "${SCRIPT_DIR}/pr-status" "$@"
   else
-    uv run --quiet --no-project --python '>=3.10' "${SCRIPT_DIR}/pr-status" "$@"
+    uv run --quiet --no-project --python '>=3.11' "${SCRIPT_DIR}/pr-status" "$@"
   fi
 }
 

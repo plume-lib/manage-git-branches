@@ -356,6 +356,30 @@ if ! cd "${TOPLEVEL}"; then
   exit 1
 fi
 
+# "HEAD" is not the name of a branch, though it looks like one to a user and a
+# clone even has a symbolic ref `refs/remotes/REMOTE/HEAD` that resolves.
+# Creating the branch below rejects it, but only after the remote has been
+# asked and the working tree has been copied, and its message names this
+# script's own command line rather than the problem.  `git-checkout-branch`
+# rejects the name too.
+if [ "${BRANCHNAME}" = 'HEAD' ]; then
+  echo "${SCRIPT_NAME}: ERROR: HEAD is not the name of a branch." >&2
+  exit 1
+fi
+
+# A name that git rejects, such as "bad..name" or "foo.lock", would otherwise
+# be rejected only by the creation of the branch below, after the `git pull`,
+# the query to the remote, and the copy of the working tree.  (A slug's name
+# was checked already, by `enter_slug_clone`.)  These two tests precede every
+# other test except that of the working tree itself, in which a broken
+# repository makes `git check-ref-format` fail too.  So no other test reports a
+# problem, or gives advice that names the invalid branch, before the name
+# itself is rejected.
+if ! is_branch_name "${BRANCHNAME}"; then
+  echo "${SCRIPT_NAME}: ERROR: not a valid branch name: ${BRANCHNAME}" >&2
+  exit 1
+fi
+
 # Git does not support a submodule in more than one worktree:  a copied
 # submodule's `.git` file does not resolve from a linked worktree, which makes
 # every git command there fail, and the repair would give both worktrees one
@@ -458,17 +482,6 @@ BRANCH_TMPDIR="${BRANCHDIR}-TMP"
 # ${BRANCHDIR} and the `git pull` that follows them -- so that a purely local
 # failure is reported without waiting for a remote, which can take as long as a
 # connection attempt takes to time out.
-
-# "HEAD" is not the name of a branch, though it looks like one to a user and a
-# clone even has a symbolic ref `refs/remotes/REMOTE/HEAD` that resolves.
-# Creating the branch below rejects it, but only after the remote has been
-# asked and the working tree has been copied, and its message names this
-# script's own command line rather than the problem.  `git-checkout-branch`
-# rejects the name too.
-if [ "${BRANCHNAME}" = 'HEAD' ]; then
-  echo "${SCRIPT_NAME}: ERROR: HEAD is not the name of a branch." >&2
-  exit 1
-fi
 
 # A repository with no commit has nothing to branch from.  Refusing it in every
 # mode gives one behavior on every supported git:  `git worktree add -b` on an
@@ -1270,6 +1283,7 @@ delete_stale_build_output() {
   stale_names=''
   stale_configured=''
   stale_last_root=''
+  stale_delete=no
   stale_last_owner=''
   stale_owner_status=1
   # The loop splits STALE-FILES at newlines rather than reading it from a pipe,
@@ -1324,15 +1338,15 @@ delete_stale_build_output() {
       esac
     fi
     # ${stale_delete} is "yes" if the stale files in ${stale_root} are deleted
-    # and "no" if they are not.  It is computed again only when ${stale_root}
-    # differs from the previous non-empty one, and ${stale_owner_status}, the
-    # exit status of `check_ignore` for ${stale_owner}, only when
-    # ${stale_owner} differs from the previous one; that saves the
-    # `git check-ignore` processes.  The order of the input affects only how
-    # often they are computed, not their values.
-    if [ -z "${stale_root}" ]; then
-      stale_delete=no
-    elif [ "${stale_root}" != "${stale_last_root}" ]; then
+    # and "no" if they are not; it describes ${stale_last_root}, the previous
+    # non-empty ${stale_root}.  It is computed again only when a non-empty
+    # ${stale_root} differs from ${stale_last_root}, and ${stale_owner_status},
+    # the exit status of `check_ignore` for ${stale_owner}, only when
+    # ${stale_owner} differs from the one that it describes; that saves the
+    # `git check-ignore` processes.  A file with no root changes neither, so
+    # the input, which is not sorted (the symbolic links precede the other
+    # files), affects only how often they are computed, not their values.
+    if [ -n "${stale_root}" ] && [ "${stale_root}" != "${stale_last_root}" ]; then
       stale_last_root="${stale_root}"
       if [ "${stale_owner}" != "${stale_last_owner}" ]; then
         stale_last_owner="${stale_owner}"
@@ -1370,7 +1384,7 @@ delete_stale_build_output() {
         fi
       fi
     fi
-    if [ "${stale_delete}" = yes ] \
+    if [ -n "${stale_root}" ] && [ "${stale_delete}" = yes ] \
       && rm -f -- "${BRANCHDIR}/${stale_file}" 2> /dev/null; then
       stale_count=$((stale_count + 1))
       stale_names="${stale_names}${stale_name}
