@@ -546,6 +546,10 @@ The commands are:
   Removes a branch directory (a directory that holds a branch's working
   tree, or one that holds nothing of value, such as a directory that
   `git-orphaned-branches` reports), unless the removal would lose work.
+  It also checks each repository nested in the directory, such as a clone
+  in an ignored directory, because the removal would take that repository
+  too.  It does not check a nested repository that has no remote, such as
+  one that a test suite creates in build output.
   Removing a clone loses no commit that a tag or a remote-tracking ref holds,
   or whose changes have landed.  A remote-tracking ref counts only if its
   branch still exists in its remote:  `rm -rf` deletes the ref along with the
@@ -628,7 +632,9 @@ The commands are:
   It reruns no job of a blocked pull request, one that depends on another
   open pull request as `pr-status` determines it, because
   `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
-  the failed and cancelled jobs.
+  the failed and cancelled jobs.  For a blocked pull request, it prints one
+  line that counts the cancelled jobs of each build, rather than one line
+  for each cancelled job, so that the jobs that need a fix stand out.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a
