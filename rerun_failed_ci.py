@@ -32,11 +32,13 @@ The line that names each build, workflow, or workflow run that this command exam
 ends with the commit that the build tested, if the CI service reports it, as in
 "GitHub Actions workflow run CI: https://github.com/ORG/REPO/actions/runs/123 (commit
 02722dbcd)".  For a build of a pull request, that commit is the pull request's head,
-not the merge commit that Azure Pipelines and GitHub Actions build.  If the current
-directory's HEAD has moved on from that commit, because the commit is a proper ancestor
-of HEAD, then the next line says so, and the lines after it list the newest few commits
-since then on HEAD's first-parent chain, as in "    99113c713 Reformat", because those
-commits might already fix the build's failures.
+not the merge commit that Azure Pipelines and GitHub Actions build.  When no PR, BRANCH,
+or URL is given, so that the builds are those of the current branch's pull request, and
+the current directory's HEAD has moved on from that commit, because the commit is a
+proper ancestor of HEAD, then the next line says so, and the lines after it list the
+newest few commits since then on HEAD's first-parent chain, as in "    99113c713
+Reformat", because those commits might already fix the build's failures.  For another
+pull request or a URL, HEAD is not on the build's branch, so this lists no commits.
 
 A job's failure is transient if the log of its failed steps contains a message that
 TRANSIENT_PATTERNS below lists, such as a message about a network problem, an overloaded
@@ -3808,6 +3810,10 @@ class Rerunner:
             reason, if there is any, such as the line of the job's log that shows a
             transient failure, or the failure annotation of a job that its run's
             concurrency group cancelled.
+        lists_commits_since: True while this examines the checks of the current
+            branch's pull request, so that begin lists the commits since the commit that
+            each build tested.  The current directory's HEAD is not on the branch of
+            another pull request or of a build that a URL names.
     """
 
     def __init__(
@@ -3851,6 +3857,7 @@ class Rerunner:
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
+        self.lists_commits_since = False
 
     def print_rerun_reason(
         self, job: str, reason: str | Cancelled, label: str | None = None
@@ -3947,8 +3954,8 @@ class Rerunner:
         """Print `header`, which names the build that is examined next, and its commit.
 
         If `commit` is not None, the printed line ends with the abbreviated commit, as
-        in "... (commit 02722dbcd)", and if HEAD has moved on from the commit, this then
-        prints the lines that moved_on_lines returns.
+        in "... (commit 02722dbcd)", and if lists_commits_since is True and HEAD has
+        moved on from the commit, this then prints the lines that moved_on_lines returns.
 
         Args:
             header: a line that names a build, workflow, or workflow run, such as
@@ -3963,7 +3970,7 @@ class Rerunner:
         self.header = header
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
-        if commit:
+        if commit and self.lists_commits_since:
             for line in moved_on_lines(commit):
                 print(line)
 
@@ -5352,6 +5359,24 @@ class Rerunner:
     def pr_rerun_failed(self, pr: str | None = None) -> None:
         """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
 
+        For the pull request of the current branch, this sets lists_commits_since while
+        it examines the checks.
+
+        Args:
+            pr: a pull request (a number, URL, or branch), or None for the pull request
+                of the current branch.
+        """
+        self.lists_commits_since = pr is None
+        try:
+            self.pr_checks_rerun_failed(pr)
+        finally:
+            self.lists_commits_since = False
+
+    def pr_checks_rerun_failed(self, pr: str | None) -> None:
+        """Rerun the transiently failed or cancelled jobs of the given pull request's checks.
+
+        Unlike pr_rerun_failed, this does not set lists_commits_since.
+
         Args:
             pr: a pull request (a number, URL, or branch), or None for the pull request
                 of the current branch.
@@ -5376,7 +5401,7 @@ class Rerunner:
                 if parent_pr is not None:
                     branch_description = f"branch {pr}" if pr else "the current branch"
                     print(f"Pull request for {branch_description}: {parent_pr}")
-                    self.pr_rerun_failed(parent_pr)
+                    self.pr_checks_rerun_failed(parent_pr)
                     return
             self.warn(
                 f"cannot read the checks of pull request {description}: {request_util.failure(e)}"
@@ -5516,7 +5541,10 @@ def moved_on_lines(commit: str) -> list[str]:
     each later line names one of those commits, as in "    99113c713 Reformat", up to
     MAX_COMMITS_SINCE of them and a line such as "    and 3 more" for the rest.  The list
     follows the first-parent chain so that a merge of the upstream repository's default
-    branch appears as its merge commit, not as each commit that the merge brings in.
+    branch appears as its merge commit, not as each commit that the merge brings in.  The
+    list includes only the commits that descend from `commit`, so if HEAD reaches `commit`
+    only through a merge's second parent, the oldest listed commit is the merge that
+    brought `commit` in, not a commit on the first-parent chain before that merge.
 
     This returns [] if the current directory is not in a git repository, if the
     repository does not have `commit`, or if `git` fails.
@@ -5541,6 +5569,7 @@ def moved_on_lines(commit: str) -> list[str]:
                 "git",
                 "log",
                 "--first-parent",
+                "--ancestry-path",
                 f"--abbrev={SHORT_SHA_LENGTH}",
                 "--format=%h %s",
                 f"{commit}..HEAD",
@@ -5929,7 +5958,7 @@ def azure_earlier_runs(
 
 
 def circleci_pipeline_commit(pipeline: str) -> str | None:
-    """Return the SHA of the commit that the given CircleCI pipeline tested.
+    """Return the SHA of the commit that CircleCI pipeline `pipeline` tested.
 
     Args:
         pipeline: a pipeline's id, a UUID such as "5034460f-...".
