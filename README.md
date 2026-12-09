@@ -636,7 +636,9 @@ The commands are:
   It reruns no job of a blocked pull request, one that depends on another
   open pull request as `pr-status` determines it, because
   `cancel-blocked-ci` cancels such a pull request's jobs; but it examines
-  the failed and cancelled jobs.
+  the failed and cancelled jobs.  For a blocked pull request, it prints one
+  line that counts the cancelled jobs of each build, rather than one line
+  for each cancelled job, so that the jobs that need a fix stand out.
   With `--exit-3-if-reran`, the exit status is 3 if it reran some job.
   With `--exit-4-if-not-transient`, the exit status is 4 (unless it is 3)
   if some job that it examined did not fail transiently, even a job of a
