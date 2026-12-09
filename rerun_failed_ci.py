@@ -332,7 +332,12 @@ and its method, as in "ValueTest.testFoo", or by its class alone, as in
 "ValueUncheckedDefaultsTest", if Gradle names the test by something other than a method
 name, as for a parameterized test, so that the class alone selects every test that
 failed.  A caller can use these suffixes to learn which task (and which tests) to run to
-reproduce the failure, and which error to fix first.
+reproduce the failure, and which error to fix first.  If some test failed, the job's line
+is followed by a line that starts with "    first test failure: " and names the first
+test that failed, followed by the first lines of its failure message, up to its stack
+trace, as in "    first test failure: RandoopSystemTest > runJDKTest:
+java.lang.AssertionError: Expected methods not covered (given lines adjust goals in
+src/JDKTest.covgoals): java7.util7.TreeMap.valEquals exclude25".
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -542,6 +547,11 @@ GRADLE_TEST_RESULT_RE = re.compile(r"([A-Za-z_$][\w$.]*) > (.*) (FAILED|PASSED)\
 GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\(\))?")
 # The most tests that failed_tests names.
 MAX_FAILED_TESTS = 10
+# Matches a line of a stack trace, as in "        at org.junit.Assert.fail(Assert.java:89)"
+# or "        ... 3 more".
+STACK_TRACE_LINE_RE = re.compile(r"\s+(?:at |\.\.\. \d+ more\s*$)")
+# The most lines of a failure message that first_test_failure reports.
+MAX_TEST_FAILURE_LINES = 5
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
 # from javac or "src/a.c:3:5: error: expected ';'" from a C compiler, but not a warning.
 COMPILER_ERROR_RE = re.compile(r":\d+(?::\d+)?: error: ")
@@ -2414,6 +2424,54 @@ def failed_tests(lines: list[str]) -> str | None:
     return text(count)[:300]
 
 
+def first_test_failure(lines: list[str]) -> str | None:
+    """Return the first test that failed in the last failed build by Gradle in `lines`, and why.
+
+    This procedure examines the same output, and finds the same failed tests, as
+    failed_tests.  The failure message of a test is the indented lines that follow the
+    last line that reports the test's failure, up to the first line of a stack trace, a
+    blank line, or a line that is not indented, and at most MAX_TEST_FAILURE_LINES of them.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The first test that failed, as Gradle names it, as in "RandoopSystemTest >
+        runJDKTest", followed by ": " and its failure message, with the lines of the
+        message stripped of leading and trailing white space and separated by " ", as in
+        "RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not
+        covered"; or None if no test failed.  The text omits ": " if the failure message
+        is empty, and it is truncated to 300 characters.
+    """
+    output = last_gradle_build(lines).output
+    # Maps each test, by its class and the rest of its name, to the index in `output` of
+    # the last line that reports the test, and to that line's result, "FAILED" or
+    # "PASSED".
+    results: dict[tuple[str, str], tuple[int, str]] = {}
+    for i, line in enumerate(output):
+        if match := GRADLE_TEST_RESULT_RE.match(line):
+            results[match[1], match[2]] = (i, match[3])
+    test, index = next(
+        (((cls, rest), i) for (cls, rest), (i, result) in results.items() if result == "FAILED"),
+        (None, None),
+    )
+    if test is None or index is None:
+        return None
+    message = []
+    for line in output[index + 1 :]:
+        if (
+            len(message) == MAX_TEST_FAILURE_LINES
+            or not line.strip()
+            or not line[0].isspace()
+            or STACK_TRACE_LINE_RE.match(line)
+        ):
+            break
+        message.append(line.strip())
+    name = f"{test[0]} > {test[1]}"
+    return (f"{name}: {' '.join(message)}" if message else name)[:300]
+
+
 def compiler_error_index(lines: list[str]) -> int | None:
     """Return the index of the first line of `lines` in which a compiler reports an error.
 
@@ -2533,6 +2591,8 @@ class LogExamination(NamedTuple):
             not show that `ci-lint-diff` printed error.
         tests: the tests that failed, as failed_tests returns them,
             or None if gradle is None or if the log shows no failed test.
+        test_failure: the first test that failed, and its failure message, as
+            first_test_failure returns them, or None if tests is None.
     """
 
     transient: str | None
@@ -2541,6 +2601,7 @@ class LogExamination(NamedTuple):
     gradle: str | None
     lint_diff: str | None = None
     tests: str | None = None
+    test_failure: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -2616,7 +2677,8 @@ def examine_log(log: str) -> LogExamination:
     transient = None if formatting or error else transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
-    return LogExamination(transient, formatting, error, gradle, lint_diff, tests)
+    test_failure = first_test_failure(lines) if tests else None
+    return LogExamination(transient, formatting, error, gradle, lint_diff, tests, test_failure)
 
 
 def gha_only_exit_status(log: str) -> bool:
@@ -3487,7 +3549,8 @@ class Rerunner:
         timed_out, followed by the suffix that examination.not_transient_suffix returns, as
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
-        symbol".
+        symbol".  If examination.test_failure is not None, it follows on another line,
+        after "    first test failure: ".
 
         With stop_if_not_transient, this also prints "Examining no more jobs:  JOB did not
         fail transiently." and sets stopped.
@@ -3499,6 +3562,8 @@ class Rerunner:
         """
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
+        if examination.test_failure:
+            print(f"    first test failure: {examination.test_failure}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:

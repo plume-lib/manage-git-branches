@@ -3523,6 +3523,28 @@ class CircleciTest(RerunTestCase):
         )
         self.assertIn("job42: not transient\n", output)
 
+    def test_first_test_failure(self) -> None:
+        """A job whose Gradle tests failed is reported with the first test's failure."""
+        s = self.server
+        url = f"https://app.circleci.com/workflow/{uuid(4)}"
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed")])
+        s.circleci_job(
+            41,
+            "ATest > t() FAILED\n    java.lang.AssertionError: expected 1\n"
+            "        at ATest.t(ATest.java:3)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:",
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "job41: not transient; Gradle task :test failed: There were failing tests.;"
+            " failed tests: ATest.t\n"
+            "    first test failure: ATest > t(): java.lang.AssertionError: expected 1\n",
+            output,
+        )
+
     def test_compiler_error(self) -> None:
         """A job whose log shows a compiler's error is reported with the error."""
         s = self.server
@@ -4321,6 +4343,58 @@ class ExamineLogTest(unittest.TestCase):
                 if expected:
                     self.assertEqual(examination.gradle, failure)
                     self.assertEqual(examination.not_transient_suffix(), f"; {failure}; {expected}")
+
+    def test_first_test_failure(self) -> None:
+        """examine_log names the first test that failed, and its failure message."""
+        report = (
+            "> Task :systemTest FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':systemTest'.\n"
+            "> There were failing tests. See the results at: file:///r/\n\n* Try:"
+        )
+        assertion = (
+            "    java.lang.AssertionError: Expected methods not covered (given lines adjust"
+            " goals in\n"
+            "    src/JDKTest.covgoals):\n"
+            "      java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25\n"
+            "        at org.junit.Assert.fail(Assert.java:89)\n"
+            "        at randoop.main.CoverageChecker.checkCoverage(CoverageChecker.java:491)\n"
+        )
+        message = (
+            "java.lang.AssertionError: Expected methods not covered (given lines adjust goals"
+            " in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals(java.lang.Object,"
+            " java.lang.Object) exclude25"
+        )
+        for log, expected in [
+            # examine_log reports the message up to the stack trace.
+            (
+                (
+                    f"ATest > t() PASSED\nRandoopSystemTest > runJDKTest FAILED\n{assertion}"
+                    f"BTest > t() FAILED\n    java.lang.AssertionError\n{report}"
+                ),
+                f"RandoopSystemTest > runJDKTest: {message}",
+            ),
+            # examine_log reports the message after the last report of the first test
+            # that failed, skipping a test that passed when the build retried it.
+            (
+                (
+                    "ATest > t() FAILED\n    old\nBTest > t() FAILED\n    first\n"
+                    "ATest > t() PASSED\nBTest > t() FAILED\n    second\n\n    later\n"
+                    f"{report}"
+                ),
+                "BTest > t(): second",
+            ),
+            # examine_log reports at most MAX_TEST_FAILURE_LINES lines of the message,
+            # and stops at a line that is not indented.
+            (
+                "ATest > t() FAILED\n" + "".join(f"    {i}\n" for i in range(9)) + report,
+                "ATest > t(): 0 1 2 3 4",
+            ),
+            ("ATest > t() FAILED\nnot indented\n" + report, "ATest > t()"),
+            # examine_log reports no test if Gradle reports no failure.
+            ("ATest > t() FAILED\n    message\nBUILD SUCCESSFUL in 3s", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).test_failure, expected)
 
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
