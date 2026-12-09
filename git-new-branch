@@ -356,6 +356,30 @@ if ! cd "${TOPLEVEL}"; then
   exit 1
 fi
 
+# "HEAD" is not the name of a branch, though it looks like one to a user and a
+# clone even has a symbolic ref `refs/remotes/REMOTE/HEAD` that resolves.
+# Creating the branch below rejects it, but only after the remote has been
+# asked and the working tree has been copied, and its message names this
+# script's own command line rather than the problem.  `git-checkout-branch`
+# rejects the name too.
+if [ "${BRANCHNAME}" = 'HEAD' ]; then
+  echo "${SCRIPT_NAME}: ERROR: HEAD is not the name of a branch." >&2
+  exit 1
+fi
+
+# A name that git rejects, such as "bad..name" or "foo.lock", would otherwise
+# be rejected only by the creation of the branch below, after the `git pull`,
+# the query to the remote, and the copy of the working tree.  (A slug's name
+# was checked already, by `enter_slug_clone`.)  These two tests precede every
+# other test except that of the working tree itself, in which a broken
+# repository makes `git check-ref-format` fail too.  So no other test reports a
+# problem, or gives advice that names the invalid branch, before the name
+# itself is rejected.
+if ! is_branch_name "${BRANCHNAME}"; then
+  echo "${SCRIPT_NAME}: ERROR: not a valid branch name: ${BRANCHNAME}" >&2
+  exit 1
+fi
+
 # Git does not support a submodule in more than one worktree:  a copied
 # submodule's `.git` file does not resolve from a linked worktree, which makes
 # every git command there fail, and the repair would give both worktrees one
@@ -458,17 +482,6 @@ BRANCH_TMPDIR="${BRANCHDIR}-TMP"
 # ${BRANCHDIR} and the `git pull` that follows them -- so that a purely local
 # failure is reported without waiting for a remote, which can take as long as a
 # connection attempt takes to time out.
-
-# "HEAD" is not the name of a branch, though it looks like one to a user and a
-# clone even has a symbolic ref `refs/remotes/REMOTE/HEAD` that resolves.
-# Creating the branch below rejects it, but only after the remote has been
-# asked and the working tree has been copied, and its message names this
-# script's own command line rather than the problem.  `git-checkout-branch`
-# rejects the name too.
-if [ "${BRANCHNAME}" = 'HEAD' ]; then
-  echo "${SCRIPT_NAME}: ERROR: HEAD is not the name of a branch." >&2
-  exit 1
-fi
 
 # A repository with no commit has nothing to branch from.  Refusing it in every
 # mode gives one behavior on every supported git:  `git worktree add -b` on an

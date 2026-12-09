@@ -171,6 +171,34 @@ for leftover in "${tmpdir}/myclone-branch-HEAD" "${tmpdir}/myclone-branch-HEAD-T
   fi
 done
 
+# A name that git rejects as a branch name is rejected before the `git pull`:
+# the clone, which is behind its remote, keeps its commit, and no directory
+# is created.
+make_repo "${tmpdir}/badname-origin" || exit 1
+badname="${tmpdir}/badname-branch-main"
+git clone -q "${tmpdir}/badname-origin" "${badname}"
+echo "later" > "${tmpdir}/badname-origin/later.txt"
+git -C "${tmpdir}/badname-origin" add later.txt
+git -C "${tmpdir}/badname-origin" commit -q -m "A later commit"
+badname_head="$(git -C "${badname}" rev-parse HEAD)"
+for bad_name in 'bad..name' 'foo.lock' 'a b' 'x~1'; do
+  if out="$(cd "${badname}" && "${GIT_NEW_BRANCH}" "${bad_name}" 2>&1)"; then
+    fail "zero exit status for the invalid branch name \"${bad_name}\""
+  fi
+  case "${out}" in
+    *"git-new-branch: ERROR: not a valid branch name: ${bad_name}"*) ;;
+    *) fail "unexpected message for the invalid branch name \"${bad_name}\": ${out}" ;;
+  esac
+  if [ "$(git -C "${badname}" rev-parse HEAD)" != "${badname_head}" ]; then
+    fail "git-new-branch \"${bad_name}\" pulled before rejecting the name: ${out}"
+  fi
+done
+for leftover in "${tmpdir}"/badname-branch-*; do
+  if [ "${leftover}" != "${badname}" ]; then
+    fail "a directory was created for an invalid branch name: ${leftover}"
+  fi
+done
+
 # Every remote operation disables SSH's own interactive prompts, as the README
 # promises:  the `git pull` that brings the working tree up to date as well as
 # the query that asks the remote about the branch name.  Their output is
@@ -862,6 +890,19 @@ case "${out}" in
   *) fail "unexpected message while a merge is in progress: ${out}" ;;
 esac
 check_nothing_left "${merging}" frommerging "a merge in progress"
+# An invalid branch name is reported as such, rather than as the merge, which
+# the user would otherwise conclude or abort only to learn that the name was
+# invalid.
+if out="$(cd "${merging}" && "${GIT_NEW_BRANCH}" bad..name 2>&1)"; then
+  fail "zero exit status for an invalid branch name while a merge is in progress"
+fi
+case "${out}" in
+  *"a merge is in progress"*)
+    fail "a merge in progress was reported before the invalid branch name: ${out}"
+    ;;
+  *"git-new-branch: ERROR: not a valid branch name: bad..name"*) ;;
+  *) fail "unexpected message for an invalid branch name while a merge is in progress: ${out}" ;;
+esac
 if out="$(cd "${merging}" && "${GIT_NEW_BRANCH}" --copy frommerging 2>&1)"; then
   fail "zero exit status for --copy while a merge is in progress"
 fi
