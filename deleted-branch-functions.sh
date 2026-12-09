@@ -447,51 +447,71 @@ remote_heads() {
   return "${remote_heads_status}"
 }
 
-## Usage: push_targets DIRECTORY REMOTE
+## Usage: branch_targets DIRECTORY REMOTE
 ## Prints, one per line, what to give `git ls-remote` in DIRECTORY so that it
-## lists the branches of each repository that `git push` to REMOTE updates.
-## REMOTE is the name of a remote of the clone in DIRECTORY, or a URL or a
-## pathname, which git accepts in place of a remote's name.  Prints REMOTE
-## itself if each URL that `git push` uses for REMOTE (see `remote_urls`) has
-## the repository key (see `url_key`) of the URL that `git ls-remote REMOTE`
-## asks, and otherwise prints each of those push URLs.
+## lists the branches of each repository where a branch of REMOTE can be:
+## each repository that `git push` to REMOTE updates, and the repository that
+## REMOTE fetches from.  REMOTE is the name of a remote of the clone in
+## DIRECTORY, or a URL or a pathname, which git accepts in place of a remote's
+## name.  Prints REMOTE alone if each URL that `git push` uses for REMOTE (see
+## `remote_urls`) has the repository key (see `url_key`) of the URL that
+## `git ls-remote REMOTE` asks.  Otherwise prints each push URL and then
+## REMOTE.
 ##
 ## `git ls-remote REMOTE` asks the remote's fetch URL, but a branch exists in
 ## a remote because someone pushed it there.  A clone that fetches from an
 ## upstream repository and pushes to a fork, by setting
-## `remote.<name>.pushurl`, has its branches in the fork, and the upstream
-## repository lacks them.
+## `remote.<name>.pushurl`, has its own branches in the fork, and the upstream
+## repository lacks them.  The fetch repository is asked too, because a
+## branch that `git checkout --track` or `git clone -b` set up from an
+## upstream branch has never been pushed to the fork, and it is live as long
+## as the upstream repository has it.
 ##
-## Printing REMOTE when the push goes to the repository that the fetch URL
-## names keeps the settings that apply only to a named remote, such as
+## Printing REMOTE alone when the push goes to the repository that the fetch
+## URL names keeps the settings that apply only to a named remote, such as
 ## `remote.<name>.uploadpack` and `remote.<name>.proxy`, and the fetch URL's
 ## transport, which needs none of the credentials that pushing does.  For
 ## example, `url.<base>.pushInsteadOf` commonly maps an HTTPS URL to an SSH
 ## URL of the same repository.
-push_targets() {
-  push_targets_urls="$(remote_urls "$1" "$2" --push)"
-  push_targets_fetch_key="$(repository_key "$1" "$2")"
+##
+## A push URL that `remote.<name>.pushurl` sets is printed as that setting
+## holds it, before any rewriting.  `git push` rewrites it by
+## `url.<base>.insteadOf` once, and so does `git ls-remote`; a URL that was
+## rewritten already could be rewritten again, if it starts with some other
+## `url.<base>.insteadOf` value, and name a repository that `git push` does
+## not update.  A push URL that `url.<base>.pushInsteadOf` makes from the
+## fetch URL has no form that `git ls-remote` rewrites into it, so it is
+## printed rewritten, and the double rewriting can still happen to it.
+branch_targets() {
+  branch_targets_urls="$(remote_urls "$1" "$2" --push)"
+  branch_targets_fetch_key="$(repository_key "$1" "$2")"
   # Prints "differ" if some push URL names another repository.  The loop runs
   # in a subshell, so it reports through its output rather than a variable.
-  push_targets_differ="$(printf '%s\n' "${push_targets_urls}" \
-    | while IFS= read -r push_targets_url; do
-      [ -n "${push_targets_url}" ] || continue
-      if [ "$(url_key "$1" "${push_targets_url}")" != "${push_targets_fetch_key}" ]; then
+  branch_targets_differ="$(printf '%s\n' "${branch_targets_urls}" \
+    | while IFS= read -r branch_targets_url; do
+      [ -n "${branch_targets_url}" ] || continue
+      if [ "$(url_key "$1" "${branch_targets_url}")" != "${branch_targets_fetch_key}" ]; then
         echo differ
         break
       fi
     done)"
-  if [ -n "${push_targets_differ}" ]; then
-    printf '%s\n' "${push_targets_urls}"
-  else
-    printf '%s\n' "$2"
+  if [ -n "${branch_targets_differ}" ]; then
+    if is_remote_name "$1" "$2"; then
+      branch_targets_configured="$(git -C "$1" config --get-all \
+        "remote.$2.pushurl" 2> /dev/null || true)"
+      if [ -n "${branch_targets_configured}" ]; then
+        branch_targets_urls="${branch_targets_configured}"
+      fi
+    fi
+    printf '%s\n' "${branch_targets_urls}"
   fi
+  printf '%s\n' "$2"
 }
 
 ## Usage: remote_has_ref DIRECTORY TARGET REF...
-## Asks TARGET, a remote's name, a URL, or a pathname such as `push_targets`
-## prints, in DIRECTORY whether it has any of the refs REF..., such as
-## "refs/heads/feature".  Returns 0 if TARGET has one of them, 1 if TARGET has
+## Asks TARGET (a remote's name, a URL, or a pathname, such as one that
+## `branch_targets` prints), in DIRECTORY, whether TARGET has any of the refs
+## REF..., such as "refs/heads/feature".  Returns 0 if TARGET has one of them, 1 if TARGET has
 ## none of them, and 2 if TARGET could not be asked (say, the network is down).
 ## Sets ${remote_has_ref_heads}, when this returns 0, to lines
 ## "SHA<TAB>refname" that TARGET listed, among which is one for each REF that
@@ -714,7 +734,10 @@ is_leftover_tree() {
 ## Prints, on standard error, that the branches of a remote REMOTE of the
 ## working tree DIRECTORY cannot be listed, followed by ERROR, indented, if it
 ## is nonempty.  ERROR is what the git command that tried to list them printed
-## on standard error, such as "Host key verification failed.".
+## on standard error, such as "Host key verification failed.".  REMOTE is a
+## remote's name, a URL, or a pathname; the warning names a URL without its
+## user name and password (see `url_without_userinfo`), which can hold a
+## token, such as "https://user:token@github.com/org/proj.git".
 ##
 ## ERROR is printed only the first time that it is seen.  When a later call
 ## has the same ERROR, the warning instead names the directory whose warning
@@ -728,8 +751,9 @@ is_leftover_tree() {
 ## whose warning printed it.  A shell has no associative array.
 warn_cannot_list_branches_count=0
 warn_cannot_list_branches() {
+  warn_cannot_list_branches_remote="$(url_without_userinfo "$1")"
   if [ -z "$3" ]; then
-    echo "${SCRIPT_NAME}: cannot list branches of remote $1 for $2" >&2
+    echo "${SCRIPT_NAME}: cannot list branches of remote ${warn_cannot_list_branches_remote} for $2" >&2
     return 0
   fi
   warn_cannot_list_branches_seen=''
@@ -738,7 +762,7 @@ warn_cannot_list_branches() {
     eval "warn_cannot_list_branches_seen=\${warn_cannot_list_branches_error_${warn_cannot_list_branches_index}}"
     if [ "${warn_cannot_list_branches_seen}" = "$3" ]; then
       eval "warn_cannot_list_branches_seen=\${warn_cannot_list_branches_dir_${warn_cannot_list_branches_index}}"
-      echo "${SCRIPT_NAME}: cannot list branches of remote $1 for $2, for the same reason as for ${warn_cannot_list_branches_seen}" >&2
+      echo "${SCRIPT_NAME}: cannot list branches of remote ${warn_cannot_list_branches_remote} for $2, for the same reason as for ${warn_cannot_list_branches_seen}" >&2
       return 0
     fi
     warn_cannot_list_branches_index=$((warn_cannot_list_branches_index + 1))
@@ -746,7 +770,7 @@ warn_cannot_list_branches() {
   warn_cannot_list_branches_count=$((warn_cannot_list_branches_count + 1))
   eval "warn_cannot_list_branches_error_${warn_cannot_list_branches_count}=\$3"
   eval "warn_cannot_list_branches_dir_${warn_cannot_list_branches_count}=\$2"
-  echo "${SCRIPT_NAME}: cannot list branches of remote $1 for $2:" >&2
+  echo "${SCRIPT_NAME}: cannot list branches of remote ${warn_cannot_list_branches_remote} for $2:" >&2
   # Indent only nonempty lines, so that a blank line gets no trailing spaces.
   printf '%s\n' "$3" | sed -e 's/^./  &/' >&2
 }
@@ -974,13 +998,18 @@ is_deleted_branch() {
   set +f
   IFS="${is_deleted_branch_saved_ifs}"
 
-  # Ask each repository that `git push` to the remote updates, which is not
-  # the one that the remote fetches from if `remote.<name>.pushurl` names
-  # another; see `push_targets`.  The branch still exists if any of them has
+  # Ask each repository that `git push` to the remote updates, and the one
+  # that it fetches from, which differ if `remote.<name>.pushurl` names
+  # another; see `branch_targets`.  The branch still exists if any of them has
   # it.  A pathname or a URL cannot contain a newline.
-  is_deleted_branch_targets="$(push_targets "${is_deleted_branch_dir}" \
+  is_deleted_branch_targets="$(branch_targets "${is_deleted_branch_dir}" \
     "${is_deleted_branch_remote}")"
-  is_deleted_branch_unknown=0
+  # The number of repositories that could not be asked; the variables
+  # `is_deleted_branch_failed_target_N` and `is_deleted_branch_failed_error_N`
+  # hold the Nth of them and why.  They are warned about only if no other
+  # repository has the branch, because a warning about a question that
+  # another repository answered would report an error where there is none.
+  is_deleted_branch_failures=0
   IFS='
 '
   set -f
@@ -998,14 +1027,24 @@ is_deleted_branch() {
     if [ "${is_deleted_branch_query_status}" -eq 2 ]; then
       # The remote could not be contacted (say, the network is down), so it is
       # unknown whether the branch still exists there.
-      warn_cannot_list_branches "${is_deleted_branch_target}" \
-        "${is_deleted_branch_dir}" "${remote_has_ref_error}"
-      is_deleted_branch_unknown=1
+      is_deleted_branch_failures=$((is_deleted_branch_failures + 1))
+      is_deleted_branch_failed_error="${remote_has_ref_error}"
+      eval "is_deleted_branch_failed_target_${is_deleted_branch_failures}=\${is_deleted_branch_target}"
+      eval "is_deleted_branch_failed_error_${is_deleted_branch_failures}=\${is_deleted_branch_failed_error}"
     fi
   done
   IFS="${is_deleted_branch_saved_ifs}"
   set +f
-  if [ "${is_deleted_branch_unknown}" -eq 1 ]; then
+  if [ "${is_deleted_branch_failures}" -gt 0 ]; then
+    is_deleted_branch_failed_target=''
+    is_deleted_branch_index=1
+    while [ "${is_deleted_branch_index}" -le "${is_deleted_branch_failures}" ]; do
+      eval "is_deleted_branch_failed_target=\${is_deleted_branch_failed_target_${is_deleted_branch_index}}"
+      eval "is_deleted_branch_failed_error=\${is_deleted_branch_failed_error_${is_deleted_branch_index}}"
+      warn_cannot_list_branches "${is_deleted_branch_failed_target}" \
+        "${is_deleted_branch_dir}" "${is_deleted_branch_failed_error}"
+      is_deleted_branch_index=$((is_deleted_branch_index + 1))
+    done
     return 3
   fi
   # The branch was deleted in the remote.

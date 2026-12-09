@@ -587,9 +587,9 @@ note_landed_candidate() {
   [ -z "${nlc_changes}" ] || return 0
   nlc_commit="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
   pr_repositories "$1" "${nlc_branch}" || return 0
-  # Ask each repository that `git push` to the remote updates, as
+  # Ask each repository where a branch of the remote can be, as
   # `is_deleted_branch` does.  A pathname or a URL cannot contain a newline.
-  nlc_targets="$(push_targets "$1" "${pr_head_remote}")"
+  nlc_targets="$(branch_targets "$1" "${pr_head_remote}")"
   nlc_saved_ifs="${IFS}"
   IFS='
 '
