@@ -313,6 +313,18 @@ class StatedPrerequisitesTest(unittest.TestCase):
             ({5}, set(), set(), set(), set()),
         )
 
+    def test_landing_line_is_a_sentence(self):
+        """A landing-order line without a final period is a sentence by itself."""
+        for body, relations in [
+            ("Land after #5\nFixes #7.", ({5}, set(), set(), set(), set())),
+            ("Land with #5\nFixes #7", (set(), set(), set(), {5}, set())),
+            ("Land after #5 and #6\nFixes #7.", ({5, 6}, set(), set(), set(), set())),
+            ("Do not merge\nLand after #5.\n\nBody.", ({5}, set(), set(), set(), set())),
+            ("Fixes #7\r\nLand before #5\r\n", (set(), set(), {5}, set(), set())),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(pr_status.stated_relations(body, self.repo), relations)
+
 
 class ModelTest(unittest.TestCase):
     """Tests for Model."""
@@ -383,6 +395,18 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(model.cyclic, [])
         self.assertEqual(model.blocked(), [2])
         self.assertEqual(self.updated_bodies(model), {1: "Land before #2.", 2: "Land after #1."})
+
+    def test_landing_line_without_period(self):
+        """The line after a landing-order line, or before it, does not change its meaning.
+
+        PR 1's "Do not merge" does not negate its "Land after #5", and its "Fixes #7" names
+        no prerequisite.  So PR 1's description keeps its line, and PR 7's gains none.
+        """
+        bodies = {1: "Do not merge\nLand after #5\nFixes #7.", 5: "", 7: ""}
+        with mock.patch.object(pr_status, "query_pr_states", return_value={}):
+            model = self.model(bodies, set())
+        self.assertEqual(model.direct[1], {5})
+        self.assertEqual(self.updated_bodies(model), bodies | {5: "Land before #1."})
 
     def test_fix_lands_before_base_pr(self):
         """A stacked PR that says to land before its base PR is a fix to that PR."""
