@@ -100,6 +100,16 @@ function has_rerun_advice(i) {
   return 0
 }
 
+# Returns 1 if HEADING is the heading of an entry about a failed build of a
+# working tree, and 0 otherwise.  `merge_build_push` gives the task of such an
+# entry in one of two forms:  "Fix the build after merging branch 'main'", or,
+# when the build already failed before the merges, "Fix the build, which
+# already failed at commit 1a2b3c4 before merging branch 'main'".
+function is_build_heading(heading) {
+  return starts_with(heading, "## Fix the build ") \
+    || starts_with(heading, "## Fix the build, ")
+}
+
 # Returns 1 if DIRECTORY is one of the pathnames in ${PRUNE_DIRS}, and 0
 # otherwise.
 function is_working_tree(directory, i) {
@@ -178,7 +188,7 @@ function is_obsolete(i, j, line, rest, middle, commit, directory) {
   # An entry that says that running the script again suffices to fix the
   # build of the working tree, as `merge_build_note` writes:  "The build
   # failed in DIRECTORY."
-  if ((built == 1 || rerun == "build") && starts_with(entry_lines[1], "## Fix the build ") \
+  if ((built == 1 || rerun == "build") && is_build_heading(entry_lines[1]) \
     && has_rerun_advice()) {
     for (i = 2; i <= entry_count; i++) {
       line = entry_lines[i]
@@ -192,7 +202,7 @@ function is_obsolete(i, j, line, rest, middle, commit, directory) {
   }
   # An entry that gives the command that continues an AI agent's attempt to
   # fix the build of the working tree.
-  if (built == 1 && starts_with(entry_lines[1], "## Fix the build ")) {
+  if (built == 1 && is_build_heading(entry_lines[1])) {
     for (i = 2; i <= entry_count; i++) {
       for (j = 1; j <= prefix_count; j++) {
         if (prefixes[j] != "" && starts_with(entry_lines[i], prefixes[j])) {
