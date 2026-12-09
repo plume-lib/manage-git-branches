@@ -733,6 +733,58 @@ def failed_steps(test: RerunTestCase, expected_reruns: list[str], *args: str) ->
 ###
 
 
+class CircleciJobOutputTest(RerunTestCase):
+    """Tests for circleci_job_output."""
+
+    def setUp(self) -> None:
+        """Serve job 5, whose failed step's output CircleCI cut to its last 10 characters."""
+        super().setUp()
+        patcher = mock.patch.object(rerun_failed_ci, "CIRCLECI_OUTPUT_LIMIT", 10)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.server.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/5"] = {
+            "steps": [
+                {
+                    "actions": [
+                        {
+                            "status": "failed",
+                            "output_url": "https://logs/out-5",
+                            "index": 0,
+                            "step": 104,
+                        }
+                    ]
+                }
+            ]
+        }
+        self.server.urls["https://logs/out-5"] = [
+            {"type": "out", "message": "x\r\nexit 1\r\n"},
+            {"type": "error", "message": "Exited with code exit status 1"},
+        ]
+        self.raw = f"{CIRCLECI}/private/output/raw/gh/org/repo/5/output/0/104"
+
+    def test_whole_output(self) -> None:
+        """The log holds the whole output of a step whose output CircleCI cut."""
+        whole = "error: a.java:3: bad\r\n" + "x\r\n" * 20 + "exit 1\r\n"
+        self.server.urls[self.raw] = whole
+        self.assertEqual(
+            rerun_failed_ci.circleci_job_output("gh/org/repo", 5).log,
+            whole + "\nExited with code exit status 1",
+        )
+
+    def test_whole_output_unreadable(self) -> None:
+        """If the whole output cannot be read, the log holds the output that CircleCI cut."""
+        self.assertEqual(
+            rerun_failed_ci.circleci_job_output("gh/org/repo", 5).log,
+            "x\r\nexit 1\r\n\nExited with code exit status 1",
+        )
+
+    def test_short_output(self) -> None:
+        """For an output shorter than the limit, this does not read the whole output."""
+        self.server.urls["https://logs/out-5"][0]["message"] = "exit 1"
+        rerun_failed_ci.circleci_job_output("gh/org/repo", 5)
+        self.assertNotIn(f"GET {self.raw}", self.server.http_requests)
+
+
 class HeadTest(unittest.TestCase):
     """Tests for request_util.head, against a server that the test starts on this machine."""
 
