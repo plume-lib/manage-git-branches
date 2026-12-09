@@ -980,8 +980,10 @@ working_copy_directories() {
 ##
 ## The remote is the one that `push_remote` names.  The branch is the remote
 ## branch that `is_deleted_branch` asks about:  the one that
-## `branch.BRANCH.merge` names, if `branch.BRANCH.remote` is that remote, and
-## the branch of the same name otherwise.
+## `branch.BRANCH.merge` names, if `branch.BRANCH.remote` is that remote and
+## `is_deleted_branch_own_refs` shows the ref to be BRANCH's own, and the
+## branch of the same name otherwise.  For example, after
+## `git checkout -b BRANCH origin/OTHER`, the branch is BRANCH, not OTHER.
 ##
 ## Fails, setting nothing, if the clone determines no remote for BRANCH, if
 ## the remote is not on GitHub, or if `branch.BRANCH.merge` names a ref
@@ -991,16 +993,19 @@ push_destination() {
   push_destination_branch_name="$2"
   push_destination_remote_name="$(push_remote "$1" "$2")"
   [ -n "${push_destination_remote_name}" ] || return 1
-  push_destination_merge="$(git -C "$1" config --get-all "branch.$2.merge")"
-  if [ -n "${push_destination_merge}" ] \
-    && [ "$(git -C "$1" config --get "branch.$2.remote")" = "${push_destination_remote_name}" ]; then
-    case "${push_destination_merge}" in
-      *'
-'*) return 1 ;;
-      refs/heads/?*) push_destination_branch_name="${push_destination_merge#refs/heads/}" ;;
-      *) return 1 ;;
-    esac
+  push_destination_merge=
+  if [ "$(git -C "$1" config --get "branch.$2.remote")" = "${push_destination_remote_name}" ]; then
+    push_destination_merge="$(is_deleted_branch_own_refs "$1" \
+      "${push_destination_remote_name}" "$2" \
+      "$(git -C "$1" config --get-all "branch.$2.merge")")"
   fi
+  case "${push_destination_merge}" in
+    '') ;;
+    *'
+'*) return 1 ;;
+    refs/heads/?*) push_destination_branch_name="${push_destination_merge#refs/heads/}" ;;
+    *) return 1 ;;
+  esac
   push_destination_url="$(git -C "$1" remote get-url --push "${push_destination_remote_name}" 2> /dev/null)" \
     || return 1
   push_destination_slug="$(github_slug "${push_destination_url}")"

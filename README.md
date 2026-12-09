@@ -383,7 +383,12 @@ The commands are:
   edit and commit in the same directories, but not push.  The session runs
   git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
   which rejects arguments that read or write files outside those
-  directories.  After the session, this command checks the session's
+  directories.  Git runs no hooks for the session, nor for this command's
+  git commands after the session, because a hook, such as one of prek,
+  can run a program that the session wrote in the working tree.  So your
+  hooks, such as a pre-commit hook that checks formatting, do not check the
+  session's commits; the pull request's CI does.
+  After the session, this command checks the session's
   commits, pushes them, merges each fix into the branch of the pull request
   and into the branches of its dependents, and resolves the review threads.
   A session that writes a question or an error to a file `AGENT-todo.md`
@@ -864,7 +869,9 @@ not copied.  This has some consequences:
   clone.  The copy includes `.git`, so it can be made only from a directory
   whose `.git` is a directory, such as a clone:  run in a linked worktree,
   whose `.git` is a file, the commands refuse, and say to run them in the
-  main working tree instead.
+  main working tree instead.  `git-checkout-branch` still refuses a branch
+  that a worktree of the repository has checked out, as it does when it
+  makes a worktree.
 
 Do not remove or move a worktree with file-system commands:
 
