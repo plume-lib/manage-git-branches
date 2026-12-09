@@ -448,6 +448,9 @@ The commands are:
   `claude`, and Python 3.9 or later.
 * [`is-deleted-branch`](is-deleted-branch) `DIRECTORY`:
   Tests whether the given directory is the top level of a deleted branch.
+  It asks the repository that `git push` of the branch updates, which is
+  not the one that the branch's remote fetches from if
+  `remote.NAME.pushurl` names another.
   It is also true of a directory that holds nothing but leftovers, which a
   branch directory can leave behind when its working tree is gone:  Eclipse
   `.project` files, Python `.venv` directories, and `*.egg-info`

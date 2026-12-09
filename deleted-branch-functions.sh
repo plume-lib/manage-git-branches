@@ -447,6 +447,128 @@ remote_heads() {
   return "${remote_heads_status}"
 }
 
+## Usage: push_targets DIRECTORY REMOTE
+## Prints, one per line, what to give `git ls-remote` in DIRECTORY so that it
+## lists the branches of each repository that `git push` to REMOTE updates.
+## REMOTE is the name of a remote of the clone in DIRECTORY, or a URL or a
+## pathname, which git accepts in place of a remote's name.  Prints REMOTE
+## itself if each URL that `git push` uses for REMOTE (see `remote_urls`) has
+## the repository key (see `url_key`) of the URL that `git ls-remote REMOTE`
+## asks, and otherwise prints each of those push URLs.
+##
+## `git ls-remote REMOTE` asks the remote's fetch URL, but a branch exists in
+## a remote because someone pushed it there.  A clone that fetches from an
+## upstream repository and pushes to a fork, by setting
+## `remote.<name>.pushurl`, has its branches in the fork, and the upstream
+## repository lacks them.
+##
+## Printing REMOTE when the push goes to the repository that the fetch URL
+## names keeps the settings that apply only to a named remote, such as
+## `remote.<name>.uploadpack` and `remote.<name>.proxy`, and the fetch URL's
+## transport, which needs none of the credentials that pushing does.  For
+## example, `url.<base>.pushInsteadOf` commonly maps an HTTPS URL to an SSH
+## URL of the same repository.
+push_targets() {
+  push_targets_urls="$(remote_urls "$1" "$2" --push)"
+  push_targets_fetch_key="$(repository_key "$1" "$2")"
+  # Prints "differ" if some push URL names another repository.  The loop runs
+  # in a subshell, so it reports through its output rather than a variable.
+  push_targets_differ="$(printf '%s\n' "${push_targets_urls}" \
+    | while IFS= read -r push_targets_url; do
+      [ -n "${push_targets_url}" ] || continue
+      if [ "$(url_key "$1" "${push_targets_url}")" != "${push_targets_fetch_key}" ]; then
+        echo differ
+        break
+      fi
+    done)"
+  if [ -n "${push_targets_differ}" ]; then
+    printf '%s\n' "${push_targets_urls}"
+  else
+    printf '%s\n' "$2"
+  fi
+}
+
+## Usage: remote_has_ref DIRECTORY TARGET REF...
+## Asks TARGET, a remote's name, a URL, or a pathname such as `push_targets`
+## prints, in DIRECTORY whether it has any of the refs REF..., such as
+## "refs/heads/feature".  Returns 0 if TARGET has one of them, 1 if TARGET has
+## none of them, and 2 if TARGET could not be asked (say, the network is down).
+## Sets ${remote_has_ref_heads}, when this returns 0, to lines
+## "SHA<TAB>refname" that TARGET listed, among which is one for each REF that
+## TARGET has, and to the empty string otherwise.  Sets
+## ${remote_has_ref_error}, when this returns 2, to what git printed on
+## standard error, which says why TARGET could not be asked, and to the empty
+## string otherwise.
+##
+## A `git ls-remote --heads` of TARGET answers for every REF under
+## refs/heads/, and one such query answers for every directory that asks the
+## same remote the same way (see `remote_heads`) -- which, in this package's
+## workflow, is every branch directory of one project.  A REF outside
+## refs/heads/, as `branch.BRANCH.merge` can name, is not in that listing, so
+## a directory that asks about one asks its own question.
+remote_has_ref() {
+  remote_has_ref_dir="$1"
+  remote_has_ref_target="$2"
+  shift 2
+  remote_has_ref_heads=''
+  remote_has_ref_error=''
+  remote_has_ref_key=''
+  remote_has_ref_shared=1
+  for remote_has_ref_ref in "$@"; do
+    case "${remote_has_ref_ref}" in
+      refs/heads/?*) ;;
+      *) remote_has_ref_shared=0 ;;
+    esac
+  done
+  if [ "${remote_has_ref_shared}" -eq 1 ]; then
+    remote_has_ref_key="$(remote_heads_key "${remote_has_ref_dir}" \
+      "${remote_has_ref_target}")"
+  fi
+  if [ -n "${remote_has_ref_key}" ]; then
+    if ! remote_heads "${remote_has_ref_dir}" "${remote_has_ref_target}" \
+      "${remote_has_ref_key}"; then
+      remote_has_ref_error="${remote_heads_error}"
+      return 2
+    fi
+    # Each line of the listing is "SHA<TAB>refname".
+    remote_has_ref_listed="$(printf '%s\n' "${remote_heads_output}" | cut -f 2)"
+    for remote_has_ref_ref in "$@"; do
+      if printf '%s\n' "${remote_has_ref_listed}" \
+        | grep -q -x -F -- "${remote_has_ref_ref}"; then
+        remote_has_ref_heads="${remote_heads_output}"
+        return 0
+      fi
+    done
+    return 1
+  fi
+
+  # `git ls-remote --exit-code` exits with status 2 if no matching ref exists.
+  # `git_batch_ssh` disables the interactive prompts that would otherwise
+  # block this query forever.
+  #
+  # Ask in a condition rather than assigning `$?` after a standalone command,
+  # which would abort a caller that runs under `set -e` -- and would do so in
+  # the very case that `is_deleted_branch` exists to report, since a deleted
+  # branch is what makes the command exit nonzero.
+  if git_batch_ssh_capture "${remote_has_ref_dir}" \
+    ls-remote --exit-code "${remote_has_ref_target}" "$@"; then
+    remote_has_ref_status=0
+  else
+    remote_has_ref_status="$?"
+  fi
+  case "${remote_has_ref_status}" in
+    0)
+      remote_has_ref_heads="${git_batch_ssh_capture_output}"
+      return 0
+      ;;
+    2) return 1 ;;
+    *)
+      remote_has_ref_error="${git_batch_ssh_capture_error}"
+      return 2
+      ;;
+  esac
+}
+
 ## Usage: is_build_output_name DIRECTORY
 ## Returns 0 (true) if the last component of DIRECTORY, a directory's
 ## pathname such as `./project/.venv` or a directory's name such as `.venv`,
@@ -841,8 +963,8 @@ is_deleted_branch() {
   fi
 
   # A ref name cannot contain a newline.  Preserve each configured merge value
-  # as one argument so that ls-remote succeeds if any configured upstream ref
-  # exists.
+  # as one argument so that the branch counts as existing if any configured
+  # upstream ref exists.
   is_deleted_branch_saved_ifs="${IFS}"
   IFS='
 '
@@ -852,79 +974,40 @@ is_deleted_branch() {
   set +f
   IFS="${is_deleted_branch_saved_ifs}"
 
-  # A `git ls-remote --heads` of the remote answers for every upstream ref
-  # under refs/heads/, and one such query answers for every directory that
-  # asks the same remote the same way -- which, in this package's workflow, is
-  # every branch directory of one project.  `branch.BRANCH.merge` may name any
-  # ref, and a ref outside refs/heads/ is not in that listing, so a directory
-  # that configures one asks its own question below.
-  is_deleted_branch_key=''
-  is_deleted_branch_shared=1
-  for is_deleted_branch_ref_arg in "$@"; do
-    case "${is_deleted_branch_ref_arg}" in
-      refs/heads/?*) ;;
-      *) is_deleted_branch_shared=0 ;;
-    esac
-  done
-  if [ "${is_deleted_branch_shared}" -eq 1 ]; then
-    is_deleted_branch_key="$(remote_heads_key "${is_deleted_branch_dir}" \
-      "${is_deleted_branch_remote}")"
-  fi
-  if [ -n "${is_deleted_branch_key}" ]; then
-    if ! remote_heads "${is_deleted_branch_dir}" "${is_deleted_branch_remote}" \
-      "${is_deleted_branch_key}"; then
-      # The remote could not be contacted (say, the network is down), so it is
-      # unknown whether the branch still exists there.
-      warn_cannot_list_branches "${is_deleted_branch_remote}" \
-        "${is_deleted_branch_dir}" "${remote_heads_error}"
-      return 3
-    fi
-    # Each line of the listing is "SHA<TAB>refname".
-    is_deleted_branch_listed="$(printf '%s\n' "${remote_heads_output}" | cut -f 2)"
-    for is_deleted_branch_ref_arg in "$@"; do
-      if printf '%s\n' "${is_deleted_branch_listed}" \
-        | grep -q -x -F -- "${is_deleted_branch_ref_arg}"; then
-        # The branch still exists in the remote.
-        # shellcheck disable=SC2034 # Callers read it; see the documentation above.
-        is_deleted_branch_heads="${remote_heads_output}"
-        return 1
-      fi
-    done
-    # The branch was deleted in the remote.
-    return 0
-  fi
-
-  # `git ls-remote --exit-code` exits with status 2 if no matching ref exists.
-  # `git_batch_ssh` disables the interactive prompts that would otherwise
-  # block this query forever.
-  #
-  # Ask in a condition rather than assigning `$?` after a standalone command,
-  # which would abort a caller that runs under `set -e` -- and would do so in
-  # the very case that this function exists to report, since a deleted branch
-  # is what makes the command exit nonzero.
-  if git_batch_ssh_capture "${is_deleted_branch_dir}" \
-    ls-remote --exit-code "${is_deleted_branch_remote}" "$@"; then
-    is_deleted_branch_status=0
-  else
-    is_deleted_branch_status="$?"
-  fi
-  case "${is_deleted_branch_status}" in
-    0)
+  # Ask each repository that `git push` to the remote updates, which is not
+  # the one that the remote fetches from if `remote.<name>.pushurl` names
+  # another; see `push_targets`.  The branch still exists if any of them has
+  # it.  A pathname or a URL cannot contain a newline.
+  is_deleted_branch_targets="$(push_targets "${is_deleted_branch_dir}" \
+    "${is_deleted_branch_remote}")"
+  is_deleted_branch_unknown=0
+  IFS='
+'
+  set -f
+  for is_deleted_branch_target in ${is_deleted_branch_targets}; do
+    IFS="${is_deleted_branch_saved_ifs}"
+    set +f
+    if remote_has_ref "${is_deleted_branch_dir}" "${is_deleted_branch_target}" "$@"; then
       # The branch still exists in the remote.
       # shellcheck disable=SC2034 # Callers read it; see the documentation above.
-      is_deleted_branch_heads="${git_batch_ssh_capture_output}"
+      is_deleted_branch_heads="${remote_has_ref_heads}"
       return 1
-      ;;
-    2)
-      # The branch was deleted in the remote.
-      return 0
-      ;;
-    *)
+    else
+      is_deleted_branch_query_status="$?"
+    fi
+    if [ "${is_deleted_branch_query_status}" -eq 2 ]; then
       # The remote could not be contacted (say, the network is down), so it is
       # unknown whether the branch still exists there.
-      warn_cannot_list_branches "${is_deleted_branch_remote}" \
-        "${is_deleted_branch_dir}" "${git_batch_ssh_capture_error}"
-      return 3
-      ;;
-  esac
+      warn_cannot_list_branches "${is_deleted_branch_target}" \
+        "${is_deleted_branch_dir}" "${remote_has_ref_error}"
+      is_deleted_branch_unknown=1
+    fi
+  done
+  IFS="${is_deleted_branch_saved_ifs}"
+  set +f
+  if [ "${is_deleted_branch_unknown}" -eq 1 ]; then
+    return 3
+  fi
+  # The branch was deleted in the remote.
+  return 0
 }

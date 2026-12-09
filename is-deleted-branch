@@ -73,6 +73,13 @@
 # working tree holds nothing of value:  the branch can hold commits that were
 # never pushed, and deleting the directory would lose them.
 #
+# A branch's remote is the remote that `git push` uses for the branch, and
+# this command asks each repository that `git push` to that remote updates.
+# That is not the repository that the remote fetches from if
+# `remote.NAME.pushurl` names another, as in a clone that fetches from an
+# upstream repository and pushes to a fork.  The branch still exists in its
+# remote if any of those repositories has it.
+#
 # A branch that has no upstream configuration is reported as deleted only if
 # this clone still holds a record that the branch was pushed:  a
 # remote-tracking ref for it, or a reflog entry for such a ref.  Either record

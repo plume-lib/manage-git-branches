@@ -247,6 +247,24 @@ pushdefaultabsent="${testdir}/myrepo-branch-pushdefaultabsent"
 git clone -q -b dead "${remote}" "${pushdefaultabsent}"
 git -C "${pushdefaultabsent}" config remote.pushDefault absent-fork
 
+## Working trees whose remote fetches from one repository and pushes to
+## another, as a clone that fetches from an upstream repository and pushes to
+## a fork does by setting `remote.<name>.pushurl`.  The branch of the first
+## exists only in the repository that it pushes to.  The branch of the second
+## exists only in the repository that it fetches from, so it was deleted where
+## it was pushed; it is "live", which this test never deletes from the
+## repository that it fetches from.
+pushurlfork="${testdir}/myrepo-pushurl-fork.git"
+git init -q --bare -b main "${pushurlfork}"
+pushurllive="${testdir}/myrepo-branch-pushurl-live"
+git clone -q "${remote}" "${pushurllive}"
+git -C "${pushurllive}" config remote.origin.pushurl "${pushurlfork}"
+git -C "${pushurllive}" checkout -q -b pushurl-live
+git -C "${pushurllive}" push -q -u origin pushurl-live
+pushurldead="${testdir}/myrepo-branch-pushurl-dead"
+git clone -q -b live "${remote}" "${pushurldead}"
+git -C "${pushurldead}" config remote.origin.pushurl "${pushurlfork}"
+
 ## Make the remote's "live" branch have a commit that the working tree lacks.
 ## A `git pull` in the working tree would fetch this commit.
 (
@@ -523,6 +541,10 @@ expect_status 3 "${mirrorrefspec}" \
   'never-pushed branch whose fetch refspec maps the branch to itself'
 expect_status 0 "${pushdefaultabsent}" \
   'branch whose remote.pushDefault names a remote that the clone lacks'
+expect_status 1 "${pushurllive}" \
+  'branch that exists only at the push URL that remote.NAME.pushurl sets'
+expect_status 0 "${pushurldead}" \
+  'branch that was deleted at the push URL but exists at the fetch URL'
 expect_status 3 "${testdir}/myrepo-branch-detached" 'working tree with a detached HEAD'
 expect_status 3 "${testdir}/myrepo-branch-unborn" 'working tree whose branch has no commit'
 expect_status 1 "${testdir}/myrepo-branch-tag-upstream" \
@@ -814,7 +836,7 @@ sorted_orphans="$(printf '%s\n' "${orphans}" | sort)"
 expected_orphans="$(
   for orphan in myrepo-branch-dead myrepo-branch-notracking-dead \
     myrepo-branch-customrefspec myrepo-branch-pushremote \
-    myrepo-branch-pushdefaultabsent; do
+    myrepo-branch-pushdefaultabsent myrepo-branch-pushurl-dead; do
     # `cd` prints its own diagnostic on failure.
     (CDPATH='' cd -- "${testdir}/${orphan}" && pwd -P)
   done | sort
