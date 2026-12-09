@@ -324,15 +324,16 @@ none, the first of the report's details, as in "  typecheck: not transient; Grad
 [interning:not.interned] attempting to use a non-@Interned comparison operand".  If the
 report names no task, the suffix is "; Gradle build failed: " and the report's first
 line.  This suffix follows any "; formatting check failed: " and "; error: " suffixes.
-If the log also shows that tests failed, in lines such as "ValueTest > testFoo() FAILED",
-then the job's line ends with "; failed tests: " and the distinct failed tests, at most
-10 of them, as in "; failed tests: ValueTest.testFoo, ValueUncheckedDefaultsTest".  Each
-test is named as a Gradle test filter (the argument of `--tests`) names it:  by its class
-and its method, as in "ValueTest.testFoo", or by its class alone, as in
-"ValueUncheckedDefaultsTest", if Gradle names the test by something other than a method
-name, as for a parameterized test, so that the class alone selects every test that
-failed.  A caller can use these suffixes to learn which task (and which tests) to run to
-reproduce the failure, and which error to fix first.
+If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
+FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
+at most 10 of them, as in "; failed tests: ValueTest.testFoo,
+ValueUncheckedDefaultsTest".  The line names each test as a Gradle test filter (the
+argument of `--tests`) names it:  by its class and its method, as in
+"ValueTest.testFoo", or by its class alone, as in "ValueUncheckedDefaultsTest", if
+Gradle names some failed test of the class by something other than a method name, as for
+a parameterized test or for a failure of the class's setup, so that the class alone
+selects every test that failed.  A caller can use these suffixes to learn which task
+(and which tests) to run to reproduce the failure, and which error to fix first.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -539,7 +540,14 @@ GRADLE_TEST_RESULT_RE = re.compile(r"([A-Za-z_$][\w$.]*) > (.*) (FAILED|PASSED)\
 # select, as in "testBar()" from JUnit 5 or "testBar" from JUnit 4, but not
 # "run[/src/tests/value]" or "testBar(String) > [1] x" from a parameterized test, nor a
 # display name such as "adds two numbers".  Group 1 is the method's name, as in "testBar".
-GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(?:\(\))?")
+# Group 2 is "()" for a method of JUnit 5, and absent for a method of JUnit 4.
+GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(\(\))?")
+# The names by which Gradle reports a failure of a JUnit test class rather than of one of
+# its methods, as in "FooTest > classMethod FAILED" for a failed @BeforeClass or
+# @AfterClass method, or "FooTest > initializationError FAILED" for a class that JUnit
+# cannot run.  A Gradle test filter that names such a name, as in
+# "FooTest.classMethod", selects no test.
+GRADLE_CLASS_FAILURE_NAMES = frozenset({"classMethod", "initializationError"})
 # The most tests that failed_tests names.
 MAX_FAILED_TESTS = 10
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
@@ -2356,15 +2364,21 @@ def failed_tests(lines: list[str]) -> str | None:
     Returns:
         "failed tests: " and the distinct tests that failed, in the order of the first
         lines that report them, separated by ", ", as in "failed tests:
-        ValueTest.testFoo, org.example.FooTest"; or None if no test failed.  Each test is
-        named as a Gradle test filter names it:  by its class and its method, as in
-        "ValueTest.testFoo", if GRADLE_TEST_METHOD_RE matches the rest of its name;
-        otherwise by its class alone, as in "org.example.FooTest", which then also stands
-        for every other failed test of the class.  If naming every test would exceed
-        MAX_FAILED_TESTS tests or 300 characters, the text names only as many of the
-        first tests as fit, followed by ", and N more", as in "failed tests: ATest.t, ...,
-        JTest.t, and 2 more".  The text names at least one test, and it is truncated to
-        300 characters.
+        ValueTest.testFoo, org.example.FooTest"; or None if no test failed.  The text
+        names each test as a Gradle test filter names it:  by its class and its method,
+        as in "ValueTest.testFoo", if Gradle names the test by its method; otherwise by
+        its class alone, as in "org.example.FooTest", which then also stands for every
+        other failed test of the class.  This procedure treats the rest of a test's name
+        as the name of a method if GRADLE_TEST_METHOD_RE matches it, the method is not
+        in GRADLE_CLASS_FAILURE_NAMES, and either the name is in the form of JUnit 5, as
+        in "testFoo()", or Gradle names no test of the class in the form of JUnit 5.  In
+        a class of JUnit 5, a name without "()", as in "Addition", is a display name.
+        This procedure mistakes a display name that is an identifier for a method of
+        JUnit 4 if Gradle names no other test of the class in the form of JUnit 5.  If
+        naming every test would exceed MAX_FAILED_TESTS tests or 300 characters, the
+        text names only as many of the first tests as fit, followed by ", and N more",
+        as in "failed tests: ATest.t, ..., JTest.t, and 2 more".  The text names at
+        least one test, and it is truncated to 300 characters.
     """
     # Maps each test, by its class and the rest of its name, to the result in the last
     # line that reports the test, "FAILED" or "PASSED".
@@ -2372,13 +2386,38 @@ def failed_tests(lines: list[str]) -> str | None:
     for line in last_gradle_build(lines).output:
         if match := GRADLE_TEST_RESULT_RE.match(line):
             results[match[1], match[2]] = match[3]
+    # The classes of which Gradle names some test in the form of JUnit 5, as in "testFoo()".
+    junit5_classes = {
+        cls
+        for cls, rest in results
+        if (match := GRADLE_TEST_METHOD_RE.fullmatch(rest)) and match[2]
+    }
+
+    def method_filter(cls: str, rest: str) -> str | None:
+        """Return the name by which a Gradle test filter selects a test by its method.
+
+        Args:
+            cls: a test's class, as in "ValueTest".
+            rest: the rest of the test's name, after its class, as in "testFoo()".
+
+        Returns:
+            the class and the method, as in "ValueTest.testFoo", or None if Gradle names
+            the test by something other than its method.
+        """
+        match = GRADLE_TEST_METHOD_RE.fullmatch(rest)
+        if (
+            match is None
+            or match[1] in GRADLE_CLASS_FAILURE_NAMES
+            or (cls in junit5_classes and not match[2])
+        ):
+            return None
+        return f"{cls}.{match[1]}"
+
     # Maps each failed test, by its class and the rest of its name, to the name by which
     # a Gradle test filter selects it by its method, as in "ValueTest.testFoo", or to None
     # if a filter cannot select it by its method.
     methods = {
-        (cls, rest): f"{cls}.{match[1]}"
-        if (match := GRADLE_TEST_METHOD_RE.fullmatch(rest))
-        else None
+        (cls, rest): method_filter(cls, rest)
         for (cls, rest), result in results.items()
         if result == "FAILED"
     }

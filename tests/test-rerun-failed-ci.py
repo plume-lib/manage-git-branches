@@ -4278,6 +4278,25 @@ class ExamineLogTest(unittest.TestCase):
                 f"ATest > t() FAILED\nBTest > t() FAILED\nATest > run[1] FAILED\n{report}",
                 "failed tests: ATest, BTest.t",
             ),
+            # examine_log names a class alone if Gradle reports a failure of the class
+            # rather than of one of its methods.
+            (
+                (
+                    "ATest > classMethod FAILED\nBTest > initializationError FAILED\n"
+                    f"CTest > t FAILED\n{report}"
+                ),
+                "failed tests: ATest, BTest, CTest.t",
+            ),
+            # examine_log names a class alone if Gradle names a failed test of it by a
+            # display name that is an identifier, in a class of JUnit 5, but not in a class
+            # of JUnit 4.
+            (
+                (
+                    "ATest > Addition FAILED\nATest > testOther() PASSED\n"
+                    f"BTest > Addition FAILED\n{report}"
+                ),
+                "failed tests: ATest, BTest.Addition",
+            ),
             # examine_log names at most MAX_FAILED_TESTS tests.
             (
                 "".join(f"T{i}Test > t() FAILED\n" for i in range(12)) + report,
