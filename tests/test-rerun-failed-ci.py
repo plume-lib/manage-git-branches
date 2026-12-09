@@ -4946,6 +4946,295 @@ class ExamineLogTest(unittest.TestCase):
         self.assertIsNone(examination.lint_diff)
 
 
+class BlameRepository:
+    """A temporary git repository whose history shows which commit last changed each line.
+
+    The repository's commits, oldest first, are:
+      * root: "Add A", which adds src/A.java, with lines "a1", "a2", and "a3", and Top.java,
+        with line "t1";
+      * change: "Change a2", which changes line 2 of src/A.java to "a2 changed";
+      * built: "Add B", which adds src/B.java, and which a CI job built;
+      * later: "Change a2 again", which changes line 2 of src/A.java again.
+
+    Attributes:
+        directory: the repository's working tree.
+        root: the hash of the commit "Add A".
+        change: the hash of the commit "Change a2".
+        built: the hash of the commit "Add B".
+        later: the hash of the commit "Change a2 again".
+    """
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        """Create a repository, and make its working tree the current directory.
+
+        Args:
+            test: a test, which removes the repository and restores the current directory
+                when it finishes.
+        """
+        base = tempfile.TemporaryDirectory()
+        test.addCleanup(base.cleanup)
+        self.directory = Path(base.name).resolve() / "repo"
+        self.git("init", "-q", str(self.directory))
+        (self.directory / "src").mkdir()
+        (self.directory / "src" / "A.java").write_text("a1\na2\na3\n")
+        (self.directory / "Top.java").write_text("t1\n")
+        self.root = self.commit("Add A")
+        (self.directory / "src" / "A.java").write_text("a1\na2 changed\na3\n")
+        self.change = self.commit("Change a2")
+        (self.directory / "src" / "B.java").write_text("b1\n")
+        self.built = self.commit("Add B")
+        (self.directory / "src" / "A.java").write_text("a1\na2 changed again\na3\n")
+        self.later = self.commit("Change a2 again")
+        cwd = Path.cwd()
+        test.addCleanup(os.chdir, cwd)
+        os.chdir(self.directory)
+
+    def git(self, *args: str) -> str:
+        """Run git with arguments `args`, without the user's configuration.
+
+        Args:
+            args: arguments of git, such as ["add", "-A"].
+
+        Returns:
+            The standard output of git.
+        """
+        return subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+        ).stdout
+
+    def commit(self, message: str) -> str:
+        """Commit every change of the working tree with `message`, and return the commit.
+
+        Args:
+            message: a commit message.
+
+        Returns:
+            The hash of the new commit.
+        """
+        self.git("-C", str(self.directory), "add", "-A")
+        self.git("-C", str(self.directory), "commit", "-q", "-m", message)
+        return self.git("-C", str(self.directory), "rev-parse", "HEAD").strip()
+
+
+class ErrorLineLastChangeTest(unittest.TestCase):
+    """Tests for error_line_last_change."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository."""
+        self.repo = BlameRepository(self)
+
+    def last_change(self, error: str, commit: str | None = None) -> str | None:
+        """Return what error_line_last_change returns for `error` at `commit`.
+
+        Args:
+            error: a compiler's diagnostic, as compiler_error returns it.
+            commit: a commit's hash; by default, the commit "Add B".
+
+        Returns:
+            The description of the commit that last changed the error's line, or None.
+        """
+        return rerun_failed_ci.error_line_last_change(error, commit or self.repo.built)
+
+    def test_last_change(self) -> None:
+        """The description names the commit that last changed the line, as of the built commit."""
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        for error in [
+            "src/A.java:2: error: cannot find symbol",
+            "src/A.java:2:5: error: expected ';'",
+            "src/A.java:2: warning: [nullness:argument] x",
+            "e: src/A.java:2:5 Unresolved reference: foo",
+            "e: src/A.java: (2, 5): Unresolved reference: foo",
+            "[ERROR] src/A.java:[2,5] cannot find symbol",
+            "./src/A.java:2: error: cannot find symbol",
+            "src\\A.java:2: error: cannot find symbol",
+            # An absolute name whose prefix CI_WORKSPACE_RE does not match.
+            "/checkout/src/A.java:2: error: cannot find symbol",
+            "e: file:///checkout/src/A.java:2:5 Unresolved reference: foo",
+            "D:\\checkout\\src\\A.java:2: error: cannot find symbol",
+            "[ERROR] /D:/checkout/src/A.java:[2,5] cannot find symbol",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
+        # A later commit changed the line, but the job built an earlier commit.
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x", self.repo.later),
+            f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
+        )
+        # A root commit, in a clone that holds the whole history, last changed the line.
+        self.assertEqual(
+            self.last_change("src/A.java:3: error: x"),
+            f"commit {self.repo.root[:10]} (Add A) last changed line 3",
+        )
+
+    def test_unknown(self) -> None:
+        """The description is None if git cannot name the commit that last changed the line."""
+        for error, commit in [
+            # The file has only 3 lines.
+            ("src/A.java:4: error: x", self.repo.built),
+            # The built commit has no such file.
+            ("src/C.java:1: error: x", self.repo.built),
+            ("src/B.java:1: error: x", self.repo.change),
+            # A file name with one component matches no file unless it is relative.
+            ("/checkout/Top.java:1: error: x", self.repo.built),
+            # The repository does not hold the commit.
+            ("src/A.java:2: error: x", "1" * 40),
+            # The commit is not a full hash.
+            ("src/A.java:2: error: x", self.repo.built[:10]),
+            ("src/A.java:2: error: x", "HEAD"),
+            # The diagnostic names no line.
+            ("src/A.java: error: x", self.repo.built),
+        ]:
+            with self.subTest(error=error, commit=commit):
+                self.assertIsNone(self.last_change(error, commit))
+        self.assertEqual(
+            self.last_change("Top.java:1: error: x"),
+            f"commit {self.repo.root[:10]} (Add A) last changed line 1",
+        )
+
+    def test_not_in_repository(self) -> None:
+        """The description is None if the current directory is not in a git repository."""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chdir(tmp)
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": tmp}):
+                self.assertIsNone(self.last_change("src/A.java:2: error: x"))
+
+    def test_shallow_clone(self) -> None:
+        """The description is None if a shallow clone's history ends before the change."""
+        shallow = self.repo.directory.parent / "shallow"
+        self.repo.git("clone", "-q", "--depth", "2", f"file://{self.repo.directory}", str(shallow))
+        os.chdir(shallow)
+        # The clone holds the commits "Add B" and "Change a2 again".
+        self.assertIsNone(self.last_change("src/A.java:3: error: x"))
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x", self.repo.later),
+            f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
+        )
+
+    def test_subdirectory(self) -> None:
+        """The description names the commit if the current directory is a subdirectory."""
+        os.chdir(self.repo.directory / "src")
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x"),
+            f"commit {self.repo.change[:10]} (Change a2) last changed line 2",
+        )
+
+    def test_ignore_revs_file(self) -> None:
+        """The description names a commit that the configuration blame.ignoreRevsFile lists."""
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        directory = str(self.repo.directory)
+        # A file that does not exist.
+        self.repo.git("-C", directory, "config", "blame.ignoreRevsFile", "missing-revs")
+        self.assertEqual(self.last_change("src/A.java:2: error: x"), expected)
+        # A file that lists the commit that last changed the line.
+        (self.repo.directory / "ignored-revs").write_text(f"{self.repo.change}\n")
+        self.repo.git("-C", directory, "config", "blame.ignoreRevsFile", "ignored-revs")
+        self.assertEqual(self.last_change("src/A.java:2: error: x"), expected)
+
+    def test_other_repository(self) -> None:
+        """The description is None if the error is in a submodule or another repository."""
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        for error in [
+            "/__w/repo/other/src/A.java:2: error: x",
+            "/home/runner/work/repo/other/src/A.java:2: error: x",
+            "D:\\a\\repo\\other\\src\\A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertIsNone(self.last_change(error))
+        # The job's own repository, if compiler_error has not removed its directory.
+        self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
+        # A commit whose tree has a submodule "lib".
+        directory = str(self.repo.directory)
+        self.repo.git(
+            "-C", directory, "update-index", "--add", "--cacheinfo", f"160000,{self.repo.root},lib"
+        )
+        self.repo.git("-C", directory, "commit", "-q", "-m", "Add lib")
+        with_lib = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        for error in ["lib/src/A.java:2: error: x", "/checkout/lib/src/A.java:2: error: x"]:
+            with self.subTest(error=error):
+                self.assertIsNone(self.last_change(error, with_lib))
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x", with_lib),
+            f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
+        )
+
+    def test_suffix(self) -> None:
+        """The description follows the error, and `fix-ci` still finds the file of diagnostics."""
+        error = "src/A.java:2: error: [nullness:argument] x"
+        examination = rerun_failed_ci.examine_log(
+            f"+ ci-lint-diff /tmp/w.txt\n/__w/repo/repo/{error}\n"
+            "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+        )
+        last_change = self.last_change(error)
+        suffix = examination._replace(last_change=last_change).not_transient_suffix()
+        self.assertEqual(
+            suffix,
+            f"; error: {error}; ci-lint-diff reported it, from the diagnostics in /tmp/w.txt;"
+            f" {last_change}; Gradle task :compileJava failed",
+        )
+        # The sed command with which `fix-ci` (in mernst/mdedots) extracts the file.
+        fix_ci = re.compile(
+            r"^ +.*: (timed out, )?not transient;.*; ci-lint-diff reported it, from the"
+            r" diagnostics in ([^ ;]+).*"
+        )
+        match = fix_ci.match(f"  build: not transient{suffix}")
+        self.assertIsNotNone(match)
+        assert match
+        self.assertEqual(match[2], "/tmp/w.txt")
+
+
+class LastChangeRerunTest(RerunTestCase):
+    """Tests that rerun-failed-ci reports the commit that last changed an error's line."""
+
+    ERROR = "src/A.java:2: error: cannot find symbol"
+
+    def setUp(self) -> None:
+        """Create a BlameRepository."""
+        super().setUp()
+        self.repo = BlameRepository(self)
+        self.expected = (
+            f"not transient; error: {self.ERROR}; commit {self.repo.change[:10]} (Change a2)"
+            " last changed line 2\n"
+        )
+
+    def test_circleci(self) -> None:
+        """A CircleCI job's line names the commit that last changed the error's line."""
+        s = self.server
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed")])
+        s.circleci_job(41, f"/home/circleci/project/{self.ERROR}")
+        s.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/41"]["vcs_revision"] = self.repo.built
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
+        self.assertIn(f"  job41: {self.expected}", output)
+
+    def test_github_actions(self) -> None:
+        """A GitHub Actions job's line names the commit, unless the run built a merge."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        run["head_sha"] = self.repo.built
+        s.gha_job(101, f"/home/runner/work/repo/repo/{self.ERROR}")
+        url = "https://github.com/org/repo/actions/runs/100"
+        # A run for a pull_request event built a merge commit, not the head commit.
+        output = self.assert_reruns([], url)
+        self.assertIn(f"  a: not transient; error: {self.ERROR}\n", output)
+        run["event"] = "push"
+        output = self.assert_reruns([], url)
+        self.assertIn(f"  a: {self.expected}", output)
+
+    def test_azure(self) -> None:
+        """An Azure Pipelines job's line names the commit that last changed the error's line."""
+        s = self.server
+        s.azure_build(500, "completed", "failed")
+        s.urls[f"{AZURE}/500"]["sourceVersion"] = self.repo.built
+        s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
+        output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
+        self.assertIn(f"  a: {self.expected}", output)
+
+
 ###########################################################################
 ### GitHub Actions
 ###
