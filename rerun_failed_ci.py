@@ -353,12 +353,12 @@ Gradle names some failed test of the class by something other than a method name
 a parameterized test or for a failure of the class's setup, so that the class alone
 selects every test that failed.  A caller can use these suffixes to learn which task
 (and which tests) to run to reproduce the failure, and which error to fix first.  If
-some test failed, the job's line is followed by a line that starts with "    first test
-failure: " and names the first test that failed, followed by the first lines of its
-failure message, up to its stack trace, as in "    first test failure:
+some test failed, then after the job's line this command prints a line that starts with
+"    first test failure: " and names the first test that failed, followed by the first
+lines of its failure message, up to its stack trace, as in "    first test failure:
 RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not covered
-(given lines adjust goals in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals
-exclude25".
+(given lines adjust goals in src/JDKTest.covgoals):
+java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
@@ -585,9 +585,10 @@ GRADLE_TEST_METHOD_RE = re.compile(r"([A-Za-z_$][\w$]*)(\(\))?")
 GRADLE_CLASS_FAILURE_NAMES = frozenset({"classMethod", "initializationError"})
 # The most tests that failed_tests names.
 MAX_FAILED_TESTS = 10
-# Matches a line of a stack trace, as in "        at org.junit.Assert.fail(Assert.java:89)"
-# or "        ... 3 more".
-STACK_TRACE_LINE_RE = re.compile(r"\s+(?:at |\.\.\. \d+ more\s*$)")
+# Matches a line of a stack trace, as in "        at org.junit.Assert.fail(Assert.java:89)",
+# "        at java.base/java.lang.Thread.run(Thread.java:1583)", or "        ... 3 more",
+# but not a line of a failure message that starts with "at", as in "    at least 3 items".
+STACK_TRACE_LINE_RE = re.compile(r"\s+(?:at [\w$.<>/]+\(|\.\.\. \d+ more\s*$)")
 # The most lines of a failure message that first_test_failure reports.
 MAX_TEST_FAILURE_LINES = 5
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
@@ -1434,19 +1435,19 @@ def omit_warned_responses(lines: list[str]) -> list[str]:
     return result
 
 
-def examined_lines(log: str, traces: bool = False) -> list[str]:
+def examined_lines(log: str, traces: bool = False, comments: bool = False) -> list[str]:
     """Return the lines of the given log that are examined for a transient failure.
 
     Shell trace lines in the log are omitted unless `traces` is true, and so are the
     scripts that Azure Pipelines (between "Script contents:" and "Starting Command
     Output") and GitHub Actions (between "##[group]Run" and "##[endgroup]") echo before
-    running a step.  The lines that COMMENT_LINE_RE matches, such as shell comments, are
-    omitted too, except for two kinds of tool output:  the diagnostics that immediately
-    follow a TAP line that reports a failed test ("not ok"), up to the next line that
-    COMMENT_LINE_RE does not match, and a Java virtual machine's fatal error report up to
-    the line that gives the JVM's version, which follows the line that names the signal
-    that crashed the JVM.  Other lines, such as another process's output, can come
-    between the lines of the report.
+    running a step.  Unless `comments` is true, the lines that COMMENT_LINE_RE matches,
+    such as shell comments, are omitted too, except for two kinds of tool output:  the
+    diagnostics that immediately follow a TAP line that reports a failed test ("not
+    ok"), up to the next line that COMMENT_LINE_RE does not match, and a Java virtual
+    machine's fatal error report up to the line that gives the JVM's version, which
+    follows the line that names the signal that crashed the JVM.  Other lines, such as
+    another process's output, can come between the lines of the report.
     The GitHub API responses that scripts of plume-lib/plume-scripts warn about are
     omitted, as `omit_warned_responses` describes.
 
@@ -1454,6 +1455,8 @@ def examined_lines(log: str, traces: bool = False) -> list[str]:
         log: a log of the failed steps of a CI job.
         traces: True if the result includes the log's shell trace lines, as `set -x`
             prints them, except those in an omitted script.
+        comments: True if the result includes the lines that COMMENT_LINE_RE matches,
+            except those in an omitted script.
 
     Returns:
         The examined lines, as `normalize-log` prints them.
@@ -1482,7 +1485,7 @@ def examined_lines(log: str, traces: bool = False) -> list[str]:
         if TAP_NOT_OK_RE.match(line):
             in_tap_diagnostics = True
         is_trace = bool(TRACE_LINE_RE.match(line)) and not traces
-        if not (end_of_echo or is_trace or (is_comment and not is_output)):
+        if not (end_of_echo or is_trace or (is_comment and not (is_output or comments))):
             result.append(line)
     return result
 
@@ -2388,14 +2391,37 @@ def gradle_failure(lines: list[str]) -> str | None:
     return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
 
 
+def gradle_test_results(output: list[str]) -> dict[tuple[str, str], tuple[int, str]]:
+    """Return the result of each test that `output` reports.
+
+    A test's result is that of the last line that GRADLE_TEST_RESULT_RE matches for the
+    test.  A plugin that retries a failed test, such as org.gradle.test-retry, reports
+    "PASSED" for the test if a retry passes, but only if the build logs the tests that
+    pass.
+
+    Args:
+        output: the output of a build by Gradle, as in the GradleBuild that
+            last_gradle_build returns.
+
+    Returns:
+        A map from each test, by its class and the rest of its name, as in ("ValueTest",
+        "testFoo()"), to the index in `output` of the last line that reports the test
+        and to that line's result, "FAILED" or "PASSED", in the order of the first lines
+        that report the tests.
+    """
+    results: dict[tuple[str, str], tuple[int, str]] = {}
+    for i, line in enumerate(output):
+        if match := GRADLE_TEST_RESULT_RE.match(line):
+            results[match[1], match[2]] = (i, match[3])
+    return results
+
+
 def failed_tests(lines: list[str]) -> str | None:
     """Return the tests that failed in the last failed build by Gradle in `lines`.
 
     This procedure examines only the output of the build that last_gradle_build returns,
-    which is the build that gradle_failure describes.  A test failed if the last line that
-    GRADLE_TEST_RESULT_RE matches for the test reports "FAILED".  A plugin that retries a
-    failed test, such as org.gradle.test-retry, reports "PASSED" for the test if a retry
-    passes, but only if the build logs the tests that pass.
+    which is the build that gradle_failure describes.  A test failed if its result, as
+    gradle_test_results returns it, is "FAILED".
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2420,12 +2446,7 @@ def failed_tests(lines: list[str]) -> str | None:
         as in "failed tests: ATest.t, ..., JTest.t, and 2 more".  The text names at
         least one test, and it is truncated to 300 characters.
     """
-    # Maps each test, by its class and the rest of its name, to the result in the last
-    # line that reports the test, "FAILED" or "PASSED".
-    results: dict[tuple[str, str], str] = {}
-    for line in last_gradle_build(lines).output:
-        if match := GRADLE_TEST_RESULT_RE.match(line):
-            results[match[1], match[2]] = match[3]
+    results = gradle_test_results(last_gradle_build(lines).output)
     # The classes of which Gradle names some test in the form of JUnit 5, as in "testFoo()".
     junit5_classes = {
         cls
@@ -2458,7 +2479,7 @@ def failed_tests(lines: list[str]) -> str | None:
     # if a filter cannot select it by its method.
     methods = {
         (cls, rest): method_filter(cls, rest)
-        for (cls, rest), result in results.items()
+        for (cls, rest), (_, result) in results.items()
         if result == "FAILED"
     }
     # The classes of the failed tests that a filter cannot select by their methods.
@@ -2498,12 +2519,17 @@ def first_test_failure(lines: list[str]) -> str | None:
 
     This procedure examines the same output, and finds the same failed tests, as
     failed_tests.  The failure message of a test is the indented lines that follow the
-    last line that reports the test's failure, up to the first line of a stack trace, a
-    blank line, or a line that is not indented, and at most MAX_TEST_FAILURE_LINES of them.
+    last line that reports the test's failure, up to the first line that
+    STACK_TRACE_LINE_RE matches, a blank line, a line that is indented less than the
+    message's first line, or a line that GRADLE_TEST_RESULT_RE matches after its
+    indentation, and at most MAX_TEST_FAILURE_LINES of them.  The message includes a line
+    of other output that comes between the lines of the message, if the line is indented
+    as much as the message's first line, as a test's printing can be.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
-            returns them.
+            returns them with `comments`, so that the message includes a line that
+            starts with "#", as in "    # of items: 3".
 
     Returns:
         The first test that failed, as Gradle names it, as in "RandoopSystemTest >
@@ -2511,32 +2537,36 @@ def first_test_failure(lines: list[str]) -> str | None:
         message stripped of leading and trailing white space and separated by " ", as in
         "RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not
         covered"; or None if no test failed.  The text omits ": " if the failure message
-        is empty, and it is truncated to 300 characters.
+        is empty, and this procedure truncates the text to 300 characters.
     """
     output = last_gradle_build(lines).output
-    # Maps each test, by its class and the rest of its name, to the index in `output` of
-    # the last line that reports the test, and to that line's result, "FAILED" or
-    # "PASSED".
-    results: dict[tuple[str, str], tuple[int, str]] = {}
-    for i, line in enumerate(output):
-        if match := GRADLE_TEST_RESULT_RE.match(line):
-            results[match[1], match[2]] = (i, match[3])
     test, index = next(
-        (((cls, rest), i) for (cls, rest), (i, result) in results.items() if result == "FAILED"),
+        (
+            (test, i)
+            for test, (i, result) in gradle_test_results(output).items()
+            if result == "FAILED"
+        ),
         (None, None),
     )
     if test is None or index is None:
         return None
-    message = []
+    message: list[str] = []
+    # The length of the indentation of the message's first line.
+    indentation = 0
     for line in output[index + 1 :]:
+        stripped = line.lstrip()
         if (
             len(message) == MAX_TEST_FAILURE_LINES
-            or not line.strip()
-            or not line[0].isspace()
+            or not stripped
+            or stripped == line
+            or (message and len(line) - len(stripped) < indentation)
             or STACK_TRACE_LINE_RE.match(line)
+            or GRADLE_TEST_RESULT_RE.match(stripped)
         ):
             break
-        message.append(line.strip())
+        if not message:
+            indentation = len(line) - len(stripped)
+        message.append(stripped.rstrip())
     name = f"{test[0]} > {test[1]}"
     return (f"{name}: {' '.join(message)}" if message else name)[:300]
 
@@ -2713,7 +2743,8 @@ def examine_log(log: str) -> LogExamination:
     some line of it matches TRANSIENT_RE, because the formatting check, the compiler, or
     `ci-lint-diff` fails the same way when the job is rerun.  The lines that
     `examined_lines` omits are ignored, except that shell trace lines show which lines
-    `ci-lint-diff` printed.
+    `ci-lint-diff` printed, and a line that COMMENT_LINE_RE matches can be part of a
+    test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -2746,7 +2777,7 @@ def examine_log(log: str) -> LogExamination:
     transient = None if formatting or error else transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
-    test_failure = first_test_failure(lines) if tests else None
+    test_failure = first_test_failure(examined_lines(log, comments=True)) if tests else None
     return LogExamination(transient, formatting, error, gradle, lint_diff, tests, test_failure)
 
 

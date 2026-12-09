@@ -3655,7 +3655,7 @@ class CircleciTest(RerunTestCase):
         self.assertIn("job42: not transient\n", output)
 
     def test_first_test_failure(self) -> None:
-        """A job whose Gradle tests failed is reported with the first test's failure."""
+        """rerun-failed-ci reports the failure message of a job's first failed Gradle test."""
         s = self.server
         url = f"https://app.circleci.com/workflow/{uuid(4)}"
         s.circleci_workflow(4, "failed")
@@ -4540,6 +4540,31 @@ class ExamineLogTest(unittest.TestCase):
                 "ATest > t(): 0 1 2 3 4",
             ),
             ("ATest > t() FAILED\nnot indented\n" + report, "ATest > t()"),
+            # examine_log reports a line of the message that starts with "at" or "#", and
+            # stops at a line of a stack trace of any form.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: expected\n"
+                    "    at least 3 items\n    # of items: 2\n"
+                    "        at java.base/java.lang.Thread.run(Thread.java:1583)\n"
+                    f"{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: expected at least 3 items # of items: 2",
+            ),
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n        ... 3 more\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            # examine_log stops at a line that is indented less than the message's first
+            # line, and at an indented line that reports a test's result.
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n  other output\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
+            (
+                "ATest > t() FAILED\n    java.lang.Error: x\n    BTest > t() PASSED\n" + report,
+                "ATest > t(): java.lang.Error: x",
+            ),
             # examine_log reports no test if Gradle reports no failure.
             ("ATest > t() FAILED\n    message\nBUILD SUCCESSFUL in 3s", None),
         ]:
