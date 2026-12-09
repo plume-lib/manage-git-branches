@@ -5591,8 +5591,8 @@ def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
 def is_no_checks_error(error: BaseException) -> bool:
     """Return True if `error` shows that `gh` found a pull request that has no checks.
 
-    `gh pr checks` reports that, as for a pull request whose CI has not started yet or a
-    repository that has no CI, by failing.
+    `gh pr checks` fails when a pull request has no checks, as when the pull request's CI
+    has not started yet or its repository has no CI.
 
     Args:
         error: an error that a `gh pr checks` command raised.

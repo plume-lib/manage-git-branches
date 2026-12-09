@@ -6363,6 +6363,12 @@ class PullRequestTest(RerunTestCase):
         output = self.assert_reruns([])
         self.assertIn("No checks for pull request for the current branch.", output)
 
+    def test_no_checks_named_pr(self) -> None:
+        """A pull request, named on the command line, that has no checks."""
+        self.server.pr_checks["123"] = None
+        output = self.assert_reruns([], "123")
+        self.assertIn("No checks for pull request 123.", output)
+
     def test_no_pr(self) -> None:
         """A clone that is not of a fork, and whose current branch has no pull request."""
         output = self.assert_reruns([], status=1)
