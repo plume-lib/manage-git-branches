@@ -4,9 +4,9 @@ A transient failure is one such as a network error or a rate limit, rather than 
 problem with the code.
 
 Usage:
-  rerun-failed-ci [--dry-run] [--verbose] [--max-attempts N] [--only-if-all-transient]
-                  [--stop-if-not-transient] [--exit-3-if-reran]
-                  [--exit-4-if-not-transient] [--exit-5-if-blocked]
+  rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
+                  [--only-if-all-transient] [--stop-if-not-transient]
+                  [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
                   [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
@@ -222,8 +222,10 @@ runs failed in the same way", followed by why each of the two runs failed.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
-For each failed or cancelled job that it would rerun, this command prints a line such as
-"  build: transient" or "  build: cancelled".  The line for a GitHub Actions job also
+For each failed or cancelled job that it would rerun if nothing prevented a rerun, this
+command prints a line such as "  build: transient" or "  build: cancelled", even if it
+does not rerun the job, as when the job has already been run the maximum number of times
+or the job's build has not finished.  The line for a GitHub Actions job also
 says when the job timed out on a slow runner, as in "  build: transient: slow runner",
 or failed because it started after a cancellation, as in
 "  all_green: transient: started after a job was cancelled".  With `--verbose`, the line
@@ -3061,19 +3063,27 @@ def gha_unfinished_jobs_text(jobs: list[dict[str, Any]]) -> str | None:
     return f"jobs {', '.join(names[:-1])}{serial_comma} and {names[-1]} have not finished"
 
 
-def rerun_label(reason: str | Cancelled) -> str:
-    """Return the text that describes the given reason to rerun the job that it names.
+def rerun_label(reason: str | Cancelled, kind: str | None = None, verbose: bool = True) -> str:
+    """Return the text that describes `reason`, a reason to rerun a job.
 
-    The text is printed after the job's name and a colon.
+    The text is printed after the job's name and a colon.  It is `kind`, followed by a
+    colon and `reason` if `verbose` is True and `reason` is not CANCELLED.
 
     Args:
-        reason: a reason to rerun a job:  CANCELLED, or a description of the job's
-            transient failure, such as a line of its log.
+        reason: a reason to rerun a job:  CANCELLED, or a description of why, such as
+            the line of the job's log that shows a transient failure, or the failure
+            annotation of a job that its run's concurrency group cancelled.
+        kind: the text that describes the kind of `reason`, such as "cancelled" or
+            "transient: slow runner"; or None for "cancelled" if `reason` is CANCELLED
+            and "transient" otherwise.
+        verbose: True if the text gives `reason` when `reason` is not CANCELLED.
 
     Returns:
-        The text, such as "cancelled" or "transient: Connection reset".
+        The text, such as "cancelled", "transient", or "transient: Connection reset".
     """
-    return "cancelled" if reason is CANCELLED else f"transient: {reason}"
+    if kind is None:
+        kind = "cancelled" if reason is CANCELLED else "transient"
+    return f"{kind}: {reason}" if verbose and reason is not CANCELLED else kind
 
 
 def failed_or_cancelled(cancelled: bool) -> str:
@@ -3456,8 +3466,10 @@ class Rerunner:
         failed_steps: each failed step of each job that did not fail transiently, in the
             order in which this examined the jobs; or None if this does not record
             failed steps.
-        verbose: True if the line about a job that failed transiently gives the reason,
-            such as the line of the job's log that shows the failure.
+        verbose: True if the line about a job to rerun gives the evidence for its
+            reason, if there is any, such as the line of the job's log that shows a
+            transient failure, or the failure annotation of a job that its run's
+            concurrency group cancelled.
     """
 
     def __init__(
@@ -3504,23 +3516,16 @@ class Rerunner:
     ) -> None:
         """Print the line that reports that job `job` is to be rerun for `reason`.
 
-        The line is "  JOB: LABEL", as in "  build: transient".  If verbose is True and
-        `reason` is not CANCELLED, `reason` follows LABEL, as in
-        "  build: transient: Connection reset".
+        The line is "  JOB: TEXT", where TEXT is as rerun_label returns it, as in
+        "  build: transient", or, if verbose is True, "  build: transient: Connection
+        reset".
 
         Args:
             job: the name of a job, such as "build".
-            reason: why the job is to be rerun:  CANCELLED, or a description of why,
-                such as the line of its log that shows a transient failure.
-            label: the text that describes the kind of `reason`, such as "cancelled" or
-                "transient: slow runner"; or None for "cancelled" if `reason` is
-                CANCELLED and "transient" otherwise.
+            reason: why the job is to be rerun, as for rerun_label.
+            label: the kind of `reason`, as rerun_label's `kind`.
         """
-        if label is None:
-            label = "cancelled" if reason is CANCELLED else "transient"
-        if self.verbose and reason is not CANCELLED:
-            label = f"{label}: {reason}"
-        print(f"  {job}: {label}")
+        print(f"  {job}: {rerun_label(reason, label, self.verbose)}")
 
     def begin(self, header: str) -> None:
         """Print the given line, which names the build that is examined next.
@@ -6140,8 +6145,8 @@ def main() -> int:
         "-v",
         "--verbose",
         action="store_true",
-        help="for each job to rerun, print the evidence for rerunning it, such as a line"
-        " of its log",
+        help="for each failed or cancelled job to rerun, print the evidence for rerunning"
+        " it, such as a line of its log",
     )
     parser.add_argument(
         "--classify", action="store_true", help="classify log files; contact no CI server"

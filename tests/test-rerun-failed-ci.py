@@ -2955,6 +2955,14 @@ class AzureTest(RerunTestCase):
         output = self.assert_reruns([], "--dry-run", self.BUILD)
         self.assertIn("Would rerun the failed jobs", output)
 
+    def test_not_verbose(self) -> None:
+        """Without --verbose, the line about a job that failed transiently omits why."""
+        output = self.assert_reruns([self.RETRY], self.BUILD, verbose=False)
+        self.assertIn("  a: transient\n", output)
+        self.assertIn("  c: transient\n", output)
+        output = self.assert_reruns([self.RETRY], self.BUILD)
+        self.assertIn("  a: transient: ", output)
+
     def test_some_transient(self) -> None:
         """A stage whose failed jobs all failed transiently is rerun."""
         self.server.azure_timeline(
@@ -3360,6 +3368,16 @@ class CircleciTest(RerunTestCase):
         )
         output = self.assert_reruns([], "--dry-run", url)
         self.assertIn("Would rerun the failed jobs", output)
+
+    def test_not_verbose(self) -> None:
+        """Without --verbose, the line about a job that failed transiently omits why."""
+        rerun = f'POST {CIRCLECI}/v2/workflow/{uuid(2)}/rerun {{"jobs": ["id21", "id23"]}}'
+        url = f"https://app.circleci.com/workflow/{uuid(2)}"
+        output = self.assert_reruns([rerun], url, verbose=False)
+        self.assertIn("  job21: transient\n", output)
+        self.assertIn("  job23: transient\n", output)
+        output = self.assert_reruns([rerun], url)
+        self.assertIn("  job21: transient: Connection reset", output)
 
     def test_some_transient(self) -> None:
         """If only some failed jobs failed transiently, only they are rerun."""

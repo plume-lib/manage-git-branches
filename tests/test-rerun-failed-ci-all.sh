@@ -247,8 +247,8 @@ if grep -q -- 'head=[^ ]*:main ' "${work}/gh.log"; then
   fail "the pull requests of the default branch were queried"
 fi
 
-# -C, and the options --dry-run, --verbose, and --max-attempts, which are
-# passed to rerun-failed-ci.
+# -C, and the options --dry-run, --verbose, and --max-attempts, which
+# rerun-failed-ci-all passes to rerun-failed-ci.
 rm -rf "${scan}/proj-branch-other-fails" "${work}/prs/broken.error"
 : > "${work}/runs.log"
 if ! output="$("${RERUN_FAILED_CI_ALL}" --dry-run --verbose --max-attempts=5 -C "${scan}" 2>&1)"; then
