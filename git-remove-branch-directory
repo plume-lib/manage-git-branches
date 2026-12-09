@@ -132,9 +132,24 @@
 # not a bare repository, such as a clone in an ignored directory, as if a user
 # had named it, because the removal takes it too.  A nested repository is a
 # directory, at any depth, that holds a `.git` directory or file; a bare
-# repository is not looked for.  A submodule's working tree whose
-# superproject is in DIRECTORY is not checked this way, because the checks
-# above ask about the submodule.
+# repository is not looked for.  Some nested repositories are not checked
+# this way:
+#
+#  * A submodule's working tree whose superproject is in DIRECTORY, because
+#    the checks above ask about the submodule.
+#  * A submodule's working tree whose superproject contains DIRECTORY and
+#    whose repository lies outside DIRECTORY, as in the superproject's
+#    `.git/modules`.  The removal takes only the submodule's working tree,
+#    and the check of DIRECTORY's uncommitted changes asks about it.
+#  * A repository that has no remote, such as one that a test suite creates
+#    in build output.  Such a repository is a throwaway, and refusing on
+#    account of it would refuse nearly every directory of a project whose
+#    tests create one.
+#
+# A nested repository that another user owns, such as one that a container
+# running as root cloned, cannot be checked, because git refuses to inspect
+# it; so is the content of a directory that cannot be searched.  `--force`
+# waives the refusal of each of these.
 #
 # `--force` waives both.  Each refusal names the check, says what the removal
 # would delete, and quotes the flag that waives it; each waiver says on
@@ -1688,10 +1703,20 @@ remove_tree() {
 # which removes nothing.  That call runs in a subshell, which keeps its
 # variables from overwriting this call's.  It does not look for repositories
 # nested in the nested one, because the search here finds them, at any depth.
-# Three kinds of nested repository are treated differently:
+# Some kinds of nested repository are treated differently:
 #  * A submodule's working tree whose superproject is $1, or lies within $1,
 #    is skipped:  `check_submodules_unpushed` asks about it, for $1 or for the
 #    nested repository that is its superproject.
+#  * A submodule's working tree whose superproject contains $1, which is then
+#    a directory within that superproject's working tree, is skipped if the
+#    submodule's repository lies outside $1, as in the superproject's
+#    `.git/modules`:  the removal takes only the submodule's working tree,
+#    whose uncommitted changes the `git status` of $1 reports.
+#  * A repository that has no remote is skipped:  it is a throwaway, such as
+#    one that a test suite creates in build output.
+#  * A repository that another user owns, which git refuses to inspect, is
+#    refused unless both `--force` flags are given, and then it is skipped
+#    with a note.
 #  * A linked worktree is refused, and no flag waives the refusal.  Removing
 #    its directory would leave behind its registration and its branch in its
 #    repository, which lies elsewhere, so it must be removed first, by its own
@@ -1703,14 +1728,14 @@ remove_tree() {
 #    cannot be checked.
 #
 # The search reads every directory under $1, as `rm -rf` does.  If it fails,
-# as on a directory that cannot be read, the removal is refused, because the
-# answer is unknown.
+# as on a directory that cannot be read, the repositories that it found are
+# checked, and the removal is refused unless both `--force` flags are given,
+# because what the unread directories hold is unknown.  Such a directory is
+# often one that a container created, which `remove_tree` moves to /tmp.
 check_nested_repositories() {
-  if ! check_nested_found="$(find "$1" -name .git -prune -print)"; then
-    echo "${SCRIPT_NAME}: refusing to remove $1: cannot tell whether it contains other repositories" >&2
-    remove_refusals=1
-    return
-  fi
+  check_nested_search_failed=0
+  check_nested_found="$(find "$1" -name .git -prune -print)" \
+    || check_nested_search_failed=1
   # The loop runs in a subshell, so it reports each refusal through its
   # output, as a line "-", and its diagnostics go to standard error.  Its last
   # line is "checked", so that a loop that stops early, or that the shell
@@ -1734,6 +1759,14 @@ checked") remove_refusals=1 ;;
       remove_refusals=1
       ;;
   esac
+  if [ "${check_nested_search_failed}" -eq 1 ]; then
+    if [ "${force_uncommitted}" -eq 1 ] && [ "${force_unpushed}" -eq 1 ]; then
+      echo "${SCRIPT_NAME}: $1: --force: removing it, though some of its directories cannot be searched for other repositories" >&2
+    else
+      echo "${SCRIPT_NAME}: refusing to remove $1: some of its directories cannot be searched for other repositories; re-run with --force" >&2
+      remove_refusals=1
+    fi
+  fi
 }
 
 # Checks the repository whose `.git` is $2, which lies within the directory
@@ -1748,6 +1781,21 @@ check_nested_repository() {
   check_nested_dir="$(dirname -- "$2")"
   check_nested_top="$(git -C "${check_nested_dir}" rev-parse \
     --show-toplevel 2> /dev/null)"
+  # Git refuses to inspect a repository that another user owns ("dubious
+  # ownership"), unless `safe.directory` names it.  Overriding that would let
+  # the other user's configuration, such as `core.fsmonitor`, run commands as
+  # this user.
+  if [ -z "${check_nested_top}" ] \
+    && [ -n "$(find "${check_nested_dir}" "$2" -prune ! -user "$(id -u)" \
+      -print 2> /dev/null)" ]; then
+    if [ "${force_uncommitted}" -eq 1 ] && [ "${force_unpushed}" -eq 1 ]; then
+      echo "${SCRIPT_NAME}: $1: --force: removing the repository ${check_nested_dir}, which another user owns, unchecked" >&2
+    else
+      echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which another user owns, so git will not inspect it; re-run with --force" >&2
+      echo '-'
+    fi
+    return
+  fi
   if [ -n "${check_nested_top}" ]; then
     check_nested_top="$(physical_path "${check_nested_top}" 2> /dev/null)"
     if [ "${check_nested_top}" != "${check_nested_dir}" ]; then
@@ -1755,6 +1803,10 @@ check_nested_repository() {
       echo '-'
       return
     fi
+    check_nested_gitdir="$(git -C "${check_nested_dir}" rev-parse \
+      --path-format=absolute --git-dir 2> /dev/null)"
+    check_nested_common="$(git -C "${check_nested_dir}" rev-parse \
+      --path-format=absolute --git-common-dir 2> /dev/null)"
     check_nested_super="$(git -C "${check_nested_dir}" rev-parse \
       --show-superproject-working-tree 2> /dev/null)"
     if [ -n "${check_nested_super}" ]; then
@@ -1762,15 +1814,25 @@ check_nested_repository() {
       case "${check_nested_super}" in
         "$1" | "$1"/*) return ;;
       esac
+      # The superproject contains $1.  A submodule's repository outside $1
+      # survives the removal.
+      if [ -n "${check_nested_common}" ]; then
+        check_nested_common_physical="$(physical_path "${check_nested_common}" \
+          2> /dev/null)"
+        case "${check_nested_common_physical}" in
+          '' | "$1" | "$1"/*) ;;
+          *) return ;;
+        esac
+      fi
     fi
-    check_nested_gitdir="$(git -C "${check_nested_dir}" rev-parse \
-      --path-format=absolute --git-dir 2> /dev/null)"
-    check_nested_common="$(git -C "${check_nested_dir}" rev-parse \
-      --path-format=absolute --git-common-dir 2> /dev/null)"
     if [ -z "${check_nested_super}" ] && [ -n "${check_nested_gitdir}" ] \
       && [ "${check_nested_gitdir}" != "${check_nested_common}" ]; then
       echo "${SCRIPT_NAME}: refusing to remove $1: it contains the worktree ${check_nested_dir}, which must be removed first" >&2
       echo '-'
+      return
+    fi
+    if check_nested_remotes="$(git -C "${check_nested_dir}" remote \
+      2> /dev/null)" && [ -z "${check_nested_remotes}" ]; then
       return
     fi
   fi
@@ -1797,6 +1859,12 @@ check_only=0
 # checks permit the removal.
 remove_branch_directory() {
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    if [ "${check_only}" -eq 1 ]; then
+      # `remove_missing_worktree` removes things.  A nested repository that
+      # vanished after the search found it cannot be checked.
+      echo "${SCRIPT_NAME}: cannot check $1: it no longer exists" >&2
+      return 1
+    fi
     remove_missing_worktree "$1"
     return
   fi

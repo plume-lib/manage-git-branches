@@ -527,7 +527,8 @@ The commands are:
   `git-orphaned-branches` reports), unless the removal would lose work.
   It also checks each repository nested in the directory, such as a clone
   in an ignored directory, because the removal would take that repository
-  too.
+  too.  It does not check a nested repository that has no remote, such as
+  one that a test suite creates in build output.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in

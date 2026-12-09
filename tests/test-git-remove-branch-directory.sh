@@ -1168,6 +1168,73 @@ check_present 'a directory that contains a worktree of another repository' \
 check_message 'a directory that contains a worktree of another repository' \
   "it contains the worktree ${work}/plain-nestedworktree/otherwt, which must be removed first"
 
+# A submodule's working tree in a directory within its superproject goes
+# with the directory, but the submodule's repository, in the superproject's
+# `.git/modules`, survives.  So only the submodule's uncommitted changes, which
+# the superproject's `git status` reports, stop the removal.
+git -C "${work}/seed" push -q origin main:refs/heads/nestedsub
+nestedsub="$(make_clone nestedsub)"
+git -C "${nestedsub}" -c protocol.file.allow=always submodule add -q \
+  "${remote}" vendor/lib
+git -C "${nestedsub}" commit -q -m 'Add a submodule'
+echo 'uncommitted' >> "${nestedsub}/vendor/lib/file.txt"
+run_command 'a directory within a clone that contains a modified submodule' 1 \
+  "${nestedsub}/vendor"
+check_present 'a directory within a clone that contains a modified submodule' \
+  "${nestedsub}/vendor/lib"
+check_message 'a directory within a clone that contains a modified submodule' \
+  "refusing to remove ${nestedsub}/vendor: 1 tracked file(s) have uncommitted changes"
+git -C "${nestedsub}/vendor/lib" checkout -q -- file.txt
+run_command 'a directory within a clone that contains a submodule' 0 \
+  "${nestedsub}/vendor"
+check_gone 'a directory within a clone that contains a submodule' \
+  "${nestedsub}/vendor"
+check_no_message 'a directory within a clone that contains a submodule' \
+  "submodule's working tree"
+
+# A nested repository that has no remote, such as one that a test suite
+# creates in build output, is a throwaway and does not stop the removal.
+git init -q -b main "${work}/plain-noremote/build/tmp/repo"
+git -C "${work}/plain-noremote/build/tmp/repo" commit -q --allow-empty \
+  -m 'A commit that a test made'
+run_command 'a directory that contains a repository with no remote' 0 \
+  "${work}/plain-noremote"
+check_gone 'a directory that contains a repository with no remote' \
+  "${work}/plain-noremote"
+
+# A directory that cannot be searched for nested repositories, such as one
+# that a container created, stops the removal, unless `--force` is given.
+# The superuser can read any directory, so skip this case when running as
+# root.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "${work}/plain-unreadable/data"
+  chmod 000 "${work}/plain-unreadable/data"
+  run_command 'a directory with an unreadable subdirectory' 1 \
+    "${work}/plain-unreadable"
+  check_present 'a directory with an unreadable subdirectory' \
+    "${work}/plain-unreadable/data"
+  check_message 'a directory with an unreadable subdirectory' \
+    "refusing to remove ${work}/plain-unreadable: some of its directories cannot be searched for other repositories; re-run with --force"
+  run_command 'a directory with an unreadable subdirectory, forced' 0 \
+    --force "${work}/plain-unreadable"
+  check_gone 'a directory with an unreadable subdirectory, forced' \
+    "${work}/plain-unreadable"
+  check_message 'a directory with an unreadable subdirectory, forced' \
+    "${work}/plain-unreadable: --force: removing it, though some of its directories cannot be searched"
+  case "${out}" in
+    *"so moved what remains to "*)
+      moved="${out##*so moved what remains to }"
+      moved="${moved%%"
+"*}"
+      chmod -R u+rwx "${moved}"
+      rm -rf -- "${moved}"
+      ;;
+  esac
+  if [ -e "${work}/plain-unreadable" ]; then
+    chmod -R u+rwx "${work}/plain-unreadable"
+  fi
+fi
+
 # A branch that git-new-branch and git-checkout-branch did not create, such
 # as `main` in a worktree that the user added by hand, outlives the worktree,
 # with its configuration, and a note says so.
