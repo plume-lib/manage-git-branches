@@ -264,6 +264,59 @@ if [ "$(git -C "${PART1}" rev-parse HEAD)" != "${part1_head}" ] \
   fail "git-rebase-to --squash rewrote branches that were already squashed"
 fi
 
+## Each push, and each force-push, sends only the directory's own branch.
+## When `push.default` is "matching", a plain `git push` in part1's clone
+## would also push the clone's branch main, which has a commit that the remote
+## lacks.
+commit_and_push_file "${MAIN}" main.txt "main e" "main commit e"
+main_before="$(git -C "${REMOTE}" rev-parse refs/heads/main)"
+git -C "${PART1}" fetch -q origin
+git -C "${PART1}" branch -q main origin/main
+unpushed="$(git -C "${PART1}" commit-tree -p main -m "not to be pushed" 'main^{tree}')"
+git -C "${PART1}" update-ref refs/heads/main "${unpushed}"
+git -C "${PART1}" config push.default matching
+"${COMMANDS_DIR}/git-rebase-to" "${MAIN}" "${PART1}"
+check_linear "${PART1}" "${MAIN}"
+if [ "$(git -C "${REMOTE}" rev-parse refs/heads/main)" != "${main_before}" ]; then
+  fail "with push.default=matching, git-rebase-to pushed another branch of part1's clone"
+fi
+git -C "${PART1}" config --unset push.default
+git -C "${PART1}" branch -q -D main
+
+## A fetch, as one in another working tree of a clone can do, moves part2's
+## remote-tracking branch to a commit that someone else pushed, between the
+## push of part2 and its force-push.  The force-push does not discard that
+## commit.  The remote's hook does both when part1 is force-pushed, which is
+## after part2 was pushed and before it is rebased:  it adds a commit to part2
+## and fetches it into part2's clone.
+commit_and_push_file "${MAIN}" main.txt "main f" "main commit f"
+cat > "${REMOTE}/hooks/post-receive" << EOF
+#!/bin/sh
+while read -r old new ref; do
+  if [ "\${ref}" = refs/heads/part1 ] \\
+    && ! git merge-base --is-ancestor "\${old}" "\${new}"; then
+    rm -f -- "\$0"
+    part2="\$(git rev-parse refs/heads/part2)"
+    other="\$(git commit-tree -p "\${part2}" -m "someone else's commit" "\${part2}^{tree}")"
+    git update-ref refs/heads/part2 "\${other}"
+    unset GIT_DIR
+    git -C "${PART2}" fetch -q origin
+  fi
+done
+EOF
+chmod +x "${REMOTE}/hooks/post-receive"
+if "${COMMANDS_DIR}/git-rebase-to" "${MAIN}" "${PART1}" "${PART2}" 2> "${WORK_DIR}/err.txt"; then
+  fail "git-rebase-to force-pushed part2 over a commit that someone else pushed"
+fi
+grep -q "problem pushing" "${WORK_DIR}/err.txt" \
+  || fail "unexpected diagnostic: $(cat "${WORK_DIR}/err.txt")"
+if [ "$(git -C "${REMOTE}" log -1 --format=%s refs/heads/part2)" != "someone else's commit" ]; then
+  fail "the force-push of part2 discarded a commit that someone else pushed"
+fi
+if [ -e "${REMOTE}/hooks/post-receive" ]; then
+  fail "the remote's hook did not run"
+fi
+
 ## Too few arguments.
 if "${COMMANDS_DIR}/git-rebase-to" --squash "${MAIN}" 2> "${WORK_DIR}/err.txt"; then
   fail "git-rebase-to accepted a single directory"

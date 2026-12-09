@@ -87,6 +87,9 @@ The commands are:
   its remote if compilation succeeds.  Each directory must be the top level
   of a working tree and must have an upstream branch.  You can also pass a
   list of directories: each is pushed into the subsequent one.
+  The push sends only TO_DIR's branch, to the branch that `git push` would
+  push it to, even when `git push` would push other branches too, as when
+  `push.default` is "matching".
 
   Before pushing, it reformats the files that TO_DIR's branch changes, with
   `compile-project --format`, which runs the formatter that the buildfile
@@ -206,9 +209,11 @@ The commands are:
   [--claude | --codex] [--summary FILE] FROM_DIR TO_DIR ...`:
   Runs `git-push-to` on the arguments, then rebases each branch onto the
   previous branch, to eliminate merge commits, and force-pushes each
-  branch.  This is useful for maintaining a stack of GitHub pull requests,
-  each of whose base is the previous one.  With `--squash`, each branch
-  becomes a single commit on top of the previous branch.
+  branch.  A force-push fails, rather than discarding commits, if the remote
+  branch has commits that the branch lacks.  This is useful for maintaining
+  a stack of GitHub pull requests, each of whose base is the previous one.
+  With `--squash`, each branch becomes a single commit on top of the
+  previous branch.
   The arguments may be slugs, as for `git-push-to`.
 * [`git-pull-from`](git-pull-from)
   `[--nocompile] [--noformat] [--llm | --no-llm] [--claude | --codex]
@@ -227,7 +232,7 @@ The commands are:
 
   It does not push a branch whose push destination is the default branch of
   the upstream repository, nor, in a fork, any branch of the upstream
-  repository.
+  repository.  It pushes only the current branch, as `git-push-to` does.
 
   It does not merge into a branch whose open pull request builds on another
   pull request:  one whose base branch is the branch of another open pull

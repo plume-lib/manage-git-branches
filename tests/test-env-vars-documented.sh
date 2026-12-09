@@ -96,15 +96,17 @@ script_code() {
 # `GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=... git ls-remote ...`; the SSH
 # variables remain part of the user-visible interface and must be documented.
 #
-# `shell-set-variables.awk` describes how this parses FILE.  It does not
-# handle here-documents, whose lines are data rather than code.  It fails,
-# rather than reading them as code, if a script contains one.
+# `shell-set-variables.awk` describes how this parses FILE.  This skips the
+# lines of each here-document, which are data rather than code.  It fails,
+# rather than reading them as code, if a script contains a here-document
+# within a command substitution in the older form, "`...`", whose lines
+# `shell-set-variables.awk` cannot skip.
 set_variables_in() {
   # An assignment, so that "set -e" exits if awk fails.
-  assigned="$(awk -f "${SCRIPT_DIR}/shell-set-variables.awk" "$1")"
+  assigned="$(awk -v skip_heredocs=1 -f "${SCRIPT_DIR}/shell-set-variables.awk" "$1")"
   if printf '%s\n' "${assigned}" | grep -qxF '<here-document>'; then
-    echo "${SCRIPT_NAME}: $1 contains a here-document, which set_variables_in does not parse" >&2
-    echo "${SCRIPT_NAME}: extend set_variables_in to skip the lines of a here-document" >&2
+    echo "${SCRIPT_NAME}: $1 contains a here-document within backticks, which set_variables_in does not parse" >&2
+    echo "${SCRIPT_NAME}: use \$(...) instead of \`...\`, or extend shell-set-variables.awk to skip the lines of such a here-document" >&2
     exit 2
   fi
   if printf '%s\n' "${assigned}" | grep -qxF '<unclosed>'; then
@@ -338,22 +340,29 @@ if [ "${ACTUAL}" != "${EXPECTED}" ]; then
   exit 2
 fi
 
-# A here-document is an error rather than a wrong answer.
-printf '%s\n' 'cat << END_OF_TEXT' 'SOMETHING=1' 'END_OF_TEXT' > "${FIXTURE}"
-if (set_variables_in "${FIXTURE}" statement) > /dev/null 2>&1; then
-  echo "${SCRIPT_NAME}: set_variables_in read a here-document as code" >&2
+# The lines of a here-document are data, not code.
+printf '%s\n' 'cat << END_OF_TEXT' 'SOMETHING=1' 'END_OF_TEXT' 'AFTER=1' > "${FIXTURE}"
+ACTUAL="$(set_variables_in "${FIXTURE}" statement)"
+if [ "${ACTUAL}" != "AFTER" ]; then
+  echo "${SCRIPT_NAME}: set_variables_in mis-parsed a here-document" >&2
+  echo "${SCRIPT_NAME}: expected [AFTER]" >&2
+  echo "${SCRIPT_NAME}: got      [${ACTUAL}]" >&2
   exit 2
 fi
 
-# A here-document whose operator is "<<-" is an error as well.  That operator
-# strips leading tabs from its lines, so the fixture contains tabs.
-printf 'cat <<- END_OF_TEXT\n\tSOMETHING=1\n\tEND_OF_TEXT\n' > "${FIXTURE}"
-if (set_variables_in "${FIXTURE}" statement) > /dev/null 2>&1; then
-  echo "${SCRIPT_NAME}: set_variables_in read a <<- here-document as code" >&2
+# The same holds for a here-document whose operator is "<<-".  That operator
+# strips leading tabs from its lines, including the delimiter line, so the
+# fixture contains tabs.
+printf 'cat <<- END_OF_TEXT\n\tSOMETHING=1\n\tEND_OF_TEXT\nAFTER=1\n' > "${FIXTURE}"
+ACTUAL="$(set_variables_in "${FIXTURE}" statement)"
+if [ "${ACTUAL}" != "AFTER" ]; then
+  echo "${SCRIPT_NAME}: set_variables_in mis-parsed a <<- here-document" >&2
+  echo "${SCRIPT_NAME}: expected [AFTER]" >&2
+  echo "${SCRIPT_NAME}: got      [${ACTUAL}]" >&2
   exit 2
 fi
 
-# A here-document within a command substitution is an error as well.  The
+# The same holds for a here-document within a command substitution.  The
 # substitution is part of a word, so its here-document operator is not a token
 # of its own.
 cat > "${FIXTURE}" << 'FIXTURE_END'
@@ -361,14 +370,20 @@ VALUE=$(cat << END_OF_TEXT
 SOMETHING=1
 END_OF_TEXT
 )
+AFTER=1
 FIXTURE_END
-if (set_variables_in "${FIXTURE}" statement) > /dev/null 2>&1; then
-  echo "${SCRIPT_NAME}: set_variables_in read a here-document in a command substitution as code" >&2
+ACTUAL="$(set_variables_in "${FIXTURE}" statement)"
+if [ "${ACTUAL}" != "AFTER
+VALUE" ]; then
+  echo "${SCRIPT_NAME}: set_variables_in mis-parsed a here-document in a command substitution" >&2
+  echo "${SCRIPT_NAME}: expected [AFTER VALUE]" >&2
+  echo "${SCRIPT_NAME}: got      [${ACTUAL}]" >&2
   exit 2
 fi
 
-# A here-document within a command substitution in the older form is an error
-# as well, even after a quotation within the substitution has ended.
+# A here-document within a command substitution in the older form is an
+# error rather than a wrong answer, even after a quotation within the
+# substitution has ended.
 cat > "${FIXTURE}" << 'FIXTURE_END'
 VALUE=`echo "it's" && cat << END_OF_TEXT
 SOMETHING=1
