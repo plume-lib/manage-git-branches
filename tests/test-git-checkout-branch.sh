@@ -540,6 +540,83 @@ if ! git -C "${super_extra}/sub" status > /dev/null 2>&1; then
   fail "the submodule of the checkout in a repository with submodules is not usable"
 fi
 
+# The copy refuses a branch that a worktree of the repository has checked out,
+# just as `git worktree add` refuses for a branch without submodules.  The
+# copy's `.git` omits `.git/worktrees`, so without the command's own test, the
+# `git checkout` in the copy would succeed.  The worktree that has the branch
+# checked out is the directory that the command runs in or a linked worktree.
+# A linked worktree counts even if its directory no longer exists, and a
+# worktree that is rebasing or bisecting the branch counts although its HEAD
+# is detached.
+checked_parent="${tmpdir}/checked-out"
+mkdir -p "${checked_parent}" || exit 1
+checked_parent="$(CDPATH='' cd -- "${checked_parent}" && pwd -P)" || exit 1
+make_submodule_superproject "${checked_parent}" || exit 1
+checked_source="${checked_parent}/super-branch-main"
+(
+  cd "${checked_source}" || exit 1
+  git checkout -q -b in-source
+  for checked_branch in in-linked in-pruned in-rebase in-bisect; do
+    git branch "${checked_branch}"
+    git worktree add -q "${checked_parent}/${checked_branch}-elsewhere" "${checked_branch}"
+  done
+  # Moved without `git worktree prune`, so it stays registered.
+  mv "${checked_parent}/in-pruned-elsewhere" "${checked_parent}/in-pruned-moved"
+  # The only command in the to-do list is `break`, so the rebase stops at once,
+  # with HEAD detached.
+  cd "${checked_parent}/in-rebase-elsewhere" || exit 1
+  GIT_SEQUENCE_EDITOR="printf 'break\n' >" git rebase -q -i HEAD > /dev/null 2>&1
+  [ -d "$(git rev-parse --git-dir)/rebase-merge" ] || exit 1
+  cd "${checked_parent}/in-bisect-elsewhere" || exit 1
+  git bisect start > /dev/null
+  git checkout -q --detach
+) || exit 1
+
+## Usage: expect_checked_out BRANCH DIRECTORY
+## Runs the command in ${checked_source} for BRANCH, and fails the test unless
+## the command refuses, saying that DIRECTORY has BRANCH checked out, and
+## creates no directory.
+expect_checked_out() {
+  if out="$(cd "${checked_source}" && "${GIT_CHECKOUT_BRANCH}" "$1" 2>&1)"; then
+    fail "zero exit status for $1, which $2 has checked out"
+  fi
+  case "${out}" in
+    *"branch $1 is already checked out at $2"*) ;;
+    *) fail "unexpected message for $1, which $2 has checked out: ${out}" ;;
+  esac
+  for leftover in "${checked_parent}/super-branch-$1" \
+    "${checked_parent}/super-branch-$1-TMP"; do
+    if [ -e "${leftover}" ]; then
+      fail "directory was created for $1, which $2 has checked out: ${leftover}"
+    fi
+  done
+}
+
+expect_checked_out in-source "${checked_source}"
+for checked_branch in in-linked in-pruned in-rebase in-bisect; do
+  expect_checked_out "${checked_branch}" "${checked_parent}/${checked_branch}-elsewhere"
+done
+# Run in a linked worktree that has the branch checked out, the command first
+# says that it cannot copy a linked worktree, so that a user who fixes the
+# reported problem does not then meet the other.
+if out="$(cd "${checked_parent}/in-linked-elsewhere" && "${GIT_CHECKOUT_BRANCH}" in-linked 2>&1)"; then
+  fail "zero exit status in a linked worktree for its own branch in-linked"
+fi
+case "${out}" in
+  *"already checked out"*)
+    fail "in a linked worktree, the refusal of a checked-out branch came first: ${out}" ;;
+  *"is a linked worktree"*) ;;
+  *) fail "unexpected message in a linked worktree for its own branch in-linked: ${out}" ;;
+esac
+# The directory that the command runs in is rebasing the branch.
+(
+  cd "${checked_source}" || exit 1
+  git checkout -q -b in-source-rebase
+  GIT_SEQUENCE_EDITOR="printf 'break\n' >" git rebase -q -i HEAD > /dev/null 2>&1
+  [ -d "$(git rev-parse --git-dir)/rebase-merge" ] || exit 1
+) || exit 1
+expect_checked_out in-source-rebase "${checked_source}"
+
 # Whether a branch has submodules is decided by the branch, not by the
 # working tree that the command runs in:  a branch of a repository with
 # submodules that itself has none gets a worktree.

@@ -80,6 +80,9 @@ sanitize_git_env "${work}"
 # directory ${scan}/${FAKE_CLAUDE_COMMIT}.  If ${FAKE_CLAUDE_COMMIT_ALL} is
 # set, it commits every untracked file in the directory
 # ${scan}/${FAKE_CLAUDE_COMMIT_ALL}, as `git add -A` does.
+# It also appends the line "session" to ${work}/hooks.log, to which the
+# git hooks of one test append their names, so that the test can tell which
+# hooks ran after the session started.
 # The fake crreview-resolve skill is in ${CLAUDE_CONFIG_DIR}.
 # The directory that holds the working copy directories.
 scan="${work}/scan"
@@ -198,6 +201,7 @@ echo "\${dir}" >> "${work}/claude.log"
 printf '%s\n' "\$@" > "${work}/claude-args"
 cat > "${work}/claude-prompt"
 echo '{}' > "\$(git rev-parse --absolute-git-dir)/crreview-resolve-printed.json"
+echo session >> "${work}/hooks.log"
 if [ -n "\${FAKE_CLAUDE_TODO:-}" ]; then
   echo "\${FAKE_CLAUDE_TODO}" >> AGENT-todo.md
 fi
@@ -564,10 +568,32 @@ fi
 # A fix that the session commits in a prerequisite is pushed and merged into
 # the branch of the pull request, which is pushed and merged into the
 # dependent's branch, which is pushed, before the review threads are
-# resolved.
+# resolved.  No git hook runs after the session starts, because a hook can
+# run a program that the session wrote.  Each hook appends its name to
+# ${work}/hooks.log.
 : > "${work}/resolve.log"
+: > "${work}/hooks.log"
+mkdir "${work}/hooks"
+for hook in pre-commit commit-msg post-commit pre-merge-commit post-merge pre-push \
+  reference-transaction post-index-change; do
+  printf '#!/bin/sh\necho %s >> "%s"\n' "${hook}" "${work}/hooks.log" > "${work}/hooks/${hook}"
+  chmod +x "${work}/hooks/${hook}"
+done
+for dir in proj-branch-wt proj-branch-dependent-refuses proj-branch-later; do
+  git -C "${scan}/${dir}" config core.hooksPath "${work}/hooks"
+done
 output="$(FAKE_CLAUDE_COMMIT=proj-branch-wt "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
 run_status="$?"
+for dir in proj-branch-wt proj-branch-dependent-refuses proj-branch-later; do
+  git -C "${scan}/${dir}" config --unset core.hooksPath
+done
+if ! grep -q -x session "${work}/hooks.log"; then
+  fail "the session did not run, so the test of hooks tests nothing"
+fi
+hooks_after_session="$(sed -n '/^session$/,$p' "${work}/hooks.log" | grep -v -x session)"
+if [ -n "${hooks_after_session}" ]; then
+  fail "git hooks ran after the session started: ${hooks_after_session}"
+fi
 if [ "${run_status}" -ne 0 ]; then
   fail "the exit status is ${run_status}, not 0, although the session fixed a prerequisite: ${output}"
 fi
