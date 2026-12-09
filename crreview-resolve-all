@@ -103,12 +103,15 @@
 # runs the git commands status, diff, log, show, add, and commit in those
 # directories and rejects arguments that read or write files outside them.
 # The comments are untrusted input, so the session cannot push.  Git runs no
-# hook for the session, nor for this command's git commands after the
-# session, because a hook can run a program that the session wrote, as a
-# hook of prek does with the prek.toml file of the working tree.  So the
-# user's hooks, such as a pre-commit hook that checks formatting, do not
-# check the session's commits; the pull request's continuous integration
-# does.
+# hook for the session, nor for this command's git commands after the first
+# session, including those for other pull requests, because a hook can run
+# a program that the session wrote, as a hook of prek does with the
+# prek.toml file of the working tree.  So the user's hooks, such as a
+# pre-commit hook that checks formatting, do not check the session's
+# commits; the pull request's continuous integration does.  The setting
+# that turns off hooks, `core.hooksPath`, does not turn off a hook that the
+# configuration defines through `hook.<name>.command`, so no session runs
+# where the configuration defines one.
 #
 # After a session that succeeded, this command checks, in each of the
 # session's directories, that the session left no uncommitted changes, that
@@ -380,14 +383,18 @@ print_with_header() {
 # Return 0 if the session and finish_skill succeeded.  Otherwise, return the
 # session's exit status, or 1, after printing a diagnostic, if $1 has
 # uncommitted changes, if the skill's file cannot be found, if the session
-# succeeded but created or changed a file AGENT-todo.md, or if finish_skill
-# failed.  The comment at the top of this file describes which related
-# directories the session gets and what it can do.  Restricted mode loads no
-# user skills, so the prompt is the skill's instructions, without the front
-# matter, followed by instructions that replace the skill's instructions to
-# push and to resolve the review threads, and by the list of related pull
-# requests.  Restricted mode also ignores the user's settings files, so this
-# function sets the commit attribution, as `crreview-resolve` does.
+# succeeded but created or changed a file AGENT-todo.md, if the git
+# configuration of a working copy directory of the session defines a hook
+# (`hook.<name>.command`), or if finish_skill failed.  Before it starts the
+# session, it creates the file ${work}/session-started, after which the
+# caller must call disable_git_hooks.  The comment at the top of this file
+# describes which related directories the session gets and what it can do.
+# Restricted mode loads no user skills, so the prompt is the skill's
+# instructions, without the front matter, followed by instructions that
+# replace the skill's instructions to push and to resolve the review
+# threads, and by the list of related pull requests.  Restricted mode also
+# ignores the user's settings files, so this function sets the commit
+# attribution, as `crreview-resolve` does.
 run_skill() {
   skill_dir="$1"
   skill_related_file="$2"
@@ -459,6 +466,17 @@ run_skill() {
 "
   done < "${skill_related_file}"
   cut -f 2- "${skill_wcs}" > "${work}/skill-git-dirs"
+  # disable_git_hooks cannot turn off a hook that the configuration defines.
+  # `git config --get-regexp` exits with status 1 if no key matches.
+  while IFS= read -r skill_wc; do
+    git -C "${skill_wc}" config --get-regexp '^hook\..*\.command$' > /dev/null 2>&1
+    if [ "$?" -ne 1 ]; then
+      echo "${SCRIPT_NAME}: not running the session, because the git configuration" \
+        "of ${skill_wc} defines a hook (hook.<name>.command), which git would run" \
+        "for the session's commits"
+      return 1
+    fi
+  done < "${work}/skill-git-dirs"
   if ! printf '#!/bin/sh\nexec %s %s "$@"\n' \
     "$(shell_word "${SCRIPT_DIR}/crreview-resolve-all-git")" \
     "$(shell_word "${work}/skill-git-dirs")" > "${skill_git}" \
@@ -499,6 +517,10 @@ run_skill() {
       set -- "$@" --add-dir "${skill_wc}"
     fi
   done < "${skill_wcs}"
+  if ! : > "${work}/session-started"; then
+    echo "${SCRIPT_NAME}: cannot create ${work}/session-started"
+    return 1
+  fi
   # The skill's files of questions and errors before the session.
   cut -f 2- "${skill_wcs}" | agent_todo_state > "${work}/agent-todo-before"
   # `command` bypasses a shell function named `claude`, which could add
@@ -550,22 +572,28 @@ Do not merge one branch into another." "${skill_related}"
 
 # Make each git command that this shell and its child processes run
 # afterward run no hook and no file system monitor, as
-# `crreview-resolve-all-git` does, by adding to the configuration that the
-# environment variables GIT_CONFIG_COUNT, GIT_CONFIG_KEY_n, and
-# GIT_CONFIG_VALUE_n give.  A hook can run a program that a session of the
-# skill wrote, as a hook of prek does with the prek.toml file of the working
-# tree, both during the session and afterward, as a pre-push hook does when
-# this command pushes the session's commits.
+# `crreview-resolve-all-git` does, by appending settings to the environment
+# variable GIT_CONFIG_PARAMETERS, where `git -c` puts its settings.  Git
+# reads that variable after every other source of configuration, including
+# GIT_CONFIG_COUNT, so the settings win over any earlier setting, also one
+# in an inherited GIT_CONFIG_PARAMETERS.  A hook can run a program that a
+# session of the skill wrote, as a hook of prek does with the prek.toml file
+# of the working tree, both during the session and afterward, as a pre-push
+# hook does when this command pushes the session's commits.  The settings
+# have the form 'KEY=VALUE', which git before 2.31 also reads.  If
+# GIT_CONFIG_PARAMETERS already ends with the settings, this function leaves
+# it unchanged.
 disable_git_hooks() {
-  disable_n="${GIT_CONFIG_COUNT:-0}"
-  eval "GIT_CONFIG_KEY_${disable_n}=core.hooksPath GIT_CONFIG_VALUE_${disable_n}=/dev/null"
-  export "GIT_CONFIG_KEY_${disable_n}" "GIT_CONFIG_VALUE_${disable_n}"
-  disable_n=$((disable_n + 1))
-  eval "GIT_CONFIG_KEY_${disable_n}=core.fsmonitor GIT_CONFIG_VALUE_${disable_n}="
-  export "GIT_CONFIG_KEY_${disable_n}" "GIT_CONFIG_VALUE_${disable_n}"
-  GIT_CONFIG_COUNT=$((disable_n + 1))
-  export GIT_CONFIG_COUNT
+  case "${GIT_CONFIG_PARAMETERS:-}" in
+    *"${disable_git_hooks_settings}") ;;
+    *) GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:+${GIT_CONFIG_PARAMETERS} }${disable_git_hooks_settings}" ;;
+  esac
+  export GIT_CONFIG_PARAMETERS
 }
+# The settings that disable_git_hooks appends to GIT_CONFIG_PARAMETERS.  An
+# empty `core.fsmonitor` means no monitor, also for git before 2.36, which
+# takes the value as the pathname of a hook.
+disable_git_hooks_settings="'core.hooksPath=/dev/null' 'core.fsmonitor='"
 
 # Print, one per line and sorted in the C locale, the untracked files that
 # are not ignored in the working tree $1, as `untracked_files` prints them.
@@ -905,6 +933,12 @@ while IFS="${tab}" read -r action url dir chosen <&3; do
           run_skill "${base}/${dir}" "${work}/skill-related" 2>&1
           echo "$?" > "${work}/run-status"
         } | print_with_header "===== ${dir}: instead, the crreview-resolve skill in a non-interactive session, for ${url}"
+        # run_skill runs in a subshell, so its call of disable_git_hooks
+        # does not last.  After a session, git runs no hook in this shell
+        # either, as for the runs of the later pull requests.
+        if [ -e "${work}/session-started" ]; then
+          disable_git_hooks
+        fi
         if [ "$(cat "${work}/run-status")" -ne 0 ]; then
           failed="${failed}${dir}
 "

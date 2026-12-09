@@ -376,10 +376,14 @@ The commands are:
   git only through [`crreview-resolve-all-git`](crreview-resolve-all-git),
   which rejects arguments that read or write files outside those
   directories.  Git runs no hooks for the session, nor for this command's
-  git commands after the session, because a hook, such as one of prek,
-  can run a program that the session wrote in the working tree.  So your
-  hooks, such as a pre-commit hook that checks formatting, do not check the
-  session's commits; the pull request's CI does.
+  git commands after the first session, including those for other pull
+  requests, because a hook, such as one of prek, can run a program that the
+  session wrote in the working tree.  So your hooks, such as a pre-commit
+  hook that checks formatting, do not check the session's commits; the pull
+  request's CI does.  The setting that turns off hooks, `core.hooksPath`,
+  does not turn off a hook that your git configuration defines through
+  `hook.<name>.command`, so no session runs where your configuration
+  defines one.
   After the session, this command checks the session's
   commits, pushes them, merges each fix into the branch of the pull request
   and into the branches of its dependents, and resolves the review threads.

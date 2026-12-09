@@ -56,7 +56,9 @@ sanitize_git_env "${work}"
 # arguments other than `--prerequisite-dir DIR` and `--dependent-dir DIR` to
 # ${work}/runs.log, and it writes each such DIR, relative to ${scan} if it is
 # in ${scan}, to ${work}/prerequisite-dirs/NAME or ${work}/dependent-dirs/NAME,
-# where NAME is the name of its directory.  With the sole argument
+# where NAME is the name of its directory.  It also runs the git hook
+# pre-push, if one exists, as a git command of `crreview-resolve` would run
+# a hook.  With the sole argument
 # `--resolve-printed`, it instead appends the name of its directory to
 # ${work}/resolve.log, removes the file in which `--print-comments` records
 # the printed comments, and exits with status 0.
@@ -180,6 +182,7 @@ while [ "\$#" -ne 0 ]; do
   esac
 done
 echo "\${dir}\${args}" >> "${work}/runs.log"
+git hook run --ignore-missing pre-push < /dev/null > /dev/null 2>&1 || true
 case "\${dir}" in
   *-fails)
     echo "crreview-resolve: failing in \${dir}" >&2
@@ -568,9 +571,11 @@ fi
 # A fix that the session commits in a prerequisite is pushed and merged into
 # the branch of the pull request, which is pushed and merged into the
 # dependent's branch, which is pushed, before the review threads are
-# resolved.  No git hook runs after the session starts, because a hook can
-# run a program that the session wrote.  Each hook appends its name to
-# ${work}/hooks.log.
+# resolved.  No git hook runs after the session starts, also not for the
+# runs of the later pull requests, because a hook can run a program that the
+# session wrote.  Each hook appends its name to ${work}/hooks.log.  The
+# command inherits the setting of core.hooksPath in GIT_CONFIG_PARAMETERS, as
+# from `git -c`, which outranks every other source of configuration.
 : > "${work}/resolve.log"
 : > "${work}/hooks.log"
 mkdir "${work}/hooks"
@@ -579,14 +584,12 @@ for hook in pre-commit commit-msg post-commit pre-merge-commit post-merge pre-pu
   printf '#!/bin/sh\necho %s >> "%s"\n' "${hook}" "${work}/hooks.log" > "${work}/hooks/${hook}"
   chmod +x "${work}/hooks/${hook}"
 done
-for dir in proj-branch-wt proj-branch-dependent-refuses proj-branch-later; do
-  git -C "${scan}/${dir}" config core.hooksPath "${work}/hooks"
-done
-output="$(FAKE_CLAUDE_COMMIT=proj-branch-wt "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+output="$(GIT_CONFIG_PARAMETERS="'core.hooksPath=${work}/hooks'" FAKE_CLAUDE_COMMIT=proj-branch-wt \
+  "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
 run_status="$?"
-for dir in proj-branch-wt proj-branch-dependent-refuses proj-branch-later; do
-  git -C "${scan}/${dir}" config --unset core.hooksPath
-done
+if ! grep -q -x -v session "${work}/hooks.log"; then
+  fail "no git hook ran before the session, so the test of hooks tests nothing"
+fi
 if ! grep -q -x session "${work}/hooks.log"; then
   fail "the session did not run, so the test of hooks tests nothing"
 fi
@@ -604,6 +607,27 @@ for branch in wt dependent later; do
 done
 if [ "$(cat "${work}/resolve.log")" != proj-branch-dependent-refuses ]; then
   fail "after a fix in a prerequisite, the review threads were resolved in: $(cat "${work}/resolve.log")"
+fi
+
+# A session does not run where the git configuration defines a hook, which
+# core.hooksPath does not turn off.  A release of git that does not support
+# such hooks ignores the keys.
+git -C "${scan}/proj-branch-wt" config hook.logger.event pre-commit
+git -C "${scan}/proj-branch-wt" config hook.logger.command "echo configured-hook >> '${work}/hooks.log'"
+: > "${work}/claude.log"
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+git -C "${scan}/proj-branch-wt" config --unset hook.logger.event
+git -C "${scan}/proj-branch-wt" config --unset hook.logger.command
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although the configuration defines a hook: ${output}"
+fi
+case "${output}" in
+  *"not running the session, because the git configuration of ${scan}/proj-branch-wt defines a hook (hook.<name>.command)"*) ;;
+  *) fail "the output does not report the hook that the configuration defines: ${output}" ;;
+esac
+if [ -s "${work}/claude.log" ]; then
+  fail "claude ran although the configuration defines a hook: $(cat "${work}/claude.log")"
 fi
 
 # A session does not run in a directory that has uncommitted changes.
