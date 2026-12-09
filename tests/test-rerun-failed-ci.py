@@ -1261,6 +1261,16 @@ class ClassifyTest(unittest.TestCase):
             ),
             ("We stopped hearing from agent Azure Pipelines 3.", None),
             ("The runner has received a shutdown signal.", None),
+            # An HTTP error that a Python program did not handle, unlike one that only made
+            # Python warn when it cleaned up the error.
+            (
+                (
+                    "Traceback (most recent call last):\n"
+                    '  File "/src/fetch.py", line 9, in <module>\n'
+                    "urllib.error.HTTPError: HTTP Error 503: Service Unavailable"
+                ),
+                None,
+            ),
             # A JVM crash, in a test's output that Gradle indents.
             (
                 (
@@ -1575,6 +1585,39 @@ class ClassifyTest(unittest.TestCase):
                 "      java.net.UnknownHostException\n"
                 "      java.net.URI\n"
                 "BUILD FAILED in 7m 52s"
+            ),
+            # A test of the handling of an HTTP error made Python warn when it cleaned up the
+            # error, after unittest's progress dots, but no test failed.
+            (
+                "........../usr/lib/python3.14/tempfile.py:484: ResourceWarning: Implicitly"
+                " cleaning up <HTTPError 503: 'Service Unavailable'>\n"
+                "  _warnings.warn(self.warn_message, ResourceWarning)\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # Python warned at shutdown, when it cleaned up an HTTP error, so the warning
+            # names no Python source file.
+            (
+                "sys:1: ResourceWarning: Implicitly cleaning up"
+                " <HTTPError 503: 'Service Unavailable'>\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # Python warned in a frozen module, whose name is not a file name.
+            (
+                "<frozen importlib._bootstrap>:488: DeprecationWarning: Service Unavailable\n"
+                "FAILED: test-env-vars-documented.sh"
+            ),
+            # `-W error` turned the warning into an exception, which fails every run.
+            (
+                "Traceback (most recent call last):\n"
+                '  File "/usr/lib/python3.14/tempfile.py", line 484, in _cleanup\n'
+                "ResourceWarning: Implicitly cleaning up <HTTPError 503: 'Service Unavailable'>"
+            ),
+            # pytest's `filterwarnings = error` turned the warning into a test failure.
+            (
+                "E   pytest.PytestUnraisableExceptionWarning: Exception ignored in: <function>\n"
+                "E   ResourceWarning: Implicitly cleaning up"
+                " <HTTPError 503: 'Service Unavailable'>\n"
+                "FAILED tests/test_fetch.py::test_503 - pytest.PytestUnraisableExceptionWarning"
             ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
