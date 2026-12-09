@@ -623,11 +623,12 @@ The commands are:
   reader can tell whether the pull request's own commits caused the error.
   For a GitHub Actions run of a `pull_request` event, which builds a merge
   of the pull request's head into its base, it names that commit only if the
-  job's log names the base, the clone holds the base, and the base has not
-  changed the file since the merge base of the head and the base, so that the
-  merge has the same file as the head has.  It omits that commit for a GitHub
-  Actions run of an event other than `pull_request`, `push`,
-  `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
+  job's log names the base, the clone holds the head and the base, the clone
+  is not shallow, the head and the base have exactly one merge base, and the
+  merge that `git merge-tree --write-tree` (git 2.38 or later) makes of the
+  head into the base has the same file as the head has.  It omits that
+  commit for a GitHub Actions run of an event other than `pull_request`,
+  `push`, `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
   commit for an Azure Pipelines build of a pull request, which builds a merge
   commit, unless the clone holds that commit; if the error is in a submodule
   or in another repository that the job cloned; and if the clone is shallow

@@ -3081,7 +3081,7 @@ def tree_path(file: str, commit: str) -> str | None:
     Args:
         file: the name of a source file in a compiler's diagnostic, such as
             "src/A.java" or "/checkout/src/A.java".
-        commit: the full hash of a commit, such as "d3cf9464bf...".
+        commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
 
     Returns:
         The first candidate that names a file in the tree of `commit`, in the repository
@@ -3134,7 +3134,9 @@ def tree_path(file: str, commit: str) -> str | None:
     return None
 
 
-def error_line_last_change(error: str, commit: str, merged_base: str | None = None) -> str | None:
+def error_line_last_change(
+    error: str, commit: str, get_merged_base: Callable[[], str | None] | None = None
+) -> str | None:
     """Return the description of the commit that last changed the line of `error`.
 
     The line is the one that `error` names, in the file that tree_path returns, as of
@@ -3143,19 +3145,23 @@ def error_line_last_change(error: str, commit: str, merged_base: str | None = No
     log` does not skip the commits that the git configuration variable
     blame.ignoreRevsFile lists.
 
-    If `merged_base` is not None, then the CI job built a merge of `commit` into
-    `merged_base`, and the line that `error` names is a line of that merge.  That line is
-    the line of the same number in `commit` if the merge has the same file as `commit`
-    has, as merge_keeps_file determines.  If it does not, this returns None.
+    If `get_merged_base` is not None, then the CI job built a merge of `commit` into the
+    commit that `get_merged_base` returns, and the line that `error` names is a line of
+    that merge.  That line is the line of the same number in `commit` if the merge has
+    the same file as `commit` has, as merge_keeps_file determines.  If it does not, this
+    returns None.  A call of `get_merged_base` can be costly, so this calls it only if
+    tree_path finds the file and the clone is not shallow.
 
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
             "src/A.java:12: error: cannot find symbol".
         commit: the full hash of the commit that the CI job that reported `error`
-            built, or of the head commit that the job merged into `merged_base`, such as
-            "d3cf9464bf...".
-        merged_base: the full hash of the commit into which the CI job merged `commit`,
-            such as "95251ff41f...", or None if the job built `commit` itself.
+            built, or of the head commit that the job merged into the commit that
+            `get_merged_base` returns, such as "d3cf9464bf...".
+        get_merged_base: a function of no arguments that returns the full hash of the
+            commit into which the CI job merged `commit`, such as "95251ff41f...", or
+            None if it cannot tell which commit; or None if the job built `commit`
+            itself.
 
     Returns:
         "commit ", the first 10 hexadecimal digits of the hash of the commit that last
@@ -3165,8 +3171,8 @@ def error_line_last_change(error: str, commit: str, merged_base: str | None = No
         no line, if tree_path returns None, if the file has fewer lines than the line
         number, if git fails, if the clone is shallow and its history ends before the
         commit that last changed the line, so that git cannot name that commit, or if
-        `merged_base` is not None and either the clone is shallow or
-        merge_keeps_file returns False.
+        `get_merged_base` is not None and the clone is shallow, `get_merged_base`
+        returns None, or merge_keeps_file returns False.
     """
     location = SourceLocation.from_diagnostic(error)
     if not COMMIT_HASH_RE.fullmatch(commit) or not location:
@@ -3178,10 +3184,12 @@ def error_line_last_change(error: str, commit: str, merged_base: str | None = No
     if repository is None:
         return None
     top_level, shallow = repository.splitlines()
-    if merged_base is not None and (
-        shallow != "false" or not merge_keeps_file(commit, merged_base, path)
-    ):
-        return None
+    if get_merged_base is not None:
+        if shallow != "false":
+            return None
+        merged_base = get_merged_base()
+        if merged_base is None or not merge_keeps_file(commit, merged_base, location.file, path):
+            return None
     line = location.line
     # `git log -L` resolves the file's name from the current directory.
     output = git_output(
@@ -3202,35 +3210,45 @@ def error_line_last_change(error: str, commit: str, merged_base: str | None = No
     return f"commit {hash_[:10]} ({summary}) last changed line {line}"
 
 
-def merge_keeps_file(head: str, base: str, path: str) -> bool:
+def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
     """Return True if a merge of `head` into `base` has the same file `path` as `head` has.
 
-    That is so if `head` and `base` have exactly one merge base, in the repository of the
-    current directory, and `base` has the same file `path` as that merge base has (or
-    neither has the file).  A three-way merge then takes the file from `head`.  If `head`
-    and `base` have more than one merge base, as after criss-cross merges, git and GitHub
-    can merge them in different ways, so this returns False.
+    The merge is the one that `git merge-tree --write-tree` makes, in the repository of
+    the current directory.  Like the merge that GitHub makes for a pull request, it
+    detects renames, so it can change `path` even if `base` has no file `path`, as when
+    `head` renamed a file to `path` and `base` changed that file under its old name.  If
+    `head` and `base` have more than one merge base, as after criss-cross merges, git and
+    GitHub can merge them in different ways, so this returns False.  This also returns
+    False if tree_path resolves `file` in the merge to a path other than `path`, as it
+    does if `base` added a file whose name is a longer suffix of `file`.
 
     Args:
         head: the full hash of a commit, such as "d3cf9464bf...".
         base: the full hash of the commit into which a merge merged `head`.
-        path: the name of a file in the tree of `head`, relative to the top-level
-            directory of the repository, such as "src/A.java".
+        file: the name of a source file in a compiler's diagnostic, such as
+            "/checkout/src/A.java".
+        path: the name to which tree_path resolves `file` in the tree of `head`, such as
+            "src/A.java".
 
     Returns:
-        True if the merge has the same file `path` as `head` has.  False if it might not,
-        or if the repository does not hold `head` or `base`.
+        True if tree_path resolves `file` to `path` in the merge and the merge has the
+        same file `path` as `head` has.  False if it might not, if the merge has
+        conflicts, if git is older than 2.38, which introduced `git merge-tree
+        --write-tree`, or if the repository does not hold `head` or `base`.
     """
     if not COMMIT_HASH_RE.fullmatch(base):
         return False
     merge_bases = git_output(["merge-base", "--all", head, base])
     if merge_bases is None or len(merge_bases.split()) != 1:
         return False
+    # `git merge-tree` exits with status 1, so git_output returns None, if the merge has
+    # conflicts.  Otherwise it writes only the hash of the merge's tree.
+    merged = git_output(["merge-tree", "--write-tree", head, base])
+    if merged is None or tree_path(file, merged.strip()) != path:
+        return False
     # `git diff --quiet` exits with status 1, so git_output returns None, if the file
     # differs.
-    unchanged = git_output(
-        ["diff", "--quiet", merge_bases.strip(), base, "--", f":(top,literal){path}"]
-    )
+    unchanged = git_output(["diff", "--quiet", head, merged.strip(), "--", f":(top,literal){path}"])
     return unchanged is not None
 
 
@@ -4301,7 +4319,7 @@ class Rerunner:
         examination: LogExamination,
         timed_out: bool = False,
         commit: str | None = None,
-        merged_base: str | None = None,
+        get_merged_base: Callable[[], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -4311,9 +4329,8 @@ class Rerunner:
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
         the line of examination.error, as error_line_last_change returns it for `commit`
-        and `merged_base`.  If
-        examination.test_failure is not None, it follows on another line, after
-        "    first test failure: ".
+        and `get_merged_base`.  If examination.test_failure is not None, it follows on
+        another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -4324,14 +4341,15 @@ class Rerunner:
             examination: what the job's log shows, as examine_log returns it.
             timed_out: True if the job ran longer than its time limit.
             commit: the full hash of the commit that the job built, or of the head commit
-                that the job merged into `merged_base`, such as "d3cf9464bf...", or None if
-                it is unknown.
-            merged_base: the full hash of the commit into which the job merged `commit`,
-                or None if the job built `commit` itself.
+                that the job merged into the commit that `get_merged_base` returns, such as
+                "d3cf9464bf...", or None if it is unknown.
+            get_merged_base: a function of no arguments that returns the full hash of the
+                commit into which the job merged `commit`, or None if it cannot tell
+                which commit; or None if the job built `commit` itself.
         """
         if commit and examination.error:
             examination = examination._replace(
-                last_change=error_line_last_change(examination.error, commit, merged_base)
+                last_change=error_line_last_change(examination.error, commit, get_merged_base)
             )
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
@@ -5449,22 +5467,19 @@ class Rerunner:
                 # The annotation that shows that a job timed out is a readable log.
                 if log.read or timed_out:
                     commit = run_json.get("head_sha")
-                    merged_base = None
+                    get_merged_base = None
                     if run_json.get("event") == "pull_request":
-                        # Reading the job's whole log costs a request, so this reads it
-                        # only if the clone holds the head commit.
-                        if (
-                            commit
-                            and examination.error
-                            and git_output(["cat-file", "-e", f"{commit}^{{commit}}"]) is not None
-                        ):
-                            merged_base = gha_merged_base(repo, job["id"], commit)
-                        if merged_base is None:
-                            commit = None
+                        if commit:
+                            # gha_merged_base reads the job's whole log, which costs a
+                            # request, so error_line_last_change calls it only if it can
+                            # use the base.
+                            get_merged_base = functools.partial(
+                                gha_merged_base, repo, job["id"], commit
+                            )
                     elif run_json.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
                         commit = None
                     self.report_real_failure(
-                        job["name"], examination, timed_out, commit, merged_base
+                        job["name"], examination, timed_out, commit, get_merged_base
                     )
                     record_job_failed_steps()
                     if self.stopped:
