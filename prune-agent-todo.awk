@@ -101,10 +101,13 @@ function has_rerun_advice(i) {
 }
 
 # Returns 1 if HEADING is the heading of an entry about a failed build of a
-# working tree, and 0 otherwise.  `merge_build_push` gives the task of such an
-# entry in one of two forms:  "Fix the build after merging branch 'main'", or,
-# when the build already failed before the merges, "Fix the build, which
-# already failed at commit 1a2b3c4 before merging branch 'main'".
+# working tree, and 0 otherwise.  The task that `merge_build_push` gives such
+# an entry starts with "Fix the build after", as in "Fix the build after merging
+# branch 'main'" or "Fix the build after merges", or, when the build already
+# failed before the merges, with "Fix the build, which already failed at commit
+# C before", as in "Fix the build, which already failed at commit 1a2b3c4 before
+# merging branch 'main'" or "Fix the build, which already failed at commit
+# 1a2b3c4 before the merges".
 function is_build_heading(heading) {
   return starts_with(heading, "## Fix the build ") \
     || starts_with(heading, "## Fix the build, ")
