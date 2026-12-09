@@ -634,9 +634,10 @@ The commands are:
   commit for a GitHub Actions run of an event other than `pull_request`,
   `push`, `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
   commit for an Azure Pipelines build of a pull request, which builds a merge
-  commit, unless the clone holds that commit; if the error is in a submodule
-  or in another repository that the job cloned; and if the clone is shallow
-  and its history ends before the commit that last changed the line.
+  commit, unless the clone holds that commit.
+  It omits that commit, too, if the error is in a submodule or in another
+  repository that the job cloned, or if the clone is shallow and its
+  history ends before the commit that last changed the line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some

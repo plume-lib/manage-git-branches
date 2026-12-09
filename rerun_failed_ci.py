@@ -373,11 +373,12 @@ d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git lo
 the commit that the job built to learn which commit last changed the line.  The suffix
 tells a reader whether the pull request's own commits caused the error, or another
 commit did, such as one that the pull request's branch merged from another branch.  If
-the error names its file by a relative name of a file in the built commit's tree, that
-is the file.  Otherwise, the file is the one in the tree whose name is the longest
-suffix of the error's name that starts after a "/" and that has at least two components
-(a directory and a file), as "src/A.java" for "/checkout/src/A.java", a name that
-CI_WORKSPACE_RE does not shorten.  The commit that the job built is the commit that an
+the error names its file by a relative name, without a ".." component, of a file in the
+built commit's tree, that is the file.  Otherwise, the file is the one in the tree whose
+name is the longest suffix of the error's name that starts after a "/", after the last
+".." component if any, and that has at least two components (a directory and a file),
+as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
+shorten, or for "../src/A.java".  The commit that the job built is the commit that an
 Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
 ("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
 GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
@@ -509,6 +510,7 @@ import itertools
 import json
 import operator
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -3110,14 +3112,17 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
-    The candidates are, in order:  `file` itself, if it is a relative name; then each
-    suffix of `file` that starts after a "/" and that has at least two components (a
-    directory and a file), longest first, as "checkout/lib/src/A.java", "lib/src/A.java",
-    and "src/A.java" for "/checkout/lib/src/A.java".  A compiler can name a file by its
-    absolute name on a CI service's runner, whose prefix CI_WORKSPACE_RE does not match,
-    as in a container whose working directory is the repository.  This function ignores
-    a leading "file://" and a leading Windows drive letter, and it treats a backslash as
-    "/".
+    This function first resolves each ".." component of `file` that follows a directory,
+    as "mod/build/../src/A.java" becomes "mod/src/A.java".  The candidates are, in order:
+    the resolved name itself, if it is a relative name without a leading ".." component;
+    then each suffix of the resolved name that starts after a "/", after the leading ".."
+    components if any, and that has at least two components (a directory and a file),
+    longest first, as "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
+    "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
+    name a file by its absolute name on a CI service's runner, whose prefix
+    CI_WORKSPACE_RE does not match, as in a container whose working directory is the
+    repository.  This function ignores a leading "file://" and a leading Windows drive
+    letter, and it treats a backslash as "/".
 
     Args:
         file: the name of a source file in a compiler's diagnostic, such as
@@ -3138,10 +3143,21 @@ def tree_path(file: str, commit: str) -> str | None:
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
         name = name[drive.end() :]
-    absolute = name.startswith("/")
-    parts = [part for part in name.split("/") if part not in {"", "."}]
-    candidates = [] if absolute or not parts else ["/".join(parts)]
-    candidates += ["/".join(parts[i:]) for i in range(0 if absolute else 1, len(parts) - 1)]
+    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
+    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
+    parts = [part for part in posixpath.normpath(name).split("/") if part not in {"", "."}]
+    # True if `name` itself is a candidate:  a relative name without a leading ".."
+    # component.  A name with a leading ".." component, as "../src/A.java" from a compiler
+    # that runs in a subdirectory, names a file relative to an unknown directory, as an
+    # absolute name does.  git rejects a path that starts with "..", because the path is
+    # outside the repository, so the candidates start after the leading ".." components.
+    name_is_candidate = not name.startswith("/") and ".." not in parts
+    while parts and parts[0] == "..":
+        parts = parts[1:]
+    candidates = ["/".join(parts)] if name_is_candidate and parts else []
+    candidates += [
+        "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
+    ]
     if not candidates:
         return None
     # Each candidate, preceded by each of its directories, as "src" and then "src/A.java".
@@ -3154,20 +3170,26 @@ def tree_path(file: str, commit: str) -> str | None:
         )
     )
     output = git_output(
-        ["cat-file", "--batch-check=%(objecttype)"],
-        "".join(f"{commit}:{query}\n" for query in queries),
+        ["--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", *queries]
     )
     if output is None:
         return None
-    # cat-file writes "blob" for a file, "tree" for a directory, and, for a submodule,
-    # "commit" if the repository holds the submodule's commit and "HASH submodule" if not.
-    kinds = dict(zip(queries, output.splitlines()))
+    # Each entry is "MODE TYPE HASH", a tab, and the path, where TYPE is "blob" for a file
+    # and "commit" for a submodule, whether or not the repository holds the submodule's
+    # commit.  ls-tree omits a path that is not in the tree.  `git cat-file --batch-check`
+    # would not do:  older versions of git report a submodule whose commit the repository
+    # does not hold as "missing", as they report a path that is not in the tree.
+    kinds = {
+        path: info.split(" ")[1]
+        for entry in output.split("\0")
+        if entry
+        for info, path in [entry.split("\t", 1)]
+    }
     for candidate in candidates:
         directories = candidate.split("/")[:-1]
         if any(
-            kind == "commit" or kind.endswith(" submodule")
+            kinds.get("/".join(directories[:end])) == "commit"
             for end in range(1, len(directories) + 1)
-            for kind in [kinds.get("/".join(directories[:end]), "")]
         ):
             return None
         if kinds.get(candidate) == "blob":
