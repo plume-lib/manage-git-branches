@@ -109,7 +109,8 @@ for branch in clean dirty unpushed both several1 several2 host inside \
   stashed detached localtag corrupt stale lockedstale envgitdir indexfile wthost \
   squashed empty landedwaived landedforced savedchange partlysaved deletion \
   chmodded localsaved submodulesaved manytags savedcommit reverted copied \
-  overwritten partlysavedcommits stashsaved stashuntracked subignored; do
+  overwritten partlysavedcommits stashsaved stashuntracked subignored \
+  deletedunlanded deletedsquashed otherdeleted unaskable; do
   git -C "${work}/seed" push -q origin "main:refs/heads/${branch}"
 done
 
@@ -441,6 +442,72 @@ check_message 'work after a squash-merge' \
 git -C "${squashed}" reset -q --hard HEAD~1
 run_command 'a squash-merged branch' 0 "${squashed}"
 check_gone 'a squash-merged branch' "${squashed}"
+
+# A remote-tracking ref whose branch was deleted in the remote holds commits
+# that the remote no longer has, and `rm -rf` deletes the ref, so it does not
+# count as holding them.  That is what a pull request that was closed without
+# landing, and whose branch was then deleted, leaves behind, before the clone
+# prunes its remote-tracking refs.
+deletedunlanded="$(make_clone deletedunlanded)"
+echo "work that never landed" > "${deletedunlanded}/unlanded.txt"
+git -C "${deletedunlanded}" add unlanded.txt
+git -C "${deletedunlanded}" commit -q -m "Work that never landed"
+git -C "${deletedunlanded}" push -q origin deletedunlanded
+git --git-dir="${remote}" branch -q -D deletedunlanded
+run_command 'a stale remote-tracking ref' 1 "${deletedunlanded}"
+check_present 'a stale remote-tracking ref' "${deletedunlanded}"
+check_message 'a stale remote-tracking ref' \
+  "refusing to remove ${deletedunlanded}: 1 commit(s) are on no remote-tracking ref or tag; re-run with --force-unpushed"
+check_line 'a stale remote-tracking ref' \
+  "git-remove-branch-directory: ${deletedunlanded}: remote-tracking ref(s) origin/deletedunlanded hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+run_command 'a stale remote-tracking ref, waived' 0 --force-unpushed \
+  "${deletedunlanded}"
+check_gone 'a stale remote-tracking ref, waived' "${deletedunlanded}"
+
+# But a squash-merged branch whose remote branch was then deleted is removed,
+# though only a stale remote-tracking ref holds its commits.
+deletedsquashed="$(make_clone deletedsquashed)"
+echo "work to land" > "${deletedsquashed}/deletedsquashed.txt"
+git -C "${deletedsquashed}" add deletedsquashed.txt
+git -C "${deletedsquashed}" commit -q -m "Work to squash-merge"
+git -C "${deletedsquashed}" push -q origin deletedsquashed
+squash_merge "${deletedsquashed}"
+git --git-dir="${remote}" branch -q -D deletedsquashed
+run_command 'a squash-merged branch with a stale remote-tracking ref' 0 \
+  "${deletedsquashed}"
+check_gone 'a squash-merged branch with a stale remote-tracking ref' \
+  "${deletedsquashed}"
+
+# A stale remote-tracking ref of a branch that the clone does not have holds
+# none of the clone's own work, so it does not prevent the removal.
+otherdeleted="$(make_clone otherdeleted)"
+git -C "${work}/seed" fetch -q origin otherdeleted
+git -C "${work}/seed" checkout -q -b otherdeleted FETCH_HEAD
+echo "someone else's work" > "${work}/seed/other.txt"
+git -C "${work}/seed" add other.txt
+git -C "${work}/seed" commit -q -m "Someone else's work"
+git -C "${work}/seed" push -q origin otherdeleted
+git -C "${work}/seed" checkout -q main
+git -C "${work}/seed" branch -q -D otherdeleted
+git -C "${otherdeleted}" fetch -q origin
+git -C "${otherdeleted}" checkout -q -b local-other origin/main
+git -C "${otherdeleted}" branch -q -D otherdeleted
+git --git-dir="${remote}" branch -q -D otherdeleted
+run_command "a stale remote-tracking ref of another's branch" 0 "${otherdeleted}"
+check_gone "a stale remote-tracking ref of another's branch" "${otherdeleted}"
+
+# A remote that cannot be asked might no longer have any of the branches of
+# its remote-tracking refs, so none of them holds commits.
+unaskable="$(make_clone unaskable)"
+echo "pushed work" > "${unaskable}/unaskable.txt"
+git -C "${unaskable}" add unaskable.txt
+git -C "${unaskable}" commit -q -m "Pushed work"
+git -C "${unaskable}" push -q origin unaskable
+git -C "${unaskable}" remote set-url origin "${work}/no-such-repository.git"
+run_command 'a remote that cannot be asked' 1 "${unaskable}"
+check_present 'a remote that cannot be asked' "${unaskable}"
+check_message 'a remote that cannot be asked' \
+  "git-remove-branch-directory: ${unaskable}: cannot ask remote origin which branches it has, so none of its remote-tracking refs counts as holding commits: "
 
 # A waiver reports every commit that it deletes, including those whose
 # changes have landed.

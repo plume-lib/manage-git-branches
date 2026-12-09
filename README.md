@@ -525,6 +525,10 @@ The commands are:
   Removes a branch directory (a directory that holds a branch's working
   tree, or one that holds nothing of value, such as a directory that
   `git-orphaned-branches` reports), unless the removal would lose work.
+  Removing a clone loses no commit that a tag or a remote-tracking ref holds,
+  or whose changes have landed.  A remote-tracking ref counts only if its
+  branch still exists in its remote:  `rm -rf` deletes the ref along with the
+  clone, so a ref whose branch was deleted holds nothing that survives.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in

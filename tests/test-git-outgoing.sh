@@ -596,6 +596,39 @@ for filter in blob:none tree:0; do
   fi
 done
 
+# A branch whose remote branch was squash-merged and deleted, in a clone that
+# has not pruned its remote-tracking refs:  the leftover `origin/stalesq`
+# holds the branch's commits, so the branch is not examined, and is not
+# omitted, unless `--ignore-ref` names that ref.
+git -C "${clone}" branch -q stalesq origin/main
+git -C "${clone}" worktree add -q "${testdir}/myrepo-branch-stalesq" stalesq
+commit_file "${testdir}/myrepo-branch-stalesq" stale.txt 'stale' 'Stale commit'
+git -C "${clone}" push -q origin stalesq
+git -C "${upstream_work}" pull -q origin main
+git -C "${upstream_work}" fetch -q origin stalesq
+git -C "${upstream_work}" merge -q --squash FETCH_HEAD > /dev/null 2>&1
+git -C "${upstream_work}" commit -q -m 'Squash-merged stalesq'
+git -C "${upstream_work}" push -q origin main
+git -C "${upstream_work}" push -q origin --delete stalesq
+git -C "${clone}" fetch -q origin
+omitted="$(cd "${clone}" && "${GIT_OUTGOING}" --only-branch stalesq --omitted 2> "${testdir}/errors")"
+if [ -n "${omitted}" ] || [ -s "${testdir}/errors" ]; then
+  fail "a leftover remote-tracking ref: printed [${omitted}], expected nothing: $(cat "${testdir}/errors")"
+fi
+omitted="$(cd "${clone}" && "${GIT_OUTGOING}" --only-branch stalesq \
+  --ignore-ref refs/remotes/origin/stalesq --omitted 2> "${testdir}/errors")"
+if [ "${omitted}" != refs/heads/stalesq ] || [ -s "${testdir}/errors" ]; then
+  fail "--ignore-ref: printed [${omitted}], expected [refs/heads/stalesq]: $(cat "${testdir}/errors")"
+fi
+# Without `--omitted`, the ignored ref does not hide the commits of a branch
+# that is not omitted.
+commit_file "${testdir}/myrepo-branch-stalesq" stale.txt 'stale2' 'Later stale commit'
+expect_outgoing '--ignore-ref, a later commit' 'Stale commit
+Later stale commit' --only-branch stalesq --ignore-ref=refs/remotes/origin/stalesq
+if (cd "${clone}" && "${GIT_OUTGOING}" --ignore-ref origin/stalesq --omitted) > /dev/null 2>&1; then
+  fail '--ignore-ref with a short ref name: expected a failure status'
+fi
+
 # Outside a git repository, the command fails.
 if (cd "${testdir}" && "${GIT_OUTGOING}") > /dev/null 2>&1; then
   fail 'outside a repository: expected a failure status'

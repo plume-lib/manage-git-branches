@@ -68,8 +68,11 @@ is_deleted_branch_tracking_refs() {
 ## may be a leftover from a different branch of the same name, which someone
 ## else pushed and deleted and which this clone never pruned.  A sign is a
 ## reflog entry that records a push.  So is a remote-tracking ref that is at
-## the same commit as the branch:  even if that ref is a leftover, the branch
-## holds no work that the remote lacks.
+## the same commit as the branch:  even if that ref is a leftover, the remote
+## had the branch's commit.  Whether the remote, or some other ref, still holds
+## it is for `git-remove-branch-directory` to ask before it removes the clone,
+## because a remote-tracking ref whose branch was deleted holds nothing that
+## survives the clone.
 is_deleted_branch_was_pushed() {
   is_deleted_branch_was_pushed_candidates="$(
     is_deleted_branch_tracking_refs "$1" "$2" "refs/heads/$3"
