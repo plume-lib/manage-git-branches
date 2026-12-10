@@ -4415,6 +4415,16 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 "hook gradle-spotless modified files",
             ),
+            # The same, as `gh run view` prints it, with the escape character in caret
+            # notation.
+            (
+                (
+                    "spotless formatting^[[32m.......^[[39m^[[31;7mFailed^[[0m\n"
+                    "^[[2m- hook id: gradle-spotless^[[0m\n"
+                    "^[[2m- files were modified by this hook^[[0m\n"
+                ),
+                "hook gradle-spotless modified files",
+            ),
             # A hook that is not a formatter.
             (
                 (
@@ -4435,6 +4445,59 @@ class ExamineLogTest(unittest.TestCase):
         ]:
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).formatting, expected)
+
+    def test_failed_hooks(self) -> None:
+        """Each pre-commit or prek hook that failed is named once."""
+        for log, expected in [
+            (
+                (
+                    "ruff..............Passed\n"
+                    "ruff format.......Failed\n- hook id: ruff-format\n"
+                    "- files were modified by this hook\n\n1 file reformatted\n"
+                    "shellcheck........Failed\n- hook id: shellcheck\n- exit code: 1\n"
+                ),
+                "failed hooks: ruff-format, shellcheck",
+            ),
+            # As `gh run view` prints it, with the escape character in caret notation.
+            (
+                (
+                    "spotless formatting^[[32m.......^[[39m^[[31;7mFailed^[[0m\n"
+                    "^[[2m- hook id: gradle-spotless^[[0m\n"
+                    "^[[2m- files were modified by this hook^[[0m\n"
+                ),
+                "failed hooks: gradle-spotless",
+            ),
+            # A hook that failed in two runs of prek is named once.
+            (
+                (
+                    "ruff..............Failed\n- hook id: ruff\n- exit code: 1\n"
+                    "ruff..............Failed\n- hook id: ruff\n- exit code: 1\n"
+                ),
+                "failed hooks: ruff",
+            ),
+            # The text names only the hooks that fit in 200 characters, each id whole.
+            (
+                "".join(f"hook {i}.....Failed\n- hook id: hook-{i:02}\n" for i in range(1, 26)),
+                "failed hooks: " + ", ".join(f"hook-{i:02}" for i in range(1, 20)) + ", and 6 more",
+            ),
+            # With `--verbose`, prek names a hook that passed, too.
+            ("ruff..............Passed\n- hook id: ruff\n- duration: 0.1s\n", None),
+            ("Test failed\n- hook id: ruff\n", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).hooks, expected)
+
+    def test_failed_hooks_suffix(self) -> None:
+        """The failed hooks follow the formatting check's failure in the suffix."""
+        log = (
+            "spotless formatting.......Failed\n- hook id: gradle-spotless\n"
+            "- files were modified by this hook\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.examine_log(log).not_transient_suffix(),
+            "; formatting check failed: hook gradle-spotless modified files"
+            "; failed hooks: gradle-spotless",
+        )
 
     def test_script_group_named_run(self) -> None:
         """A group that a step's script opens is examined, even a group named "Run ..."."""
