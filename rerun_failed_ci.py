@@ -322,21 +322,33 @@ the pull request are still running.
 If the log of a failed job contains a line that shows that a formatting check failed,
 such as Spotless's "The following files had format violations:", then the job did not
 fail transiently, even if another line of its log shows a transient failure, because a
-rerun would fail the same way.  The job's line ends with "; formatting check failed: "
+rerun would fail the same way.  The job's line includes "; formatting check failed: "
 and the first line of the log that shows it, as in "  build: not transient; formatting
 check failed: The following files had format violations:".  FORMATTING_RE below matches
 such a line.  If instead a pre-commit or prek hook that formats code changed files, the
-job's line ends with "; formatting check failed: hook HOOK-ID modified files", as in
+job's line includes "; formatting check failed: hook HOOK-ID modified files", as in
 "hook ruff-format modified files".  A caller can use the suffix to tell that some
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
+
+If the log of a job that did not fail transiently shows that a pre-commit or prek hook
+failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
+the job's line includes "; failed hooks: " and the id of each hook that failed, each
+id once, as in "  prek: not transient; formatting check failed: hook gradle-spotless
+modified files; failed hooks: gradle-spotless, shellcheck".  If naming every hook would
+exceed 200 characters, the suffix names only as many of the first hooks as fit, followed
+by ", and N more".  This suffix follows any "; formatting check failed: " suffix and
+precedes the suffixes that are described below.  `gh run view`, from which this command
+reads the log of a GitHub Actions job, prints the escape character of a color code in
+caret notation, as in "^[[2m- hook id: ruff^[[0m"; this command ignores such color
+codes in the lines that show that a hook failed or changed files.
 
 If the log of a failed job contains a line in which a compiler reports an error in a
 source file, such as javac's "src/A.java:12: error: cannot find symbol", then the job
 did not fail transiently, even if another line of its log shows a transient failure,
 because a rerun would fail the same way.  Fixing the code, rather than rerunning the
-job, fixes such a failure, and pushing the fix starts a new CI run.  The job's line ends
-with "; error: " and the first such line of the log, as in "  build: not transient;
+job, fixes such a failure, and pushing the fix starts a new CI run.  The job's line
+includes "; error: " and the first such line of the log, as in "  build: not transient;
 error: src/A.java:12: error: cannot find symbol", so that a reader learns what failed
 without reading the log.  If the job's line also reports that a formatting check
 failed, then "; error: " follows that report.  The suffix omits the directory that holds
@@ -381,29 +393,50 @@ built commit's tree, that is the file.  Otherwise, the file is the one in the tr
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
-shorten, or for "../src/A.java".  The commit that the job built is the commit that an
-Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
-("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
-GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
-builds a merge of the pull request's head into its base, which a clone rarely holds.  The
-log of the job's checkout step names the base, and this command reads the job's whole log
-to learn it, if the clone holds the head commit.  If the base has the same file as the
-merge base of the head and the base has, then the merge has the same file as the head
-has, and this command names the commit that last changed the line of that number in the
-head commit.  Otherwise, a change to the base can have moved the line within the file, so
-that the line of that number in the head commit differs from the line that the error
-names, and this command omits the suffix.  It also omits the suffix if the log names no
-base, or if the clone does not hold the base or is shallow.  This command likewise omits
-the suffix for an Azure Pipelines build of a pull request, which also builds a merge
-commit, unless the clone holds that commit.  This command also omits the suffix if no
-file of the built commit's tree has the name; if the error names a file in a submodule,
-or in another repository that a GitHub Actions job cloned beside its own, as in
-"/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer lines than the line number; or
-if the clone is shallow and its history ends before the commit that last changed the
-line, so that git cannot name that commit.
+shorten, or for "../src/A.java".  If the error names its file by a bare name, as in
+"A.java:12: error: [assignment] ..." from the Checker Framework's tests of diagnostics,
+and the top-level directory of the tree holds no file of that name, then the file is the
+one file in the tree, in any directory, that has that name.  The commit that the job
+built is the commit that an Azure Pipelines build names ("sourceVersion"), the commit
+that a CircleCI job names ("vcs_revision"), or the head commit of a GitHub Actions
+workflow run for an event that GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run
+for a "pull_request" event builds a merge of the pull request's head into its base,
+which a clone rarely holds.  The log of the job's checkout step names the base, and this
+command reads the job's whole log to learn it, if the clone holds the head commit.  If
+the base has the same file as the merge base of the head and the base has, then the
+merge has the same file as the head has, and this command names the commit that last
+changed the line of that number in the head commit.  Otherwise, a change to the base can
+have moved the line within the file, so that the line of that number in the head commit
+differs from the line that the error names, and this command omits the suffix.  It also
+omits the suffix if the log names no base, or if the clone does not hold the base or is
+shallow.  This command likewise omits the suffix for an Azure Pipelines build of a pull
+request, which also builds a merge commit, unless the clone holds that commit.  This
+command also omits the suffix if no file of the built commit's tree has the name; if the
+error names its file by a bare name that more than one file of the tree has; if the
+error names a file in a submodule, or in another repository that a GitHub Actions job
+cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer
+lines than the line number; or if the clone is shallow and its history ends before the
+commit that last changed the line, so that git cannot name that commit.
+
+`ci-lint-diff` treats as changed each line near a line that the pull request changes
+(within 2 lines, by default), so it can print a diagnostic on a line that the pull
+request does not change.  If `ci-lint-diff` printed the error and this command is
+examining the checks of a pull request, then this command determines whether the base
+commit descends from the commit that last changed the line but not from the commit that
+the job tested, so that the pull request's own commits do not change the line.  If it
+does, then ", which the pull request's base branch holds," follows the commit's subject,
+and ", so the pull request does not change that line, and ci-lint-diff reported the
+error because the pull request changes a nearby line" follows the line number, as in
+"commit 94173a4b03 (Reformat), which the pull request's base branch holds, last changed
+line 2499, so the pull request does not change that line, and ci-lint-diff reported the
+error because the pull request changes a nearby line".  The base branch might have the
+same diagnostic, or a change of the pull request elsewhere might cause it.  The base
+commit is the commit into which the job merged the pull request, if the job built such a
+merge, or else the head commit of the pull request's base branch, as `gh pr view` names
+it.  The clone must hold the base commit.
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
-failed, which starts with "* What went wrong:", then the job's line ends with "; Gradle
+failed, which starts with "* What went wrong:", then the job's line includes "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
 none, the first of the report's details, as in "  typecheck: not transient; Gradle task
 :framework:checkInterning failed: /src/CFAbstractStore.java:1220: error:
@@ -481,10 +514,11 @@ With `--classify`, this command reruns nothing and contacts no server other than
 public repositories, such as Maven Central, where Gradle or Maven searched for an
 artifact that it did not find.  It reads each LOG-FILE (or standard input), and for each
 one that shows a transient failure, it prints the line that shows it.  For each one that
-shows no transient failure but shows that a formatting check failed, that a compiler
-reported an error, that `ci-lint-diff` printed a compiler's warning, or that a Gradle
-build failed, it prints "not transient" and the suffixes "; formatting check failed: ",
-"; error: ", "; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
+shows no transient failure but shows that a formatting check failed, that a pre-commit
+or prek hook failed, that a compiler reported an error, that `ci-lint-diff` printed a
+compiler's warning, or that a Gradle build failed, it prints "not transient" and the
+suffixes "; formatting check failed: ", "; failed hooks: ", "; error: ",
+"; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
 (or "; Gradle build failed: "), and "; failed tests: " that are described above,
 as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
 line that starts with "    first test failure: " that is described above.  It does not
@@ -639,7 +673,18 @@ FORMATTER_HOOK_RE = re.compile(
     r"\s*- hook id: (\S*(?:format|fmt|spotless)\S*|autopep8|black|isort|prettier|yapf)\s*$"
 )
 # Matches the line in which pre-commit or prek names a hook, as in "- hook id: ruff".
-HOOK_ID_RE = re.compile(r"\s*- hook id: ")
+# Group 1 is the hook's id, as in "ruff".
+HOOK_ID_RE = re.compile(r"\s*- hook id: (\S+)")
+# Matches the line in which pre-commit or prek reports that a hook failed, as in
+# "ruff..............Failed".  The line that HOOK_ID_RE matches follows it.
+HOOK_FAILED_RE = re.compile(r"\.Failed\s*$")
+# Matches a color code (an SGR control sequence) in caret notation, as `gh run view`
+# prints it, such as "^[[2m" or "^[[31;7m".  `gh` prints the escape character as "^["
+# (a caret and a bracket), and `normalize-log` removes only the escape sequences that
+# start with the escape character itself, so pre-commit and prek lines such as
+# "^[[2m- hook id: ruff^[[0m" keep their color codes.  This does not match text such as
+# "^[[:space:]]".
+CARET_COLOR_RE = re.compile(r"\^\[\[[0-9;]*m")
 
 # Matches the line in which Gradle names the task that failed, as in "Execution failed
 # for task ':framework:checkInterning' (registered in build file 'build.gradle').".
@@ -2469,7 +2514,7 @@ def formatting_failure(lines: list[str]) -> str | None:
     A line shows it if FORMATTING_RE matches the line.  A line also shows it if
     HOOK_MODIFIED_FILES_RE matches the line and FORMATTER_HOOK_RE matches the nearest
     earlier line that HOOK_ID_RE matches, which names the pre-commit or prek hook that
-    changed files.
+    changed files.  This ignores the color codes that CARET_COLOR_RE matches.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -2478,14 +2523,15 @@ def formatting_failure(lines: list[str]) -> str | None:
 
     Returns:
         The first of the lines that FORMATTING_RE matches, without leading whitespace
-        and truncated to 200 characters, or for a formatter hook that changed files,
-        "hook HOOK-ID modified files", as in "hook ruff-format modified files"; or None
-        if no line shows that a formatting check failed.
+        and color codes and truncated to 200 characters, or for a formatter hook that
+        changed files, "hook HOOK-ID modified files", as in "hook ruff-format modified
+        files"; or None if no line shows that a formatting check failed.
     """
     # The id of the pre-commit or prek hook that the log names last, if that hook formats
     # code, or None if it does not or if the log names no hook.
     formatter_hook = None
-    for line in lines:
+    for colored_line in lines:
+        line = CARET_COLOR_RE.sub("", colored_line)
         if FORMATTING_RE.search(line):
             return line.lstrip()[:200]
         if HOOK_ID_RE.match(line):
@@ -2494,6 +2540,58 @@ def formatting_failure(lines: list[str]) -> str | None:
         elif formatter_hook and HOOK_MODIFIED_FILES_RE.match(line):
             return f"hook {formatter_hook} modified files"[:200]
     return None
+
+
+def failed_hooks(lines: list[str]) -> str | None:
+    """Return the ids of the pre-commit or prek hooks that failed, in `lines`.
+
+    A hook failed if HOOK_FAILED_RE matches a line and HOOK_ID_RE matches the line that
+    immediately follows it, which names the hook.  This ignores the color codes that
+    CARET_COLOR_RE matches.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "failed hooks: " and the id of each hook that failed, each id once and in the
+        order in which `lines` names the hooks, separated by ", ", as in "failed hooks:
+        gradle-spotless, shellcheck"; or None if no hook failed.  If naming every hook
+        would exceed 200 characters, the text names only as many of the first hooks as
+        fit, followed by ", and N more", as in "failed hooks: ruff, ..., shellcheck, and
+        2 more".  The text names at least one hook, and it is truncated to 200
+        characters.
+    """
+    uncolored = [CARET_COLOR_RE.sub("", line) for line in lines]
+    hooks = list(
+        dict.fromkeys(
+            match[1]
+            for previous, line in zip(uncolored, uncolored[1:])
+            if HOOK_FAILED_RE.search(previous) and (match := HOOK_ID_RE.match(line))
+        )
+    )
+    if not hooks:
+        return None
+
+    def text(count: int) -> str:
+        """Return the text that names the first `count` hooks of `hooks`.
+
+        Args:
+            count: the number of hooks to name, at least 1.
+
+        Returns:
+            "failed hooks: " and the hooks, followed by ", and N more" if `count` is less
+            than the number of hooks.
+        """
+        more = len(hooks) - count
+        return f"failed hooks: {', '.join(hooks[:count])}" + (
+            f", and {more} more" if more > 0 else ""
+        )
+
+    count = len(hooks)
+    while count > 1 and len(text(count)) > 200:
+        count -= 1
+    return text(count)[:200]
 
 
 class GradleBuild(NamedTuple):
@@ -2937,12 +3035,15 @@ class LogExamination(NamedTuple):
             not show that `ci-lint-diff` printed error.
         tests: the tests that failed, as failed_tests returns them,
             or None if gradle is None or if the log shows no failed test.
+        hooks: the pre-commit or prek hooks that failed, as failed_hooks returns them,
+            or None if the log shows no failed hook.
         test_failure: the first test that failed, and its failure message, as
             first_test_failure returns them, or None if tests is None.
         last_change: the commit that last changed the line of error, as
-            error_line_last_change returns it, such as "commit d3cf9464bf (Fix a bug)
-            last changed line 12", or None if error is None, if the commit that the
-            job built is unknown, or if error_line_last_change returns None.
+            error_line_last_change returns it, such as one whose description is "commit
+            d3cf9464bf (Fix a bug) last changed line 12", or None if error is None, if
+            the commit that the job built is unknown, or if error_line_last_change
+            returns None.
             examine_log always sets it to None, because a log does not show which commit
             its job built.
     """
@@ -2953,27 +3054,33 @@ class LogExamination(NamedTuple):
     gradle: str | None
     lint_diff: str | None = None
     tests: str | None = None
+    hooks: str | None = None
     test_failure: str | None = None
-    last_change: str | None = None
+    last_change: LineLastChange | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
 
         Returns:
             "; formatting check failed: " and formatting, if formatting is not None
-            (without a colon at its end if gradle is not None), followed by "; error: "
-            and error, if error is not None, followed by "; ci-lint-diff reported it, from
-            the diagnostics in " and lint_diff, if lint_diff is not None, followed by "; "
-            and last_change, if last_change is not None, followed by "; " and gradle, if
-            gradle is not None, followed by "; " and tests, if tests is not None, as in
-            "; formatting check failed: The following files had format violations:;
-            error: src/A.java:12: error: cannot find symbol", "; error: src/A.java:12:
-            error: cannot find symbol; commit d3cf9464bf (Fix a bug) last changed line
-            12", "; Gradle task
-            :framework:checkInterning failed: A.java:3: error: not.interned", or "; Gradle
+            (without a colon at its end if gradle is not None), followed by "; " and
+            hooks, if hooks is not None, followed by "; error: " and error, if error is
+            not None, followed by "; ci-lint-diff reported it, from the diagnostics in "
+            and lint_diff, if lint_diff is not None, followed by "; " and the description
+            of last_change, if last_change is not None (followed by ", and ci-lint-diff
+            reported the error because the pull request changes a nearby line", if
+            lint_diff is not None and last_change.in_base is True), followed by "; " and
+            gradle, if gradle is not None, followed by "; " and tests, if tests is not
+            None, as in "; formatting check failed: The following files had format
+            violations:; error: src/A.java:12: error: cannot find symbol", "; error:
+            src/A.java:12: error: cannot find symbol; commit d3cf9464bf (Fix a bug) last
+            changed line 12", "; Gradle task :framework:checkInterning failed: A.java:3:
+            error: not.interned", "; Gradle
             task :framework:test failed: There were failing tests. See the report at:
-            file:///r/index.html; failed tests: ValueTest.testFoo"; or "" if formatting,
-            error, gradle, and tests are None.
+            file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
+            check failed: hook gradle-spotless modified files; failed hooks:
+            gradle-spotless"; or "" if formatting, hooks, error, gradle, and tests are
+            None.
         """
         if not self.formatting:
             formatting = ""
@@ -2981,16 +3088,22 @@ class LogExamination(NamedTuple):
             formatting = f"; formatting check failed: {self.formatting.rstrip(':')}"
         else:
             formatting = f"; formatting check failed: {self.formatting}"
+        hooks = f"; {self.hooks}" if self.hooks else ""
         error = f"; error: {self.error}" if self.error else ""
         lint_diff = (
             f"; ci-lint-diff reported it, from the diagnostics in {self.lint_diff}"
             if self.lint_diff
             else ""
         )
-        last_change = f"; {self.last_change}" if self.last_change else ""
+        last_change = f"; {self.last_change.description()}" if self.last_change else ""
+        if self.lint_diff and self.last_change and self.last_change.in_base:
+            last_change += (
+                ", and ci-lint-diff reported the error because the pull request changes a"
+                " nearby line"
+            )
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + error + lint_diff + last_change + gradle + tests
+        return formatting + hooks + error + lint_diff + last_change + gradle + tests
 
 
 def examine_log(log: str) -> LogExamination:
@@ -3036,12 +3149,15 @@ def examine_log(log: str) -> LogExamination:
     transient = None if formatting or error else transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
+    hooks = failed_hooks(lines)
     test_failure = (
         first_test_failure([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
         if tests
         else None
     )
-    return LogExamination(transient, formatting, error, gradle, lint_diff, tests, test_failure)
+    return LogExamination(
+        transient, formatting, error, gradle, lint_diff, tests, hooks, test_failure
+    )
 
 
 class SourceLocation(NamedTuple):
@@ -3124,8 +3240,13 @@ def tree_path(file: str, commit: str) -> str | None:
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
     name a file by its absolute name on a CI service's runner, whose prefix
     CI_WORKSPACE_RE does not match, as in a container whose working directory is the
-    repository.  This function ignores a leading "file://" and a leading Windows drive
-    letter, and it treats a backslash as "/".
+    repository.  If `file` is a bare file name, such as "A.java", and the top-level
+    directory of the tree holds no file of that name, then the candidate is the one file
+    of the tree, in any directory, that has that name, as "src/A.java" is if no other
+    file is named "A.java".  A test harness can name a file by its bare name, as the
+    Checker Framework's tests of diagnostics do in "A.java:12: error: [assignment] ...".
+    This function ignores a leading "file://" and a leading Windows drive letter, and it
+    treats a backslash as "/".
 
     Args:
         file: the name of a source file in a compiler's diagnostic, such as
@@ -3134,12 +3255,13 @@ def tree_path(file: str, commit: str) -> str | None:
 
     Returns:
         The first candidate that names a file in the tree of `commit`, in the repository
-        of the current directory.  None if no candidate does; if, before that
-        candidate, a candidate names a file in a submodule of the tree, as
-        "lib/src/A.java" does if "lib" is a submodule; if `file` names a file in
-        another repository that a GitHub Actions job cloned beside its own, as
-        SIBLING_CLONE_RE determines; or if the current directory is not in a git
-        repository that holds `commit`.
+        of the current directory.  None if no candidate does, as when `file` is a bare
+        file name that more than one file of the tree has, or that any file of a tree
+        with a submodule has; if, before that candidate, a candidate names a file in a
+        submodule of the tree, as "lib/src/A.java" does if "lib" is a submodule; if
+        `file` names a file in another repository that a GitHub Actions job cloned
+        beside its own, as SIBLING_CLONE_RE determines; or if the current directory is
+        not in a git repository that holds `commit`.
     """
     name = file.removeprefix("file://").replace("\\", "/")
     if SIBLING_CLONE_RE.match(name):
@@ -3197,13 +3319,91 @@ def tree_path(file: str, commit: str) -> str | None:
             return None
         if kinds.get(candidate) == "blob":
             return candidate
+    if name_is_candidate and len(parts) == 1:
+        return unique_tree_path(parts[0], commit)
     return None
 
 
+def unique_tree_path(basename: str, commit: str) -> str | None:
+    """Return the path of the one file named `basename` in the tree of `commit`.
+
+    The file can be in any directory of the tree.  This function returns None if the tree
+    has a submodule, because `git ls-tree` does not list the files of a submodule, so a
+    file named `basename` in a submodule could be the one that `basename` names.
+
+    Args:
+        basename: a file name without a directory, such as "A.java".
+        commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
+
+    Returns:
+        The path of the file, such as "src/A.java".  None if the tree of `commit`, in the
+        repository of the current directory, holds no file or more than one file named
+        `basename`, if the tree has a submodule, or if the current directory is not in a
+        git repository that holds `commit`.
+    """
+    output = git_output(["ls-tree", "-r", "-z", "--full-tree", commit])
+    if output is None:
+        return None
+    # Each entry is "MODE TYPE HASH", a tab, and the path, where TYPE is "blob" for a file
+    # and "commit" for a submodule.
+    entries = [
+        (info.split(" ")[1], path)
+        for entry in output.split("\0")
+        if entry
+        for info, path in [entry.split("\t", 1)]
+    ]
+    if any(kind == "commit" for kind, _ in entries):
+        return None
+    paths = [
+        path for kind, path in entries if kind == "blob" and posixpath.basename(path) == basename
+    ]
+    return paths[0] if len(paths) == 1 else None
+
+
+class LineLastChange(NamedTuple):
+    """The commit that last changed the line of a compiler's diagnostic.
+
+    Attributes:
+        commit: the full hash of the commit, such as "d3cf9464bf...".
+        subject: the subject of the commit's message, such as "Fix a bug".
+        line: the number of the line, such as 12.
+        in_base: True if the pull request's base branch holds the commit, so that the
+            pull request's own commits do not change the line.
+    """
+
+    commit: str
+    subject: str
+    line: int
+    in_base: bool = False
+
+    def description(self) -> str:
+        """Return the description of this change, for a report of a job's failure.
+
+        Returns:
+            "commit ", the first 10 hexadecimal digits of the commit's hash, the subject
+            in parentheses, " last changed line ", and the line number, as in "commit
+            d3cf9464bf (Fix a bug) last changed line 12".  If in_base is True, then ",
+            which the pull request's base branch holds," follows the subject, and ", so
+            the pull request does not change that line" follows the line number, as in
+            "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
+            last changed line 12, so the pull request does not change that line".
+        """
+        if not self.in_base:
+            return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
+        return (
+            f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
+            f" branch holds, last changed line {self.line}, so the pull request does not"
+            " change that line"
+        )
+
+
 def error_line_last_change(
-    error: str, commit: str, get_merged_base: Callable[[], str | None] | None = None
-) -> str | None:
-    """Return the description of the commit that last changed the line of `error`.
+    error: str,
+    commit: str,
+    get_merged_base: Callable[[], str | None] | None = None,
+    get_base: Callable[[], str | None] | None = None,
+) -> LineLastChange | None:
+    """Return the commit that last changed the line of `error`.
 
     The line is the one that `error` names, in the file that tree_path returns, as of
     `commit`.  `git log -L`, run in the top-level directory of the repository of the
@@ -3218,6 +3418,13 @@ def error_line_last_change(
     returns None.  A call of `get_merged_base` can be costly, so this calls it only if
     tree_path finds the file and the clone is not shallow.
 
+    If `get_base` is not None, then the result's in_base is True if the commit that last
+    changed the line is an ancestor of the base commit and `commit` is not, in the
+    repository of the current directory.  The base commit is the commit that
+    `get_merged_base` returns, if `get_merged_base` is not None, and otherwise the commit
+    that `get_base` returns.  This calls `get_base` only if `get_merged_base` is None and
+    git names the commit that last changed the line.
+
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
             "src/A.java:12: error: cannot find symbol".
@@ -3228,15 +3435,18 @@ def error_line_last_change(
             commit into which the CI job merged `commit`, such as "95251ff41f...", or
             None if it cannot tell which commit; or None if the job built `commit`
             itself.
+        get_base: a function of no arguments that returns the full hash of the head
+            commit of the base branch of the pull request that the CI job tested, such
+            as "95251ff41f...", or None if it cannot tell which commit; or None if the
+            job tested no pull request.
 
     Returns:
-        "commit ", the first 10 hexadecimal digits of the hash of the commit that last
-        changed the line, the subject of that commit's message in parentheses, " last
-        changed line ", and the line number, as in "commit d3cf9464bf (Fix a bug) last
-        changed line 12".  None if `commit` is not a full commit hash, if `error` names
-        no line, if tree_path returns None, if the file has fewer lines than the line
-        number, if git fails, if the clone is shallow and its history ends before the
-        commit that last changed the line, so that git cannot name that commit, or if
+        The commit that last changed the line.  Its in_base is False if `get_base` is
+        None, if the base commit is None, or if the repository does not hold the base
+        commit.  None if `commit` is not a full commit hash, if `error` names no line,
+        if tree_path returns None, if the file has fewer lines than the line number, if
+        git fails, if the clone is shallow and its history ends before the commit that
+        last changed the line, so that git cannot name that commit, or if
         `get_merged_base` is not None and the clone is shallow, `get_merged_base`
         returns None, or merge_keeps_file returns False.
     """
@@ -3250,6 +3460,7 @@ def error_line_last_change(
     if repository is None:
         return None
     top_level, shallow = repository.splitlines()
+    merged_base = None
     if get_merged_base is not None:
         if shallow != "false":
             return None
@@ -3273,7 +3484,22 @@ def error_line_last_change(
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
         return None
-    return f"commit {hash_[:10]} ({summary}) last changed line {line}"
+    base = None
+    if get_base is not None:
+        # The commit into which the job merged `commit` is the base that the job tested,
+        # and the clone holds it, as merge_keeps_file found.
+        base = merged_base if merged_base is not None else get_base()
+    # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
+    # its first argument is not an ancestor of base, and with status 128 if the
+    # repository does not hold base.  If base holds `commit`, as after the pull request
+    # landed, then base holds the pull request's own commits too.
+    in_base = (
+        base is not None
+        and COMMIT_HASH_RE.fullmatch(base) is not None
+        and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
+        and git_output(["merge-base", "--is-ancestor", commit, base]) is None
+    )
+    return LineLastChange(hash_, summary, line, in_base)
 
 
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
@@ -4025,12 +4251,13 @@ def classify(files: list[str]) -> int:
 
     For a log that shows a transient failure, the printed line is "FILE: " and the line
     that shows it.  For a log that shows no transient failure but shows a failed
-    formatting check, a compiler's error, or a failed Gradle build, the printed line is
-    "FILE: not transient" followed by the suffix that LogExamination.not_transient_suffix
-    returns, as in "FILE: not transient; formatting check failed: The following files had
-    format violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  If LogExamination.test_failure is not None, it follows on another line, after
-    "    first test failure: ".  For any other log, this prints nothing.
+    formatting check, a failed pre-commit or prek hook, a compiler's error, or a failed
+    Gradle build, the printed line is "FILE: not transient" followed by the suffix that
+    LogExamination.not_transient_suffix returns, as in "FILE: not transient; formatting
+    check failed: The following files had format violations:" or "FILE: not transient;
+    error: src/A.java:12: error: cannot find symbol".  If LogExamination.test_failure is
+    not None, it follows on another line, after "    first test failure: ".  For any
+    other log, this prints nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
@@ -4201,6 +4428,11 @@ class Rerunner:
             request is blocked, or None if pr_blocked is None.  It is called also when a
             job of the pull request was cancelled, so that omit_blocked_cancellation can
             omit the job's line.  The function caches its result, which pr_blocked uses.
+        pr_base: a function of no arguments that returns the full hash of the head commit
+            of the base branch of the pull request whose checks are being examined, as
+            pr_base_commit returns it, or None if no pull request's checks are being
+            examined.  It is called only for a compiler's diagnostic that `ci-lint-diff`
+            printed, because it costs a request.  The function caches its result.
         omitted_cancelled: the number of cancelled jobs of the build that is being
             examined whose lines omit_blocked_cancellation omitted.
         omitted_started_after: the number of jobs of the build that is being examined,
@@ -4262,6 +4494,7 @@ class Rerunner:
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
         self.pr_blocked_quietly: Callable[[], bool] | None = None
+        self.pr_base: Callable[[], str | None] | None = None
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
         self.withheld = False
@@ -4415,7 +4648,8 @@ class Rerunner:
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
         the line of examination.error, as error_line_last_change returns it for `commit`
-        and `get_merged_base`.  If examination.test_failure is not None, it follows on
+        and `get_merged_base`, and, if `ci-lint-diff` printed examination.error, for
+        pr_base.  If examination.test_failure is not None, it follows on
         another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
@@ -4435,7 +4669,12 @@ class Rerunner:
         """
         if commit and examination.error:
             examination = examination._replace(
-                last_change=error_line_last_change(examination.error, commit, get_merged_base)
+                last_change=error_line_last_change(
+                    examination.error,
+                    commit,
+                    get_merged_base,
+                    self.pr_base if examination.lint_diff else None,
+                )
             )
         suffix = examination.not_transient_suffix()
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
@@ -4616,8 +4855,8 @@ class Rerunner:
         A job is not to be rerun if not_rerun or warn was called since the previous
         call to this.  If a rerun request fails, this makes no further reruns.  This
         discards the deferred reruns and the reason that a job is not to be rerun, and it
-        sets stopped to False and pr_blocked and pr_blocked_quietly to None, so that the
-        next call considers only the builds that are examined after this one.  If
+        sets stopped to False and pr_blocked, pr_blocked_quietly, and pr_base to None, so
+        that the next call considers only the builds that are examined after this one.  If
         pr_blocked says that the pull request is blocked, this makes no rerun, and prints
         so for each deferred rerun.
         """
@@ -4626,6 +4865,7 @@ class Rerunner:
         self.stopped = False
         pr_blocked, self.pr_blocked = self.pr_blocked, None
         self.pr_blocked_quietly = None
+        self.pr_base = None
         if not deferred:
             return
         if reason is not None:
@@ -5881,6 +6121,7 @@ class Rerunner:
 
         self.pr_blocked = pr_blocked
         self.pr_blocked_quietly = pr_blocked_quietly
+        self.pr_base = functools.cache(lambda: pr_base_commit(pr))
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
         # blocked, so that it does not try to fix or rerun a cancelled job.  If
@@ -5984,6 +6225,25 @@ class Rerunner:
                 return False
         blocked = blocked_pr_numbers(match["gh"].lower())
         return blocked is not None and int(match["number"]) in blocked
+
+
+def pr_base_commit(pr: str | None) -> str | None:
+    """Return the head commit of the base branch of pull request `pr`.
+
+    Args:
+        pr: a pull request (a number, URL, or branch), or None for the pull request of
+            the current branch.
+
+    Returns:
+        The full hash of the commit, such as "95251ff41f...", as `gh pr view` reports it,
+        or None if `gh pr view` fails or reports no commit.
+    """
+    try:
+        view = request_util.run(["gh", "pr", "view", *([pr] if pr else []), "--json", "baseRefOid"])
+    except request_util.REQUEST_ERRORS:
+        return None
+    base = json.loads(view).get("baseRefOid")
+    return base if isinstance(base, str) else None
 
 
 # Matches the URL of a GitHub pull request, such as "https://github.com/ORG/REPO/pull/123",

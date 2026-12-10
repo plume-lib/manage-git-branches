@@ -657,9 +657,18 @@ The commands are:
   `push`, `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
   commit for an Azure Pipelines build of a pull request, which builds a merge
   commit, unless the clone holds that commit.
+  If the error names its file without a directory, as the Checker
+  Framework's tests of diagnostics do, then the file is the one file of
+  that name, in any directory of the commit that the job built.
   It omits that commit, too, if the error is in a submodule or in another
-  repository that the job cloned, or if the clone is shallow and its
-  history ends before the commit that last changed the line.
+  repository that the job cloned, if the error names its file without a
+  directory and more than one file has that name, or if the clone is
+  shallow and its history ends before the commit that last changed the
+  line.
+  If `ci-lint-diff` reported the error (it reports each diagnostic on a
+  changed line or near one), and the pull request's base branch holds the
+  commit that last changed the line, then the line says so, and says that
+  the pull request does not change that line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
@@ -704,9 +713,11 @@ The commands are:
   examination.
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  For each log that shows no transient failure
-  but shows that a formatting check failed or that a compiler reported an
-  error, it prints "not transient" and the line that shows it, as in
-  "not transient; error: src/A.java:12: error: cannot find symbol".
+  but shows that a formatting check failed, that a pre-commit or prek hook
+  failed, or that a compiler reported an error, it prints "not transient"
+  and what failed, as in
+  "not transient; error: src/A.java:12: error: cannot find symbol" or
+  "not transient; failed hooks: ruff, shellcheck".
   This command needs Python 3.9 or later and `gh`; to tell whether a pull
   request is blocked, it needs Python 3.11 or later.
 * [`rerun-failed-ci-all`](rerun-failed-ci-all)
