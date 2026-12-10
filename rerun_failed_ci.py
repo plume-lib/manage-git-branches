@@ -416,18 +416,20 @@ line, so that git cannot name that commit.
 
 `ci-lint-diff` treats as changed each line near a line that the pull request changes
 (within 2 lines, by default), so it can print a diagnostic on a line that the pull
-request does not change.  If `ci-lint-diff` printed the error, this command is examining
-the checks of a pull request, and the clone holds the head commit of the pull request's
-base branch, as `gh pr view` names it, then this command determines whether that commit
-descends from the commit that last changed the line, so that the pull request's own
-commits do not change the line.  If so, then ", which the pull request's base branch
-holds," follows the commit's subject, and ", so the pull request does not change that
-line, and ci-lint-diff reported the error because the pull request changes a nearby
-line" follows the line number, as in "commit 94173a4b03 (Reformat), which the pull
-request's base branch holds, last changed line 2499, so the pull request does not change
-that line, and ci-lint-diff reported the error because the pull request changes a nearby
-line".  The base branch might have
-the same diagnostic, or a change of the pull request elsewhere might cause it.
+request does not change.  If `ci-lint-diff` printed the error and this command is
+examining the checks of a pull request, then this command determines whether the base
+commit descends from the commit that last changed the line but not from the commit that
+the job tested, so that the pull request's own commits do not change the line.  If it
+does, then ", which the pull request's base branch holds," follows the commit's subject,
+and ", so the pull request does not change that line, and ci-lint-diff reported the
+error because the pull request changes a nearby line" follows the line number, as in
+"commit 94173a4b03 (Reformat), which the pull request's base branch holds, last changed
+line 2499, so the pull request does not change that line, and ci-lint-diff reported the
+error because the pull request changes a nearby line".  The base branch might have the
+same diagnostic, or a change of the pull request elsewhere might cause it.  The base
+commit is the commit into which the job merged the pull request, if the job built such a
+merge, or else the head commit of the pull request's base branch, as `gh pr view` names
+it.  The clone must hold the base commit.
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line includes "; Gradle
@@ -3368,9 +3370,12 @@ def error_line_last_change(
     returns None.  A call of `get_merged_base` can be costly, so this calls it only if
     tree_path finds the file and the clone is not shallow.
 
-    If `get_base` is not None, then this calls it, once git names the commit that last
-    changed the line, and the result's in_base is True if that commit is an ancestor of
-    the commit that `get_base` returns, in the repository of the current directory.
+    If `get_base` is not None, then the result's in_base is True if the commit that last
+    changed the line is an ancestor of the base commit and `commit` is not, in the
+    repository of the current directory.  The base commit is the commit that
+    `get_merged_base` returns, if `get_merged_base` is not None, and otherwise the commit
+    that `get_base` returns.  This calls `get_base` only if `get_merged_base` is None and
+    git names the commit that last changed the line.
 
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
@@ -3389,11 +3394,11 @@ def error_line_last_change(
 
     Returns:
         The commit that last changed the line.  Its in_base is False if `get_base` is
-        None or returns None, or if the repository does not hold the commit that
-        `get_base` returns.  None if `commit` is not a full commit hash, if `error` names
-        no line, if tree_path returns None, if the file has fewer lines than the line
-        number, if git fails, if the clone is shallow and its history ends before the
-        commit that last changed the line, so that git cannot name that commit, or if
+        None, if the base commit is None, or if the repository does not hold the base
+        commit.  None if `commit` is not a full commit hash, if `error` names no line,
+        if tree_path returns None, if the file has fewer lines than the line number, if
+        git fails, if the clone is shallow and its history ends before the commit that
+        last changed the line, so that git cannot name that commit, or if
         `get_merged_base` is not None and the clone is shallow, `get_merged_base`
         returns None, or merge_keeps_file returns False.
     """
@@ -3407,6 +3412,7 @@ def error_line_last_change(
     if repository is None:
         return None
     top_level, shallow = repository.splitlines()
+    merged_base = None
     if get_merged_base is not None:
         if shallow != "false":
             return None
@@ -3430,14 +3436,20 @@ def error_line_last_change(
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
         return None
-    base = get_base() if get_base is not None else None
+    base = None
+    if get_base is not None:
+        # The commit into which the job merged `commit` is the base that the job tested,
+        # and the clone holds it, as merge_keeps_file found.
+        base = merged_base if merged_base is not None else get_base()
     # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
-    # hash_ is not an ancestor of base, and with status 128 if the repository does not
-    # hold base.
+    # its first argument is not an ancestor of base, and with status 128 if the
+    # repository does not hold base.  If base holds `commit`, as after the pull request
+    # landed, then base holds the pull request's own commits too.
     in_base = (
         base is not None
         and COMMIT_HASH_RE.fullmatch(base) is not None
         and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
+        and git_output(["merge-base", "--is-ancestor", commit, base]) is None
     )
     return LineLastChange(hash_, summary, line, in_base)
 
