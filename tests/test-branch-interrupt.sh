@@ -147,7 +147,7 @@ INNER
 ## termination.
 run_interrupted() {
   status=0
-  (cd "${MAIN_DIR}" && PATH="${3:-${FAKE_BIN}}:${PATH}" with_default_sigint "${COMMANDS_DIR}/$1" "$2") \
+  (cd "${MAIN_DIR}" && with_default_sigint env PATH="${3:-${FAKE_BIN}}:${PATH}" "${COMMANDS_DIR}/$1" "$2") \
     > /dev/null 2>&1 || status="$?"
   # A shell reports a command killed by a signal with an exit status greater than 128.
   if [ "${status}" -le 128 ]; then
@@ -197,8 +197,8 @@ check_nothing_left newfeature 'while copying the working tree'
 run_interrupted git-new-branch registered "${FAKE_GIT_BIN}"
 check_nothing_left registered 'after git worktree add'
 status=0
-(cd "${MAIN_DIR}" && PATH="${FAKE_GIT_BIN}:${PATH}" \
-  with_default_sigint "${COMMANDS_DIR}/git-new-branch" --clean cleanregistered) > /dev/null 2>&1 \
+(cd "${MAIN_DIR}" && with_default_sigint env PATH="${FAKE_GIT_BIN}:${PATH}" \
+  "${COMMANDS_DIR}/git-new-branch" --clean cleanregistered) > /dev/null 2>&1 \
   || status="$?"
 if [ "${status}" -le 128 ]; then
   fail "git-new-branch --clean exited with status ${status}, not greater than 128 (killed by a signal)"

@@ -360,7 +360,7 @@ lock_working_tree "$2/interrupted" || exit 1
 kill -s INT "$$"
 EOF
   interrupted_status=0
-  TMPDIR="${workdir}/tmp" with_default_sigint bash "${workdir}/interrupted.sh" "${REPO_DIR}" \
+  with_default_sigint env TMPDIR="${workdir}/tmp" bash "${workdir}/interrupted.sh" "${REPO_DIR}" \
     "${workdir}" 2> "${workdir}/errors" || interrupted_status="$?"
   # A shell reports a command killed by a signal with an exit status greater than 128.
   if [ "${interrupted_status}" -le 128 ]; then
