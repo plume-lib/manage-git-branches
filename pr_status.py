@@ -1092,11 +1092,14 @@ def repository_aliases(name: str, gh: str, prefix: str) -> set[str]:
     return {gh.lower(), gh.split("/")[1].lower(), name.lower(), prefix.removesuffix("#").lower()}
 
 
-def names_omitted_repository(word: str, cfg: dict[str, Any], omitted: Iterable[str]) -> bool:
+def names_omitted_repository(
+    word: str, models: list[Model], cfg: dict[str, Any], omitted: Iterable[str]
+) -> bool:
     """Return True if word is the name of a PR of a repository that omitted names.
 
     Args:
         word: a word of an argument of --highlight, such as "bottleneck" or "daikon#100".
+        models: the model of each repository that load_models did not omit.
         cfg: a pr-status config, as load_config returns it.
         omitted: keys in cfg's "repos", such as "daikon", as omitted_repositories returns
             them.
@@ -1104,15 +1107,31 @@ def names_omitted_repository(word: str, cfg: dict[str, Any], omitted: Iterable[s
     Returns:
         True if word is a PR's name (see resolve_pr_names) whose part before "#" names a
         repository in omitted.
+
+    Raises:
+        ValueError: if word's part before "#" names both a repository in omitted and a
+            repository that a model describes.
     """
     head, sep, number = word.rpartition("#")
     if not sep or not number.isdigit():
         return False
-    return any(
-        head.lower()
-        in repository_aliases(name, cfg["repos"][name]["gh"], cfg["repos"][name]["prefix"])
+    head = head.lower()
+    omitted_matches = [
+        cfg["repos"][name]["gh"]
         for name in omitted
-    )
+        if head in repository_aliases(name, cfg["repos"][name]["gh"], cfg["repos"][name]["prefix"])
+    ]
+    if not omitted_matches:
+        return False
+    loaded_matches = [
+        m.repo.gh
+        for m in models
+        if head in repository_aliases(m.repo.name, m.repo.gh, m.repo.prefix)
+    ]
+    if loaded_matches:
+        msg = f"{word} names {and_list([*loaded_matches, *omitted_matches])}"
+        raise ValueError(msg)
+    return True
 
 
 def selecting_highlight_words(
@@ -1123,7 +1142,8 @@ def selecting_highlight_words(
     Print a warning to standard error about each other word.  A word that named an open PR
     when a person gave it stops selecting a PR once that PR lands or closes.  A word that
     names a PR of a repository that load_models omitted is returned, because pr-status
-    cannot tell whether that PR is still open.
+    cannot tell whether that PR is still open, unless it also names a repository that
+    load_models did not omit.
 
     Args:
         models: the model of each repository that load_models did not omit.
@@ -1139,8 +1159,11 @@ def selecting_highlight_words(
     """
     result = []
     for word in highlight_words(arguments):
-        if word.lower() != "bottleneck" and not names_omitted_repository(word, cfg, omitted):
+        if word.lower() != "bottleneck":
             try:
+                if names_omitted_repository(word, models, cfg, omitted):
+                    result.append(word)
+                    continue
                 resolve_pr_names(models, [word])
             except ValueError as error:
                 print(
@@ -5111,10 +5134,12 @@ def main() -> None:
         highlight = selecting_highlight_words(models, highlight, cfg, omitted)
     # The snapshot keeps each word that names a PR of an omitted repository, as it keeps
     # that repository's facts, but no model can select that PR.
-    selecting = [
-        w for w in highlight_words(highlight) if not names_omitted_repository(w, cfg, omitted)
-    ]
     try:
+        selecting = [
+            w
+            for w in highlight_words(highlight)
+            if not names_omitted_repository(w, models, cfg, omitted)
+        ]
         HIGHLIGHTED.update(needed_to_land(models, highlight_selection(models, selecting)))
     except ValueError as error:
         sys.exit(f"pr-status: --highlight: {error}")

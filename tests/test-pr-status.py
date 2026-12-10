@@ -1208,6 +1208,25 @@ class HighlightTest(unittest.TestCase):
         self.assertEqual(len(stderr.getvalue().splitlines()), 1)
         self.assertIn("no longer highlights third/repo#1", stderr.getvalue())
 
+    def test_alias_of_loaded_and_omitted_repository(self):
+        """A word whose repository part names a loaded and an omitted repository is rejected."""
+        cfg = {"repos": {"gone": {"gh": "Org/Gone", "prefix": "repo#"}}}
+        models = self.models()
+        with self.assertRaisesRegex(ValueError, "Org/Gone"):
+            pr_status.names_omitted_repository("repo#1", models, cfg, ["gone"])
+        self.assertTrue(pr_status.names_omitted_repository("gone#1", models, cfg, ["gone"]))
+        self.assertFalse(pr_status.names_omitted_repository("other/repo#5", models, cfg, ["gone"]))
+        cfg = {"repos": {"gone": {"gh": "Org/Gone", "prefix": "owner/repo#"}}}
+        with self.assertRaisesRegex(ValueError, "names owner/repo and Org/Gone"):
+            pr_status.names_omitted_repository("owner/repo#1", models, cfg, ["gone"])
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            words = pr_status.selecting_highlight_words(
+                models, ["owner/repo#1 gone#3"], cfg, ["gone"]
+            )
+        self.assertEqual(words, ["gone#3"])
+        self.assertIn("no longer highlights owner/repo#1", stderr.getvalue())
+
     def test_rejects_bad_names(self):
         """A name must name one repository and an open PR of it."""
         models = self.models()
