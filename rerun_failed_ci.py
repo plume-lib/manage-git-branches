@@ -2362,8 +2362,8 @@ def gradle_failure(lines: list[str]) -> str | None:
         ':test'."; then, without any period or colon at the end of the text so far, ": " and the
         block's first detail line that COMPILER_ERROR_RE matches,
         or if none does and a line of the build's output matches WERROR_RE, the block's
-        first detail line that COMPILER_WARNING_RE matches, which reports a warning that
-        -Werror made an error,
+        first detail line that COMPILER_WARNING_RE matches and SLOW_TYPECHECKING_RE does
+        not, which reports a warning that -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
         to 300 characters.  None if there is no such block, if the block has only
@@ -2384,7 +2384,14 @@ def gradle_failure(lines: list[str]) -> str | None:
     detail = (
         next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
         or (
-            next((line for line in details if COMPILER_WARNING_RE.match(line)), None)
+            next(
+                (
+                    line
+                    for line in details
+                    if COMPILER_WARNING_RE.match(line) and not SLOW_TYPECHECKING_RE.search(line)
+                ),
+                None,
+            )
             if any(WERROR_RE.search(line) for line in build.output)
             else None
         )

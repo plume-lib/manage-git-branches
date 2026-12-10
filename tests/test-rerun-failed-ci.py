@@ -4290,6 +4290,23 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 f"Gradle task :compileJava failed: {werror_warning}",
             ),
+            # A slow.typechecking warning, which only shows how busy the CI machine was, is
+            # not the detail when another warning made the build fail under -Werror.
+            (
+                (
+                    "/src/B.java:201: warning: [compilermessages:slow.typechecking]"
+                    " typechecking took 48 seconds\n"
+                    f"{werror_warning}\n"
+                    "error: warnings found and -Werror specified\n1 error\n2 warnings\n\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /src/B.java:201: warning: [compilermessages:slow.typechecking]"
+                    " typechecking took 48 seconds\n"
+                    f"  {werror_warning}\n  1 error\n  2 warnings\n\n* Try:"
+                ),
+                f"Gradle task :compileJava failed: {werror_warning}",
+            ),
             # Without -Werror, a warning is not the detail.
             (
                 (
