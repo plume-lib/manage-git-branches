@@ -5233,8 +5233,24 @@ class BlameRepository:
         Returns:
             The hash of the new commit.
         """
+        return self.commit_on(self.root, path, text, message)
+
+    def commit_on(self, parent: str, path: str, text: str, message: str) -> str:
+        """Return a new commit whose parent is `parent`, and that writes `path`.
+
+        The new commit is on no branch, and this leaves the working tree as it was.
+
+        Args:
+            parent: the hash of a commit of the repository.
+            path: the name of a file, relative to the working tree, such as "Top.java".
+            text: the new contents of the file.
+            message: a commit message.
+
+        Returns:
+            The hash of the new commit.
+        """
         directory = str(self.directory)
-        self.git("-C", directory, "checkout", "-q", "--detach", self.root)
+        self.git("-C", directory, "checkout", "-q", "--detach", parent)
         (self.directory / path).parent.mkdir(parents=True, exist_ok=True)
         (self.directory / path).write_text(text)
         commit = self.commit(message)
@@ -5430,6 +5446,32 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         )
         get_merged_base.assert_not_called()
 
+    def test_merged_base_is_base(self) -> None:
+        """For a merge, the change is in the base if the merged base holds its commit."""
+        error = "src/A.java:2: error: x"
+        holds = self.repo.commit_on(self.repo.change, "Top.java", "t1 changed\n", "Change t1")
+        lacks = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
+        for merged_base, pr_base, in_base in [
+            # The merged base, which the job tested, decides, not the base branch's head.
+            (holds, lacks, True),
+            (lacks, holds, False),
+        ]:
+            with self.subTest(merged_base=merged_base):
+                get_base = mock.Mock(return_value=pr_base)
+                change = rerun_failed_ci.error_line_last_change(
+                    error, self.repo.built, lambda merged_base=merged_base: merged_base, get_base
+                )
+                self.assertIsNotNone(change)
+                assert change
+                self.assertEqual(change.commit, self.repo.change)
+                self.assertEqual(change.in_base, in_base)
+                get_base.assert_not_called()
+        # Without a merge, the base branch's head decides.
+        change = rerun_failed_ci.error_line_last_change(error, self.repo.built, None, lambda: holds)
+        self.assertIsNotNone(change)
+        assert change
+        self.assertTrue(change.in_base)
+
     def test_not_in_repository(self) -> None:
         """The description is None if the current directory is not in a git repository."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -5509,11 +5551,17 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         error = "src/A.java:2: error: x"
         commit = f"commit {self.repo.change[:10]} (Change a2)"
         other = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
+        sibling = self.repo.commit_on(self.repo.change, "Top.java", "t1 changed\n", "Change t1")
         for base, in_base in [
-            # The base is the commit that last changed the line, or descends from it.
+            # The base is the commit that last changed the line, or descends from it but not
+            # from the built commit.
             (self.repo.change, True),
-            (self.repo.later, True),
-            # The base does not descend from that commit.
+            (sibling, True),
+            # The base descends from the built commit, as after the pull request landed, so
+            # it holds the pull request's own commits too.
+            (self.repo.built, False),
+            (self.repo.later, False),
+            # The base does not descend from the commit that last changed the line.
             (self.repo.root, False),
             (other, False),
             # The repository does not hold the base.
@@ -5659,7 +5707,9 @@ class LastChangeRerunTest(RerunTestCase):
         s.pr_checks["6"] = [
             {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
         ]  # fmt: skip
-        s.pr_bases["6"] = self.repo.later
+        s.pr_bases["6"] = self.repo.commit_on(
+            self.repo.change, "Top.java", "t1 changed\n", "Change t1"
+        )
         error = f"/home/runner/work/repo/repo/{self.ERROR}"
         commit = f"commit {self.repo.change[:10]} (Change a2)"
         last_change = f"{commit} last changed line 2"
