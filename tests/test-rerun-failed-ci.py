@@ -5529,6 +5529,9 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             self.last_change("src/A.java:2: error: x", with_lib),
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
+        # A bare file name could name a file in a submodule, whose files ls-tree does not
+        # list, so the one file of that name outside the submodules does not count.
+        self.assertIsNone(self.last_change("A.java:2: error: x", with_lib))
 
     def test_base(self) -> None:
         """The change is in the base if the base branch holds the commit that changed the line."""

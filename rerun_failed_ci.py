@@ -3254,11 +3254,12 @@ def tree_path(file: str, commit: str) -> str | None:
     Returns:
         The first candidate that names a file in the tree of `commit`, in the repository
         of the current directory.  None if no candidate does, as when `file` is a bare
-        file name that more than one file of the tree has; if, before that candidate,
-        a candidate names a file in a submodule of the tree, as "lib/src/A.java" does
-        if "lib" is a submodule; if `file` names a file in another repository that a
-        GitHub Actions job cloned beside its own, as SIBLING_CLONE_RE determines; or if
-        the current directory is not in a git repository that holds `commit`.
+        file name that more than one file of the tree has, or that any file of a tree
+        with a submodule has; if, before that candidate, a candidate names a file in a
+        submodule of the tree, as "lib/src/A.java" does if "lib" is a submodule; if
+        `file` names a file in another repository that a GitHub Actions job cloned
+        beside its own, as SIBLING_CLONE_RE determines; or if the current directory is
+        not in a git repository that holds `commit`.
     """
     name = file.removeprefix("file://").replace("\\", "/")
     if SIBLING_CLONE_RE.match(name):
@@ -3324,7 +3325,9 @@ def tree_path(file: str, commit: str) -> str | None:
 def unique_tree_path(basename: str, commit: str) -> str | None:
     """Return the path of the one file named `basename` in the tree of `commit`.
 
-    The file can be in any directory of the tree, but not in a submodule.
+    The file can be in any directory of the tree.  This function returns None if the tree
+    has a submodule, because `git ls-tree` does not list the files of a submodule, so a
+    file named `basename` in a submodule could be the one that `basename` names.
 
     Args:
         basename: a file name without a directory, such as "A.java".
@@ -3333,20 +3336,24 @@ def unique_tree_path(basename: str, commit: str) -> str | None:
     Returns:
         The path of the file, such as "src/A.java".  None if the tree of `commit`, in the
         repository of the current directory, holds no file or more than one file named
-        `basename`, or if the current directory is not in a git repository that holds
-        `commit`.
+        `basename`, if the tree has a submodule, or if the current directory is not in a
+        git repository that holds `commit`.
     """
     output = git_output(["ls-tree", "-r", "-z", "--full-tree", commit])
     if output is None:
         return None
     # Each entry is "MODE TYPE HASH", a tab, and the path, where TYPE is "blob" for a file
     # and "commit" for a submodule.
-    paths = [
-        path
+    entries = [
+        (info.split(" ")[1], path)
         for entry in output.split("\0")
         if entry
         for info, path in [entry.split("\t", 1)]
-        if info.split(" ")[1] == "blob" and posixpath.basename(path) == basename
+    ]
+    if any(kind == "commit" for kind, _ in entries):
+        return None
+    paths = [
+        path for kind, path in entries if kind == "blob" and posixpath.basename(path) == basename
     ]
     return paths[0] if len(paths) == 1 else None
 
