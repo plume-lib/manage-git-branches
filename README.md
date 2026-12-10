@@ -280,6 +280,13 @@ The commands are:
   Run it in a directory that holds the working copy directories, or pass
   that directory with `-C`.
 
+  If `pr-status` cannot load a repository that its config describes (it
+  cannot read the repository's default branch or open pull requests, or
+  cannot analyze those pull requests), it warns, leaves that repository
+  out of its documents, and exits with status 1 after doing the rest of
+  its work.  The exit status is also 1 if GitHub rejects an update of a
+  pull request's description.
+
   It prints what changed since its previous run that printed what changed.
   With `--no-change-report`, it prints no change, so that its next run
   without `--no-change-report` prints the changes.  A script that runs
@@ -611,7 +618,8 @@ The commands are:
   CI builds: for blocked pull requests (ones that depend on another open
   pull request), and the stale ones that `cancel-stale-ci` cancels.  Run it
   in a directory that holds the working copy directories.  Works for Azure
-  Pipelines, CircleCI, and GitHub Actions.
+  Pipelines, CircleCI, and GitHub Actions.  In a repository that `pr-status`
+  cannot load, it cancels only the stale builds, and its exit status is 1.
   This command needs Python 3.11 or later, `gh`, and `pr_status.py`.
 * [`cancel-stale-ci`](cancel-stale-ci) `[--dry-run]`:  Cancels stale CI
   builds:  those that a push or a pull request started, and that are

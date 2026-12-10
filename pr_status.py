@@ -80,6 +80,13 @@ next run compares its facts.  A script that runs pr-status should use it, so tha
 person runs pr-status, it reports every change since that person's previous run, rather
 than only the changes since the script's run.
 
+If pr-status cannot read the default branch or the open PRs of a repository that the
+config describes, or cannot analyze those PRs, it warns and skips that repository:  the
+documents omit it, it updates none of its PRs' descriptions, and the snapshot keeps the
+facts that an earlier run recorded about it.  The exit status is then 1, after pr-status
+does the rest of its work.  The exit status is also 1 if GitHub rejects an update of a
+PR's description.
+
 pr-status needs Python 3.11 or later, and the programs that pr-merge-analysis needs.
 """
 
@@ -1053,15 +1060,7 @@ def resolve_pr_names(models: list[Model], names: Iterable[str]) -> set[tuple[str
             raise ValueError(msg)
         head = head.lower()
         matches = [
-            m
-            for m in models
-            if head
-            in {
-                m.repo.gh.lower(),
-                m.repo.gh.split("/")[1].lower(),
-                m.repo.name.lower(),
-                m.repo.prefix.removesuffix("#").lower(),
-            }
+            m for m in models if head in repository_aliases(m.repo.name, m.repo.gh, m.repo.prefix)
         ]
         if len(matches) != 1:
             repos = and_list(m.repo.gh for m in matches) if matches else "no repository"
@@ -1075,25 +1074,96 @@ def resolve_pr_names(models: list[Model], names: Iterable[str]) -> set[tuple[str
     return result
 
 
-def selecting_highlight_words(models: list[Model], arguments: Iterable[str]) -> list[str]:
+def repository_aliases(name: str, gh: str, prefix: str) -> set[str]:
+    """Return the lowercase strings that precede "#N" in the names of a repository's PRs.
+
+    See resolve_pr_names.
+
+    Args:
+        name: a repository's key in a config's "repos", such as "daikon".
+        gh: the repository's GitHub slug, such as "ORG/daikon".
+        prefix: the prefix of the documents' references to the repository's PRs, such as
+            "daikon#", or "" for references of the form "#N".
+
+    Returns:
+        gh, the part of gh after "/", name, and prefix without its trailing "#", all in
+        lowercase, such as {"org/daikon", "daikon"}.
+    """
+    return {gh.lower(), gh.split("/")[1].lower(), name.lower(), prefix.removesuffix("#").lower()}
+
+
+def names_omitted_repository(
+    word: str, models: list[Model], cfg: dict[str, Any], omitted: Iterable[str]
+) -> bool:
+    """Return True if word is the name of a PR of a repository that omitted names.
+
+    Args:
+        word: a word of an argument of --highlight, such as "bottleneck" or "daikon#100".
+        models: the model of each repository that load_models did not omit.
+        cfg: a pr-status config, as load_config returns it.
+        omitted: keys in cfg's "repos", such as "daikon", as omitted_repositories returns
+            them.
+
+    Returns:
+        True if word is a PR's name (see resolve_pr_names) whose part before "#" names a
+        repository in omitted.
+
+    Raises:
+        ValueError: if word's part before "#" names both a repository in omitted and a
+            repository that a model describes.
+    """
+    head, sep, number = word.rpartition("#")
+    if not sep or not number.isdigit():
+        return False
+    head = head.lower()
+    omitted_matches = [
+        cfg["repos"][name]["gh"]
+        for name in omitted
+        if head in repository_aliases(name, cfg["repos"][name]["gh"], cfg["repos"][name]["prefix"])
+    ]
+    if not omitted_matches:
+        return False
+    loaded_matches = [
+        m.repo.gh
+        for m in models
+        if head in repository_aliases(m.repo.name, m.repo.gh, m.repo.prefix)
+    ]
+    if loaded_matches:
+        msg = f"{word} names {and_list([*loaded_matches, *omitted_matches])}"
+        raise ValueError(msg)
+    return True
+
+
+def selecting_highlight_words(
+    models: list[Model], arguments: Iterable[str], cfg: dict[str, Any], omitted: list[str]
+) -> list[str]:
     """Return the words of the given arguments of --highlight that still select PRs.
 
     Print a warning to standard error about each other word.  A word that named an open PR
-    when a person gave it stops selecting a PR once that PR lands or closes.
+    when a person gave it stops selecting a PR once that PR lands or closes.  A word that
+    names a PR of a repository that load_models omitted is returned, because pr-status
+    cannot tell whether that PR is still open, unless it also names a repository that
+    load_models did not omit.
 
     Args:
-        models: the model of each repository.
+        models: the model of each repository that load_models did not omit.
         arguments: arguments of --highlight, as highlight_selection describes them, such as
             ["bottleneck, repo#100"].
+        cfg: the pr-status config, as load_config returns it, that models come from.
+        omitted: the repositories that load_models omitted, as omitted_repositories
+            returns them.
 
     Returns:
         The words, such as ["bottleneck"] if repo#100 has landed.  highlight_selection does
-        not raise ValueError for them.
+        not raise ValueError for a returned word that names no PR of an omitted repository.
     """
     result = []
     for word in highlight_words(arguments):
         if word.lower() != "bottleneck":
             try:
+                if names_omitted_repository(word, models, cfg, omitted):
+                    result.append(word)
+                    continue
                 resolve_pr_names(models, [word])
             except ValueError as error:
                 print(
@@ -2081,27 +2151,47 @@ def unite_partners(models: list[Model]) -> None:
 def load_models(cfg: dict[str, Any], pairwise: bool = True) -> list[Model]:
     """Read the open PRs of each repository that cfg describes, and model their dependencies.
 
+    load_models omits a repository that it cannot load:  one whose default branch or open
+    PRs it cannot read, or whose open PRs it cannot analyze.  It prints a warning about such
+    a repository on standard error, and omitted_repositories names the repository.
+
     Returns:
-        The model of each repository, in the order that cfg gives, except a repository whose
-        open PRs cannot be read or analyzed, about which a warning is printed on standard
-        error.
+        The model of each repository that load_models does not omit, in the order that cfg
+        gives.
     """
     models = []
     for name in cfg["order"]:
-        repo = Repo(name, cfg["repos"][name])
         try:
+            repo = Repo(name, cfg["repos"][name])
             load_repo(repo, pairwise=pairwise)
+            model = Model(repo, cfg)
         except CommandError as error:
+            rc = cfg["repos"][name]
             print(
-                f"pr-status: warning: cannot read or analyze the open PRs of {repo.gh} in"
-                f" {repo.clone}, so the documents omit them: {brief_command(error.cmd)}"
+                f"pr-status: warning: skipping {rc['gh']} in {rc['clone']}, which pr-status"
+                f" cannot load: {brief_command(error.cmd)}"
                 f" failed:\n{error.stderr.rstrip()}",
                 file=sys.stderr,
             )
             continue
-        models.append(Model(repo, cfg))
+        models.append(model)
     unite_partners(models)
     return models
+
+
+def omitted_repositories(cfg: dict[str, Any], models: list[Model]) -> list[str]:
+    """Return the repositories that cfg describes but models omits, as load_models omits them.
+
+    Args:
+        cfg: a pr-status config, as load_config returns it.
+        models: the models of some of cfg's repositories, as load_models returns them.
+
+    Returns:
+        The key in cfg's "repos", such as "daikon", of each repository in cfg's "order"
+        that no model in models is of, in that order.
+    """
+    loaded = {m.repo.name for m in models}
+    return [name for name in cfg["order"] if name not in loaded]
 
 
 class DescriptionUpdate(NamedTuple):
@@ -5038,10 +5128,19 @@ def main() -> None:
     cfg = load_config("pr-status")
     dependencies = pathlib.Path(pr_status_config.dependency_document_name(cfg))
     models = load_models(cfg)
+    # The exit status is 1 if load_models omitted a repository, which it warned about.
+    omitted = omitted_repositories(cfg, models)
     if args.previous_arguments:
-        highlight = selecting_highlight_words(models, highlight)
+        highlight = selecting_highlight_words(models, highlight, cfg, omitted)
+    # The snapshot keeps each word that names a PR of an omitted repository, as it keeps
+    # that repository's facts, but no model can select that PR.
     try:
-        HIGHLIGHTED.update(needed_to_land(models, highlight_selection(models, highlight)))
+        selecting = [
+            w
+            for w in highlight_words(highlight)
+            if not names_omitted_repository(w, models, cfg, omitted)
+        ]
+        HIGHLIGHTED.update(needed_to_land(models, highlight_selection(models, selecting)))
     except ValueError as error:
         sys.exit(f"pr-status: --highlight: {error}")
     updates = description_updates(models)
@@ -5113,6 +5212,8 @@ def main() -> None:
         for m, n, _ in updates:
             print(m.repo.ref(n))
     if check_only:
+        if omitted:
+            sys.exit(1)
         return
     # Both lists come from this one place, so the document and the snapshot agree.
     conflicting = [push_chains(m, base, conflicts_only=True) for m in models]
@@ -5139,7 +5240,7 @@ def main() -> None:
     write_json_atomically(pathlib.Path(pr_status_config.SNAPSHOT), snapshot)
     written.append(pr_status_config.SNAPSHOT)
     print(f"## Wrote {and_list(written)}")
-    if failed_updates:
+    if failed_updates or omitted:
         sys.exit(1)
 
 

@@ -6378,9 +6378,9 @@ def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
     This suppresses the messages that pr-status prints on standard error, unless it cannot
     determine the blocked pull requests, as when the running Python is older than 3.11,
     which pr-status requires; when pr_status.py cannot be imported; when the config is
-    invalid; or when pr-status cannot read the open pull requests.  Then it prints those
-    messages and why, and returns None.  The result is cached, so these messages appear at
-    most once for each repository.
+    invalid; or when pr-status cannot load the repository (see pr_status.load_models).
+    Then it prints those messages and why, and returns None.  The result is cached, so
+    these messages appear at most once for each repository.
 
     Args:
         gh: a repository's GitHub slug, in lowercase, such as "org/repo".
@@ -6433,7 +6433,7 @@ def blocked_pr_numbers(gh: str) -> frozenset[int] | None:
         unknown(request_util.failure(e))
         return None
     if not models:  # load_models printed why.
-        unknown("pr-status cannot read or analyze its open pull requests")
+        unknown("pr-status cannot load the repository")
         return None
     return frozenset(n for model in models for n in model.blocked())
 

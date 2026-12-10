@@ -1184,7 +1184,7 @@ class HighlightTest(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch("sys.stderr", stderr):
             words = pr_status.selecting_highlight_words(
-                models, ["Bottleneck, owner/repo#9", "other/repo#5 third/repo#1"]
+                models, ["Bottleneck, owner/repo#9", "other/repo#5 third/repo#1"], {}, []
             )
         self.assertEqual(words, ["Bottleneck", "other/repo#5"])
         self.assertEqual(
@@ -1195,6 +1195,37 @@ class HighlightTest(unittest.TestCase):
         self.assertEqual(len(warnings), 2)
         self.assertIn("owner/repo#9 is not an open PR of owner/repo", warnings[0])
         self.assertIn("no longer highlights third/repo#1", warnings[1])
+
+    def test_selecting_highlight_words_of_omitted_repository(self):
+        """A word that names a PR of an omitted repository is kept, without a warning."""
+        cfg = {"repos": {"gone": {"gh": "Org/Gone", "prefix": "g#"}}}
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            words = pr_status.selecting_highlight_words(
+                self.models(), ["gone#3 org/gone#4 G#5 other/repo#5 third/repo#1"], cfg, ["gone"]
+            )
+        self.assertEqual(words, ["gone#3", "org/gone#4", "G#5", "other/repo#5"])
+        self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+        self.assertIn("no longer highlights third/repo#1", stderr.getvalue())
+
+    def test_alias_of_loaded_and_omitted_repository(self):
+        """A word whose repository part names a loaded and an omitted repository is rejected."""
+        cfg = {"repos": {"gone": {"gh": "Org/Gone", "prefix": "repo#"}}}
+        models = self.models()
+        with self.assertRaisesRegex(ValueError, "Org/Gone"):
+            pr_status.names_omitted_repository("repo#1", models, cfg, ["gone"])
+        self.assertTrue(pr_status.names_omitted_repository("gone#1", models, cfg, ["gone"]))
+        self.assertFalse(pr_status.names_omitted_repository("other/repo#5", models, cfg, ["gone"]))
+        cfg = {"repos": {"gone": {"gh": "Org/Gone", "prefix": "owner/repo#"}}}
+        with self.assertRaisesRegex(ValueError, "names owner/repo and Org/Gone"):
+            pr_status.names_omitted_repository("owner/repo#1", models, cfg, ["gone"])
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            words = pr_status.selecting_highlight_words(
+                models, ["owner/repo#1 gone#3"], cfg, ["gone"]
+            )
+        self.assertEqual(words, ["gone#3"])
+        self.assertIn("no longer highlights owner/repo#1", stderr.getvalue())
 
     def test_rejects_bad_names(self):
         """A name must name one repository and an open PR of it."""
@@ -2018,24 +2049,38 @@ class ChangeReportTest(unittest.TestCase):
         "repo": {"prs": {}, "direct": {}, "master_conflicts": {}, "unblocked": [2]}
     }
 
-    def run_main(self, d, *options):
-        """Run pr-status in the given directory, with one repository whose facts are NEW_FACTS.
+    def run_main(self, d, *options, order=(), exit_status=None):
+        """Run pr-status in the given directory, where its facts are NEW_FACTS.
+
+        load_models loads no repository, so the config orders no repository unless order
+        names one, which load_models then omits.  The config gives a repository named NAME
+        the GitHub slug "Org/NAME" and the prefix "NAME#".
 
         Args:
             d: a directory that holds no working copy directory.
             options: the command-line options of pr-status, such as "--no-change-report".
+                Unless they include "--check", pr-status also gets "--no-documents".
+            order: the config's "order":  the repositories that load_models omits.
+            exit_status: the status, such as 1, with which pr-status must exit, or None if
+                pr-status must return normally.
 
         Returns:
             What pr-status printed to standard output, and the snapshot that it wrote, as a
             dict parsed from the JSON of .pr-status-snapshot.json.
         """
-        cfg = {"documents": {"dependencies": "pr-status.md"}, "order": ["repo"]}
+        cfg = {
+            "documents": {"dependencies": "pr-status.md"},
+            "order": list(order),
+            "repos": {name: {"gh": f"Org/{name}", "prefix": f"{name}#"} for name in order},
+        }
+
+        no_documents = [] if "--check" in options else ["--no-documents"]
 
         def report_changes(_models, old, new):
             return [f"unblocked: {old['repo']['unblocked']} -> {new['repo']['unblocked']}"]
 
         with (
-            mock.patch.object(sys, "argv", ["pr-status", "-C", d, "--no-documents", *options]),
+            mock.patch.object(sys, "argv", ["pr-status", "-C", d, *no_documents, *options]),
             mock.patch.object(pr_status, "load_config", return_value=cfg),
             mock.patch.object(pr_status, "load_models", return_value=[]),
             mock.patch.object(pr_status, "facts", return_value=self.NEW_FACTS),
@@ -2045,7 +2090,12 @@ class ChangeReportTest(unittest.TestCase):
         ):
             cwd = Path.cwd()
             try:
-                pr_status.main()
+                if exit_status is None:
+                    pr_status.main()
+                else:
+                    with self.assertRaises(SystemExit) as cm:
+                        pr_status.main()
+                    self.assertEqual(cm.exception.code, exit_status)
             finally:
                 os.chdir(cwd)
         snapshot = json.loads((Path(d) / pr_status_config.SNAPSHOT).read_text())
@@ -2075,6 +2125,34 @@ class ChangeReportTest(unittest.TestCase):
             output, snapshot = self.run_main(d)
         self.assertIn("## Changes since the previous report of changes (t0)", output)
         self.assertIn("unblocked: [1] -> [2]", output)
+
+    def test_omitted_repository(self):
+        """A repository that load_models omits keeps its recorded facts, and the status is 1.
+
+        The snapshot is written anyway.
+        """
+        with tempfile.TemporaryDirectory() as d:
+            gone = {"prs": {}, "direct": {}, "master_conflicts": {}, "unblocked": [3]}
+            old = {"time": "t1", "facts_time": "t0", "facts": {**self.OLD_FACTS, "gone": gone}}
+            (Path(d) / pr_status_config.SNAPSHOT).write_text(json.dumps(old))
+            _, snapshot = self.run_main(d, order=["gone"], exit_status=1)
+            self.assertEqual(snapshot["facts"], {**self.NEW_FACTS, "gone": gone})
+
+    def test_omitted_repository_highlight(self):
+        """A highlight of a PR of an omitted repository selects nothing, but is recorded."""
+        with tempfile.TemporaryDirectory() as d:
+            old = {"time": "t1", "facts_time": "t0", "facts": self.OLD_FACTS}
+            (Path(d) / pr_status_config.SNAPSHOT).write_text(json.dumps(old))
+            _, snapshot = self.run_main(d, "--highlight", "gone#3", order=["gone"], exit_status=1)
+        self.assertEqual(snapshot["highlight"], ["gone#3"])
+
+    def test_omitted_repository_check(self):
+        """With --check, a repository that load_models omits makes the status 1."""
+        with tempfile.TemporaryDirectory() as d:
+            old = {"time": "t1", "facts_time": "t0", "facts": self.OLD_FACTS}
+            (Path(d) / pr_status_config.SNAPSHOT).write_text(json.dumps(old))
+            _, snapshot = self.run_main(d, "--check", order=["gone"], exit_status=1)
+        self.assertEqual(snapshot, old)
 
     def test_no_change_report_without_snapshot(self):
         """Without a snapshot, a run with --no-change-report records no facts."""
@@ -3822,6 +3900,72 @@ class DefaultBranchTest(unittest.TestCase):
         with mock.patch.object(pr_status, "run") as run:
             self.assertEqual(pr_status.repo_default_branch({"gh": "Owner/Repo"}), "trunk")
         run.assert_not_called()
+
+
+class LoadModelsTest(unittest.TestCase):
+    """Tests for load_models and omitted_repositories."""
+
+    def setUp(self):
+        """Forget every default branch that GitHub has reported."""
+        patcher = mock.patch.dict(pr_status.GITHUB_DEFAULT_BRANCHES, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def load(self, failing_command):
+        """Load the models of two repositories, "bad" and "good", where one command fails.
+
+        Args:
+            failing_command: the first word of the command that fails for repository
+                "bad":  "gh" fails to read its default branch, and "pr-merge-analysis"
+                fails to analyze its open PRs.
+
+        Returns:
+            The models that load_models returned, and what it printed on standard error.
+        """
+        cfg = pr_status_config.with_defaults(
+            {
+                "repos": {
+                    "bad": {"gh": "Owner/Bad", "clone": "/base/bad"},
+                    "good": {"gh": "Owner/Good", "clone": "/base/good", "default_branch": "main"},
+                }
+            }
+        )
+
+        def run(cmd):
+            if cmd[0] == "gh" and failing_command == "gh":
+                raise pr_status.CommandError(1, cmd, "", "GraphQL: Could not resolve\n")
+            return "main\n"
+
+        def load_repo(repo, pairwise):  # ruff: ignore[unused-function-argument]
+            if repo.name == "bad" and failing_command == "pr-merge-analysis":
+                raise pr_status.CommandError(1, ["pr-merge-analysis"], "", "fatal: no repo\n")
+
+        with (
+            mock.patch.object(pr_status, "run", side_effect=run),
+            mock.patch.object(pr_status, "load_repo", side_effect=load_repo),
+            mock.patch.object(
+                pr_status, "Model", side_effect=lambda repo, _cfg: types.SimpleNamespace(repo=repo)
+            ),
+            mock.patch.object(pr_status, "unite_partners"),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            models = pr_status.load_models(cfg)
+        self.assertEqual(pr_status.omitted_repositories(cfg, models), ["bad"])
+        return models, stderr.getvalue()
+
+    def test_unreadable_default_branch(self):
+        """A repository whose default branch GitHub cannot report is omitted, with a warning."""
+        models, stderr = self.load("gh")
+        self.assertEqual([m.repo.name for m in models], ["good"])
+        self.assertIn("pr-status: warning: skipping Owner/Bad in /base/bad", stderr)
+        self.assertIn("GraphQL: Could not resolve", stderr)
+
+    def test_unanalyzable_prs(self):
+        """A repository whose open PRs cannot be analyzed is omitted, with a warning."""
+        models, stderr = self.load("pr-merge-analysis")
+        self.assertEqual([m.repo.name for m in models], ["good"])
+        self.assertIn("pr-status: warning: skipping Owner/Bad in /base/bad", stderr)
+        self.assertIn("pr-merge-analysis failed:\nfatal: no repo", stderr)
 
 
 class AuthorColumnTest(unittest.TestCase):
