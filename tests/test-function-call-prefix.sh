@@ -103,5 +103,13 @@ for script in ${SCRIPTS}; do
     fi
   done
 done
+if [ "${status}" -ne 0 ]; then
+  cat >&2 << EOF
+${SCRIPT_NAME}: To fix such a call, if the function runs a command, pass the
+assignment to that command through env, as in
+"some_function env VAR=value command ...".  Otherwise, set the variable before
+the call and restore it after, or make the call in a subshell.
+EOF
+fi
 
 exit "${status}"
