@@ -5361,6 +5361,32 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.root[:10]} (Add A) last changed line 1",
         )
 
+    def test_bare_file_name(self) -> None:
+        """A bare file name names the one file of the tree, in any directory, of that name."""
+        # The Checker Framework's tests of diagnostics name a file by its bare name.
+        self.assertEqual(
+            self.last_change("A.java:2: error: [assignment] x"),
+            f"commit {self.repo.change[:10]} (Change a2) last changed line 2",
+        )
+        self.assertEqual(
+            self.last_change("B.java:1: error: x"),
+            f"commit {self.repo.built[:10]} (Add B) last changed line 1",
+        )
+        for error in [
+            # No file of the tree has the name.
+            "C.java:1: error: x",
+            # Only a relative bare name names a file in any directory.
+            "/checkout/A.java:2: error: x",
+            "../A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertIsNone(self.last_change(error))
+        # Two files of the tree have the name.
+        (self.repo.directory / "mod").mkdir()
+        (self.repo.directory / "mod" / "A.java").write_text("m1\nm2\n")
+        with_mod = self.repo.commit("Add mod")
+        self.assertIsNone(self.last_change("A.java:2: error: x", with_mod))
+
     def test_merged_base(self) -> None:
         """For a merge, the description names the commit only if the merge kept the file."""
         error = "src/A.java:2: error: x"
