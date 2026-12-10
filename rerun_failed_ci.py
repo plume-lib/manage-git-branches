@@ -393,26 +393,30 @@ built commit's tree, that is the file.  Otherwise, the file is the one in the tr
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
-shorten, or for "../src/A.java".  The commit that the job built is the commit that an
-Azure Pipelines build names ("sourceVersion"), the commit that a CircleCI job names
-("vcs_revision"), or the head commit of a GitHub Actions workflow run for an event that
-GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run for a "pull_request" event
-builds a merge of the pull request's head into its base, which a clone rarely holds.  The
-log of the job's checkout step names the base, and this command reads the job's whole log
-to learn it, if the clone holds the head commit.  If the base has the same file as the
-merge base of the head and the base has, then the merge has the same file as the head
-has, and this command names the commit that last changed the line of that number in the
-head commit.  Otherwise, a change to the base can have moved the line within the file, so
-that the line of that number in the head commit differs from the line that the error
-names, and this command omits the suffix.  It also omits the suffix if the log names no
-base, or if the clone does not hold the base or is shallow.  This command likewise omits
-the suffix for an Azure Pipelines build of a pull request, which also builds a merge
-commit, unless the clone holds that commit.  This command also omits the suffix if no
-file of the built commit's tree has the name; if the error names a file in a submodule,
-or in another repository that a GitHub Actions job cloned beside its own, as in
-"/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer lines than the line number; or
-if the clone is shallow and its history ends before the commit that last changed the
-line, so that git cannot name that commit.
+shorten, or for "../src/A.java".  If the error names its file by a bare name, as in
+"A.java:12: error: [assignment] ..." from the Checker Framework's tests of diagnostics,
+and the top-level directory of the tree holds no file of that name, then the file is the
+one file in the tree, in any directory, that has that name.  The commit that the job
+built is the commit that an Azure Pipelines build names ("sourceVersion"), the commit
+that a CircleCI job names ("vcs_revision"), or the head commit of a GitHub Actions
+workflow run for an event that GITHUB_EVENTS_BUILDING_HEAD lists, such as "push".  A run
+for a "pull_request" event builds a merge of the pull request's head into its base,
+which a clone rarely holds.  The log of the job's checkout step names the base, and this
+command reads the job's whole log to learn it, if the clone holds the head commit.  If
+the base has the same file as the merge base of the head and the base has, then the
+merge has the same file as the head has, and this command names the commit that last
+changed the line of that number in the head commit.  Otherwise, a change to the base can
+have moved the line within the file, so that the line of that number in the head commit
+differs from the line that the error names, and this command omits the suffix.  It also
+omits the suffix if the log names no base, or if the clone does not hold the base or is
+shallow.  This command likewise omits the suffix for an Azure Pipelines build of a pull
+request, which also builds a merge commit, unless the clone holds that commit.  This
+command also omits the suffix if no file of the built commit's tree has the name; if the
+error names its file by a bare name that more than one file of the tree has; if the
+error names a file in a submodule, or in another repository that a GitHub Actions job
+cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer
+lines than the line number; or if the clone is shallow and its history ends before the
+commit that last changed the line, so that git cannot name that commit.
 
 `ci-lint-diff` treats as changed each line near a line that the pull request changes
 (within 2 lines, by default), so it can print a diagnostic on a line that the pull
@@ -3236,8 +3240,13 @@ def tree_path(file: str, commit: str) -> str | None:
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
     name a file by its absolute name on a CI service's runner, whose prefix
     CI_WORKSPACE_RE does not match, as in a container whose working directory is the
-    repository.  This function ignores a leading "file://" and a leading Windows drive
-    letter, and it treats a backslash as "/".
+    repository.  If `file` is a bare file name, such as "A.java", and the top-level
+    directory of the tree holds no file of that name, then the candidate is the one file
+    of the tree, in any directory, that has that name, as "src/A.java" is if no other
+    file is named "A.java".  A test harness can name a file by its bare name, as the
+    Checker Framework's tests of diagnostics do in "A.java:12: error: [assignment] ...".
+    This function ignores a leading "file://" and a leading Windows drive letter, and it
+    treats a backslash as "/".
 
     Args:
         file: the name of a source file in a compiler's diagnostic, such as
@@ -3246,12 +3255,13 @@ def tree_path(file: str, commit: str) -> str | None:
 
     Returns:
         The first candidate that names a file in the tree of `commit`, in the repository
-        of the current directory.  None if no candidate does; if, before that
-        candidate, a candidate names a file in a submodule of the tree, as
-        "lib/src/A.java" does if "lib" is a submodule; if `file` names a file in
-        another repository that a GitHub Actions job cloned beside its own, as
-        SIBLING_CLONE_RE determines; or if the current directory is not in a git
-        repository that holds `commit`.
+        of the current directory.  None if no candidate does, as when `file` is a bare
+        file name that more than one file of the tree has, or that any file of a tree
+        with a submodule has; if, before that candidate, a candidate names a file in a
+        submodule of the tree, as "lib/src/A.java" does if "lib" is a submodule; if
+        `file` names a file in another repository that a GitHub Actions job cloned
+        beside its own, as SIBLING_CLONE_RE determines; or if the current directory is
+        not in a git repository that holds `commit`.
     """
     name = file.removeprefix("file://").replace("\\", "/")
     if SIBLING_CLONE_RE.match(name):
@@ -3309,7 +3319,45 @@ def tree_path(file: str, commit: str) -> str | None:
             return None
         if kinds.get(candidate) == "blob":
             return candidate
+    if name_is_candidate and len(parts) == 1:
+        return unique_tree_path(parts[0], commit)
     return None
+
+
+def unique_tree_path(basename: str, commit: str) -> str | None:
+    """Return the path of the one file named `basename` in the tree of `commit`.
+
+    The file can be in any directory of the tree.  This function returns None if the tree
+    has a submodule, because `git ls-tree` does not list the files of a submodule, so a
+    file named `basename` in a submodule could be the one that `basename` names.
+
+    Args:
+        basename: a file name without a directory, such as "A.java".
+        commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
+
+    Returns:
+        The path of the file, such as "src/A.java".  None if the tree of `commit`, in the
+        repository of the current directory, holds no file or more than one file named
+        `basename`, if the tree has a submodule, or if the current directory is not in a
+        git repository that holds `commit`.
+    """
+    output = git_output(["ls-tree", "-r", "-z", "--full-tree", commit])
+    if output is None:
+        return None
+    # Each entry is "MODE TYPE HASH", a tab, and the path, where TYPE is "blob" for a file
+    # and "commit" for a submodule.
+    entries = [
+        (info.split(" ")[1], path)
+        for entry in output.split("\0")
+        if entry
+        for info, path in [entry.split("\t", 1)]
+    ]
+    if any(kind == "commit" for kind, _ in entries):
+        return None
+    paths = [
+        path for kind, path in entries if kind == "blob" and posixpath.basename(path) == basename
+    ]
+    return paths[0] if len(paths) == 1 else None
 
 
 class LineLastChange(NamedTuple):

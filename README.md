@@ -657,9 +657,14 @@ The commands are:
   `push`, `workflow_dispatch`, `schedule`, and `merge_group`.  It also omits that
   commit for an Azure Pipelines build of a pull request, which builds a merge
   commit, unless the clone holds that commit.
+  If the error names its file without a directory, as the Checker
+  Framework's tests of diagnostics do, then the file is the one file of
+  that name, in any directory of the commit that the job built.
   It omits that commit, too, if the error is in a submodule or in another
-  repository that the job cloned, or if the clone is shallow and its
-  history ends before the commit that last changed the line.
+  repository that the job cloned, if the error names its file without a
+  directory and more than one file has that name, or if the clone is
+  shallow and its history ends before the commit that last changed the
+  line.
   If `ci-lint-diff` reported the error (it reports each diagnostic on a
   changed line or near one), and the pull request's base branch holds the
   commit that last changed the line, then the line says so, and says that
