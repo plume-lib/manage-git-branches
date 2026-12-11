@@ -655,6 +655,11 @@ The commands are:
   line also names the commit that last changed the line of the error, as in
   "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
   reader can tell whether the pull request's own commits caused the error.
+  If that commit's author did not write the commit that the job built, the
+  line names the author too, as in "; commit 2273347509 (Add a test), by
+  Jane Doe rather than by the author of the built commit, last changed line
+  20".  Such a commit is often a reviewer's, such as a new test that the
+  pull request does not satisfy.
   For a GitHub Actions run of a `pull_request` event, which builds a merge
   of the pull request's head into its base, it names that commit only if the
   job's log names the base, the clone holds the head and the base, the clone
