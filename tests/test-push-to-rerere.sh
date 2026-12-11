@@ -247,6 +247,23 @@ push_to
 check_not_resolved "modify/delete conflict" \
   "other.txt has a conflict other than a content conflict"
 
+## A conflicted file whose merge driver could not run is refused, with a
+## diagnostic that names the driver, even beside a file whose conflicts
+## rerere resolved.  Without the driver, the two sides' changes to other.txt
+## would merge cleanly.
+setup_case missing-merge-driver
+record_resolution false
+printf '%s\n' other-main 2 3 4 5 > "${main_dir}/other.txt"
+git -C "${main_dir}" commit -q -a -m "Change the first line of other.txt"
+git -C "${main_dir}" push -q
+printf '%s\n' other 2 3 4 5-feature > "${feature_dir}/other.txt"
+commit_feature "Change the last line of other.txt"
+printf '%s\n' 'other.txt merge=missing' > "${feature_dir}/.git/info/attributes"
+git -C "${feature_dir}" config merge.missing.driver "no-such-merge-driver %O %A %B"
+push_to
+check_not_resolved "missing merge driver" \
+  "the merge driver \"missing\" of other.txt could not run, because its program no-such-merge-driver is not on the PATH"
+
 ## A file whose sides contain a line that looks like a conflict marker is
 ## refused, even if rerere resolved its conflicts.
 setup_case marker-like

@@ -74,6 +74,35 @@ conflict_marker_size() {
     | CCR_PRINT_MARKER_SIZE=yes awk -f "${SCRIPT_DIR}/check-conflict-resolution.awk" -
 }
 
+## Usage: failed_merge_driver FILE
+## If the attribute `merge` of FILE, a pathname relative to the top level of
+## the working tree, names a merge driver that `merge.NAME.driver`
+## configures, such as "keep-both-additions", prints a diagnostic that says
+## that the driver failed or could not run, and returns 0.  Otherwise prints
+## nothing and returns 1.  Call it only for a conflicted file without
+## conflict markers:  when a merge driver fails, git leaves HEAD's version of
+## the file, without conflict markers and without the changes being merged
+## in.
+##
+## Git applies the attributes from before the merge, so this function reads
+## them from HEAD, not from the working tree, which the merge can change.
+failed_merge_driver() {
+  fmd_driver="$(git check-attr -z --source=HEAD merge -- "$1" 2> /dev/null | tr '\0' '\n' | sed -n 3p)"
+  case "${fmd_driver}" in
+    '' | set | unset | unspecified | text | binary | union) return 1 ;;
+  esac
+  if ! fmd_command="$(git config --get "merge.${fmd_driver}.driver")"; then
+    return 1
+  fi
+  fmd_program="${fmd_command%% *}"
+  if command -v "${fmd_program}" > /dev/null 2>&1; then
+    fmd_reason="failed"
+  else
+    fmd_reason="could not run, because its program ${fmd_program} is not on the PATH"
+  fi
+  echo "${SCRIPT_NAME}: the merge driver \"${fmd_driver}\" of $1 ${fmd_reason}, so git left $1 as it is in HEAD, without conflict markers and without the changes being merged in; fix the driver, then abort the merge with \`git merge --abort\` and merge again"
+}
+
 ## Usage: scan_conflict_markers BLOB [MARKER_SIZE]
 ## Prints "marker" if BLOB, a blob such as ":1:file.txt", has a line that
 ## looks like a conflict marker, or else "separator" if it has a line of 7
@@ -213,7 +242,9 @@ resolve_merge_conflicts() {
     while IFS= read -r rmc_conflicted_file; do
       rmc_size="$(conflict_marker_size "${rmc_conflicted_file}")"
       if [ "${rmc_size}" -eq 0 ]; then
-        echo "${SCRIPT_NAME}: ${rmc_conflicted_file} has a conflict other than a content conflict; resolve it by hand" >&2
+        if ! failed_merge_driver "${rmc_conflicted_file}" >&2; then
+          echo "${SCRIPT_NAME}: ${rmc_conflicted_file} has a conflict other than a content conflict; resolve it by hand" >&2
+        fi
         rmc_status=1
         continue
       fi
