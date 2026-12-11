@@ -40,8 +40,8 @@
 # of its output that later builds do not overwrite and, if no merge might have
 # broken the build, why the agent was not asked to fix it, as in
 #   in /home/me/myrepo-branch-feature: the build of commit 1a2b3c4 failed; claude was not asked to fix it, because refs/remotes/origin/feature has the same files, so no merge broke the build; its output is in /home/me/myrepo-branch-feature/.git/manage-git-branches-build-failed-1a2b3c4.log
-# an AI agent that was not ready to run and that said that it is not logged
-# in or has reached a usage limit (see "Asking an AI agent" below), once, as
+# an AI agent that was not ready to run and whose output shows that a request
+# made soon would fail too (see "Asking an AI agent" below), at most once, as
 # in
 #   claude, an AI agent, is not ready to run, and a request made soon would fail too:  it exited with status 1 and said "You've hit your 5-hour limit"
 # which makes `resolve-conflicts` run no further chain,

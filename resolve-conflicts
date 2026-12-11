@@ -53,8 +53,9 @@
 #    unresolved,
 #  * if every chain succeeded, start over, until no chain has conflicts.
 # It fails if `pr-status` fails, if a chain or a pull fails, if a chain
-# stops at a busy directory, if the AI agent is not ready to run,
-# or if chains with conflicts remain after ${max_rounds} rounds.  It ends
+# stops at a busy directory, if the AI agent is not ready to run and a request
+# made soon would fail too, or if chains with conflicts remain after
+# ${max_rounds} rounds.  It ends
 # with a summary of the chains and pulls that were skipped, that failed, or
 # that have changes by an AI agent or by a hook to review, each with what
 # `git-push-to --summary` wrote for it or why it was skipped; then each busy
@@ -202,7 +203,7 @@ failed_summary=''
 # `note_agent_lasting_failure` in agent-functions.sh), as in "claude, an AI
 # agent, is not ready to run, and a request made soon would fail too:  it
 # exited with status 1 and said "You've hit your 5-hour limit"", or empty.
-# Once it is set, no further chain or pull runs.
+# Once `run_git_push_to` sets it, the main loop runs no further chain or pull.
 agent_unready=''
 
 ## Usage: run_git_push_to [--no-pull-first] DIRECTORY...
