@@ -235,8 +235,11 @@ The commands are:
   GitHub fork that a user owns, it can merge from the fork's parent.
 
   It does not push a branch whose push destination is the default branch of
-  the upstream repository, nor, in a fork, any branch of the upstream
-  repository.  It pushes only the current branch, as `git-push-to` does.
+  the upstream repository, nor, in a fork, a branch of the upstream
+  repository that the clone has no remote-tracking branch for.  So it does
+  push a branch that the upstream repository already has, such as the branch
+  of a pull request whose branch is in the upstream repository.  It pushes
+  only the current branch, as `git-push-to` does.
 
   It does not merge into a branch whose open pull request builds on another
   pull request:  one whose base branch is the branch of another open pull

@@ -346,6 +346,19 @@ elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
 elif ! grep -q 'does not push it' "${testdir}/errors"; then
   fail "push to upstream: wrong message: $(cat "${testdir}/errors")"
 fi
+
+# A branch that the upstream repository already has, as for a pull request
+# whose branch is in the upstream repository, is pulled, merged, and pushed.
+git -C "${canonical_work}" push -q origin trunk:topic
+git -C "${fork}" fetch -q upstream
+git -C "${fork}" branch -q --set-upstream-to upstream/topic
+if ! pull_upstream_nocompile "${fork}"; then
+  fail "push to an existing upstream branch: failed: $(cat "${testdir}/errors")"
+elif [ "$(git -C "${canonical}" rev-parse refs/heads/topic)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
+  fail "push to an existing upstream branch: did not push"
+elif [ ! -e "${fork}/topic.txt" ] || [ ! -e "${fork}/i.txt" ]; then
+  fail "push to an existing upstream branch: did not keep the branch's commit and merge"
+fi
 git -C "${fork}" config --unset push.default
 git -C "${fork}" switch -q feature
 

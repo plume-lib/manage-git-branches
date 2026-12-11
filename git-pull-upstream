@@ -74,9 +74,10 @@
 #
 # It fails, without pulling, merging, or pushing, if the current branch
 # pushes to the upstream repository's default branch, as a fork's `master`
-# that tracks `upstream/master` does, or if it is in a fork and pushes to any
+# that tracks `upstream/master` does, or if it is in a fork and pushes to a
 # branch of the upstream repository (the remote `upstream` or the fork's
-# parent), through any remote or URL, or if `git push` would not push the
+# parent), through any remote or URL, that the clone has no remote-tracking
+# branch for, or if `git push` would not push the
 # current branch, as when `push.default` is "nothing" or
 # `remote.REMOTE.mirror` is set.  It pushes only the current branch, even
 # when a plain `git push` would push other branches too, as when
@@ -372,7 +373,10 @@ fi
 #    fork is where its branches belong.  The push destination is compared by
 #    repository (see `url_key`) rather than by the remote's name, so a push
 #    through another remote for that repository, or through its URL, is
-#    refused too.
+#    refused too.  But a push to a branch that the clone has a remote-tracking
+#    branch for, as `upstream/feature` is for a pull request whose branch is
+#    in the upstream repository, is not refused:  the branch is already
+#    published there, and the push only updates it.
 #  * In any clone, a push to the branch that this command merges from, as when
 #    a fork's `master` tracks `upstream/master`.  Merging that branch into
 #    itself does nothing, so the only effect of the run would be to publish
@@ -386,13 +390,14 @@ push_fields="$(git for-each-ref --format='%(push) %(push:remotename)' \
   "refs/heads/${checked_out_branch}")"
 push_ref="${push_fields%% *}"
 push_remote_name="${push_fields#* }"
-if [ "${upstream_source}" = upstream ] || [ "${upstream_is_parent}" -eq 1 ]; then
+if { [ "${upstream_source}" = upstream ] || [ "${upstream_is_parent}" -eq 1 ]; } \
+  && ! { [ -n "${push_ref}" ] && git rev-parse --verify --quiet "${push_ref}" > /dev/null; }; then
   # Each list is sorted without duplicates, so a key that occurs twice in
   # their concatenation is in both.
   upstream_keys="$(remote_urls . "${upstream_source}" | url_keys . | sort -u)"
   push_keys="$(remote_urls . "${push_remote_name}" --push | url_keys . | sort -u)"
   if [ -n "$(printf '%s\n%s\n' "${upstream_keys}" "${push_keys}" | sort | uniq -d)" ]; then
-    echo "${SCRIPT_NAME}: the current branch pushes to \"${push_remote_name}\", which is the upstream repository rather than the fork, so this command does not push it; if you mean to, run \`git push\`" >&2
+    echo "${SCRIPT_NAME}: the current branch pushes to \"${push_remote_name}\", which is the upstream repository rather than the fork, and that repository has no branch ${checked_out_branch}, so this command does not push it; if you mean to, run \`git push\`" >&2
     exit 1
   fi
 fi
