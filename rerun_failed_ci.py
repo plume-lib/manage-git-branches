@@ -418,6 +418,14 @@ cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has 
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
+If the author of the commit that last changed the line (by email address) is not the
+author of the commit that the job built (for a merge that the job built, of the head
+commit), then ", by ", that author's name, and " rather than by the author of the built
+commit," follow the subject, as in "commit 2273347509 (Add a test), by Jane Doe rather
+than by the author of the built commit, last changed line 20".  Such a commit is often a
+reviewer's, such as a new test that the pull request's changes do not satisfy, so the
+fix might be a change to the pull request's design rather than a correction of a mistake.
+
 `ci-lint-diff` treats as changed each line near a line that the pull request changes
 (within 2 lines, by default), so it can print a diagnostic on a line that the pull
 request does not change.  If `ci-lint-diff` printed the error and this command is
@@ -3392,12 +3400,17 @@ class LineLastChange(NamedTuple):
         line: the number of the line, such as 12.
         in_base: True if the pull request's base branch holds the commit, so that the
             pull request's own commits do not change the line.
+        other_author: the name of the commit's author, such as "Jane Doe", if in_base is
+            False and that author is not the author of the commit that the CI job built
+            (by email address), as when a reviewer pushed a commit to the pull request's
+            branch; otherwise None.
     """
 
     commit: str
     subject: str
     line: int
     in_base: bool = False
+    other_author: str | None = None
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -3409,8 +3422,17 @@ class LineLastChange(NamedTuple):
             which the pull request's base branch holds," follows the subject, and ", so
             the pull request does not change that line" follows the line number, as in
             "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
-            last changed line 12, so the pull request does not change that line".
+            last changed line 12, so the pull request does not change that line".  If
+            other_author is not None, then ", by ", other_author, " rather than by the
+            author of the built commit," follows the subject, as in "commit d3cf9464bf
+            (Fix a bug), by Jane Doe rather than by the author of the built commit, last
+            changed line 12".
         """
+        if self.other_author is not None:
+            return (
+                f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
+                f" than by the author of the built commit, last changed line {self.line}"
+            )
         if not self.in_base:
             return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
         return (
@@ -3466,12 +3488,14 @@ def error_line_last_change(
     Returns:
         The commit that last changed the line.  Its in_base is False if `get_base` is
         None, if the base commit is None, or if the repository does not hold the base
-        commit.  None if `commit` is not a full commit hash, if `error` names no line,
-        if tree_path returns None, if the file has fewer lines than the line number, if
-        git fails, if the clone is shallow and its history ends before the commit that
-        last changed the line, so that git cannot name that commit, or if
-        `get_merged_base` is not None and the clone is shallow, `get_merged_base`
-        returns None, or merge_keeps_file returns False.
+        commit.  Its other_author is the name of its author if in_base is False and its
+        author's email address differs from that of the author of `commit`.  None if
+        `commit` is not a full commit hash, if `error` names no line, if tree_path
+        returns None, if the file has fewer lines than the line number, if git fails,
+        if the clone is shallow and its history ends before the commit that last
+        changed the line, so that git cannot name that commit, or if `get_merged_base`
+        is not None and the clone is shallow, `get_merged_base` returns None, or
+        merge_keeps_file returns False.
     """
     location = SourceLocation.from_diagnostic(error)
     if not COMMIT_HASH_RE.fullmatch(commit) or not location:
@@ -3495,14 +3519,14 @@ def error_line_last_change(
     output = git_output(
         [
             *("-C", top_level, "log", "-1", "--no-show-signature"),
-            *("--format=%H%x00%P%x00%s", "-L", f"{line},{line}:{path}", commit),
+            *("--format=%H%x00%P%x00%ae%x00%an%x00%s", "-L", f"{line},{line}:{path}", commit),
         ]
     )
     if not output:
         return None
-    # The first line holds the commit's hash, its parents' hashes, and its subject; the
-    # diff of the line follows.
-    hash_, parents, summary = output.split("\n", 1)[0].split("\0", 2)
+    # The first line holds the commit's hash, its parents' hashes, its author's email
+    # address and name, and its subject; the diff of the line follows.
+    hash_, parents, email, author, summary = output.split("\n", 1)[0].split("\0", 4)
     # A commit without parents is a root commit, which did last change the line, or the
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
@@ -3522,7 +3546,12 @@ def error_line_last_change(
         and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
         and git_output(["merge-base", "--is-ancestor", commit, base]) is None
     )
-    return LineLastChange(hash_, summary, line, in_base)
+    other_author = None
+    if not in_base:
+        built_email = git_output(["log", "-1", "--no-show-signature", "--format=%ae", commit])
+        if built_email is not None and built_email.strip() != email:
+            other_author = author
+    return LineLastChange(hash_, summary, line, in_base, other_author)
 
 
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:

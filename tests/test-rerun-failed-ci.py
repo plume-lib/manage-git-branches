@@ -5427,6 +5427,30 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.root[:10]} (Add A) last changed line 1",
         )
 
+    def test_other_author(self) -> None:
+        """The description names an author of the change who did not write the built commit."""
+        directory = str(self.repo.directory)
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 by other\na3\n")
+        self.repo.git("-C", directory, "add", "-A")
+        self.repo.git(
+            *("-c", "user.name=Other Person", "-c", "user.email=other@example.com"),
+            *("-C", directory, "commit", "-q", "-m", "Change a2 as a reviewer"),
+        )
+        by_other = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        (self.repo.directory / "Top.java").write_text("t1 merged\n")
+        built = self.repo.commit("Merge the reviewer's change")
+        error = "src/A.java:2: error: x"
+        self.assertEqual(
+            self.last_change(error, built),
+            f"commit {by_other[:10]} (Change a2 as a reviewer), by Other Person rather than"
+            " by the author of the built commit, last changed line 2",
+        )
+        # The author of the change wrote the built commit too.
+        self.assertEqual(
+            self.last_change(error, by_other),
+            f"commit {by_other[:10]} (Change a2 as a reviewer) last changed line 2",
+        )
+
     def test_bare_file_name(self) -> None:
         """A bare file name names the one file of the tree, in any directory, of that name."""
         # The Checker Framework's tests of diagnostics name a file by its bare name.
