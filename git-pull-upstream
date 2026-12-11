@@ -397,7 +397,7 @@ if { [ "${upstream_source}" = upstream ] || [ "${upstream_is_parent}" -eq 1 ]; }
   upstream_keys="$(remote_urls . "${upstream_source}" | url_keys . | sort -u)"
   push_keys="$(remote_urls . "${push_remote_name}" --push | url_keys . | sort -u)"
   if [ -n "$(printf '%s\n%s\n' "${upstream_keys}" "${push_keys}" | sort | uniq -d)" ]; then
-    echo "${SCRIPT_NAME}: the current branch pushes to \"${push_remote_name}\", which is the upstream repository rather than the fork, and that repository has no branch ${checked_out_branch}, so this command does not push it; if you mean to, run \`git push\`" >&2
+    echo "${SCRIPT_NAME}: the current branch pushes to \"${push_remote_name}\", which is the upstream repository rather than the fork, and the clone has no remote-tracking branch for the push destination (fetch it if that repository has one), so this command does not push it; if you mean to, run \`git push\`" >&2
     exit 1
   fi
 fi
