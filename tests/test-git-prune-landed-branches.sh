@@ -154,6 +154,21 @@ push_branch scratch-held p.txt
 git -C "${clone}" update-ref refs/remotes/pr/1 refs/heads/scratch-held
 git -C "${upstream_work}" push -q origin --delete scratch-held
 
+# A branch that was deleted from the remote without landing, whose commit
+# only a stash holds, as the parent of the stash commit.
+push_branch stashed st.txt
+git -C "${clone}" worktree add -q "${testdir}/wt-stashed" stashed
+echo 'changed' > "${testdir}/wt-stashed/st.txt"
+git -C "${testdir}/wt-stashed" stash -q
+git -C "${clone}" worktree remove "${testdir}/wt-stashed"
+git -C "${upstream_work}" push -q origin --delete stashed
+
+# A branch that was deleted from the remote without landing, whose commit
+# only a ref of `git bisect` holds.
+push_branch bisected b.txt
+git -C "${clone}" update-ref refs/bisect/bad refs/heads/bisected
+git -C "${upstream_work}" push -q origin --delete bisected
+
 git -C "${clone}" fetch -q --prune origin
 
 # Naming the repository twice, once through a linked worktree, prunes it once.
@@ -174,6 +189,8 @@ expect_branch 'branch with no upstream' "${clone}" local yes
 expect_branch 'branch of a worktree that exists' "${clone}" held yes
 expect_branch 'branch of a worktree whose directory is gone' "${clone}" vanished no
 expect_branch 'branch held only by a ref of no remote' "${clone}" scratch-held yes
+expect_branch 'branch held only by a stash' "${clone}" stashed yes
+expect_branch 'branch held only by a ref of git bisect' "${clone}" bisected yes
 expect_branch 'current branch' "${clone}" main yes
 if git -C "${clone}" worktree list --porcelain | grep -q -x -F "worktree ${testdir}/direct/repo-branch-vanished"; then
   fail 'worktree whose directory is gone: its registration remains'
@@ -227,6 +244,8 @@ push_branch cached-landed c.txt
 squash_merge cached-landed
 git -C "${clone}" fetch -q --prune origin
 cached_clone="${clone}"
+# A `.git` directory that git cannot open, which is no error.
+mkdir -p "${testdir}/scan/broken/.git"
 
 # Without --remove, nothing is pruned.
 (cd "${testdir}/scan" && "${GIT_ORPHANED_BRANCHES}") > /dev/null 2>&1

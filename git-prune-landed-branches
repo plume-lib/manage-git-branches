@@ -23,6 +23,9 @@
 # A worktree with a detached HEAD is left alone, because nothing indicates
 # that its work is done:  it might have been moved with `mv` and not yet
 # repaired, and removing its registration would make the repair impossible.
+# A worktree whose branch is `[gone]` gets no such protection, because a
+# `[gone]` branch indicates that the work is done, as after its pull request
+# landed.
 #
 # Then this command deletes, with `git branch -D`, each branch for which all
 # of these hold:
@@ -38,7 +41,10 @@
 #    this command deletes does not count as such a ref.  Neither does a ref
 #    under `refs/remotes/` that belongs to no configured remote and that no
 #    remote's fetch refspec names, such as `refs/remotes/pr/123`, which a tool
-#    such as `pr-merge-analysis` creates for its own use.
+#    such as `pr-merge-analysis` creates for its own use.  Neither does a
+#    temporary ref, `refs/stash` or a ref under `refs/bisect/`:  a stash
+#    commit's parent is the commit that HEAD named, so after `git stash drop`
+#    the reflog would be the only thing that holds that commit.
 #
 # This command does not fetch, so run `git fetch --prune` first if the
 # remote-tracking branches might be out of date.
@@ -201,7 +207,8 @@ prune_repository() {
     pr_unheld_branches=""
     for pr_branch in ${pr_gone_branches}; do
       # shellcheck disable=SC2086 # ${pr_excludes} is a list of arguments
-      if ! pr_count="$(git rev-list --count "refs/heads/${pr_branch}" --not ${pr_excludes} --all)"; then
+      if ! pr_count="$(git rev-list --count "refs/heads/${pr_branch}" --not ${pr_excludes} \
+        --exclude=refs/stash --exclude='refs/bisect/*' --all)"; then
         pr_status=1
         pr_unheld_branches="${pr_unheld_branches} ${pr_branch}"
       elif [ "${pr_count}" != 0 ]; then
