@@ -58,12 +58,21 @@ export STUB_LOG
 ## The stub agent removes the conflict marker lines of file.txt and the merge
 ## base's text, keeping both sides.  If ${STUB_ADVANCE} names a clone, the
 ## stub's first run also pushes a new commit of that clone's branch, as when
-## upstream changes during a run.
+## upstream changes during a run.  Each check of whether the stub is ready to
+## run appends "ready" to ${STUB_LOG}; if ${STUB_UNREADY} is not empty, the
+## check prints it and fails.
+STUB_UNREADY=''
+export STUB_UNREADY
 cat > "${WORK_DIR}/test-bin/claude" << 'EOF'
 #!/bin/sh
 # `agent_ready` checks that the agent can run.
 case "$*" in
   *--no-session-persistence*)
+    echo ready >> "${STUB_LOG}"
+    if [ -n "${STUB_UNREADY}" ]; then
+      printf '%s\n' "${STUB_UNREADY}"
+      exit 1
+    fi
     echo OK
     exit 0
     ;;
@@ -408,6 +417,47 @@ fi
 if git -C "${case_dir}/myrepo.git" merge-base --is-ancestor "${advance_head}" refs/heads/other; then
   fail "pinned: the second chain merged a commit of main that the first chain did not"
 fi
+
+## Once a run of git-push-to finds that the agent has reached a usage limit,
+## the chains after it are skipped, so the agent is asked only once whether it
+## is ready to run.  Both chains have conflicts.
+setup_case unready
+git -C "${case_dir}/seed" push -q origin main:refs/heads/other
+git clone -q -b other "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-other"
+git -C "${case_dir}/myrepo-branch-other" config pull.rebase false
+printf '%s\n' one two-other three > "${case_dir}/myrepo-branch-other/file.txt"
+git -C "${case_dir}/myrepo-branch-other" commit -q -a -m "Change other"
+git -C "${case_dir}/myrepo-branch-other" push -q
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature\nmyrepo-branch-main\tmyrepo-branch-other')"
+STUB_UNREADY="You've hit your 5-hour limit · resets 4:20pm (America/Los_Angeles)"
+resolve_conflicts
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "unready: resolve-conflicts succeeded: ${resolve_output}"
+fi
+if [ "$(grep -c -x ready "${STUB_LOG}")" -ne 1 ] || grep -q -x claude "${STUB_LOG}"; then
+  fail "unready: expected one check of whether claude is ready, and no run of claude, but ran: $(cat "${STUB_LOG}")"
+fi
+case "${resolve_output}" in
+  *"git-push-to --claude --no-pull-first myrepo-branch-main myrepo-branch-other"*)
+    fail "unready: the second chain ran: ${resolve_output}"
+    ;;
+esac
+unready_line="claude, an AI agent, is not ready to run, and a request made soon would fail too:  it exited with status 1 and said \"${STUB_UNREADY}\""
+# The summary of the failed chain also says that the merge is in progress;
+# that line names a temporary directory, so the comparison omits it.
+expected="$(printf '%s\n' \
+  '* myrepo-branch-main myrepo-branch-other (skipped)' \
+  '    an earlier run of git-push-to found that claude is not ready to run, and that a request made soon would fail too' \
+  '* myrepo-branch-main myrepo-branch-feature (failed)' \
+  "    ${unready_line}" \
+  '    failed to push myrepo-branch-main into myrepo-branch-feature, while merging' \
+  'resolve-conflicts: 1 of 2 dependency chains failed, and 1 were skipped' \
+  "resolve-conflicts: ${unready_line}")"
+if [ "$(printf '%s\n' "${resolve_output}" | sed -n -e '/^\* myrepo-branch-main myrepo-branch-other (skipped)$/,$p' \
+  | grep -v -e '^    The merge of ')" != "${expected}" ]; then
+  fail "unready: wrong summary: ${resolve_output}"
+fi
+STUB_UNREADY=''
 
 ## A chain whose first directory an earlier chain pushed into does not pull
 ## that directory first.
