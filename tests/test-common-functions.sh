@@ -2210,6 +2210,7 @@ check_agent_ready "authentication service unavailable" 'Authentication service t
 check_agent_ready "overloaded" 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' 1
 check_agent_ready "rate limit" 'Rate limit exceeded' 1
 check_agent_ready "rate limit reached" 'Rate limit reached for gpt-5 in organization org-abc on tokens per min' 1
+check_agent_ready "hit your rate limit" "You've hit your rate limit" 1
 check_agent_ready "error logged" 'Error logged to /tmp/claude.log: Service unavailable' 1
 check_agent_ready "no output" '' 1
 
