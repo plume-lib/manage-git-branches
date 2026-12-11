@@ -582,6 +582,28 @@ fi
 push_to good --llm
 check_resolved claude "rerun after an agent that failed without changing any file"
 
+## An agent that fails without changing any file, and then has reached a
+## usage limit, is not run again, because it would fail the same way.
+setup_case fail-usage-limit
+limit_message="You've hit your 5-hour limit · resets 4:20pm (America/Los_Angeles) · out of usage credits"
+push_to STUB_OUTAGE="${limit_message}" fail --llm
+check_not_resolved "agent that has reached a usage limit"
+if [ "$(cat "${STUB_LOG}")" != claude ]; then
+  fail "agent that has reached a usage limit: expected claude to run once, but ran: $(cat "${STUB_LOG}")"
+fi
+case "${push_output}" in
+  *"running it again"* | *"log in with"*)
+    fail "agent that has reached a usage limit: wrong diagnostic: ${push_output}"
+    ;;
+  *"claude is not ready to run"*"It said: ${limit_message}"*"claude failed before changing anything in "*", and it is not run again"*) ;;
+  *) fail "agent that has reached a usage limit: wrong diagnostic: ${push_output}" ;;
+esac
+todo="${feature_dir}/AGENT-TODO.md"
+if ! grep -q -x -F "claude, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"${limit_message}\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${todo}" \
+  || grep -q 'claude --resume ' "${todo}"; then
+  fail "agent that has reached a usage limit: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+fi
+
 ## An agent that fails once without changing any file succeeds when it is
 ## run again.  So does one that is ready to run again at once, as after a
 ## brief outage, and Codex, whose login status is not the same as being
@@ -595,8 +617,9 @@ check_resolved "$(printf '%s\n' claude claude)" "agent that fails once and is re
 setup_case fail-once-codex
 push_to fail-once --codex
 check_resolved "$(printf '%s\n' codex codex)" "codex that fails once"
-if [ "$(cat "${STUB_LOG}.ready")" != codex ]; then
-  fail "codex that fails once: expected one check that codex is ready, but got: $(cat "${STUB_LOG}.ready")"
+# One check before the first attempt, and one before the second.
+if [ "$(cat "${STUB_LOG}.ready")" != "$(printf '%s\n' codex codex)" ]; then
+  fail "codex that fails once: expected two checks that codex is ready, but got: $(cat "${STUB_LOG}.ready")"
 fi
 
 ## A malformed pause matters only when an agent is to run again.

@@ -2201,12 +2201,16 @@ check_agent_ready "unauthorized" 'ERROR: unexpected status 401 Unauthorized: Mis
 check_agent_ready "Claude usage limit" 'Claude AI usage limit reached|1764000000' 2
 check_agent_ready "Codex usage limit" 'ERROR: You have hit your usage limit. Try again in 3 hours.' 2
 check_agent_ready "credit" 'Credit balance is too low' 2
+check_agent_ready "Claude 5-hour limit" "You've hit your 5-hour limit · resets 4:20pm (America/Los_Angeles) · out of usage credits" 2
+check_agent_ready "Claude limit" "You've hit your limit · resets 3pm (America/Los_Angeles)" 2
+check_agent_ready "usage credits" 'You are out of usage credits' 2
 check_agent_ready "authentication error" 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}' 2
 check_agent_ready "service unavailable" 'Service unavailable' 1
 check_agent_ready "authentication service unavailable" 'Authentication service temporarily unavailable' 1
 check_agent_ready "overloaded" 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}' 1
 check_agent_ready "rate limit" 'Rate limit exceeded' 1
 check_agent_ready "rate limit reached" 'Rate limit reached for gpt-5 in organization org-abc on tokens per min' 1
+check_agent_ready "hit your rate limit" "You've hit your rate limit" 1
 check_agent_ready "error logged" 'Error logged to /tmp/claude.log: Service unavailable' 1
 check_agent_ready "no output" '' 1
 
