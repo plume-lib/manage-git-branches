@@ -347,8 +347,11 @@
 # HEAD, the index, or any file, did nothing that anyone must review, and it
 # might succeed if it runs again, as when its service was briefly
 # unavailable.  This script runs it again, up to 2 more times, each after a
-# pause of $MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE seconds, 60 by default.  That
-# applies to resolving conflicts and to fixing a build.
+# pause of $MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE seconds, 60 by default.
+# Before each such run, this script checks whether the agent is ready to run,
+# as described above; it does not run the agent again if the agent said that
+# it is not logged in or has reached a usage limit.  That applies to
+# resolving conflicts and to fixing a build.
 #
 # Each time that this script asks the agent to resolve a merge's conflicts or
 # to fix a build, the agent runs for at most $MANAGE_GIT_BRANCHES_LLM_TIMEOUT

@@ -146,15 +146,22 @@ agent_unchanged_reason() {
 agent_ready_prompt='Reply with the single word OK.'
 ## The number of seconds that `agent_ready` waits for the agent's reply.
 agent_ready_time_limit=120
+## Matches, with case ignored, output of an AI agent that says that the
+## agent has reached a usage limit or has no credit, such as "Claude AI usage
+## limit reached", "You've hit your usage limit", "You've hit your 5-hour
+## limit · resets 4:20pm (America/Los_Angeles) · out of usage credits", or
+## "Credit balance is too low", but not "Rate limit exceeded" or "Rate limit
+## reached for gpt-5 in organization org-abc on tokens per min", which a
+## later request can avoid.
+agent_usage_limit_RE='usage limit|hit your ([^ ]+ )?limit|credit balance|out of ([a-z]+ )?(usage|credits)'
 ## Matches, with case ignored, output of an AI agent that says that a request
-## failed for a reason that lasts, such as "Not logged in · Please run
-## /login", "Invalid API key", "OAuth token has expired", "401
-## Unauthorized", "Claude AI usage limit reached", "You've hit your usage
-## limit", or "Credit balance is too low", but not "Service unavailable",
-## "Authentication service temporarily unavailable", "Rate limit exceeded",
-## or "Rate limit reached for gpt-5 in organization org-abc on tokens per
-## min", which a later request can avoid.
-agent_lasting_failure_RE='log ?in|logged (in|out)|api key|oauth token|token (has )?expired|authentication[_ ](error|failed)|not authenticated|unauthori[sz]ed|forbidden|usage limit|hit your( usage)? limit|credit balance'
+## failed for a reason that lasts:  output that ${agent_usage_limit_RE}
+## matches, or output that says that the agent is not logged in, such as "Not
+## logged in · Please run /login", "Invalid API key", "OAuth token has
+## expired", or "401 Unauthorized", but not "Service unavailable" or
+## "Authentication service temporarily unavailable", which a later request
+## can avoid.
+agent_lasting_failure_RE="log ?in|logged (in|out)|api key|oauth token|token (has )?expired|authentication[_ ](error|failed)|not authenticated|unauthori[sz]ed|forbidden|${agent_usage_limit_RE}"
 agent_ready() {
   case "$1" in
     claude)
@@ -190,8 +197,13 @@ agent_ready() {
   agent_ready_message="$(agent_ready_summary "${agent_ready_status}" "${agent_ready_output}")"
   # The message gives the login command last:  checkbashisms takes a closing
   # backquote followed by text such as ".  It said" for a `.` command with
-  # arguments.
-  echo "${SCRIPT_NAME}: $1 is not ready to run (status ${agent_ready_status}).  It said: ${agent_ready_output}  If it is not logged in, log in with \`${agent_ready_login}\`" >&2
+  # arguments.  An agent that has reached a usage limit is logged in, so the
+  # message then omits the login command.
+  if printf '%s\n' "${agent_ready_output}" | grep -q -i -E -e "${agent_usage_limit_RE}"; then
+    echo "${SCRIPT_NAME}: $1 is not ready to run (status ${agent_ready_status}).  It said: ${agent_ready_output}" >&2
+  else
+    echo "${SCRIPT_NAME}: $1 is not ready to run (status ${agent_ready_status}).  It said: ${agent_ready_output}  If it is not logged in, log in with \`${agent_ready_login}\`" >&2
+  fi
   if [ "${agent_ready_status}" -le 128 ] \
     && printf '%s\n' "${agent_ready_output}" | grep -q -i -E -e "${agent_lasting_failure_RE}"; then
     return 2
@@ -291,7 +303,11 @@ agent_read_dir=''
 ## while the agent runs, do not count as a change (see
 ## `agent_todo_appended`).  It is run again, up to ${agent_retries} more
 ## times, each after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE}
-## seconds, 60 by default.  All of the attempts, with the pauses between
+## seconds, 60 by default.  Before each further attempt, this function checks
+## whether the agent is ready to run (see `agent_ready`); if a request made
+## soon would fail too, as when the agent has reached a usage limit, this
+## function makes no further attempt and returns 3 at once.  All of the
+## attempts, with the pauses between
 ## them, take at most ${MANAGE_GIT_BRANCHES_LLM_TIMEOUT} seconds together,
 ## 1800 by default, or 0 for no limit:  at that time, a running attempt is
 ## stopped, and no further attempt starts.  So an agent that runs long and
@@ -551,6 +567,16 @@ run_agent() {
     fi
     if [ "${run_agent_retries_left}" -eq 0 ]; then
       break
+    fi
+    # An agent that failed because it is not logged in or has reached a usage
+    # limit would fail the same way if it ran again soon.
+    if agent_ready "$1"; then
+      :
+    elif [ $? -eq 2 ]; then
+      run_agent_remove_marker
+      agent_session_ids="${run_agent_earlier_ids}"
+      echo "${SCRIPT_NAME}: $1 failed before changing anything in $(pwd), and it is not run again" >&2
+      return 3
     fi
     # The pause is checked only when it is needed, so that a malformed value
     # stops no agent that succeeds at once.

@@ -179,7 +179,7 @@ cat > "${WORK_DIR}/test-bin/claude" << 'EOF'
 #!/bin/sh
 # `agent_ready` checks that the agent can run; ${STUB_READY} "fail" or
 # "unavailable" makes the check fail.  So does an outage that `stub_outage`
-# recorded, once.
+# recorded, once, with the message that the outage file holds.
 case "$(basename -- "$0") $*" in
   "codex exec --skip-git-repo-check "* | "claude "*--no-session-persistence*)
     basename -- "$0" >> "${STUB_LOG}.ready"
@@ -187,8 +187,12 @@ case "$(basename -- "$0") $*" in
       echo "Not logged in"
       exit 1
     fi
-    if [ "${STUB_READY:-}" = unavailable ] || [ -e "${STUB_LOG}.outage" ]; then
+    if [ -e "${STUB_LOG}.outage" ]; then
+      cat -- "${STUB_LOG}.outage"
       rm -f -- "${STUB_LOG}.outage"
+      exit 1
+    fi
+    if [ "${STUB_READY:-}" = unavailable ]; then
       echo "Service unavailable"
       exit 1
     fi
@@ -199,10 +203,11 @@ esac
 ## Usage: stub_outage
 ## Exits with status 3, as an agent does when its service is unavailable,
 ## which the next check that the agent is ready to run then finds, unless
-## ${STUB_READY} is "ok", as for an agent that rejects its options.
+## ${STUB_READY} is "ok", as for an agent that rejects its options.  That
+## check prints ${STUB_OUTAGE}, "Service unavailable" by default.
 stub_outage() {
   if [ "${STUB_READY:-}" != ok ]; then
-    : > "${STUB_LOG}.outage"
+    printf '%s\n' "${STUB_OUTAGE:-Service unavailable}" > "${STUB_LOG}.outage"
   fi
   exit 3
 }
