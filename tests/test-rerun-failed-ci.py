@@ -5427,28 +5427,86 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.root[:10]} (Add A) last changed line 1",
         )
 
-    def test_other_author(self) -> None:
-        """The description names an author of the change who did not write the built commit."""
+    def commit_by(self, name: str, email: str, path: str, text: str, message: str) -> str:
+        """Write `path` and commit it, with an author other than the default, on the branch.
+
+        Args:
+            name: the name of the commit's author, such as "Jane Doe".
+            email: the email address of the commit's author, such as "jane@example.com".
+            path: the name of a file, relative to the working tree, such as "Top.java".
+            text: the new contents of the file.
+            message: a commit message.
+
+        Returns:
+            The hash of the new commit.
+        """
         directory = str(self.repo.directory)
-        (self.repo.directory / "src" / "A.java").write_text("a1\na2 by other\na3\n")
+        (self.repo.directory / path).write_text(text)
         self.repo.git("-C", directory, "add", "-A")
         self.repo.git(
-            *("-c", "user.name=Other Person", "-c", "user.email=other@example.com"),
-            *("-C", directory, "commit", "-q", "-m", "Change a2 as a reviewer"),
+            *("-c", f"user.name={name}", "-c", f"user.email={email}"),
+            *("-C", directory, "commit", "-q", "-m", message),
         )
-        by_other = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
-        (self.repo.directory / "Top.java").write_text("t1 merged\n")
-        built = self.repo.commit("Merge the reviewer's change")
+        return self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+
+    def test_other_author(self) -> None:
+        """The description names a pull request's change's author who is not the PR's author."""
         error = "src/A.java:2: error: x"
-        self.assertEqual(
-            self.last_change(error, built),
+
+        def description(commit: str, base: str | None) -> str | None:
+            """Return the description of the last change of the error's line at `commit`.
+
+            Args:
+                commit: the hash of the commit that the job built.
+                base: the hash of the pull request's base commit, or None if it is unknown.
+
+            Returns:
+                The description, or None if error_line_last_change returns None.
+            """
+            change = rerun_failed_ci.error_line_last_change(error, commit, get_base=lambda: base)
+            return change.description() if change else None
+
+        # The pull request's commits are those after the commit "Add A", and the
+        # pull request's first commit, "Change a2", has the default author.
+        root = self.repo.root
+        by_other = self.commit_by(
+            "Other Person", "other@example.com", "src/A.java", "a1\na2 by other\na3\n",
+            "Change a2 as a reviewer",
+        )  # fmt: skip
+        (self.repo.directory / "Top.java").write_text("t1 changed\n")
+        last = self.repo.commit("Change t1")
+        by_other_text = (
             f"commit {by_other[:10]} (Change a2 as a reviewer), by Other Person rather than"
-            " by the author of the built commit, last changed line 2",
+            " by the pull request's author, last changed line 2"
         )
-        # The author of the change wrote the built commit too.
+        plain = f"commit {by_other[:10]} (Change a2 as a reviewer) last changed line 2"
+        self.assertEqual(description(last, root), by_other_text)
+        # The reviewer wrote the commit that the job built.
+        self.assertEqual(description(by_other, root), by_other_text)
+        # The base is unknown, as for a push build, or holds the commit that the job
+        # built, as after the pull request landed.
+        for base in [None, last]:
+            with self.subTest(base=base):
+                self.assertEqual(description(last, base), plain)
+        # The base branch holds the reviewer's commit.
         self.assertEqual(
-            self.last_change(error, by_other),
-            f"commit {by_other[:10]} (Change a2 as a reviewer) last changed line 2",
+            description(last, by_other),
+            f"commit {by_other[:10]} (Change a2 as a reviewer), which the pull request's"
+            " base branch holds, last changed line 2, so the pull request does not change"
+            " that line",
+        )
+        # The pull request's author changed the line, with an email address that differs
+        # only in case, and then a reviewer wrote the commit that the job built.
+        by_author = self.commit_by(
+            "Test", "TEST@Example.com", "src/A.java", "a1\na2 by author\na3\n",
+            "Change a2 as the author",
+        )  # fmt: skip
+        reviewed = self.commit_by(
+            "Other Person", "other@example.com", "Top.java", "t1 by other\n", "Change t1"
+        )
+        self.assertEqual(
+            description(reviewed, root),
+            f"commit {by_author[:10]} (Change a2 as the author) last changed line 2",
         )
 
     def test_bare_file_name(self) -> None:
@@ -5801,7 +5859,7 @@ class LastChangeRerunTest(RerunTestCase):
         self.assertIn(f"  a: {self.expected}", output)
 
     def test_pr_base(self) -> None:
-        """A job's line says whether the pull request changes a line that ci-lint-diff reported."""
+        """A job's line says whether the pull request changes the line of an error."""
         s = self.server
         s.gha_run("completed", "failure", [(101, "a", "failure")])
         run = s.gh["repos/org/repo/actions/runs/100"]
@@ -5816,20 +5874,25 @@ class LastChangeRerunTest(RerunTestCase):
         error = f"/home/runner/work/repo/repo/{self.ERROR}"
         commit = f"commit {self.repo.change[:10]} (Change a2)"
         last_change = f"{commit} last changed line 2"
-        # A compiler's error that ci-lint-diff did not report needs no base.
+        in_base = (
+            f"{commit}, which the pull request's base branch holds, last changed line 2, so"
+            " the pull request does not change that line"
+        )
+        # The base branch holds the commit that last changed the line of a compiler's
+        # error that ci-lint-diff did not report.
         s.gha_job(101, error)
         output = self.assert_reruns([], "6")
-        self.assertIn(f"  a: {self.expected}", output)
-        self.assertEqual(s.pr_base_requests, [])
-        # The base branch holds the commit that last changed the line.
+        self.assertIn(f"  a: not transient; error: {self.ERROR}; {in_base}\n", output)
+        self.assertEqual(s.pr_base_requests, ["6"])
+        s.pr_base_requests.clear()
+        # The base branch holds the commit that last changed the line of a compiler's
+        # error that ci-lint-diff reported.
         s.gha_job(101, f"+ ci-lint-diff /tmp/w.txt\n{error}")
         output = self.assert_reruns([], "6")
         self.assertIn(
             f"  a: not transient; error: {self.ERROR}; ci-lint-diff reported it, from the"
-            f" diagnostics in /tmp/w.txt; {commit}, which the pull request's base branch"
-            " holds, last changed line 2, so the pull request does not change that line, and"
-            " ci-lint-diff reported the error because the pull request changes a nearby"
-            " line\n",
+            f" diagnostics in /tmp/w.txt; {in_base}, and ci-lint-diff reported the error"
+            " because the pull request changes a nearby line\n",
             output,
         )
         self.assertEqual(s.pr_base_requests, ["6"])
