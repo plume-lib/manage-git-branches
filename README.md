@@ -522,7 +522,10 @@ The commands are:
   it, after its pull request has landed leaves such a directory.  A directory
   at the merge commit is not listed while the merge commit is the tip of the
   default branch, because a new branch that reuses the name starts there.
-  With `--remove`, removes each of them instead of printing them.
+  With `--remove`, removes each of them instead of printing them, and then
+  prunes, as `git-prune-landed-branches` does, the repository of the current
+  directory and the repository of each main working tree below the current
+  directory.
 
   Typical usage is `git-orphaned-branches --remove` or `rmgob` (see
   alias below).
@@ -597,6 +600,18 @@ The commands are:
   `/tmp`, whose cleanup runs as root, provided that `/tmp` is on the same
   file system, or else to a new directory beneath `~/tmp/DELETEME`, under the
   same condition.
+
+* [`git-prune-landed-branches`](git-prune-landed-branches)
+  `[DIRECTORY...]`:
+  Deletes each local branch, in the repository of each DIRECTORY (by
+  default, the current directory), whose remote branch was deleted, that no
+  working tree has checked out, and whose commits are all on some other ref
+  or whose changes have landed in a remote's default branch, as
+  `git-outgoing --omitted` decides.  A ref under `refs/remotes/` that belongs
+  to no remote, such as `refs/remotes/pr/123`, does not count.  Before that,
+  it runs `git-remove-branch-directory` on each linked worktree whose
+  directory is gone and whose branch was deleted from its remote, to remove
+  the worktree's registration.  Run `git fetch --prune` first.
 
 * [`git-outgoing`](git-outgoing)
   `[--only-branch BRANCH]... [--ignore-ref REF]... [--omitted | GIT-LOG-ARGS]`:

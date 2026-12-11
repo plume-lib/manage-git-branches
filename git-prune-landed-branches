@@ -1,0 +1,257 @@
+#!/bin/sh
+
+# Deletes the local branches of a repository that hold no work:  each branch
+# whose remote branch was deleted, as after its pull request landed, and that
+# no working tree has checked out, if every commit on it is on some other ref
+# or if its changes have landed.  Also removes the registration of each
+# linked worktree whose directory is gone and whose branch was deleted from
+# its remote.
+#
+# Usage:
+#   git-prune-landed-branches [--] [DIRECTORY...]
+#
+# Each DIRECTORY is a working tree of a repository, or a directory in one,
+# such as `.`, the default.  Two DIRECTORY arguments in the same repository,
+# such as the main working tree and a linked worktree of it, prune that
+# repository once.
+#
+# First, for each linked worktree whose directory is gone and whose branch is
+# `[gone]`, this command runs `git-remove-branch-directory`, which removes
+# the registration, deletes the branch if `git-new-branch` or
+# `git-checkout-branch` created it, and refuses if that would lose commits.
+# The next step deletes a branch that it keeps, if the branch holds no work.
+# A worktree with a detached HEAD is left alone, because nothing indicates
+# that its work is done:  it might have been moved with `mv` and not yet
+# repaired, and removing its registration would make the repair impossible.
+#
+# Then this command deletes, with `git branch -D`, each branch for which all
+# of these hold:
+#  * `git branch -vv` shows it as `[gone]`:  its upstream is a
+#    remote-tracking branch that no longer exists, because the last fetch
+#    with `--prune` found the branch deleted from its remote.  A branch with
+#    no upstream is never deleted.
+#  * No working tree has it checked out.  `git-orphaned-branches` removes a
+#    working tree whose branch is gone.
+#  * Either each commit on it is on some other ref, or its changes have
+#    landed in some remote's default branch, as `git-outgoing --omitted`
+#    decides; that covers a squash-merged pull request.  Another branch that
+#    this command deletes does not count as such a ref.  Neither does a ref
+#    under `refs/remotes/` that belongs to no configured remote and that no
+#    remote's fetch refspec names, such as `refs/remotes/pr/123`, which a tool
+#    such as `pr-merge-analysis` creates for its own use.
+#
+# This command does not fetch, so run `git fetch --prune` first if the
+# remote-tracking branches might be out of date.
+#
+# The exit status is 1 if a DIRECTORY is in no git working tree or if a
+# deletion or removal fails, and 0 otherwise.
+
+# Resolve $0 through any symbolic links, so that ${SCRIPT_DIR} is the
+# directory that contains this package's other files even when this script is
+# invoked through a symbolic link from elsewhere, such as ~/bin.
+script_path="$0"
+case "${script_path}" in
+  */*) ;;
+  *)
+    # The shell found this script on the PATH, so "${script_path}" is a bare
+    # command name.  Interpreting it as a file name would resolve it relative
+    # to the current directory and make ${SCRIPT_DIR} the current directory.
+    script_path="$(command -v -- "${script_path}")"
+    case "${script_path}" in
+      */*) ;;
+      *)
+        echo "$(basename -- "$0"): cannot find this script on the PATH: $0" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+script_links=0
+while [ -L "${script_path}" ]; do
+  script_links=$((script_links + 1))
+  if [ "${script_links}" -gt 40 ]; then
+    echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+    exit 1
+  fi
+  if ! script_link="$(readlink -- "${script_path}")"; then
+    echo "$(basename -- "$0"): cannot read symbolic link: ${script_path}" >&2
+    exit 1
+  fi
+  case "${script_link}" in
+    /*) script_path="${script_link}" ;;
+    *) script_path="$(dirname -- "${script_path}")/${script_link}" ;;
+  esac
+done
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${script_path}")" && pwd -P)"
+SCRIPT_NAME="$(basename -- "$0")"
+
+if [ ! -r "${SCRIPT_DIR}/common-functions.sh" ]; then
+  echo "${SCRIPT_NAME}: cannot read ${SCRIPT_DIR}/common-functions.sh" >&2
+  exit 1
+fi
+# shellcheck source=common-functions.sh
+. "${SCRIPT_DIR}/common-functions.sh"
+
+# Without this, every command below would act on whatever repository the
+# caller happened to be working in, rather than on each DIRECTORY.
+unset_git_location_variables
+
+# For the `prunable` line of `git worktree list --porcelain`.
+require_git 31
+
+if [ "${1-}" = "--" ]; then
+  shift
+fi
+case "${1-}" in
+  -*)
+    echo "Usage: ${SCRIPT_NAME} [--] [DIRECTORY...]" >&2
+    exit 1
+    ;;
+esac
+if [ "$#" -eq 0 ]; then
+  set -- .
+fi
+
+status=0
+
+# Prints the refs under `refs/remotes/` of the repository of the current
+# directory that belong to no configured remote and that no remote's fetch
+# refspec names, such as `refs/remotes/pr/123`, one per line.
+orphan_remote_refs() {
+  # The destinations of the remotes' fetch refspecs, such as
+  # "refs/remotes/origin/*".
+  orr_destinations="$(git config --get-regexp '^remote\..*\.fetch$' \
+    | sed -n 's/^[^ ]* +\{0,1\}[^:]*:\(.*\)$/\1/p')"
+  git for-each-ref --format='%(refname)' refs/remotes \
+    | remotes="$(git remote)" destinations="${orr_destinations}" awk '
+      BEGIN {
+        n = split(ENVIRON["remotes"], remote, "\n")
+        m = split(ENVIRON["destinations"], destination, "\n")
+      }
+      {
+        for (i = 1; i <= n; i++) {
+          if (index($0, "refs/remotes/" remote[i] "/") == 1) next
+        }
+        for (i = 1; i <= m; i++) {
+          star = index(destination[i], "*")
+          if (star == 0) {
+            if ($0 == destination[i]) next
+            continue
+          }
+          prefix = substr(destination[i], 1, star - 1)
+          suffix = substr(destination[i], star + 1)
+          if (length($0) >= length(prefix) + length(suffix) &&
+            index($0, prefix) == 1 &&
+            substr($0, length($0) - length(suffix) + 1) == suffix) next
+        }
+        print
+      }'
+}
+
+# Deletes the branches of the repository of the current directory, and
+# removes its worktree registrations, as the comment at the top of this file
+# describes.  Returns 1 if a deletion or a removal fails.
+prune_repository() {
+  pr_status=0
+
+  # This step comes first, because it can leave a branch that no worktree has
+  # checked out, which the next step then considers.
+  # Each line is "BRANCH PATH" for a worktree whose directory is gone and that
+  # has a branch checked out.
+  git worktree list --porcelain | awk '
+    /^worktree / { path = substr($0, 10); branch = ""; prunable = 0 }
+    /^branch refs\/heads\// { branch = substr($0, 19) }
+    /^prunable/ { prunable = 1 }
+    /^$/ { if (prunable && branch != "") print branch " " path; prunable = 0 }
+    END { if (prunable && branch != "") print branch " " path }' \
+    | {
+      pr_remove_status=0
+      while read -r pr_branch pr_path; do
+        if [ "$(git for-each-ref --format='%(upstream:track)' "refs/heads/${pr_branch}")" = "[gone]" ]; then
+          # Redirect stdin from /dev/null, because this script must not stop
+          # to await input.
+          "${SCRIPT_DIR}"/git-remove-branch-directory --repository . -- "${pr_path}" \
+            < /dev/null || pr_remove_status=1
+        fi
+      done
+      exit "${pr_remove_status}"
+    } || pr_status=1
+
+  # A branch that a worktree has checked out, even a worktree whose directory
+  # is gone, yields an empty line.  A branch name contains no whitespace.
+  pr_gone_branches="$(git for-each-ref \
+    --format='%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2) %(upstream:track)%(end)' \
+    refs/heads | awk '$2 == "[gone]" { print $1 }')"
+  if [ -n "${pr_gone_branches}" ]; then
+    # The `git rev-list` options that keep `--all` from naming the refs that
+    # do not count as holding a branch's commits.  A ref name contains no
+    # whitespace, and no branch name contains a glob character, so the
+    # options can be expanded unquoted.
+    pr_excludes=""
+    for pr_branch in ${pr_gone_branches}; do
+      pr_excludes="${pr_excludes} --exclude=refs/heads/${pr_branch}"
+    done
+    if ! pr_orphan_refs="$(orphan_remote_refs)"; then
+      return 1
+    fi
+    for pr_ref in ${pr_orphan_refs}; do
+      pr_excludes="${pr_excludes} --exclude=${pr_ref}"
+    done
+    # The branches that have a commit that no ref that counts holds.
+    pr_unheld_branches=""
+    for pr_branch in ${pr_gone_branches}; do
+      # shellcheck disable=SC2086 # ${pr_excludes} is a list of arguments
+      if ! pr_count="$(git rev-list --count "refs/heads/${pr_branch}" --not ${pr_excludes} --all)"; then
+        pr_status=1
+        pr_unheld_branches="${pr_unheld_branches} ${pr_branch}"
+      elif [ "${pr_count}" != 0 ]; then
+        pr_unheld_branches="${pr_unheld_branches} ${pr_branch}"
+      fi
+    done
+    # The unheld branches whose changes have landed.
+    pr_landed_branches=""
+    if [ -n "${pr_unheld_branches}" ]; then
+      # shellcheck disable=SC2046,SC2086 # each word is an argument
+      if pr_outgoing="$("${SCRIPT_DIR}"/git-outgoing $(printf ' --only-branch=%s' ${pr_unheld_branches}) --omitted)"; then
+        pr_landed_branches="$(printf '%s\n' "${pr_outgoing}" | sed 's|^refs/heads/||')"
+      else
+        pr_status=1
+      fi
+    fi
+    pr_deletable_branches=""
+    for pr_branch in ${pr_gone_branches}; do
+      case " ${pr_unheld_branches} " in
+        *" ${pr_branch} "*)
+          printf '%s\n' "${pr_landed_branches}" | grep -q -x -F -e "${pr_branch}" || continue
+          ;;
+      esac
+      pr_deletable_branches="${pr_deletable_branches} ${pr_branch}"
+    done
+    if [ -n "${pr_deletable_branches}" ]; then
+      # shellcheck disable=SC2086 # ${pr_deletable_branches} is a list of arguments
+      git branch -D -q ${pr_deletable_branches} || pr_status=1
+    fi
+  fi
+
+  return "${pr_status}"
+}
+
+# Each line is the git common directory, such as `/home/me/repo/.git`, of a
+# repository that this command has pruned.
+pruned_repositories=""
+for directory in "$@"; do
+  if ! common_dir="$(git -C "${directory}" rev-parse --path-format=absolute --git-common-dir 2> /dev/null)" \
+    || ! git -C "${directory}" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+    echo "${SCRIPT_NAME}: not in a git working tree: ${directory}" >&2
+    status=1
+    continue
+  fi
+  if printf '%s\n' "${pruned_repositories}" | grep -q -x -F -e "${common_dir}"; then
+    continue
+  fi
+  pruned_repositories="${pruned_repositories}${common_dir}
+"
+  (CDPATH='' cd -- "${directory}" && prune_repository) || status=1
+done
+
+exit "${status}"
