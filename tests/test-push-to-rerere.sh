@@ -247,6 +247,79 @@ push_to
 check_not_resolved "modify/delete conflict" \
   "other.txt has a conflict other than a content conflict"
 
+## Git runs no merge driver for a modify/delete conflict, so the diagnostic
+## does not blame the driver of a file that has one.
+setup_case modify-delete-driver
+record_resolution false
+git -C "${main_dir}" rm -q other.txt
+git -C "${main_dir}" commit -q -m "Delete other.txt"
+git -C "${main_dir}" push -q
+printf '%s\n' changed > "${feature_dir}/other.txt"
+commit_feature "Change other.txt"
+printf '%s\n' 'other.txt merge=missing' > "${feature_dir}/.git/info/attributes"
+git -C "${feature_dir}" config merge.missing.driver "no-such-merge-driver %O %A %B"
+push_to
+check_not_resolved "modify/delete conflict with a merge driver" \
+  "other.txt has a conflict other than a content conflict"
+
+## Git runs no merge driver for a conflict between symbolic links, so the
+## diagnostic does not blame the driver of one.
+setup_case symlink-driver
+record_resolution false
+ln -s target-main "${main_dir}/link"
+git -C "${main_dir}" add link
+git -C "${main_dir}" commit -q -m "Add link"
+git -C "${main_dir}" push -q
+ln -s target-feature "${feature_dir}/link"
+git -C "${feature_dir}" add link
+commit_feature "Add link"
+printf '%s\n' 'link merge=mydriver' > "${feature_dir}/.git/info/attributes"
+git -C "${feature_dir}" config merge.mydriver.driver "false %O %A %B"
+push_to
+check_not_resolved "symbolic-link conflict with a merge driver" \
+  "link has a conflict other than a content conflict"
+
+## Usage: check_merge_driver CASE COMMAND DIAGNOSTIC [ATTRIBUTES-FILE]
+## Checks that a conflicted file whose merge driver, which runs COMMAND,
+## fails or cannot run is refused, with DIAGNOSTIC, even beside a file whose
+## conflicts rerere resolved.  CASE names the test case.  Without the driver,
+## the two sides' changes to other.txt would merge cleanly.  The driver is
+## selected in ATTRIBUTES-FILE, relative to ${feature_dir} (default
+## .git/info/attributes).
+check_merge_driver() {
+  setup_case "$1"
+  record_resolution false
+  printf '%s\n' other-main 2 3 4 5 > "${main_dir}/other.txt"
+  git -C "${main_dir}" commit -q -a -m "Change the first line of other.txt"
+  git -C "${main_dir}" push -q
+  printf '%s\n' other 2 3 4 5-feature > "${feature_dir}/other.txt"
+  commit_feature "Change the last line of other.txt"
+  printf '%s\n' 'other.txt merge=mydriver' > "${feature_dir}/${4:-.git/info/attributes}"
+  git -C "${feature_dir}" config merge.mydriver.driver "$2"
+  push_to
+  check_not_resolved "$1" "the merge driver \"mydriver\" of other.txt $3"
+}
+
+check_merge_driver missing-merge-driver "no-such-merge-driver %O %A %B" \
+  "could not run, because its program no-such-merge-driver is not on the PATH"
+check_merge_driver indented-missing-merge-driver "  no-such-merge-driver %O %A %B" \
+  "could not run, because its program no-such-merge-driver is not on the PATH"
+check_merge_driver failing-merge-driver "false %O %A %B" "failed,"
+# shellcheck disable=SC2088 # The tilde is for the shell that git runs.
+check_merge_driver tilde-merge-driver "~/no-such-merge-driver-dir/driver %O %A %B" \
+  "could not run, because its program ${HOME}/no-such-merge-driver-dir/driver does not exist or is not executable"
+check_merge_driver assignment-merge-driver "LC_ALL=C no-such-merge-driver %O %A %B" \
+  "failed or could not run,"
+check_merge_driver shell-operator-merge-driver "false;exit 1" \
+  "failed or could not run,"
+# A driver that writes partial output does not leave HEAD's version.
+check_merge_driver partial-output-merge-driver "printf partial > %A; exit 1" \
+  "failed, so git left other.txt without conflict markers"
+# Git applies the attributes of an untracked .gitattributes file.
+check_merge_driver untracked-attributes-merge-driver "no-such-merge-driver %O %A %B" \
+  "could not run, because its program no-such-merge-driver is not on the PATH" \
+  .gitattributes
+
 ## A file whose sides contain a line that looks like a conflict marker is
 ## refused, even if rerere resolved its conflicts.
 setup_case marker-like
