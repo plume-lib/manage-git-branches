@@ -247,22 +247,50 @@ push_to
 check_not_resolved "modify/delete conflict" \
   "other.txt has a conflict other than a content conflict"
 
-## A conflicted file whose merge driver could not run is refused, with a
-## diagnostic that names the driver, even beside a file whose conflicts
-## rerere resolved.  Without the driver, the two sides' changes to other.txt
-## would merge cleanly.
-setup_case missing-merge-driver
+## Git runs no merge driver for a modify/delete conflict, so the diagnostic
+## does not blame the driver of a file that has one.
+setup_case modify-delete-driver
 record_resolution false
-printf '%s\n' other-main 2 3 4 5 > "${main_dir}/other.txt"
-git -C "${main_dir}" commit -q -a -m "Change the first line of other.txt"
+git -C "${main_dir}" rm -q other.txt
+git -C "${main_dir}" commit -q -m "Delete other.txt"
 git -C "${main_dir}" push -q
-printf '%s\n' other 2 3 4 5-feature > "${feature_dir}/other.txt"
-commit_feature "Change the last line of other.txt"
+printf '%s\n' changed > "${feature_dir}/other.txt"
+commit_feature "Change other.txt"
 printf '%s\n' 'other.txt merge=missing' > "${feature_dir}/.git/info/attributes"
 git -C "${feature_dir}" config merge.missing.driver "no-such-merge-driver %O %A %B"
 push_to
-check_not_resolved "missing merge driver" \
-  "the merge driver \"missing\" of other.txt could not run, because its program no-such-merge-driver is not on the PATH"
+check_not_resolved "modify/delete conflict with a merge driver" \
+  "other.txt has a conflict other than a content conflict"
+
+## Usage: check_merge_driver CASE COMMAND DIAGNOSTIC
+## Checks that a conflicted file whose merge driver, which runs COMMAND,
+## fails or cannot run is refused, with DIAGNOSTIC, even beside a file whose
+## conflicts rerere resolved.  CASE names the test case.  Without the driver,
+## the two sides' changes to other.txt would merge cleanly.
+check_merge_driver() {
+  setup_case "$1"
+  record_resolution false
+  printf '%s\n' other-main 2 3 4 5 > "${main_dir}/other.txt"
+  git -C "${main_dir}" commit -q -a -m "Change the first line of other.txt"
+  git -C "${main_dir}" push -q
+  printf '%s\n' other 2 3 4 5-feature > "${feature_dir}/other.txt"
+  commit_feature "Change the last line of other.txt"
+  printf '%s\n' 'other.txt merge=mydriver' > "${feature_dir}/.git/info/attributes"
+  git -C "${feature_dir}" config merge.mydriver.driver "$2"
+  push_to
+  check_not_resolved "$1" "the merge driver \"mydriver\" of other.txt $3"
+}
+
+check_merge_driver missing-merge-driver "no-such-merge-driver %O %A %B" \
+  "could not run, because its program no-such-merge-driver is not on the PATH"
+check_merge_driver indented-missing-merge-driver "  no-such-merge-driver %O %A %B" \
+  "could not run, because its program no-such-merge-driver is not on the PATH"
+check_merge_driver failing-merge-driver "false %O %A %B" "failed,"
+# shellcheck disable=SC2088 # The tilde is for the shell that git runs.
+check_merge_driver tilde-merge-driver "~/no-such-merge-driver-dir/driver %O %A %B" \
+  "could not run, because its program ${HOME}/no-such-merge-driver-dir/driver does not exist or is not executable"
+check_merge_driver assignment-merge-driver "LC_ALL=C no-such-merge-driver %O %A %B" \
+  "failed or could not run,"
 
 ## A file whose sides contain a line that looks like a conflict marker is
 ## refused, even if rerere resolved its conflicts.

@@ -75,18 +75,31 @@ conflict_marker_size() {
 }
 
 ## Usage: failed_merge_driver FILE
-## If the attribute `merge` of FILE, a pathname relative to the top level of
-## the working tree, names a merge driver that `merge.NAME.driver`
-## configures, such as "keep-both-additions", prints a diagnostic that says
-## that the driver failed or could not run, and returns 0.  Otherwise prints
-## nothing and returns 1.  Call it only for a conflicted file without
-## conflict markers:  when a merge driver fails, git leaves HEAD's version of
-## the file, without conflict markers and without the changes being merged
-## in.
+## If FILE, a pathname relative to the top level of the working tree, has
+## both sides of the merge in the index (stages 2 and 3), and the attribute
+## `merge` of FILE names a merge driver that `merge.NAME.driver` configures,
+## such as "keep-both-additions", prints a diagnostic that says that the
+## driver failed or could not run, and returns 0.  Otherwise prints nothing
+## and returns 1.  Call it only for a conflicted file without conflict
+## markers:  when a merge driver fails, git leaves HEAD's version of the
+## file, without conflict markers and without the changes being merged in.
+## Git runs no merge driver for a conflict, such as a modify/delete
+## conflict, in which a side lacks the file.
+##
+## The diagnostic says that the driver's program is missing only if the
+## driver's command starts with a plain program name or path, such as
+## "keep-both-additions" or "~/bin/keep-both-additions", and that program is
+## missing.  Git runs the command with a shell, so for another command, such
+## as one that starts with "LC_ALL=C", the diagnostic does not guess which
+## program the shell runs.
 ##
 ## Git applies the attributes from before the merge, so this function reads
 ## them from HEAD, not from the working tree, which the merge can change.
 failed_merge_driver() {
+  if ! git rev-parse -q --verify ":2:$1" > /dev/null \
+    || ! git rev-parse -q --verify ":3:$1" > /dev/null; then
+    return 1
+  fi
   fmd_driver="$(git check-attr -z --source=HEAD merge -- "$1" 2> /dev/null | tr '\0' '\n' | sed -n 3p)"
   case "${fmd_driver}" in
     '' | set | unset | unspecified | text | binary | union) return 1 ;;
@@ -94,12 +107,31 @@ failed_merge_driver() {
   if ! fmd_command="$(git config --get "merge.${fmd_driver}.driver")"; then
     return 1
   fi
-  fmd_program="${fmd_command%% *}"
-  if command -v "${fmd_program}" > /dev/null 2>&1; then
-    fmd_reason="failed"
-  else
-    fmd_reason="could not run, because its program ${fmd_program} is not on the PATH"
-  fi
+  # Remove leading whitespace, then take the first word.
+  fmd_command="${fmd_command#"${fmd_command%%[![:space:]]*}"}"
+  fmd_program="${fmd_command%%[[:space:]]*}"
+  case "${fmd_program}" in
+    \~/*) fmd_program="${HOME}/${fmd_program#\~/}" ;;
+  esac
+  case "${fmd_program}" in
+    '' | *[=\'\"\$\`\\~]*)
+      fmd_reason="failed or could not run"
+      ;;
+    */*)
+      if [ -x "${fmd_program}" ]; then
+        fmd_reason="failed"
+      else
+        fmd_reason="could not run, because its program ${fmd_program} does not exist or is not executable"
+      fi
+      ;;
+    *)
+      if command -v "${fmd_program}" > /dev/null 2>&1; then
+        fmd_reason="failed"
+      else
+        fmd_reason="could not run, because its program ${fmd_program} is not on the PATH"
+      fi
+      ;;
+  esac
   echo "${SCRIPT_NAME}: the merge driver \"${fmd_driver}\" of $1 ${fmd_reason}, so git left $1 as it is in HEAD, without conflict markers and without the changes being merged in; fix the driver, then abort the merge with \`git merge --abort\` and merge again"
 }
 
