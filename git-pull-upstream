@@ -74,10 +74,11 @@
 #
 # It fails, without pulling, merging, or pushing, if the current branch
 # pushes to the upstream repository's default branch, as a fork's `master`
-# that tracks `upstream/master` does, or if it is in a fork and pushes to any
+# that tracks `upstream/master` does, or if it is in a fork and pushes to a
 # branch of the upstream repository (the remote `upstream` or the fork's
-# parent), through any remote or URL, or if `git push` would not push the
-# current branch, as when `push.default` is "nothing" or
+# parent), through any remote or URL, other than a branch that the current
+# branch also pulls from, or if `git push` would not push the current branch,
+# as when `push.default` is "nothing" or
 # `remote.REMOTE.mirror` is set.  It pushes only the current branch, even
 # when a plain `git push` would push other branches too, as when
 # `push.default` is "matching".
@@ -369,10 +370,17 @@ fi
 #  * In a fork, whose upstream repository is the remote named "upstream" or
 #    is the fork's parent, any push to that repository, as for a branch
 #    created from `upstream/master` when `push.default` is "current".  The
-#    fork is where its branches belong.  The push destination is compared by
-#    repository (see `url_key`) rather than by the remote's name, so a push
-#    through another remote for that repository, or through its URL, is
-#    refused too.
+#    fork is where its branches belong.  This command compares the push
+#    destination by repository (see `url_key`) rather than by the remote's
+#    name, so it also refuses a push through another remote for that
+#    repository, or through its URL.  But it does not refuse a push to the
+#    branch that the current branch pulls from, as when the current branch
+#    tracks `upstream/feature`, the branch of a pull request whose branch is
+#    in the upstream repository:  the branch is already published there, and
+#    the push only updates it.  If the upstream repository no longer has that
+#    branch, then the pull below fails, so this command does not recreate the
+#    branch.  The exception excludes the upstream repository's default
+#    branch, even through another remote for that repository.
 #  * In any clone, a push to the branch that this command merges from, as when
 #    a fork's `master` tracks `upstream/master`.  Merging that branch into
 #    itself does nothing, so the only effect of the run would be to publish
@@ -380,19 +388,42 @@ fi
 # `%(push)` and `%(push:remotename)`, unlike `@{push}`, do not require the
 # remote-tracking branch for the destination to exist, as it does not before
 # the first push.
-# A ref name cannot contain a space, so the first space separates the fields,
-# and `%(push)` is first because it may be empty.
-push_fields="$(git for-each-ref --format='%(push) %(push:remotename)' \
+# A ref name cannot contain a space, so each space separates two fields, and
+# `%(push)` and `%(upstream)` come first because each of them may be empty.
+push_fields="$(git for-each-ref --format='%(push) %(upstream) %(push:remotename)' \
   "refs/heads/${checked_out_branch}")"
 push_ref="${push_fields%% *}"
+push_fields="${push_fields#* }"
+pull_ref="${push_fields%% *}"
 push_remote_name="${push_fields#* }"
-if [ "${upstream_source}" = upstream ] || [ "${upstream_is_parent}" -eq 1 ]; then
+# True if the push destination is the branch that the current branch pulls
+# from, and that branch is not the upstream repository's default branch.
+# ${upstream_ref} is not a remote-tracking branch when this command fetched
+# the fork's parent by URL, and then the default branch's name is unknown, so
+# this stays 0.
+pushes_to_pulled_branch=0
+if [ -n "${push_ref}" ] && [ "${push_ref}" = "${pull_ref}" ]; then
+  case "${push_ref}" in
+    "refs/remotes/${push_remote_name}/"*)
+      case "${upstream_ref}" in
+        "refs/remotes/${upstream_source}/"*)
+          if [ "${push_ref#"refs/remotes/${push_remote_name}/"}" \
+            != "${upstream_ref#"refs/remotes/${upstream_source}/"}" ]; then
+            pushes_to_pulled_branch=1
+          fi
+          ;;
+      esac
+      ;;
+  esac
+fi
+if { [ "${upstream_source}" = upstream ] || [ "${upstream_is_parent}" -eq 1 ]; } \
+  && [ "${pushes_to_pulled_branch}" -eq 0 ]; then
   # Each list is sorted without duplicates, so a key that occurs twice in
   # their concatenation is in both.
   upstream_keys="$(remote_urls . "${upstream_source}" | url_keys . | sort -u)"
   push_keys="$(remote_urls . "${push_remote_name}" --push | url_keys . | sort -u)"
   if [ -n "$(printf '%s\n%s\n' "${upstream_keys}" "${push_keys}" | sort | uniq -d)" ]; then
-    echo "${SCRIPT_NAME}: the current branch pushes to \"${push_remote_name}\", which is the upstream repository rather than the fork, so this command does not push it; if you mean to, run \`git push\`" >&2
+    echo "${SCRIPT_NAME}: the current branch pushes to \"${push_remote_name}\", which is the upstream repository rather than the fork, so this command does not push it; in the upstream repository, this command pushes only to the branch that the current branch pulls from, and never to the default branch; if you mean to push, run \`git push\`" >&2
     exit 1
   fi
 fi
