@@ -347,10 +347,25 @@ elif ! grep -q 'does not push it' "${testdir}/errors"; then
   fail "push to upstream: wrong message: $(cat "${testdir}/errors")"
 fi
 
-# A branch that the upstream repository already has, as for a pull request
-# whose branch is in the upstream repository, is pulled, merged, and pushed.
+# In a fork, this command does not push a branch to a branch of the upstream
+# repository that the branch does not pull from, even when the clone has a
+# remote-tracking branch for the push destination.  The remote-tracking branch
+# might be left from a branch that the upstream repository has since deleted,
+# or the push destination might be an unrelated branch that has the same name.
 git -C "${canonical_work}" push -q origin trunk:topic
 git -C "${fork}" fetch -q upstream
+canonical_topic_before="$(git -C "${canonical}" rev-parse refs/heads/topic)"
+if pull_upstream_nocompile "${fork}"; then
+  fail "push to an untracked upstream branch: succeeded"
+elif [ "$(git -C "${canonical}" rev-parse refs/heads/topic)" != "${canonical_topic_before}" ]; then
+  fail "push to an untracked upstream branch: pushed"
+elif ! grep -q 'does not push it' "${testdir}/errors"; then
+  fail "push to an untracked upstream branch: wrong message: $(cat "${testdir}/errors")"
+fi
+
+# This command pulls, merges, and pushes a branch that pulls from the branch
+# of the upstream repository that it pushes to, as for a pull request whose
+# branch is in the upstream repository.
 git -C "${fork}" branch -q --set-upstream-to upstream/topic
 if ! pull_upstream_nocompile "${fork}"; then
   fail "push to an existing upstream branch: failed: $(cat "${testdir}/errors")"
@@ -359,6 +374,26 @@ elif [ "$(git -C "${canonical}" rev-parse refs/heads/topic)" != "$(git -C "${for
 elif [ ! -e "${fork}/topic.txt" ] || [ ! -e "${fork}/i.txt" ]; then
   fail "push to an existing upstream branch: did not keep the branch's commit and merge"
 fi
+
+# This command does not push to the upstream repository's default branch
+# through another remote for that repository, even when the current branch
+# pulls from the branch that it pushes to.
+git -C "${fork}" remote add canonical-mirror "${canonical}"
+git -C "${fork}" fetch -q canonical-mirror
+git -C "${fork}" switch -q -c mirror-trunk --track canonical-mirror/trunk
+git -C "${fork}" config push.default upstream
+commit_file "${fork}" mirror-trunk.txt 'm'
+canonical_trunk_before="$(git -C "${canonical}" rev-parse refs/heads/trunk)"
+if pull_upstream_nocompile "${fork}"; then
+  fail "push to upstream default branch through another remote: succeeded"
+elif [ "$(git -C "${canonical}" rev-parse refs/heads/trunk)" != "${canonical_trunk_before}" ]; then
+  fail "push to upstream default branch through another remote: pushed"
+elif ! grep -q 'does not push it' "${testdir}/errors"; then
+  fail "push to upstream default branch through another remote: wrong message: $(cat "${testdir}/errors")"
+fi
+git -C "${fork}" switch -q topic
+git -C "${fork}" branch -q -D mirror-trunk
+git -C "${fork}" remote remove canonical-mirror
 git -C "${fork}" config --unset push.default
 git -C "${fork}" switch -q feature
 
