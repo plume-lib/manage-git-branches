@@ -101,6 +101,13 @@
 # status is then 1.  None of that script's `--force` flags is passed
 # through.  A directory that contains another reported directory is removed
 # after the one it contains, and only if that one was removed.
+# Then --remove prunes, as `git-prune-landed-branches` does, the repository
+# of the current directory and that of each main working tree below the
+# current directory, outside the directories that this command does not
+# examine:  it deletes each local branch whose remote branch is gone and that
+# holds no work that exists nowhere else, and it removes each worktree
+# registration whose directory is gone and whose branch is gone from its
+# remote.
 #
 # Usually, a remote branch disappears because its PR was merged.  It
 # is conceivable that the branch has local commits that were never
@@ -1232,6 +1239,11 @@ inp_remove() {
 # Returns 0 if it created the whole map, and 1 otherwise, after `mkdir` has
 # said why on standard error.
 #
+# The walk also appends to file $3, one per line, the pathname of each
+# directory that holds a `.git` directory, such as `./a/repo`, outside the
+# omitted directories:  the main working tree of a repository.  It omits a
+# pathname that contains a newline, which would read back as two lines.
+#
 # `find` visits directories many times faster than a shell function can.
 # It passes the pathnames that it finds to `sh` as arguments, which hold any
 # pathname intact, even one that contains a newline; the output of `find` is
@@ -1257,7 +1269,19 @@ build_branch_dir_map() {
   # `-type d` comes first because most entries are files, and it rejects a
   # file without comparing its name to any pattern, which makes `find` take
   # about two thirds as long.
-  find . -type d \( \( -path "$2" -o -name .cache -o -name .claude -o -name .git \) -prune \
+  find . -type d \( \( -path "$2" -o -name .cache -o -name .claude \) -prune \
+    -o -name .git -prune -exec sh -c '
+      exec 2>&3
+      repositories="$1"
+      shift
+      newline="
+"
+      for git_dir in "$@"; do
+        case "${git_dir}" in
+          *"${newline}"*) ;;
+          *) printf "%s\n" "${git_dir%/.git}" ;;
+        esac
+      done >> "${repositories}"' sh "$3" {} + \
     -o -name '*-branch-*' -exec sh -c '
       exec 2>&3
       map="$1"
@@ -1409,7 +1433,13 @@ if [ -n "${temp_dir_relative}" ]; then
   quote_path_pattern "${temp_dir_relative}"
 fi
 branch_dir_map="${temp_dir}/map"
-if ! build_branch_dir_map "${branch_dir_map}" "${path_pattern}"; then
+# The file in which the walk records each main working tree below the current
+# directory, for the pruning that --remove does after the removal phase.
+repositories_file=/dev/null
+if [ -n "${remove}" ]; then
+  repositories_file="${temp_dir}/repositories"
+fi
+if ! build_branch_dir_map "${branch_dir_map}" "${path_pattern}" "${repositories_file}"; then
   echo "${SCRIPT_NAME}: warning: cannot record the directories named *-branch-* in ${temp_dir}, so examining every directory" >&2
   branch_dir_map=
 fi
@@ -1489,6 +1519,36 @@ if [ -n "${remove}" ]; then
       status=1
     fi
   done
+fi
+
+# The pruning phase, after the removal phase, because removing a directory
+# can make a branch or a worktree registration prunable, and can remove a
+# repository.  It prunes the repository of the current directory and the
+# repository of each main working tree that the walk found, as
+# `git-prune-landed-branches` does.  The walk does not record a main working
+# tree when it cannot make the map and so examines every directory instead;
+# then this phase prunes only the repositories that it did record.
+if [ -n "${remove}" ]; then
+  # A directory that is in no working tree, such as one whose `.git`
+  # directory git cannot open because another user owns it or because it is
+  # broken, is no error here; the removal phase can also have removed the
+  # working tree.  So this phase skips such a directory.
+  set --
+  if [ "$(git rev-parse --is-inside-work-tree 2> /dev/null)" = true ]; then
+    set -- .
+  fi
+  if [ -f "${repositories_file}" ]; then
+    while IFS= read -r repository; do
+      if [ "$(git -C "${repository}" rev-parse --is-inside-work-tree 2> /dev/null)" = true ]; then
+        set -- "$@" "${repository}"
+      fi
+    done < "${repositories_file}"
+  fi
+  if [ "$#" -gt 0 ]; then
+    # Redirect stdin from /dev/null, because this script must not stop to
+    # await input.
+    "${SCRIPT_DIR}"/git-prune-landed-branches -- "$@" < /dev/null || status=1
+  fi
 fi
 
 exit "${status}"
