@@ -658,6 +658,11 @@ The commands are:
   line also names the commit that last changed the line of the error, as in
   "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
   reader can tell whether the pull request's own commits caused the error.
+  If that commit is one of the pull request's own commits and its author
+  did not write the pull request's first commit, the line names the author
+  too, as in "; commit 2273347509 (Add a test), by Jane Doe rather than by
+  the pull request's author, last changed line 20".  Such a commit is often
+  a reviewer's, such as a new test that the pull request does not satisfy.
   For a GitHub Actions run of a `pull_request` event, which builds a merge
   of the pull request's head into its base, it names that commit only if the
   job's log names the base, the clone holds the head and the base, the clone
@@ -676,10 +681,11 @@ The commands are:
   directory and more than one file has that name, or if the clone is
   shallow and its history ends before the commit that last changed the
   line.
-  If `ci-lint-diff` reported the error (it reports each diagnostic on a
-  changed line or near one), and the pull request's base branch holds the
-  commit that last changed the line, then the line says so, and says that
-  the pull request does not change that line.
+  If the pull request's base branch holds the commit that last changed the
+  line, then the line says so, and says that the pull request does not
+  change that line.  If `ci-lint-diff` reported the error (it reports each
+  diagnostic on a changed line or near one), the line also says that
+  `ci-lint-diff` reported it because the pull request changes a nearby line.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some

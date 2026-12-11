@@ -418,22 +418,39 @@ cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has 
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
-`ci-lint-diff` treats as changed each line near a line that the pull request changes
-(within 2 lines, by default), so it can print a diagnostic on a line that the pull
-request does not change.  If `ci-lint-diff` printed the error and this command is
-examining the checks of a pull request, then this command determines whether the base
-commit descends from the commit that last changed the line but not from the commit that
-the job tested, so that the pull request's own commits do not change the line.  If it
-does, then ", which the pull request's base branch holds," follows the commit's subject,
-and ", so the pull request does not change that line, and ci-lint-diff reported the
-error because the pull request changes a nearby line" follows the line number, as in
-"commit 94173a4b03 (Reformat), which the pull request's base branch holds, last changed
-line 2499, so the pull request does not change that line, and ci-lint-diff reported the
-error because the pull request changes a nearby line".  The base branch might have the
-same diagnostic, or a change of the pull request elsewhere might cause it.  The base
+If this command is examining the checks of a pull request, then it determines whether
+the base commit descends from the commit that last changed the line but not from the
+commit that the job tested, so that the pull request's own commits do not change the
+line.  If it does, then ", which the pull request's base branch holds," follows the
+commit's subject, and ", so the pull request does not change that line" follows the line
+number, as in "commit 94173a4b03 (Reformat), which the pull request's base branch holds,
+last changed line 2499, so the pull request does not change that line".  The base
 commit is the commit into which the job merged the pull request, if the job built such a
 merge, or else the head commit of the pull request's base branch, as `gh pr view` names
 it.  The clone must hold the base commit.
+
+`ci-lint-diff` treats as changed each line near a line that the pull request changes
+(within 2 lines, by default), so it can print a diagnostic on a line that the pull
+request does not change.  If `ci-lint-diff` printed the error and the base branch holds
+the commit that last changed the line, then ", and ci-lint-diff reported the error
+because the pull request changes a nearby line" follows, as in "commit 94173a4b03
+(Reformat), which the pull request's base branch holds, last changed line 2499, so the
+pull request does not change that line, and ci-lint-diff reported the error because the
+pull request changes a nearby line".  The base branch might have the same diagnostic, or
+a change of the pull request elsewhere might cause it.
+
+If the commit that last changed the line is one of the pull request's own commits, and
+its author is not the pull request's author, then ", by ", its author's name, and "
+rather than by the pull request's author," follow the subject, as in "commit 2273347509
+(Add a test), by Jane Doe rather than by the pull request's author, last changed line
+20".  Such a commit is often a reviewer's, such as a new test that the pull request's
+changes do not satisfy, so the fix might be a change to the pull request's design rather
+than a correction of a mistake.  The pull request's own commits are those that the job's
+commit (for a merge that the job built, the head commit) descends from through first
+parents and that the base commit does not hold, so they omit the commits that a merge of
+the base branch into the pull request's branch brings in.  The pull request's author is
+the author of its oldest such commit.  Two authors are the same if their email
+addresses, as .mailmap maps them, are equal regardless of case.
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line includes "; Gradle
@@ -3392,12 +3409,19 @@ class LineLastChange(NamedTuple):
         line: the number of the line, such as 12.
         in_base: True if the pull request's base branch holds the commit, so that the
             pull request's own commits do not change the line.
+        other_author: the name of the commit's author, such as "Jane Doe", if the commit
+            is one of the pull request's own commits and that author is not the
+            pull request's author, as when a reviewer pushed a commit to the pull
+            request's branch; otherwise None.  The pull request's author is the author
+            of its first commit, and two authors are the same if their email addresses,
+            as .mailmap maps them, are equal regardless of case.
     """
 
     commit: str
     subject: str
     line: int
     in_base: bool = False
+    other_author: str | None = None
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -3409,8 +3433,17 @@ class LineLastChange(NamedTuple):
             which the pull request's base branch holds," follows the subject, and ", so
             the pull request does not change that line" follows the line number, as in
             "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
-            last changed line 12, so the pull request does not change that line".
+            last changed line 12, so the pull request does not change that line".  If
+            other_author is not None, then ", by ", other_author, " rather than by the
+            pull request's author," follows the subject, as in "commit d3cf9464bf (Fix a
+            bug), by Jane Doe rather than by the pull request's author, last changed line
+            12".
         """
+        if self.other_author is not None:
+            return (
+                f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
+                f" than by the pull request's author, last changed line {self.line}"
+            )
         if not self.in_base:
             return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
         return (
@@ -3466,12 +3499,18 @@ def error_line_last_change(
     Returns:
         The commit that last changed the line.  Its in_base is False if `get_base` is
         None, if the base commit is None, or if the repository does not hold the base
-        commit.  None if `commit` is not a full commit hash, if `error` names no line,
-        if tree_path returns None, if the file has fewer lines than the line number, if
-        git fails, if the clone is shallow and its history ends before the commit that
-        last changed the line, so that git cannot name that commit, or if
-        `get_merged_base` is not None and the clone is shallow, `get_merged_base`
-        returns None, or merge_keeps_file returns False.
+        commit.  Its other_author is the name of its author if the base commit is known, the
+        base commit does not hold the commit that last changed the line, and that
+        commit's author differs from the author of the oldest commit that `commit`
+        descends from through first parents and that the base commit does not hold (the
+        pull request's first commit), comparing email addresses as .mailmap maps them,
+        regardless of case.  None if
+        `commit` is not a full commit hash, if `error` names no line, if tree_path
+        returns None, if the file has fewer lines than the line number, if git fails,
+        if the clone is shallow and its history ends before the commit that last
+        changed the line, so that git cannot name that commit, or if `get_merged_base`
+        is not None and the clone is shallow, `get_merged_base` returns None, or
+        merge_keeps_file returns False.
     """
     location = SourceLocation.from_diagnostic(error)
     if not COMMIT_HASH_RE.fullmatch(commit) or not location:
@@ -3495,14 +3534,14 @@ def error_line_last_change(
     output = git_output(
         [
             *("-C", top_level, "log", "-1", "--no-show-signature"),
-            *("--format=%H%x00%P%x00%s", "-L", f"{line},{line}:{path}", commit),
+            *("--format=%H%x00%P%x00%aE%x00%an%x00%s", "-L", f"{line},{line}:{path}", commit),
         ]
     )
     if not output:
         return None
-    # The first line holds the commit's hash, its parents' hashes, and its subject; the
-    # diff of the line follows.
-    hash_, parents, summary = output.split("\n", 1)[0].split("\0", 2)
+    # The first line holds the commit's hash, its parents' hashes, its author's email
+    # address (as .mailmap maps it) and name, and its subject; the diff of the line follows.
+    hash_, parents, email, author, summary = output.split("\n", 1)[0].split("\0", 4)
     # A commit without parents is a root commit, which did last change the line, or the
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
@@ -3512,17 +3551,32 @@ def error_line_last_change(
         # The commit into which the job merged `commit` is the base that the job tested,
         # and the clone holds it, as merge_keeps_file found.
         base = merged_base if merged_base is not None else get_base()
+        if base is not None and not COMMIT_HASH_RE.fullmatch(base):
+            base = None
     # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
     # its first argument is not an ancestor of base, and with status 128 if the
     # repository does not hold base.  If base holds `commit`, as after the pull request
     # landed, then base holds the pull request's own commits too.
     in_base = (
         base is not None
-        and COMMIT_HASH_RE.fullmatch(base) is not None
         and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
         and git_output(["merge-base", "--is-ancestor", commit, base]) is None
     )
-    return LineLastChange(hash_, summary, line, in_base)
+    other_author = None
+    if base is not None and not in_base:
+        # The pull request's own commits are those that `commit` descends from through
+        # first parents and that base does not hold; `--first-parent` omits the commits
+        # that a merge of the base branch into the pull request's branch brings in.  The
+        # list is empty if base holds `commit`, as after the pull request landed.
+        emails = git_output(
+            [
+                *("log", "--no-show-signature", "--first-parent", "--no-merges"),
+                *("--reverse", "--format=%aE", f"{base}..{commit}"),
+            ]
+        )
+        if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
+            other_author = author
+    return LineLastChange(hash_, summary, line, in_base, other_author)
 
 
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
@@ -4670,10 +4724,9 @@ class Rerunner:
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
-        the line of examination.error, as error_line_last_change returns it for `commit`
-        and `get_merged_base`, and, if `ci-lint-diff` printed examination.error, for
-        pr_base.  If examination.test_failure is not None, it follows on
-        another line, after "    first test failure: ".
+        the line of examination.error, as error_line_last_change returns it for `commit`,
+        `get_merged_base`, and pr_base.  If examination.test_failure is not None, it
+        follows on another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -4696,7 +4749,7 @@ class Rerunner:
                     examination.error,
                     commit,
                     get_merged_base,
-                    self.pr_base if examination.lint_diff else None,
+                    self.pr_base,
                 )
             )
         suffix = examination.not_transient_suffix()
