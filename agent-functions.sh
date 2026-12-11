@@ -140,10 +140,12 @@ agent_unchanged_reason() {
 ## `agent_ready_summary`).  Then returns 2 if a request made soon would fail
 ## too:  if the agent's output says that it is not logged in, that it has
 ## reached a usage limit, or that it has no credit (see
-## ${agent_lasting_failure_RE}), or if AGENT is neither "claude" nor "codex".
-## Otherwise returns 1, as when the agent's service was briefly unavailable or
-## the agent did not reply in time.  Writes the file that `agent_ready_record`
-## names after a success, and removes it after a failure.
+## ${agent_lasting_failure_RE}), or if AGENT is neither "claude" nor "codex";
+## for such output, it also appends a line to the summary (see
+## `note_agent_lasting_failure`).  Otherwise returns 1, as when the agent's
+## service was briefly unavailable or the agent did not reply in time.  Writes
+## the file that `agent_ready_record` names after a success, and removes it
+## after a failure.
 agent_ready_prompt='Reply with the single word OK.'
 ## The number of seconds that `agent_ready` waits for the agent's reply.
 agent_ready_time_limit=120
@@ -213,9 +215,29 @@ agent_ready() {
   fi
   if [ "${agent_ready_status}" -le 128 ] \
     && printf '%s\n' "${agent_ready_output}" | grep -q -i -E -e "${agent_lasting_failure_RE}"; then
+    note_agent_lasting_failure "$1"
     return 2
   fi
   return 1
+}
+
+## The text after AGENT in the line that `note_agent_lasting_failure` appends.
+agent_lasting_failure_phrase=', an AI agent, is not ready to run, and a request made soon would fail too:  '
+
+## Usage: note_agent_lasting_failure AGENT
+## Appends to the summary (see `append_summary`), unless the summary already
+## contains it, a line that says that the AI agent AGENT is not ready to run
+## and that a request made soon would fail too, followed by
+## ${agent_ready_message}, as in "claude, an AI agent, is not ready to run, and
+## a request made soon would fail too:  it exited with status 1 and said
+## "You've hit your 5-hour limit"".  `resolve-conflicts` recognizes the line
+## by ${agent_lasting_failure_phrase}, and runs no further chain.
+note_agent_lasting_failure() {
+  note_lasting_line="$1${agent_lasting_failure_phrase}${agent_ready_message}"
+  if [ -n "${summary_file:-}" ] \
+    && ! grep -q -F -x -e "${note_lasting_line}" -- "${summary_file}" 2> /dev/null; then
+    append_summary "${note_lasting_line}"
+  fi
 }
 
 ## Usage: agent_ready_summary STATUS OUTPUT
