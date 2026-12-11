@@ -76,31 +76,47 @@ conflict_marker_size() {
 
 ## Usage: failed_merge_driver FILE
 ## If FILE, a pathname relative to the top level of the working tree, has
-## both sides of the merge in the index (stages 2 and 3), and the attribute
-## `merge` of FILE names a merge driver that `merge.NAME.driver` configures,
-## such as "keep-both-additions", prints a diagnostic that says that the
-## driver failed or could not run, and returns 0.  Otherwise prints nothing
-## and returns 1.  Call it only for a conflicted file without conflict
-## markers:  when a merge driver fails, git leaves HEAD's version of the
-## file, without conflict markers and without the changes being merged in.
+## both sides of the merge in the index (stages 2 and 3) as regular files,
+## and the attribute `merge` of FILE names a merge driver that
+## `merge.NAME.driver` configures, such as "keep-both-additions", prints a
+## diagnostic that says that the driver failed or could not run, and returns
+## 0.  Otherwise prints nothing and returns 1.  Call it only for a conflicted
+## file without conflict markers:  when a merge driver fails, git leaves the
+## file without conflict markers and without the changes being merged in,
+## either as HEAD's version or as whatever partial output the driver wrote.
 ## Git runs no merge driver for a conflict, such as a modify/delete
-## conflict, in which a side lacks the file.
+## conflict, in which a side lacks the file, nor for a conflict in which a
+## side is a symbolic link or a submodule.
 ##
 ## The diagnostic says that the driver's program is missing only if the
 ## driver's command starts with a plain program name or path, such as
 ## "keep-both-additions" or "~/bin/keep-both-additions", and that program is
 ## missing.  Git runs the command with a shell, so for another command, such
-## as one that starts with "LC_ALL=C", the diagnostic does not guess which
-## program the shell runs.
+## as one that starts with "LC_ALL=C" or that contains ";", the diagnostic
+## does not guess which program the shell runs.
 ##
-## Git applies the attributes from before the merge, so this function reads
-## them from HEAD, not from the working tree, which the merge can change.
+## Git applies the attributes from before the merge, which include those of
+## untracked .gitattributes files.  The merge does not change untracked
+## files, so if it changed no tracked .gitattributes file, this function
+## reads the attributes from the working tree.  Otherwise it reads them from
+## HEAD, and misses any that an untracked .gitattributes file sets.
 failed_merge_driver() {
-  if ! git rev-parse -q --verify ":2:$1" > /dev/null \
-    || ! git rev-parse -q --verify ":3:$1" > /dev/null; then
+  # `git ls-files --stage` prints "MODE OID STAGE<tab>PATH".  A pathspec
+  # can match files under a directory, so awk compares PATH to FILE.
+  if ! git ls-files --stage -z -- ":(literal)$1" 2> /dev/null | tr '\0' '\n' \
+    | FMD_PATH="$1" awk '
+        substr($0, index($0, "\t") + 1) == ENVIRON["FMD_PATH"] {
+          split(substr($0, 1, index($0, "\t") - 1), fields, " ")
+          if (fields[1] ~ /^100/) { regular[fields[3]] = 1 }
+        }
+        END { exit !(regular[2] && regular[3]) }'; then
     return 1
   fi
-  fmd_driver="$(git check-attr -z --source=HEAD merge -- "$1" 2> /dev/null | tr '\0' '\n' | sed -n 3p)"
+  if git diff --quiet --no-ext-diff HEAD -- ':(glob)**/.gitattributes' 2> /dev/null; then
+    fmd_driver="$(git check-attr -z merge -- "$1" 2> /dev/null | tr '\0' '\n' | sed -n 3p)"
+  else
+    fmd_driver="$(git check-attr -z --source=HEAD merge -- "$1" 2> /dev/null | tr '\0' '\n' | sed -n 3p)"
+  fi
   case "${fmd_driver}" in
     '' | set | unset | unspecified | text | binary | union) return 1 ;;
   esac
@@ -114,7 +130,9 @@ failed_merge_driver() {
     \~/*) fmd_program="${HOME}/${fmd_program#\~/}" ;;
   esac
   case "${fmd_program}" in
-    '' | *[=\'\"\$\`\\~]*)
+    # Anything but a plain name or path, such as "LC_ALL=C" or "false;exit",
+    # is shell syntax that this function does not interpret.
+    '' | *[![:alnum:]._/+,:@%-]*)
       fmd_reason="failed or could not run"
       ;;
     */*)
@@ -132,7 +150,7 @@ failed_merge_driver() {
       fi
       ;;
   esac
-  echo "${SCRIPT_NAME}: the merge driver \"${fmd_driver}\" of $1 ${fmd_reason}, so git left $1 as it is in HEAD, without conflict markers and without the changes being merged in; fix the driver, then abort the merge with \`git merge --abort\` and merge again"
+  echo "${SCRIPT_NAME}: the merge driver \"${fmd_driver}\" of $1 ${fmd_reason}, so git left $1 without conflict markers and without the changes being merged in; fix the driver, then abort the merge with \`git merge --abort\` and merge again"
 }
 
 ## Usage: scan_conflict_markers BLOB [MARKER_SIZE]
