@@ -18,6 +18,8 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 COMMANDS_DIR="$(CDPATH='' cd -- "${TESTS_DIR}/.." && pwd -P)" || exit 1
 
 . "${TESTS_DIR}/lib-git-test-env.sh"
+# shellcheck source=common-test-functions.sh
+. "${TESTS_DIR}/common-test-functions.sh"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/manage-git-branches-test.XXXXXX")"
 # The signal handlers re-raise the signal with the handler removed, so that
@@ -145,7 +147,7 @@ INNER
 ## termination.
 run_interrupted() {
   status=0
-  (cd "${MAIN_DIR}" && PATH="${3:-${FAKE_BIN}}:${PATH}" "${COMMANDS_DIR}/$1" "$2") \
+  (cd "${MAIN_DIR}" && with_default_sigint env PATH="${3:-${FAKE_BIN}}:${PATH}" "${COMMANDS_DIR}/$1" "$2") \
     > /dev/null 2>&1 || status="$?"
   # A shell reports a command killed by a signal with an exit status greater than 128.
   if [ "${status}" -le 128 ]; then
@@ -195,7 +197,7 @@ check_nothing_left newfeature 'while copying the working tree'
 run_interrupted git-new-branch registered "${FAKE_GIT_BIN}"
 check_nothing_left registered 'after git worktree add'
 status=0
-(cd "${MAIN_DIR}" && PATH="${FAKE_GIT_BIN}:${PATH}" \
+(cd "${MAIN_DIR}" && with_default_sigint env PATH="${FAKE_GIT_BIN}:${PATH}" \
   "${COMMANDS_DIR}/git-new-branch" --clean cleanregistered) > /dev/null 2>&1 \
   || status="$?"
 if [ "${status}" -le 128 ]; then

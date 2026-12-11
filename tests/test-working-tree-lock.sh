@@ -34,6 +34,8 @@ SCRIPT_NAME="$(basename -- "$0")"
 REPO_DIR="$(CDPATH='' cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 . "${SCRIPT_DIR}/lib-git-test-env.sh"
+# shellcheck source=common-test-functions.sh
+. "${SCRIPT_DIR}/common-test-functions.sh"
 
 fail() {
   echo "${SCRIPT_NAME}: FAILURE: $1" >&2
@@ -339,7 +341,12 @@ git -C "${workdir}/chain-main" checkout -q -- file.txt
 # before `init_working_tree_locks`, as `crreview-resolve-all` does, releases
 # its locks and removes its temporary directory when SIGINT ends it.  The
 # script sends SIGINT to itself, because a shell ignores SIGINT in a
-# command that it runs in the background.
+# command that it runs in the background.  `with_default_sigint` makes the
+# script start with SIGINT at its default disposition even when this test
+# itself runs in the background.  Otherwise the script would start with
+# SIGINT ignored, and `make_temp_dir` could not install its SIGINT trap; then
+# a script whose `init_working_tree_locks` failed to remove that trap would
+# still pass the checks below.
 if command -v bash > /dev/null; then
   git init -q "${workdir}/interrupted"
   cat > "${workdir}/interrupted.sh" << 'EOF'
@@ -352,8 +359,13 @@ init_working_tree_locks 'rm -rf -- "${temp_dir}"' || exit 1
 lock_working_tree "$2/interrupted" || exit 1
 kill -s INT "$$"
 EOF
-  TMPDIR="${workdir}/tmp" bash "${workdir}/interrupted.sh" "${REPO_DIR}" "${workdir}" \
-    2> "${workdir}/errors" || true
+  interrupted_status=0
+  with_default_sigint env TMPDIR="${workdir}/tmp" bash "${workdir}/interrupted.sh" "${REPO_DIR}" \
+    "${workdir}" 2> "${workdir}/errors" || interrupted_status="$?"
+  # A shell reports a command killed by a signal with an exit status greater than 128.
+  if [ "${interrupted_status}" -le 128 ]; then
+    fail "under bash, the interrupted script exited with status ${interrupted_status}, not greater than 128 (killed by a signal)"
+  fi
   if [ -L "$(git -C "${workdir}/interrupted" rev-parse --absolute-git-dir)/manage-git-branches-lock" ]; then
     fail "under bash, SIGINT left the lock of a script that called make_temp_dir first"
   fi
