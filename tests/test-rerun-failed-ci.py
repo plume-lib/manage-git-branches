@@ -7502,6 +7502,105 @@ class PullRequestTest(RerunTestCase):
         self.assertIn('no pull requests found for branch "feature"', output)
 
 
+class SameFailureTest(RerunTestCase):
+    """Tests for the note about a job of the same name, of another build, that failed too."""
+
+    # The commit that both builds tested.
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+    def serve(self, gha_log: str, circleci_log: str, circleci_commit: str = COMMIT) -> None:
+        """Serve GitHub Actions run 100 and CircleCI workflow 2, each with a failed job job21.
+
+        Both builds are checks of pull request 5.
+
+        Args:
+            gha_log: the log of the GitHub Actions job.
+            circleci_log: the log of the CircleCI job.
+            circleci_commit: the commit that the CircleCI workflow tested.
+        """
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "job21", "failure")])
+        s.gh["repos/org/repo/actions/runs/100"]["head_sha"] = self.COMMIT
+        s.gha_job(101, gha_log)
+        s.circleci_workflow(2, "failed")
+        s.circleci_jobs(2, [(21, "failed")])
+        s.circleci_job(21, circleci_log)
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-2"] = {"vcs": {"revision": circleci_commit}}
+        s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/job/21"] = {"latest_workflow": {"id": uuid(2)}}
+        s.pr_checks["5"] = [
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+            {"name": "c21", "bucket": "fail", "link": "https://circleci.com/gh/org/repo/21"},
+        ]  # fmt: skip
+
+    def test_same_error(self) -> None:
+        """A job whose line shows the same error as the earlier job's says so."""
+        error = "src/A.java:12: error: cannot find symbol"
+        self.serve(error, error)
+        output = self.assert_reruns([], "5")
+        self.assertIn(f"  job21: not transient; error: {error}\nCircleCI workflow", output)
+        self.assertIn(
+            f"  job21: not transient; error: {error}; same failure as job21 in GitHub Actions"
+            " workflow run CI\n",
+            output,
+        )
+
+    def test_no_error(self) -> None:
+        """A job whose line, like the earlier job's, shows no error says that both failed."""
+        self.serve("Test failed", "Test failed")
+        output = self.assert_reruns([], "5")
+        self.assertIn(
+            "  job21: not transient; job21 in GitHub Actions workflow run CI also failed,"
+            " possibly in the same way\n",
+            output,
+        )
+
+    def test_different_errors(self) -> None:
+        """A job whose line shows an error other than the earlier job's has no note."""
+        self.serve(
+            "src/A.java:12: error: cannot find symbol", "src/B.java:5: error: cannot find symbol"
+        )
+        output = self.assert_reruns([], "5")
+        self.assertIn(
+            "  job21: not transient; error: src/B.java:5: error: cannot find symbol\n", output
+        )
+        self.serve("src/A.java:12: error: cannot find symbol", "Test failed")
+        output = self.assert_reruns([], "5")
+        self.assertIn("  job21: not transient\n", output)
+
+    def test_same_build_name(self) -> None:
+        """A job of another build that has the same name as the job's build has a note."""
+        error = "src/A.java:12: error: cannot find symbol"
+        s = self.server
+        for n in (2, 3):
+            s.circleci_workflow(n, "failed")
+            s.circleci_jobs(n, [(n * 10 + 1, "failed")])
+            # Each workflow's job has the same name.
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"]["items"][0]["name"] = "job21"
+            s.circleci_job(n * 10 + 1, error)
+            s.urls[f"{CIRCLECI}/v2/pipeline/pipe-{n}"] = {"vcs": {"revision": self.COMMIT}}
+            s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/job/{n * 10 + 1}"] = {
+                "latest_workflow": {"id": uuid(n)}
+            }
+        s.pr_checks["5"] = [
+            {"name": "c21", "bucket": "fail", "link": "https://circleci.com/gh/org/repo/21"},
+            {"name": "c31", "bucket": "fail", "link": "https://circleci.com/gh/org/repo/31"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "5")
+        self.assertRegex(
+            output,
+            f"  job21: not transient; error: {re.escape(error)}; same failure as job21 in"
+            f" CircleCI workflow build: \\S*/workflows/{uuid(2)}\n",
+        )
+
+    def test_different_commits(self) -> None:
+        """A job of a build that tested another commit has no note."""
+        error = "src/A.java:12: error: cannot find symbol"
+        self.serve(error, error, circleci_commit="fedcba9876543210fedcba9876543210fedcba98")
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertIn(f"  job21: not transient; error: {error}\n", output)
+
+
 class BlockedTest(RerunTestCase):
     """Tests for a blocked pull request, whose jobs cancel-blocked-ci cancels."""
 

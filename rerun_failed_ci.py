@@ -519,6 +519,27 @@ if they require no failed or cancelled job.  It prints no such line for a URL of
 CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
 jobs that did not run.
 
+A repository can run the same jobs on several CI services, such as GitHub Actions and
+CircleCI, and a change that breaks the code makes the job of the same name fail on each.
+So, if a job that did not fail transiently has the same name as a job of another build,
+workflow, or workflow run for the same commit, and this command already reported that
+the other job did not fail transiently, then the job's line ends with a note about the
+other job.  The note is "; same failure as JOB in BUILD", as in
+"  plume_lib_jdk25: not transient; error: src/A.java:12: error: cannot find symbol;
+same failure as plume_lib_jdk25 in GitHub Actions workflow run CI", if the two jobs
+failed the same way:  each job's line, apart from the "; commit " suffix and the note,
+is the same, as is the line that starts with "    first test failure: " that follows
+each job's line, if any.  A reader then needs to read the log of only one of the jobs.
+If each job's line is just "  JOB: not transient" (or "  JOB: timed out, not
+transient"), then this command extracted no error from either log, so it cannot tell
+whether the jobs failed the same way, and the note is "; JOB in BUILD also failed,
+possibly in the same way".  If the two lines differ otherwise, then the job's line has
+no note.  BUILD is the line that names the other build, workflow, or workflow run,
+without its URL, as in "GitHub Actions workflow run CI", or with its URL if the job's
+own build has the same name, as when a GitHub Actions workflow runs on both push and
+pull_request.  The note names only the first
+such job that this command reported.  It does not affect which jobs this command reruns.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -4566,6 +4587,62 @@ class DeferredRerun(NamedTuple):
     rerun: Callable[[], bool]
 
 
+class ReportedFailure(NamedTuple):
+    """A job that report_real_failure reported as not transient, and how its line read.
+
+    Two jobs failed the same way if their attributes other than header are equal.
+
+    Attributes:
+        header: the line that names the job's build, workflow, or workflow run, as
+            Rerunner.header, such as "GitHub Actions workflow run CI:
+            https://github.com/ORG/REPO/actions/runs/123 (commit 02722dbcd)".  Two
+            builds can have the same name, as when a GitHub Actions workflow runs on
+            both push and pull_request, but each build's header differs from each other
+            build's, because the header includes the build's URL.
+        timed_out: True if the job ran longer than its time limit.
+        suffix: the text that follows "not transient" in the job's line, as
+            LogExamination.not_transient_suffix returns it, but without the "; commit "
+            suffix, which can differ for two jobs that built the same commit, as when
+            one built a merge commit; such as "; error: src/A.java:12: error: cannot
+            find symbol", or "" if the job's log shows no error that this command
+            extracts.
+        test_failure: the first test that failed, as LogExamination.test_failure, or
+            None if no test failed.
+    """
+
+    header: str
+    timed_out: bool
+    suffix: str
+    test_failure: str | None
+
+    def build(self) -> str:
+        """Return the name of the job's build: header without its URL and commit.
+
+        Returns:
+            the name of the job's build, such as "GitHub Actions workflow run CI".
+        """
+        return self.header.rsplit(": ", 1)[0]
+
+    def same_failure(self, other: ReportedFailure) -> bool:
+        """Return True if this and `other` failed the same way, whatever their builds.
+
+        Args:
+            other: a ReportedFailure.
+
+        Returns:
+            True if the attributes of this and `other` other than header are equal.
+        """
+        return self._replace(header="") == other._replace(header="")
+
+    def has_excerpt(self) -> bool:
+        """Return True if the job's line shows more than that the job did not fail transiently.
+
+        Returns:
+            True if suffix is not "" or test_failure is not None.
+        """
+        return bool(self.suffix or self.test_failure)
+
+
 # The result of a function that a Prefetcher calls.
 T = TypeVar("T")
 
@@ -4667,6 +4744,12 @@ class Rerunner:
             is examined only once.
         header: the line that names the build, workflow, or workflow run that is being
             examined, or "" before the first one.
+        commit: the SHA of the commit that the build that is being examined tested, as
+            for begin, or None if the CI service does not report it or before the first
+            build.
+        reported_failures: for each SHA of a commit and name of a job, as in ("02722dbcd...",
+            "build"), each job of that name, of a build that tested that commit, that
+            report_real_failure reported, in the order in which it reported them.
         deferred: the reruns that only_if_all_transient defers until every build of the
             current pull request or URL is examined.
         not_all_transient: why some job, build, or check that was examined since the
@@ -4745,6 +4828,8 @@ class Rerunner:
         self.real_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
+        self.commit: str | None = None
+        self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
@@ -4872,6 +4957,7 @@ class Rerunner:
             header += f" (commit {commit[:SHORT_SHA_LENGTH]})"
         print(header)
         self.header = header
+        self.commit = commit
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
         if commit and self.lists_commits_since:
@@ -4903,7 +4989,8 @@ class Rerunner:
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
         the line of examination.error, as error_line_last_change returns it for `commit`,
-        `get_merged_base`, and pr_base.  If examination.test_failure is not None, it
+        `get_merged_base`, and pr_base.  The line ends with the note that
+        same_failure_note returns, if any.  If examination.test_failure is not None, it
         follows on another line, after "    first test failure: ".
 
         With stop_if_not_transient, this also prints the line of
@@ -4931,7 +5018,8 @@ class Rerunner:
                 )
             )
         suffix = examination.not_transient_suffix()
-        print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}")
+        note = self.same_failure_note(job, timed_out, examination)
+        print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
         if examination.test_failure:
             print(f"    first test failure: {examination.test_failure}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
@@ -4940,6 +5028,52 @@ class Rerunner:
             self.print_omitted_cancellations()
             print(f"Examining no more jobs:  {job} did not fail transiently.")
             self.stopped = True
+
+    def same_failure_note(self, job: str, timed_out: bool, examination: LogExamination) -> str:
+        """Return the note about an earlier job like `job`, and record `job` in reported_failures.
+
+        The earlier job is the first job in reported_failures that has the same name as
+        `job`, that is of another build that tested the same commit as `job`'s build,
+        and that failed the same way, as ReportedFailure.same_failure determines.
+
+        Args:
+            job: the name of a job of the build that is being examined, such as
+                "build", which did not fail transiently.
+            timed_out: True if the job ran longer than its time limit.
+            examination: what the job's log shows, as examine_log returns it.
+
+        Returns:
+            "; same failure as JOB in BUILD", as in "; same failure as build in GitHub
+            Actions workflow run CI", if the earlier job's line shows more than that it
+            did not fail transiently; otherwise "; JOB in BUILD also failed, possibly in
+            the same way"; or "" if there is no such earlier job, or if commit is None.
+            BUILD is the name of the earlier job's build, as ReportedFailure.build
+            returns it, followed by ": " and the build's URL if `job`'s build has the
+            same name.
+        """
+        if self.commit is None:
+            return ""
+        failure = ReportedFailure(
+            self.header,
+            timed_out,
+            examination._replace(last_change=None).not_transient_suffix(),
+            examination.test_failure,
+        )
+        earlier = self.reported_failures.setdefault((self.commit, job), [])
+        same = next(
+            (e for e in earlier if e.header != failure.header and e.same_failure(failure)),
+            None,
+        )
+        earlier.append(failure)
+        if same is None:
+            return ""
+        build = same.build()
+        if build == failure.build():
+            # The header without its commit.
+            build = same.header.rsplit(" (commit ", 1)[0]
+        if same.has_excerpt():
+            return f"; same failure as {job} in {build}"
+        return f"; {job} in {build} also failed, possibly in the same way"
 
     def record_failed_steps(
         self, job: str, url: str, steps: Callable[[], list[FailedStep]]
