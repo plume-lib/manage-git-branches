@@ -701,6 +701,13 @@ The commands are:
   change that line.  If `ci-lint-diff` reported the error (it reports each
   diagnostic on a changed line or near one), the line also says that
   `ci-lint-diff` reported it because the pull request changes a nearby line.
+  If a job that did not fail transiently has the same name as a job that it
+  already reported, of another build for the same commit (as when a
+  repository runs the same jobs on GitHub Actions and on CircleCI), then
+  the job's line ends with "; same failure as JOB in BUILD" if the two
+  jobs' lines show the same error, so that a reader needs to read only one
+  of the logs.  If neither line shows an error, the job's line ends with
+  "; JOB in BUILD also failed, possibly in the same way".
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
