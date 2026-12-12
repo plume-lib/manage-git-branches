@@ -701,6 +701,12 @@ The commands are:
   change that line.  If `ci-lint-diff` reported the error (it reports each
   diagnostic on a changed line or near one), the line also says that
   `ci-lint-diff` reported it because the pull request changes a nearby line.
+  A job whose log shows that the Checker Framework or a type system that it
+  runs crashed did not fail transiently either, unless a line after the
+  crash report shows a transient failure.  Its line shows the key lines of
+  the crash report:  the compilation unit, the last visited tree and its
+  line of source code, the exception, and the first stack frame in the
+  Checker Framework.
   If a job that did not fail transiently has the same name as a job that it
   already reported, of another build for the same commit (as when a
   repository runs the same jobs on GitHub Actions and on CircleCI), then
@@ -753,7 +759,8 @@ The commands are:
   `rerun-failed-ci --classify LOG-FILE...` prints the line of each log that
   shows a transient failure.  For each log that shows no transient failure
   but shows that a formatting check failed, that a pre-commit or prek hook
-  failed, or that a compiler reported an error, it prints "not transient"
+  failed, that a compiler reported an error, or that the Checker Framework
+  crashed, it prints "not transient"
   and what failed, as in
   "not transient; error: src/A.java:12: error: cannot find symbol" or
   "not transient; failed hooks: ruff, shellcheck".

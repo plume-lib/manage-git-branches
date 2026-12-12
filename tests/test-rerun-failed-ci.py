@@ -5196,6 +5196,130 @@ class ExamineLogTest(unittest.TestCase):
         self.assertEqual(examination.error, "src/B.java:3: error: cannot find symbol")
         self.assertIsNone(examination.lint_diff)
 
+    # The start of a report of the Checker Framework's crash, in the form of a GitHub
+    # Actions log of a plume_lib_jdk25 job of typetools/checker-framework, without the
+    # line prefixes and timestamps.
+    CRASH_START = (
+        "> Task :compileJava\n"
+        "error: class com.sun.tools.javac.code.Symbol$MethodSymbol cannot be cast to class"
+        " javax.lang.model.element.VariableElement\n"
+        "  ; The Checker Framework crashed.  Please report the crash.  Version: Checker"
+        " Framework 4.5.1-SNAPSHOT, branch b, 2026-12-11, commit 43971ba. \n"
+    )
+    # The rest of the report, after CRASH_START.
+    CRASH_DETAILS = (
+        "  Compilation unit: /tmp/plume-util/src/main/java/org/plumelib/util/SIList.java\n"
+        "  Last visited tree at line 584 column 11:\n"
+        "            lists.toArray((SIList<E>[]) new SIList[numLists]);\n"
+        "  Exception: java.lang.ClassCastException: class A cannot be cast to class B;"
+        " java.lang.ClassCastException: class A cannot be cast to class B\n"
+        "  \tat jdk.compiler/com.sun.tools.javac.code.Symbol.f(Symbol.java:3)\n"
+        "  \tat org.checkerframework.dataflow.expression.JavaExpression.fromTree"
+        "(JavaExpression.java:766)\n"
+        "  \tat org.checkerframework.common.accumulation.AccumulationTransfer.accumulate"
+        "(AccumulationTransfer.java:102)\n"
+        "1 error\n"
+    )
+    # What checker_framework_crash returns for CRASH_START + CRASH_DETAILS.
+    CRASH_SUMMARY = (
+        "Checker Framework crashed: Compilation unit:"
+        " /tmp/plume-util/src/main/java/org/plumelib/util/SIList.java; Last visited tree at"
+        " line 584 column 11: lists.toArray((SIList<E>[]) new SIList[numLists]);;"
+        " java.lang.ClassCastException: class A cannot be cast to class B; at"
+        " org.checkerframework.dataflow.expression.JavaExpression.fromTree"
+        "(JavaExpression.java:766)"
+    )
+
+    def test_checker_framework_crash(self) -> None:
+        """A crash of the Checker Framework is not transient, and its key lines are reported."""
+        examination = rerun_failed_ci.examine_log(
+            "Connection reset by peer\n" + self.CRASH_START + self.CRASH_DETAILS
+        )
+        self.assertIsNone(examination.transient)
+        self.assertIsNone(examination.error)
+        self.assertEqual(examination.crash, self.CRASH_SUMMARY)
+        self.assertEqual(examination.not_transient_suffix(), f"; {self.CRASH_SUMMARY}")
+        # Gradle repeats the report; the suffix shows the first report only once.
+        gradle = (
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Execution failed for task ':compileJava'.\n"
+            "> Compilation failed; see the compiler output below.\n"
+            + "".join(
+                f"  {line}\n" for line in (self.CRASH_START + self.CRASH_DETAILS).splitlines()
+            )
+            + "\n* Try:\n> Check your code\n\nBUILD FAILED in 3m 2s\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.examine_log(
+                self.CRASH_START + self.CRASH_DETAILS + gradle
+            ).not_transient_suffix(),
+            f"; {self.CRASH_SUMMARY}; Gradle task :compileJava failed: Compilation failed; see"
+            " the compiler output below.",
+        )
+
+    def test_type_system_crash(self) -> None:
+        """A crash of a type system is not transient, and its key lines are reported."""
+        start = self.CRASH_START.replace(
+            "The Checker Framework crashed.  Please report the crash.",
+            "A type system implementation is buggy.  Please report the crash to the maintainer.",
+        )
+        examination = rerun_failed_ci.examine_log(
+            "Connection reset by peer\n" + start + self.CRASH_DETAILS
+        )
+        self.assertIsNone(examination.transient)
+        self.assertEqual(examination.crash, self.CRASH_SUMMARY)
+
+    def test_checker_framework_crash_then_transient(self) -> None:
+        """A transient failure after the report of a crash makes the job transient."""
+        # The form of a log of the Checker Framework's wpi.sh, which prints the log of a
+        # project whose checking crashed, and then continues.
+        examination = rerun_failed_ci.examine_log(
+            self.CRASH_START + self.CRASH_DETAILS + "curl: (6) Could not resolve host: github.com\n"
+        )
+        self.assertEqual(examination.transient, "curl: (6) Could not resolve host: github.com")
+        self.assertEqual(examination.crash, self.CRASH_SUMMARY)
+
+    def test_checker_framework_crash_details(self) -> None:
+        """The report of a crash ends at a line that is not indented, and can lack details."""
+        for details, expected in [
+            # -AnoPrintErrorStack omits the details.
+            (
+                (
+                    "   To see the full stack trace, don't invoke the compiler with"
+                    " -AnoPrintErrorStack\n"
+                ),
+                "Checker Framework crashed",
+            ),
+            # A line that is not indented ends the report.
+            (
+                "1 error\n  Compilation unit: /src/A.java\n",
+                "Checker Framework crashed",
+            ),
+            # An exception whose description has several lines is not repeated on its line.
+            (
+                (
+                    "  Exception: java.lang.Error: first line\n  second line;"
+                    " java.lang.Error: first line\n  second line\n"
+                    "  \tat org.checkerframework.A.f(A.java:3)\n"
+                ),
+                (
+                    "Checker Framework crashed: java.lang.Error: first line;"
+                    " at org.checkerframework.A.f(A.java:3)"
+                ),
+            ),
+            # The stack trace has no frame in the Checker Framework.
+            (
+                "  Exception: java.lang.Error; java.lang.Error\n  \tat java.A.f(A.java:3)\n",
+                "Checker Framework crashed: java.lang.Error",
+            ),
+        ]:
+            with self.subTest(details=details):
+                examination = rerun_failed_ci.examine_log(self.CRASH_START + details)
+                self.assertIsNone(examination.transient)
+                self.assertEqual(examination.crash, expected)
+        # A log without a crash report.
+        self.assertIsNone(rerun_failed_ci.examine_log(self.CRASH_DETAILS).crash)
+
 
 class BlameRepository:
     """A temporary git repository whose history shows which commit last changed each line.

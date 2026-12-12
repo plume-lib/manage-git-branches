@@ -452,6 +452,27 @@ the base branch into the pull request's branch brings in.  The pull request's au
 the author of its oldest such commit.  Two authors are the same if their email
 addresses, as .mailmap maps them, are equal regardless of case.
 
+If the log of a failed job shows that the Checker Framework crashed, in a line such as
+"; The Checker Framework crashed.  Please report the crash." or "; A type system
+implementation is buggy.  Please report the crash to the maintainer.", then the job did
+not fail transiently, even if a line of its log before the report of the crash shows a
+transient failure, because a rerun would crash the same way.  A transient failure after
+the report makes the job transient, because that failure can be what failed the job, as
+when the Checker Framework's `wpi.sh` prints the log of a project whose checking crashed
+and then continues.  The job's line includes "; Checker Framework crashed: " and
+the key lines of the first report of a crash in the log, separated by "; ", so that a
+reader can usually diagnose the crash without reading the log:  the "Compilation unit:"
+line, which names the source file; the "Last visited tree" line, which gives the line
+and column of the tree that the Checker Framework visited last, followed by that line of
+the source file; the exception; and the first frame of the stack trace in a method of
+the Checker Framework.  An example is "  plume_lib_jdk25: not transient; Checker
+Framework crashed: Compilation unit: /tmp/plume-util/src/main/java/A.java; Last visited
+tree at line 584 column 11: x = f(y); java.lang.ClassCastException: class A cannot be
+cast to class B; at
+org.checkerframework.dataflow.expression.JavaExpression.fromTree(JavaExpression.java:766)".
+This suffix follows any "; error: " suffix and the suffixes that follow it, which are
+described above.
+
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line includes "; Gradle
 task TASK failed" and the first compiler error message in the report, or if there is
@@ -465,7 +486,8 @@ replaces the first of the report's details, as in "  build: not transient; Gradl
 :compileJava failed: /src/A.java:12: warning: [ReferenceEquality] Comparison using
 reference equality instead of value equality".  If the report names no task, the suffix
 is "; Gradle build failed: " and the report's first line.  This suffix follows
-any "; formatting check failed: " and "; error: " suffixes.
+any "; formatting check failed: ", "; error: ", and "; Checker Framework crashed: "
+suffixes.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -560,9 +582,10 @@ artifact that it did not find.  It reads each LOG-FILE (or standard input), and 
 one that shows a transient failure, it prints the line that shows it.  For each one that
 shows no transient failure but shows that a formatting check failed, that a pre-commit
 or prek hook failed, that a compiler reported an error, that `ci-lint-diff` printed a
-compiler's warning, or that a Gradle build failed, it prints "not transient" and the
-suffixes "; formatting check failed: ", "; failed hooks: ", "; error: ",
-"; ci-lint-diff reported it, from the diagnostics in ", "; Gradle task "
+compiler's warning, that the Checker Framework crashed, or that a Gradle build failed,
+it prints "not transient" and the suffixes "; formatting check failed: ",
+"; failed hooks: ", "; error: ", "; ci-lint-diff reported it, from the diagnostics in ",
+"; Checker Framework crashed: ", "; Gradle task "
 (or "; Gradle build failed: "), and "; failed tests: " that are described above,
 as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
 line that starts with "    first test failure: " that is described above.  It does not
@@ -1251,6 +1274,35 @@ JVM_FATAL_ERROR_RE = re.compile(
 # that names the signal, such as "# JRE version: OpenJDK Runtime Environment (8.0_482-b08)"
 # or, from older JVMs, "# Java VM: Java HotSpot(TM) Server VM (1.6.0-b105 mixed mode)".
 JVM_FATAL_ERROR_VERSION_RE = re.compile(r"\s*#\s*(JRE version|Java VM):")
+# Matches the line with which the Checker Framework starts its report of its own crash,
+# such as "  ; The Checker Framework crashed.  Please report the crash.  Version: Checker
+# Framework 4.5.1, branch master, 2026-12-11, commit 43971ba.", or of the crash of a type
+# system that it runs, such as "  ; A type system implementation is buggy.  Please report
+# the crash to the maintainer.".  javac indents the later
+# lines of the report, such as "  Compilation unit: /src/A.java", "  Last visited tree at
+# line 584 column 11:" (followed by that line of the source file), "  Exception:
+# java.lang.ClassCastException: ...", and the stack trace's frames, such as "  \tat
+# org.checkerframework.dataflow.expression.JavaExpression.fromTree(JavaExpression.java:766)".
+CF_CRASH_RE = re.compile(
+    r"\s*; (The Checker Framework crashed|A type system implementation is buggy)\."
+)
+# Matches the line of a report of the Checker Framework's crash that names the source file
+# that the Checker Framework was checking, such as "  Compilation unit: /src/A.java".
+CF_CRASH_COMPILATION_UNIT_RE = re.compile(r"\s*Compilation unit: ")
+# Matches the line of a report of the Checker Framework's crash that gives the position of
+# the tree that the Checker Framework visited last, such as "  Last visited tree at line
+# 584 column 11:".  The next line of the report is that line of the source file.
+CF_CRASH_LAST_TREE_RE = re.compile(r"\s*Last visited tree at line ")
+# Matches the line of a report of the Checker Framework's crash that names the exception
+# that caused the crash, such as "  Exception: java.lang.ClassCastException: class A
+# cannot be cast to class B; java.lang.ClassCastException: class A cannot be cast to
+# class B".  Group "exception" is the text after "Exception: ", which repeats the
+# exception's description after "; " if the description has one line.
+CF_CRASH_EXCEPTION_RE = re.compile(r"\s*Exception: (?P<exception>.*)")
+# Matches a frame of a stack trace in a method of the Checker Framework, such as "  \tat
+# org.checkerframework.dataflow.expression.JavaExpression.fromTree(JavaExpression.java:766)".
+# Group "frame" is the text from "at ", as in "at org.checkerframework.dataflow...".
+CF_STACK_FRAME_RE = re.compile(r"\s*(?P<frame>at org\.checkerframework\.\S+)")
 # Matches the line with which GitHub Actions starts a step and the script that it echoes
 # before running the step, such as "##[group]Run ./gradlew build", which gives the first
 # line of the step's script, or "##[group]Run actions/checkout@v4".
@@ -3044,6 +3096,81 @@ def compiler_error(line: str) -> str:
     return (line[match.start("diagnostic") : start] + rest)[:200]
 
 
+def checker_framework_crash_report(lines: list[str]) -> range | None:
+    """Return the indices in `lines` of the first report of the Checker Framework's crash.
+
+    The report starts with a line that CF_CRASH_RE matches, and it continues through the
+    lines that follow it and that start with whitespace, because javac indents each line
+    of a diagnostic after the first.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The indices of the report's lines, as in range(3, 9) for a report that occupies
+        lines[3] through lines[8], or None if `lines` holds no such report.
+    """
+    start = next((i for i, line in enumerate(lines) if CF_CRASH_RE.match(line)), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if not lines[i][:1].isspace()), len(lines))
+    return range(start, end)
+
+
+def checker_framework_crash(lines: list[str]) -> str | None:
+    """Return the key lines of the first report of the Checker Framework's crash in `lines`.
+
+    checker_framework_crash_report gives the lines of the report.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Checker Framework crashed", followed by ": " and the report's key lines,
+        separated by "; ":  the line that CF_CRASH_COMPILATION_UNIT_RE matches; the line
+        that CF_CRASH_LAST_TREE_RE matches, followed by " " and the next line, which is
+        the line of the source file that holds the tree; the exception that
+        CF_CRASH_EXCEPTION_RE's group "exception" gives, without its repetition after
+        "; "; and the first frame of the stack trace after the exception that
+        CF_STACK_FRAME_RE matches, as in "Checker Framework crashed: Compilation unit:
+        /src/A.java; Last visited tree at line 584 column 11: x = f(y);
+        java.lang.ClassCastException: class A cannot be cast to class B; at
+        org.checkerframework.dataflow.expression.JavaExpression.fromTree(JavaExpression.java:766)".
+        Each key line is without leading and trailing whitespace and is truncated to 200
+        characters, and the text omits each key line that the report lacks, as when the
+        compiler ran with -AnoPrintErrorStack.  None if `lines` holds no such report.
+    """
+    report_indices = checker_framework_crash_report(lines)
+    if report_indices is None:
+        return None
+    report = lines[report_indices.start + 1 : report_indices.stop]
+    details = []
+    for i, line in enumerate(report):
+        if CF_CRASH_COMPILATION_UNIT_RE.match(line):
+            details.append(line.strip())
+        elif CF_CRASH_LAST_TREE_RE.match(line):
+            source = report[i + 1].strip() if i + 1 < len(report) else ""
+            details.append(f"{line.strip()} {source}".strip())
+        elif match := CF_CRASH_EXCEPTION_RE.match(line):
+            exception = match["exception"].strip()
+            # The text is "X; X" if the exception's description X has one line.
+            half = (len(exception) - 2) // 2
+            if exception == f"{exception[:half]}; {exception[:half]}":
+                exception = exception[:half]
+            details.append(exception)
+            frame = next(
+                (m["frame"] for later in report[i + 1 :] if (m := CF_STACK_FRAME_RE.match(later))),
+                None,
+            )
+            if frame:
+                details.append(frame)
+            break
+    summary = "Checker Framework crashed"
+    return f"{summary}: {'; '.join(detail[:200] for detail in details)}" if details else summary
+
+
 def lint_diff_files(lines: list[str]) -> list[str | None]:
     """Return, for each line of `lines`, the file from which `ci-lint-diff` printed it.
 
@@ -3082,8 +3209,10 @@ class LogExamination(NamedTuple):
     Attributes:
         transient: the line that shows that the job failed transiently, as
             transient_reason returns it, or None if the log shows no transient failure,
-            shows that a formatting check failed, or shows a compiler's error or a
-            compiler's warning that `ci-lint-diff` printed.
+            shows that a formatting check failed, shows a compiler's error or a
+            compiler's warning that `ci-lint-diff` printed, or shows that the Checker
+            Framework crashed and shows no transient failure after the report of the
+            crash.
         formatting: the line that shows that a formatting check of the job failed, as
             formatting_failure returns it, or None if the log shows no such failure.
         error: the first line in which a compiler reports an error, or if there is none,
@@ -3107,6 +3236,9 @@ class LogExamination(NamedTuple):
             returns None.
             examine_log always sets it to None, because a log does not show which commit
             its job built.
+        crash: the key lines of the first report of the Checker Framework's crash, as
+            checker_framework_crash returns them, or None if the log shows no such
+            report.
     """
 
     transient: str | None
@@ -3118,6 +3250,7 @@ class LogExamination(NamedTuple):
     hooks: str | None = None
     test_failure: str | None = None
     last_change: LineLastChange | None = None
+    crash: str | None = None
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -3131,17 +3264,20 @@ class LogExamination(NamedTuple):
             of last_change, if last_change is not None (followed by ", and ci-lint-diff
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
-            gradle, if gradle is not None, followed by "; " and tests, if tests is not
-            None, as in "; formatting check failed: The following files had format
-            violations:; error: src/A.java:12: error: cannot find symbol", "; error:
-            src/A.java:12: error: cannot find symbol; commit d3cf9464bf (Fix a bug) last
-            changed line 12", "; Gradle task :framework:checkInterning failed: A.java:3:
-            error: not.interned", "; Gradle
+            crash, if crash is not None, followed by "; " and gradle, if gradle is not
+            None, followed by "; " and tests, if tests is not None, as in "; formatting
+            check failed: The following files had format violations:; error:
+            src/A.java:12: error: cannot find symbol", "; error: src/A.java:12: error:
+            cannot find symbol; commit d3cf9464bf (Fix a bug) last changed line 12", ";
+            Checker Framework crashed: Compilation unit: /src/A.java; Last visited tree at
+            line 12 column 5: x = f(y); java.lang.NullPointerException; at
+            org.checkerframework.framework.A.f(A.java:3)", "; Gradle task
+            :framework:checkInterning failed: A.java:3: error: not.interned", "; Gradle
             task :framework:test failed: There were failing tests. See the report at:
             file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
             check failed: hook gradle-spotless modified files; failed hooks:
-            gradle-spotless"; or "" if formatting, hooks, error, gradle, and tests are
-            None.
+            gradle-spotless"; or "" if formatting, hooks, error, crash, gradle, and tests
+            are None.
         """
         if not self.formatting:
             formatting = ""
@@ -3162,21 +3298,26 @@ class LogExamination(NamedTuple):
                 ", and ci-lint-diff reported the error because the pull request changes a"
                 " nearby line"
             )
+        crash = f"; {self.crash}" if self.crash else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + hooks + error + lint_diff + last_change + gradle + tests
+        return formatting + hooks + error + lint_diff + last_change + crash + gradle + tests
 
 
 def examine_log(log: str) -> LogExamination:
     """Return what `log` shows about the failure of its job.
 
-    A log that shows that a formatting check failed, that a compiler reported an error, or
-    that `ci-lint-diff` printed a compiler's warning shows no transient failure, even if
-    some line of it matches TRANSIENT_RE, because the formatting check, the compiler, or
-    `ci-lint-diff` fails the same way when the job is rerun.  The lines that
-    `examined_lines` omits are ignored, except that shell trace lines show which lines
-    `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can be part
-    of a test's failure message.
+    A log that shows that a formatting check failed, that a compiler reported an error,
+    or that `ci-lint-diff` printed a compiler's warning shows no transient failure, even
+    if some line of it matches TRANSIENT_RE, because the formatting check, the compiler,
+    or `ci-lint-diff` fails the same way when the job is rerun.  A log that shows that the
+    Checker Framework crashed shows no transient failure before the first report of the
+    crash, because the Checker Framework crashes the same way when the job is rerun; a
+    transient failure after the report can be what failed the job, as when a script such
+    as the Checker Framework's `wpi.sh` prints the log of a project whose checking crashed
+    and then continues.  The lines that `examined_lines` omits are ignored, except
+    that shell trace lines show which lines `ci-lint-diff` printed, and a comment, as
+    examined_log_lines marks it, can be part of a test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -3207,7 +3348,13 @@ def examine_log(log: str) -> LogExamination:
     else:
         error = compiler_error(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
-    transient = None if formatting or error else transient_reason(lines)
+    crash = checker_framework_crash(lines)
+    if formatting or error:
+        transient = None
+    elif crash_report := checker_framework_crash_report(lines):
+        transient = transient_reason(lines[crash_report.stop :])
+    else:
+        transient = transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
     hooks = failed_hooks(lines)
@@ -3217,7 +3364,7 @@ def examine_log(log: str) -> LogExamination:
         else None
     )
     return LogExamination(
-        transient, formatting, error, gradle, lint_diff, tests, hooks, test_failure
+        transient, formatting, error, gradle, lint_diff, tests, hooks, test_failure, crash=crash
     )
 
 
@@ -4349,13 +4496,13 @@ def classify(files: list[str]) -> int:
 
     For a log that shows a transient failure, the printed line is "FILE: " and the line
     that shows it.  For a log that shows no transient failure but shows a failed
-    formatting check, a failed pre-commit or prek hook, a compiler's error, or a failed
-    Gradle build, the printed line is "FILE: not transient" followed by the suffix that
-    LogExamination.not_transient_suffix returns, as in "FILE: not transient; formatting
-    check failed: The following files had format violations:" or "FILE: not transient;
-    error: src/A.java:12: error: cannot find symbol".  If LogExamination.test_failure is
-    not None, it follows on another line, after "    first test failure: ".  For any
-    other log, this prints nothing.
+    formatting check, a failed pre-commit or prek hook, a compiler's error, a crash of the
+    Checker Framework, or a failed Gradle build, the printed line is "FILE: not
+    transient" followed by the suffix that LogExamination.not_transient_suffix returns,
+    as in "FILE: not transient; formatting check failed: The following files had format
+    violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
+    symbol".  If LogExamination.test_failure is not None, it follows on another line,
+    after "    first test failure: ".  For any other log, this prints nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
