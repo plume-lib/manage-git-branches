@@ -365,7 +365,9 @@ warning, such as "src/A.java:12: warning: [deprecation] ...", is not an error.  
 an item of a list in which the Checker Framework's test harness reports an expected
 diagnostic that a test did not find, as in "1 expected diagnostic was not found:", nor an
 error in a file that autoconf's configure script compiles to probe the compiler, such as
-"conftest.c".
+"conftest.c", nor an error in a file in the directory into which Gradle copies the
+resources of a project's tests, such as "build/resources/test/minimizer/TestInput.java",
+because a test can compile such a file and expect an error.
 
 `ci-lint-diff` (from https://github.com/plume-lib/plume-scripts ) reads a file of
 diagnostics, prints only the diagnostics that are on lines that the pull request
@@ -869,6 +871,13 @@ COMPILER_WARNING_RE = re.compile(
 # compiler, such as "conftest.c".  A probe's error, which config.log records, shows that
 # the system lacks a feature, not that the code is wrong.
 AUTOCONF_PROBE_RE = re.compile(r"conftest\.(?:c|cc|cpp|cxx|m|mm|f|F)")
+# Matches the name of a file in the directory into which Gradle copies the resources of a
+# project's tests, such as "/__w/1/s/build/resources/test/minimizer/TestInput.java" or
+# "build\\resources\\test\\A.java".  A test can compile such a file and expect an
+# error, as Randoop's tests of its minimizer do, so an error in such a file shows what a
+# test did, not that the code is wrong.  A test that fails because of the error fails on
+# its own, and that failure shows that the job did not fail transiently.
+TEST_RESOURCE_RE = re.compile(r"(?:.*[/\\])?build[/\\]resources[/\\]test[/\\].+")
 # Matches the line with which the Checker Framework's test harness starts a list of
 # expected diagnostics that a test did not find, as in "1 expected diagnostic was not
 # found:" or "2 expected diagnostics were not found:".  Each item of the list is a line
@@ -3058,10 +3067,10 @@ def compiler_error_index(lines: list[str]) -> int | None:
     FORMATTING_RE does not.  FORMATTING_RE matches clang-format's "a.c:3:5: error: code
     should be clang-formatted [-Wclang-format-violations]", which formatting_failure
     reports instead.  A line does not report it if the line names a file that
-    AUTOCONF_PROBE_RE matches, or if the line is an item of a list of expected diagnostics
-    that a test did not find:  the line follows a line that MISSING_DIAGNOSTICS_RE
-    matches, and the line and every line between them is an item that
-    DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than the line that
+    AUTOCONF_PROBE_RE or TEST_RESOURCE_RE matches, or if the line is an item of a list of
+    expected diagnostics that a test did not find:  the line follows a line that
+    MISSING_DIAGNOSTICS_RE matches, and the line and every line between them is an item
+    that DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than the line that
     MISSING_DIAGNOSTICS_RE matches.
 
     Args:
@@ -3090,6 +3099,7 @@ def compiler_error_index(lines: list[str]) -> int | None:
             match
             and not FORMATTING_RE.search(line)
             and not AUTOCONF_PROBE_RE.fullmatch(match["file"])
+            and not TEST_RESOURCE_RE.fullmatch(match["file"])
         ):
             return i
     return None
