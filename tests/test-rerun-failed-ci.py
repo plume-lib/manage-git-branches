@@ -2972,6 +2972,23 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             ],
         )
 
+    def test_same_way_rate_limit(self) -> None:
+        """Runs that a rate limit failed in the same way failed transiently."""
+        line = (
+            "> Could not GET 'https://repo.maven.apache.org/maven2/a/a.pom'."
+            " Received status code 429 from server: Too Many Requests"
+        )
+        runs = [
+            rerun_failed_ci.JobRun.transiently_failed(line),
+            rerun_failed_ci.JobRun.transiently_failed(line),
+        ]
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True)[-1],
+            "  Each of the 2 counted runs of build failed in the same way, but the failure"
+            " shows a server's rate limit, which lasts only for a while, so the failure is"
+            " probably transient.",
+        )
+
     def test_same_way_except_digits(self) -> None:
         """Lines that differ only in their digits show the same failure."""
         for line1, line2 in [
@@ -3180,13 +3197,16 @@ class AzureTest(RerunTestCase):
             ],
         )
 
-    def azure_two_attempts(self, earlier_log: str) -> None:
+    def azure_two_attempts(
+        self, earlier_log: str, latest_log: str = "Connection reset by peer"
+    ) -> None:
         """Serve build 500, whose job a failed in its second attempt and in its first.
 
         Args:
             earlier_log: the log of the only task of job a in its first attempt.
+            latest_log: the log of the only task of job a in its second attempt.
         """
-        self.server.azure_timeline(500, ("s1", 2, "a", "failed", "Connection reset by peer"))
+        self.server.azure_timeline(500, ("s1", 2, "a", "failed", latest_log))
         job = next(
             r for r in self.server.urls[f"{AZURE}/500/timeline"]["records"] if r["id"] == "a"
         )
@@ -3217,6 +3237,12 @@ class AzureTest(RerunTestCase):
             output,
         )
         self.assertNotIn("AI agent", output)
+
+    def test_rate_limit_recurring(self) -> None:
+        """A job whose last two attempts failed because of the same rate limit is rerun."""
+        line = "Received status code 429 from server: Too Many Requests"
+        self.azure_two_attempts(line, line)
+        self.assert_reruns([self.RETRY], self.BUILD)
 
     def test_not_recurring(self) -> None:
         """A job whose last two attempts failed in different ways is rerun."""
