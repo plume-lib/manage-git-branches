@@ -238,7 +238,10 @@ conclusions:
    lines that show their transient failures are the same except for their digits.  This
    command then asks an AI agent that reads its output to suggest a change to this
    command that recognizes the failure as not transient, so that this command reports
-   such a failure at once instead of rerunning the job.
+   such a failure at once instead of rerunning the job.  If the failure shows a
+   server's rate limit, as in "Received status code 429 from server: Too Many
+   Requests", then the failure is probably transient anyway, because a rate limit lasts
+   only for a while.
  * If this command counts at least two runs and they did not all fail in the same way,
    then the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
@@ -246,6 +249,7 @@ conclusions:
 This command also does not rerun a job that failed transiently, and that has been run
 at least twice but fewer than the maximum number of times, if the job's previous run
 failed transiently in the same way, because such a failure probably recurs on every run.
+The exception is a failure that shows a server's rate limit, which this command reruns.
 This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
 runs failed in the same way", followed by why each of the two runs failed.
@@ -689,6 +693,24 @@ TRANSIENT_PATTERNS = [
 ]
 # Matches a line of a log that shows a transient failure.
 TRANSIENT_RE = re.compile("|".join(f"(?:{p})" for p in TRANSIENT_PATTERNS), re.IGNORECASE)
+
+# Regular expressions, each of which matches a line of a log that shows that a server
+# refused a request because the client exceeded the server's rate limit, as in "Could not
+# GET 'https://repo.maven.apache.org/maven2/...pom'. Received status code 429 from server:
+# Too Many Requests".  Such a failure often recurs on the next run, because a rate limit
+# lasts for minutes, but it is transient.  They are matched without regard to case.
+RATE_LIMIT_PATTERNS = [
+    r"(status|response) code:? 429([^0-9]|$)",
+    r"HTTP[/0-9.]*( error| status)?:? 429([^0-9]|$)",
+    r"The requested URL returned error: 429([^0-9]|$)",
+    r"Too Many Requests",
+    r"toomanyrequests",
+    r"rate limit (exceeded|reached)",
+    r"exceeded (a |the )?(secondary )?rate limit",
+]
+# Matches a line of a log that shows that a server refused a request because of its rate
+# limit.
+RATE_LIMIT_RE = re.compile("|".join(f"(?:{p})" for p in RATE_LIMIT_PATTERNS), re.IGNORECASE)
 
 # Each matches a message that a formatter prints when a CI job that checks the formatting
 # of the code finds code that the formatter would change.
@@ -4425,9 +4447,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient.  If this procedure counts at least two runs and they did not all fail in
-    the same way, then the conclusion is that the job is probably flaky.  Otherwise, the
-    conclusion is that too few runs count to tell.
+    transient, unless RATE_LIMIT_RE matches the line that shows the failure, in which
+    case the conclusion is that the failure is probably transient, because a rate limit
+    lasts only for a while.  If this procedure counts at least two runs and they did not
+    all fail in the same way, then the conclusion is that the job is probably flaky.
+    Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -4455,6 +4479,13 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
+    if RATE_LIMIT_RE.search(line):
+        lines.append(
+            f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
+            " the failure shows a server's rate limit, which lasts only for a while, so the"
+            " failure is probably transient."
+        )
+        return lines
     pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
     matched = f', which the pattern "{pattern}" matches' if pattern else ""
     lines.append(
@@ -4946,7 +4977,8 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, then this prints "  JOB: not transient; its
+        way, as same_failure determines it, and RATE_LIMIT_RE does not match `reason`
+        (because a rate limit lasts only for a while), then this prints "  JOB: not transient; its
         last two runs failed in the same way" and the lines of recurrence_diagnosis for
         the two runs, and it records the job as one that did not fail transiently, as
         report_real_failure does.
@@ -4960,10 +4992,11 @@ class Rerunner:
             attempts: how many times the job has been run, including its latest run.
 
         Returns:
-            True if the previous run failed in the same way as the latest run.
+            True if the previous run failed in the same way as the latest run, and the
+            failure does not show a rate limit.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if same_failure(runs) is None:
+        if RATE_LIMIT_RE.search(reason) or same_failure(runs) is None:
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1

@@ -664,6 +664,8 @@ The commands are:
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.
+  The exception is a job whose runs failed because of a server's rate limit,
+  as with HTTP status 429 (Too Many Requests), which lasts only for a while.
   A job whose log shows that a formatting check failed or that a compiler
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
