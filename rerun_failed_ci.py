@@ -509,7 +509,9 @@ transient"), then this command extracted no error from either log, so it cannot 
 whether the jobs failed the same way, and the note is "; JOB in BUILD also failed,
 possibly in the same way".  If the two lines differ otherwise, then the job's line has
 no note.  BUILD is the line that names the other build, workflow, or workflow run,
-without its URL, as in "GitHub Actions workflow run CI".  The note names only the first
+without its URL, as in "GitHub Actions workflow run CI", or with its URL if the job's
+own build has the same name, as when a GitHub Actions workflow runs on both push and
+pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
@@ -4410,11 +4412,15 @@ class DeferredRerun(NamedTuple):
 class ReportedFailure(NamedTuple):
     """A job that report_real_failure reported as not transient, and how its line read.
 
-    Two jobs failed the same way if their attributes other than build are equal.
+    Two jobs failed the same way if their attributes other than header are equal.
 
     Attributes:
-        build: the line that names the job's build, workflow, or workflow run, without
-            its URL and commit, such as "GitHub Actions workflow run CI".
+        header: the line that names the job's build, workflow, or workflow run, as
+            Rerunner.header, such as "GitHub Actions workflow run CI:
+            https://github.com/ORG/REPO/actions/runs/123 (commit 02722dbcd)".  Two
+            builds can have the same name, as when a GitHub Actions workflow runs on
+            both push and pull_request, but each build's header differs from each other
+            build's, because the header includes the build's URL.
         timed_out: True if the job ran longer than its time limit.
         suffix: the text that follows "not transient" in the job's line, as
             LogExamination.not_transient_suffix returns it, but without the "; commit "
@@ -4426,10 +4432,18 @@ class ReportedFailure(NamedTuple):
             None if no test failed.
     """
 
-    build: str
+    header: str
     timed_out: bool
     suffix: str
     test_failure: str | None
+
+    def build(self) -> str:
+        """Return the name of the job's build: header without its URL and commit.
+
+        Returns:
+            the name of the job's build, such as "GitHub Actions workflow run CI".
+        """
+        return self.header.rsplit(": ", 1)[0]
 
     def same_failure(self, other: ReportedFailure) -> bool:
         """Return True if this and `other` failed the same way, whatever their builds.
@@ -4438,9 +4452,9 @@ class ReportedFailure(NamedTuple):
             other: a ReportedFailure.
 
         Returns:
-            True if the attributes of this and `other` other than build are equal.
+            True if the attributes of this and `other` other than header are equal.
         """
-        return self._replace(build="") == other._replace(build="")
+        return self._replace(header="") == other._replace(header="")
 
     def has_excerpt(self) -> bool:
         """Return True if the job's line shows more than that the job did not fail transiently.
@@ -4855,26 +4869,33 @@ class Rerunner:
             Actions workflow run CI", if the earlier job's line shows more than that it
             did not fail transiently; otherwise "; JOB in BUILD also failed, possibly in
             the same way"; or "" if there is no such earlier job, or if commit is None.
+            BUILD is the name of the earlier job's build, as ReportedFailure.build
+            returns it, followed by ": " and the build's URL if `job`'s build has the
+            same name.
         """
         if self.commit is None:
             return ""
         failure = ReportedFailure(
-            # The header without its URL and commit.
-            self.header.rsplit(": ", 1)[0],
+            self.header,
             timed_out,
             examination._replace(last_change=None).not_transient_suffix(),
             examination.test_failure,
         )
         earlier = self.reported_failures.setdefault((self.commit, job), [])
         same = next(
-            (e for e in earlier if e.build != failure.build and e.same_failure(failure)), None
+            (e for e in earlier if e.header != failure.header and e.same_failure(failure)),
+            None,
         )
         earlier.append(failure)
         if same is None:
             return ""
+        build = same.build()
+        if build == failure.build():
+            # The header without its commit.
+            build = same.header.rsplit(" (commit ", 1)[0]
         if same.has_excerpt():
-            return f"; same failure as {job} in {same.build}"
-        return f"; {job} in {same.build} also failed, possibly in the same way"
+            return f"; same failure as {job} in {build}"
+        return f"; {job} in {build} also failed, possibly in the same way"
 
     def record_failed_steps(
         self, job: str, url: str, steps: Callable[[], list[FailedStep]]
