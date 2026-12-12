@@ -5233,7 +5233,7 @@ class ExamineLogTest(unittest.TestCase):
     def test_checker_framework_crash(self) -> None:
         """A crash of the Checker Framework is not transient, and its key lines are reported."""
         examination = rerun_failed_ci.examine_log(
-            self.CRASH_START + self.CRASH_DETAILS + "Connection reset by peer\n"
+            "Connection reset by peer\n" + self.CRASH_START + self.CRASH_DETAILS
         )
         self.assertIsNone(examination.transient)
         self.assertIsNone(examination.error)
@@ -5256,6 +5256,28 @@ class ExamineLogTest(unittest.TestCase):
             f"; {self.CRASH_SUMMARY}; Gradle task :compileJava failed: Compilation failed; see"
             " the compiler output below.",
         )
+
+    def test_type_system_crash(self) -> None:
+        """A crash of a type system is not transient, and its key lines are reported."""
+        start = self.CRASH_START.replace(
+            "The Checker Framework crashed.  Please report the crash.",
+            "A type system implementation is buggy.  Please report the crash to the maintainer.",
+        )
+        examination = rerun_failed_ci.examine_log(
+            "Connection reset by peer\n" + start + self.CRASH_DETAILS
+        )
+        self.assertIsNone(examination.transient)
+        self.assertEqual(examination.crash, self.CRASH_SUMMARY)
+
+    def test_checker_framework_crash_then_transient(self) -> None:
+        """A transient failure after the report of a crash makes the job transient."""
+        # The form of a log of the Checker Framework's wpi.sh, which prints the log of a
+        # project whose checking crashed, and then continues.
+        examination = rerun_failed_ci.examine_log(
+            self.CRASH_START + self.CRASH_DETAILS + "curl: (6) Could not resolve host: github.com\n"
+        )
+        self.assertEqual(examination.transient, "curl: (6) Could not resolve host: github.com")
+        self.assertEqual(examination.crash, self.CRASH_SUMMARY)
 
     def test_checker_framework_crash_details(self) -> None:
         """The report of a crash ends at a line that is not indented, and can lack details."""

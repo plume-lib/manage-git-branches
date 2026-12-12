@@ -453,9 +453,13 @@ the author of its oldest such commit.  Two authors are the same if their email
 addresses, as .mailmap maps them, are equal regardless of case.
 
 If the log of a failed job shows that the Checker Framework crashed, in a line such as
-"; The Checker Framework crashed.  Please report the crash.", then the job did not fail
-transiently, even if another line of its log shows a transient failure, because a rerun
-would crash the same way.  The job's line includes "; Checker Framework crashed: " and
+"; The Checker Framework crashed.  Please report the crash." or "; A type system
+implementation is buggy.  Please report the crash to the maintainer.", then the job did
+not fail transiently, even if a line of its log before the report of the crash shows a
+transient failure, because a rerun would crash the same way.  A transient failure after
+the report makes the job transient, because that failure can be what failed the job, as
+when the Checker Framework's `wpi.sh` prints the log of a project whose checking crashed
+and then continues.  The job's line includes "; Checker Framework crashed: " and
 the key lines of the first report of a crash in the log, separated by "; ", so that a
 reader can usually diagnose the crash without reading the log:  the "Compilation unit:"
 line, which names the source file; the "Last visited tree" line, which gives the line
@@ -1251,12 +1255,16 @@ JVM_FATAL_ERROR_RE = re.compile(
 JVM_FATAL_ERROR_VERSION_RE = re.compile(r"\s*#\s*(JRE version|Java VM):")
 # Matches the line with which the Checker Framework starts its report of its own crash,
 # such as "  ; The Checker Framework crashed.  Please report the crash.  Version: Checker
-# Framework 4.5.1, branch master, 2026-12-11, commit 43971ba.".  javac indents the later
+# Framework 4.5.1, branch master, 2026-12-11, commit 43971ba.", or of the crash of a type
+# system that it runs, such as "  ; A type system implementation is buggy.  Please report
+# the crash to the maintainer.".  javac indents the later
 # lines of the report, such as "  Compilation unit: /src/A.java", "  Last visited tree at
 # line 584 column 11:" (followed by that line of the source file), "  Exception:
 # java.lang.ClassCastException: ...", and the stack trace's frames, such as "  \tat
 # org.checkerframework.dataflow.expression.JavaExpression.fromTree(JavaExpression.java:766)".
-CF_CRASH_RE = re.compile(r"\s*; The Checker Framework crashed\.")
+CF_CRASH_RE = re.compile(
+    r"\s*; (The Checker Framework crashed|A type system implementation is buggy)\."
+)
 # Matches the line of a report of the Checker Framework's crash that names the source file
 # that the Checker Framework was checking, such as "  Compilation unit: /src/A.java".
 CF_CRASH_COMPILATION_UNIT_RE = re.compile(r"\s*Compilation unit: ")
@@ -3067,12 +3075,32 @@ def compiler_error(line: str) -> str:
     return (line[match.start("diagnostic") : start] + rest)[:200]
 
 
-def checker_framework_crash(lines: list[str]) -> str | None:
-    """Return the key lines of the first report of the Checker Framework's crash in `lines`.
+def checker_framework_crash_report(lines: list[str]) -> range | None:
+    """Return the indices in `lines` of the first report of the Checker Framework's crash.
 
     The report starts with a line that CF_CRASH_RE matches, and it continues through the
     lines that follow it and that start with whitespace, because javac indents each line
     of a diagnostic after the first.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The indices of the report's lines, as in range(3, 9) for a report that occupies
+        lines[3] through lines[8], or None if `lines` holds no such report.
+    """
+    start = next((i for i, line in enumerate(lines) if CF_CRASH_RE.match(line)), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if not lines[i][:1].isspace()), len(lines))
+    return range(start, end)
+
+
+def checker_framework_crash(lines: list[str]) -> str | None:
+    """Return the key lines of the first report of the Checker Framework's crash in `lines`.
+
+    checker_framework_crash_report gives the lines of the report.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -3093,11 +3121,10 @@ def checker_framework_crash(lines: list[str]) -> str | None:
         characters, and the text omits each key line that the report lacks, as when the
         compiler ran with -AnoPrintErrorStack.  None if `lines` holds no such report.
     """
-    start = next((i for i, line in enumerate(lines) if CF_CRASH_RE.match(line)), None)
-    if start is None:
+    report_indices = checker_framework_crash_report(lines)
+    if report_indices is None:
         return None
-    end = next((i for i in range(start + 1, len(lines)) if not lines[i][:1].isspace()), len(lines))
-    report = lines[start + 1 : end]
+    report = lines[report_indices.start + 1 : report_indices.stop]
     details = []
     for i, line in enumerate(report):
         if CF_CRASH_COMPILATION_UNIT_RE.match(line):
@@ -3163,7 +3190,8 @@ class LogExamination(NamedTuple):
             transient_reason returns it, or None if the log shows no transient failure,
             shows that a formatting check failed, shows a compiler's error or a
             compiler's warning that `ci-lint-diff` printed, or shows that the Checker
-            Framework crashed.
+            Framework crashed and shows no transient failure after the report of the
+            crash.
         formatting: the line that shows that a formatting check of the job failed, as
             formatting_failure returns it, or None if the log shows no such failure.
         error: the first line in which a compiler reports an error, or if there is none,
@@ -3259,10 +3287,14 @@ def examine_log(log: str) -> LogExamination:
     """Return what `log` shows about the failure of its job.
 
     A log that shows that a formatting check failed, that a compiler reported an error,
-    that `ci-lint-diff` printed a compiler's warning, or that the Checker Framework crashed
-    shows no transient failure, even if some line of it matches TRANSIENT_RE, because the
-    formatting check, the compiler, `ci-lint-diff`, or the Checker Framework fails the same
-    way when the job is rerun.  The lines that `examined_lines` omits are ignored, except
+    or that `ci-lint-diff` printed a compiler's warning shows no transient failure, even
+    if some line of it matches TRANSIENT_RE, because the formatting check, the compiler,
+    or `ci-lint-diff` fails the same way when the job is rerun.  A log that shows that the
+    Checker Framework crashed shows no transient failure before the first report of the
+    crash, because the Checker Framework crashes the same way when the job is rerun; a
+    transient failure after the report can be what failed the job, as when a script such
+    as the Checker Framework's `wpi.sh` prints the log of a project whose checking crashed
+    and then continues.  The lines that `examined_lines` omits are ignored, except
     that shell trace lines show which lines `ci-lint-diff` printed, and a comment, as
     examined_log_lines marks it, can be part of a test's failure message.
 
@@ -3296,7 +3328,12 @@ def examine_log(log: str) -> LogExamination:
         error = compiler_error(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
     crash = checker_framework_crash(lines)
-    transient = None if formatting or error or crash else transient_reason(lines)
+    if formatting or error:
+        transient = None
+    elif crash_report := checker_framework_crash_report(lines):
+        transient = transient_reason(lines[crash_report.stop :])
+    else:
+        transient = transient_reason(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
     hooks = failed_hooks(lines)

@@ -701,10 +701,12 @@ The commands are:
   change that line.  If `ci-lint-diff` reported the error (it reports each
   diagnostic on a changed line or near one), the line also says that
   `ci-lint-diff` reported it because the pull request changes a nearby line.
-  A job whose log shows that the Checker Framework crashed did not fail
-  transiently either.  Its line shows the key lines of the crash report:
-  the compilation unit, the last visited tree and its line of source code,
-  the exception, and the first stack frame in the Checker Framework.
+  A job whose log shows that the Checker Framework or a type system that it
+  runs crashed did not fail transiently either, unless a line after the
+  crash report shows a transient failure.  Its line shows the key lines of
+  the crash report:  the compilation unit, the last visited tree and its
+  line of source code, the exception, and the first stack frame in the
+  Checker Framework.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
