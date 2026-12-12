@@ -875,8 +875,9 @@ AUTOCONF_PROBE_RE = re.compile(r"conftest\.(?:c|cc|cpp|cxx|m|mm|f|F)")
 # project's tests, such as "/__w/1/s/build/resources/test/minimizer/TestInput.java" or
 # "build\\resources\\test\\A.java".  A test can compile such a file and expect an
 # error, as Randoop's tests of its minimizer do, so an error in such a file shows what a
-# test did, not that the code is wrong.  A test that fails because of the error fails on
-# its own, and that failure shows that the job did not fail transiently.
+# test did, not that the code is wrong.  A test can also fail because of such an error;
+# then the failed test shows that the job did not fail transiently, as examine_log
+# reports.
 TEST_RESOURCE_RE = re.compile(r"(?:.*[/\\])?build[/\\]resources[/\\]test[/\\].+")
 # Matches the line with which the Checker Framework's test harness starts a list of
 # expected diagnostics that a test did not find, as in "1 expected diagnostic was not
@@ -3094,7 +3095,7 @@ def compiler_error_index(lines: list[str]) -> int | None:
         ):
             continue
         list_indentation = indentation if MISSING_DIAGNOSTICS_RE.search(line) else None
-        match = next((m for regex in COMPILER_ERROR_RES if (m := regex.match(line))), None)
+        match = compiler_error_match(line)
         if (
             match
             and not FORMATTING_RE.search(line)
@@ -3103,6 +3104,20 @@ def compiler_error_index(lines: list[str]) -> int | None:
         ):
             return i
     return None
+
+
+def compiler_error_match(line: str) -> re.Match[str] | None:
+    """Return the match of the first regular expression of COMPILER_ERROR_RES that matches `line`.
+
+    Args:
+        line: a line of a log of the failed steps of a CI job.
+
+    Returns:
+        The match, whose group "file" is the name of the source file in which a compiler
+        reports an error, as in "src/A.java" for "src/A.java:12: error: cannot find
+        symbol"; or None if no regular expression of COMPILER_ERROR_RES matches `line`.
+    """
+    return next((m for regex in COMPILER_ERROR_RES if (m := regex.match(line))), None)
 
 
 def compiler_error(line: str) -> str:
@@ -3242,9 +3257,10 @@ class LogExamination(NamedTuple):
         transient: the line that shows that the job failed transiently, as
             transient_reason returns it, or None if the log shows no transient failure,
             shows that a formatting check failed, shows a compiler's error or a
-            compiler's warning that `ci-lint-diff` printed, or shows that the Checker
-            Framework crashed and shows no transient failure after the report of the
-            crash.
+            compiler's warning that `ci-lint-diff` printed, shows that a test failed and
+            that a compiler reported an error in a file that TEST_RESOURCE_RE matches,
+            or shows that the Checker Framework crashed and shows no transient failure
+            after the report of the crash.
         formatting: the line that shows that a formatting check of the job failed, as
             formatting_failure returns it, or None if the log shows no such failure.
         error: the first line in which a compiler reports an error, or if there is none,
@@ -3342,14 +3358,17 @@ def examine_log(log: str) -> LogExamination:
     A log that shows that a formatting check failed, that a compiler reported an error,
     or that `ci-lint-diff` printed a compiler's warning shows no transient failure, even
     if some line of it matches TRANSIENT_RE, because the formatting check, the compiler,
-    or `ci-lint-diff` fails the same way when the job is rerun.  A log that shows that the
-    Checker Framework crashed shows no transient failure before the first report of the
-    crash, because the Checker Framework crashes the same way when the job is rerun; a
-    transient failure after the report can be what failed the job, as when a script such
-    as the Checker Framework's `wpi.sh` prints the log of a project whose checking crashed
-    and then continues.  The lines that `examined_lines` omits are ignored, except
-    that shell trace lines show which lines `ci-lint-diff` printed, and a comment, as
-    examined_log_lines marks it, can be part of a test's failure message.
+    or `ci-lint-diff` fails the same way when the job is rerun.  Nor does a log that shows
+    that a test failed and that a compiler reported an error in a file that
+    TEST_RESOURCE_RE matches, because the test can have failed because of the error, which
+    recurs when the job is rerun.  A log that shows that the Checker Framework crashed
+    shows no transient failure before the first report of the crash, because the Checker
+    Framework crashes the same way when the job is rerun; a transient failure after the
+    report can be what failed the job, as when a script such as the Checker Framework's
+    `wpi.sh` prints the log of a project whose checking crashed and then continues.  The
+    lines that `examined_lines` omits are ignored, except that shell trace lines show
+    which lines `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can
+    be part of a test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -3381,14 +3400,24 @@ def examine_log(log: str) -> LogExamination:
         error = compiler_error(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
     crash = checker_framework_crash(lines)
-    if formatting or error:
+    gradle = gradle_failure(lines)
+    tests = failed_tests(lines) if gradle else None
+    if (
+        formatting
+        or error
+        or (
+            tests
+            and any(
+                (match := compiler_error_match(line)) and TEST_RESOURCE_RE.fullmatch(match["file"])
+                for line in lines
+            )
+        )
+    ):
         transient = None
     elif crash_report := checker_framework_crash_report(lines):
         transient = transient_reason(lines[crash_report.stop :])
     else:
         transient = transient_reason(lines)
-    gradle = gradle_failure(lines)
-    tests = failed_tests(lines) if gradle else None
     hooks = failed_hooks(lines)
     test_failure = (
         first_test_failure([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
