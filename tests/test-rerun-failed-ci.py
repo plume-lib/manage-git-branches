@@ -5093,6 +5093,18 @@ class ExamineLogTest(unittest.TestCase):
             ),
             # An autoconf probe's error, which config.log records, is not reported.
             ("conftest.c:12:10: fatal error: foo.h: No such file or directory", None),
+            # A test compiles a resource of the tests and expects an error.
+            (
+                (
+                    "/__w/1/s/build/resources/test/minimizer/TestInputMinimized.java:6: error: "
+                    "class TestInput is public, should be declared in a file named TestInput.java"
+                ),
+                None,
+            ),
+            ("D:\\a\\1\\s\\build\\resources\\test\\A.java:6: error: x", None),
+            ("build/resources/test/A.java:6: error: x", None),
+            # The source directory of the resources is not excluded.
+            ("src/test/resources/A.java:6: error: x", "src/test/resources/A.java:6: error: x"),
             # mypy checks a file of pytest that has a similar name.
             (
                 "conftest.py:3: error: Name 'x' is not defined",
@@ -5148,6 +5160,28 @@ class ExamineLogTest(unittest.TestCase):
                 None, None, "src/A.java:12: error: cannot find symbol", None
             ),
         )
+
+    def test_test_resource_error_transient(self) -> None:
+        """An error in a resource of the tests does not make a failure not transient."""
+        examination = rerun_failed_ci.examine_log(
+            "/__w/1/s/build/resources/test/A.java:6: error: x\nConnection reset by peer"
+        )
+        self.assertEqual(examination.transient, "Connection reset by peer")
+        self.assertIsNone(examination.error)
+
+    def test_test_resource_error_failed_test(self) -> None:
+        """An error in a resource of the tests and a failed test are not transient."""
+        examination = rerun_failed_ci.examine_log(
+            "/__w/1/s/build/resources/test/A.java:6: error: x\n"
+            "Connection reset by peer\n"
+            "MinimizerTest > testMinimize() FAILED\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        self.assertEqual(examination.tests, "failed tests: MinimizerTest.testMinimize")
+        self.assertIsNone(examination.transient)
+        self.assertIsNone(examination.error)
 
     def test_lint_diff(self) -> None:
         """A compiler's error that follows a trace of ci-lint-diff names its file."""
