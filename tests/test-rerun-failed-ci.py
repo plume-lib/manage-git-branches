@@ -7689,6 +7689,9 @@ class LastSuccessTest(RerunTestCase):
                 for i, (commit, _) in enumerate(runs)
             ]
         }
+        for r in s.gh[EARLIER_RUNS]["workflow_runs"]:
+            # The same dict, so that a change to the run's status in the list changes it here.
+            s.gh[f"repos/org/repo/actions/runs/{r['id']}"] = r
         for i, (_, conclusion) in enumerate(runs):
             jobs = [{"id": 1000 + i, "name": "lint", "conclusion": "success"}]
             if conclusion is not None:
@@ -7734,6 +7737,61 @@ class LastSuccessTest(RerunTestCase):
             "    last succeeded at commit 111111111 (2 tested commits earlier; failed at the"
             " tested commit since; first failed after that at commit 222222222)\n",
             output,
+        )
+
+    def test_first_failure_by_run(self) -> None:
+        """The first failure since the success is that of the earliest failed run."""
+        # Commit 2 failed in the earliest run since the success, though a later run of
+        # commit 3 also failed.
+        self.serve([(2, "failure"), (3, "failure"), (2, "failure"), (1, "success")])
+        output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    last succeeded at commit 111111111 (3 tested commits earlier; failed at the 2"
+            " tested commits since; first failed after that at commit 222222222)\n",
+            output,
+        )
+        # A failure at the commit that succeeded is not a failure since the success.
+        self.serve([(2, "failure"), (1, "failure"), (1, "success")])
+        output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    last succeeded at commit 111111111 (2 tested commits earlier; failed at the"
+            " tested commit since; first failed after that at commit 222222222)\n",
+            output,
+        )
+
+    def test_unknown_head_repository(self) -> None:
+        """A run that does not identify its head repository has no line."""
+        self.serve([(1, "success")])
+        self.server.gh["repos/org/repo/actions/runs/100"]["head_repository"] = None
+        for r in self.server.gh[EARLIER_RUNS]["workflow_runs"]:
+            r["head_repository"] = None
+        output = self.assert_reruns([], self.URL)
+        self.assertTrue(output.endswith("  build: not transient\n"), output)
+        self.assertNotIn(EARLIER_RUNS, self.server.gh_requests)
+
+    def test_cached_run_completed(self) -> None:
+        """A cached run that has completed since it was read is not still running."""
+        rerun_failed_ci.gha_earlier_branch_runs.cache_clear()
+        rerun_failed_ci.gha_finished_run_jobs.cache_clear()
+        self.serve([(2, "skipped"), (1, "success")])
+        runs = self.server.gh[EARLIER_RUNS]["workflow_runs"]
+        runs[0]["status"] = "in_progress"
+        jobs = self.server.gh["repos/org/repo/actions/runs/99/jobs?filter=latest&per_page=100"]
+        jobs[0]["jobs"][1]["conclusion"] = None
+        run_json = self.server.gh["repos/org/repo/actions/runs/100"]
+        self.assertEqual(
+            rerun_failed_ci.gha_last_success_line("org/repo", run_json, "build"),
+            "last succeeded at commit 111111111 (2 tested commits earlier; still running at"
+            " the tested commit since)",
+        )
+        # The run completes, with the job skipped, but the cached list still has its old
+        # status.
+        self.server.gh["repos/org/repo/actions/runs/99"] = {**runs[0], "status": "completed"}
+        jobs[0]["jobs"][1]["conclusion"] = "skipped"
+        self.assertEqual(
+            rerun_failed_ci.gha_last_success_line("org/repo", run_json, "build"),
+            "last succeeded at commit 111111111 (2 tested commits earlier; skipped or"
+            " cancelled at the tested commit since)",
         )
 
     def test_no_success(self) -> None:
