@@ -1994,9 +1994,10 @@ remove_tree() {
 #
 # Each nested repository is checked as if a user had named it, with the same
 # `--force` flags, by `remove_branch_directory` with ${check_only} set to 1,
-# which removes nothing.  That call runs in a subshell, which keeps its
-# variables from overwriting this call's.  It does not look for repositories
-# nested in the nested one, because the search here finds them, at any depth.
+# which removes nothing, and ${search_nested} set to 0.  That call runs in a
+# subshell, which keeps its variables from overwriting this call's.  It does
+# not look for repositories nested in the nested one, because the search here
+# finds them, at any depth.
 # Some kinds of nested repository are treated differently:
 #  * A submodule's working tree whose superproject is $1, or lies within $1,
 #    is skipped:  `check_submodules_unpushed` asks about it, for $1 or for the
@@ -2141,7 +2142,8 @@ check_nested_repository() {
   # refusals alone.  The stale remote-tracking refs that the check of $1 found
   # are $1's repository's, so the nested repository's are found afresh, as the
   # main loop does for each directory.
-  if ! (check_only=1 && stale_tracking_refs='' && stale_tracking_asked=0 \
+  if ! (check_only=1 && search_nested=0 && stale_tracking_refs='' \
+    && stale_tracking_asked=0 \
     && remove_branch_directory "${check_nested_dir}") \
     < /dev/null >&2; then
     echo "${SCRIPT_NAME}: refusing to remove $1: it contains the repository ${check_nested_dir}, which the check above refuses to remove" >&2
@@ -2158,10 +2160,13 @@ check_nested_repository() {
 # detached, and if the worktree has no uncommitted change to a tracked file
 # and no untracked file that its own working tree does not ignore, and if
 # the checks of `remove_branch_directory`, without any `--force` flag,
-# permit its removal.  A `--force` flag waives a check of the directory that
-# a user names, not the refusal of a nested worktree.  A worktree on a branch,
-# such as one that Claude Code adds in an ignored `.claude/worktrees/NAME`, is
-# somebody's work and is not build output.
+# permit its removal.  Those checks include the search for repositories
+# nested in the worktree, which its removal makes again, so that a build
+# worktree whose removal would be refused is not build output.  A `--force`
+# flag waives a check of the directory that a user names, not the refusal of
+# a nested worktree.  A worktree on a branch, such as one that Claude Code
+# adds in an ignored `.claude/worktrees/NAME`, is somebody's work and is not
+# build output.
 # Returns 1, after `remove_branch_directory` prints why, if the checks of the
 # worktree refuse its removal.
 is_removable_build_worktree() {
@@ -2176,7 +2181,8 @@ is_removable_build_worktree() {
   # afresh, and standard output is standard error.
   # The `--force` flags are unforced for this check alone.
   # shellcheck disable=SC2030 # The subshell confines these assignments.
-  (check_only=1 && stale_tracking_refs='' && stale_tracking_asked=0 \
+  (check_only=1 && search_nested=1 && stale_tracking_refs='' \
+    && stale_tracking_asked=0 \
     && force_uncommitted=0 && force_unpushed=0 \
     && remove_branch_directory "$1/$2") < /dev/null >&2
 }
@@ -2188,10 +2194,17 @@ is_removable_build_worktree() {
 # `check_nested_repository` does not refuse them.
 remove_build_worktrees=''
 
-# 1 while `check_nested_repositories` asks about a nested repository, and 0
-# otherwise.  While it is 1, `remove_branch_directory` makes its checks,
-# except the search for nested repositories, but removes nothing.
+# 1 while `check_nested_repositories` asks about a nested repository, or
+# `is_removable_build_worktree` asks about a nested worktree, and 0
+# otherwise.  While it is 1, `remove_branch_directory` makes its checks but
+# removes nothing.
 check_only=0
+
+# 1 if `remove_branch_directory` searches the directory that it checks for
+# nested repositories, and 0 while `check_nested_repositories` asks about a
+# nested repository, because the search that found that repository finds the
+# repositories nested in it too.
+search_nested=1
 
 # Removes directory $1, unless one of the checks refuses.  Prints a diagnostic
 # and returns 1 if it does not remove the directory.  If ${check_only} is 1,
@@ -2564,7 +2577,7 @@ remove_branch_directory() {
 
   # A bare repository holds no working tree, so nothing in it is another
   # repository's.
-  if [ "${remove_kind}" != 'bare-repository' ] && [ "${check_only}" -eq 0 ]; then
+  if [ "${remove_kind}" != 'bare-repository' ] && [ "${search_nested}" -eq 1 ]; then
     check_nested_repositories "${remove_dir}"
   fi
 

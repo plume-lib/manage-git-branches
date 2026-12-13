@@ -135,6 +135,14 @@ add_unpushed_commit() {
   git -C "$1" reset -q --hard HEAD~1
 }
 
+## Usage: make_nested_clone DIRECTORY
+## Clones the remote's `main` into DIRECTORY/deps/inner, and prints the new
+## clone's directory.
+make_nested_clone() {
+  git clone -q -b main "${remote}" "$1/deps/inner"
+  printf '%s\n' "$1/deps/inner"
+}
+
 ## Usage: squash_merge DIRECTORY
 ## Squash-merges the HEAD of DIRECTORY into the remote's `main`, as landing a
 ## pull request does, and fetches the result into DIRECTORY.
@@ -1240,6 +1248,22 @@ check_message 'an ignored nested worktree on a branch' \
   "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
 run_command 'an ignored nested worktree on a branch, by name' 0 \
   "${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
+# A `--force` flag waives no check of a build worktree, so a build worktree
+# that contains a clone with an unpushed commit is not build output, and a
+# refusal removes no other build worktree.
+printf 'deps/\n.gitignore\n' > "${work}/myrepo-branch-wtbuild/build/jdk2/.gitignore"
+wtbuild_inner="$(make_nested_clone "${work}/myrepo-branch-wtbuild/build/jdk2")"
+add_unpushed_commit "${wtbuild_inner}"
+run_command 'a build worktree that contains a clone, with --force-unpushed' 1 \
+  --force-unpushed "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree that contains a clone, with --force-unpushed' \
+  "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_present 'a build worktree that contains a clone, with --force-unpushed' \
+  "${wtbuild_inner}"
+check_message 'a build worktree that contains a clone, with --force-unpushed' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+rm -rf "${work}/myrepo-branch-wtbuild/build/jdk2/deps" \
+  "${work}/myrepo-branch-wtbuild/build/jdk2/.gitignore"
 # A build worktree nested in another build worktree goes with it.
 printf 'build/\n.gitignore\n' > "${work}/myrepo-branch-wtbuild/build/jdk1/.gitignore"
 git -C "${wthost}" worktree add -q --detach \
@@ -1255,14 +1279,6 @@ fi
 # repository.  Each nested clone is checked as if it were named, so removing
 # the outer directory is refused while a nested clone holds a commit that no
 # other ref holds, and `--force-unpushed` waives that refusal.
-
-## Usage: make_nested_clone DIRECTORY
-## Clones the remote's `main` into DIRECTORY/deps/inner, and prints the new
-## clone's directory.
-make_nested_clone() {
-  git clone -q -b main "${remote}" "$1/deps/inner"
-  printf '%s\n' "$1/deps/inner"
-}
 
 git -C "${work}/seed" push -q origin main:refs/heads/nestedclone
 nestedclone="$(make_clone nestedclone)"
