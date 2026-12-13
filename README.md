@@ -553,8 +553,9 @@ The commands are:
   pull requests.
   If someone else wrote each of them, the remote branch keeps that person's
   work, so the directory is listed (or removed) if it has no uncommitted
-  changes to tracked files and its HEAD is the commit that the remote branch
-  names; the remote branch is never deleted.
+  changes to tracked files, no untracked files that git does not ignore, and
+  its HEAD is the commit that the remote branch names; the remote branch is
+  never deleted.
   If the user wrote each of them, and the branch landed -- one of the pull
   requests was merged, or was closed and a merged pull request supersedes it
   (directly or through pull requests that were closed too), or the branch's
@@ -570,7 +571,8 @@ The commands are:
   warning gives the commands but `--remove` does not run them.
   The script neither deletes, nor gives the commands that delete, a branch
   that is the base of an open pull request, because GitHub would then close
-  that pull request; if the script cannot ask GitHub, the warning gives the
+  that pull request; if the script cannot ask GitHub, or if the directory
+  holds untracked files that git does not ignore, the warning gives the
   commands but `--remove` does not run them.
   Pull request #N supersedes a pull request if a line
   of the pull request's description, or of one of its last 100 comments

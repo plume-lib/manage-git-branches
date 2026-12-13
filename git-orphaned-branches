@@ -558,7 +558,14 @@ warn_about_closed_prs_in() {
     wacpi_index=$((wacpi_index + 1))
     [ -n "${wacpi_states}" ] || continue
     wacpi_authors="$(pr_authors "${wacpi_states}")"
-    if [ "${wacpi_authors}" = others ] \
+    # `git-remove-branch-directory` does not protect an untracked file, and
+    # the evidence that the branch is done comes from GitHub, not from the
+    # clone, so a directory that holds one is neither listed nor removed.
+    wacpi_untracked=''
+    if has_untracked_files "${wacpi_dir}"; then
+      wacpi_untracked=1
+    fi
+    if [ "${wacpi_authors}" = others ] && [ -z "${wacpi_untracked}" ] \
       && matches_remote_branch "${wacpi_dir}" "${wacpi_commit}"; then
       # Someone else's branch, which the remote keeps:  the directory is a
       # copy of it that holds nothing else.
@@ -568,6 +575,9 @@ warn_about_closed_prs_in() {
     wacpi_numbers="$(printf '%s\n' "${wacpi_states}" | sed -e 's/^\([A-Z]*\) \([0-9]*\).*/#\2 (\1)/' \
       | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')"
     wacpi_warning="${SCRIPT_NAME}: warning: not listing ${wacpi_dir}:  every pull request for branch ${wacpi_branch} of ${wacpi_head_repo} is closed or merged (${wacpi_base} ${wacpi_numbers% }), but the branch still exists in the remote"
+    if [ -n "${wacpi_untracked}" ]; then
+      wacpi_warning="${wacpi_warning}; the directory holds untracked files, which \`git-remove-branch-directory\` would delete"
+    fi
     wacpi_landed=''
     if printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
       wacpi_landed=1
@@ -618,7 +628,7 @@ warn_about_closed_prs_in() {
       fi
     fi
     if [ -n "${wacpi_commands}" ] && [ -n "${remove}" ] && [ "${wacpi_authors}" = viewer ] \
-      && [ -n "${wacpi_dependents_known}" ]; then
+      && [ -n "${wacpi_dependents_known}" ] && [ -z "${wacpi_untracked}" ]; then
       # The removal phase deletes the remote branch, just before it removes
       # the directory.
       printf '%s\t%s\t%s\t%s' "${wacpi_remote}" "${wacpi_branch}" "${wacpi_commit}" \
@@ -889,6 +899,17 @@ matches_remote_branch() {
     *) mrb_git_dir="$1/${mrb_git_dir}" ;;
   esac
   [ ! -e "${mrb_git_dir}/locked" ]
+}
+
+# Usage: has_untracked_files DIRECTORY
+# Returns 0 (true) if the working tree DIRECTORY holds an untracked file that
+# git does not ignore, or if `git status` fails.
+has_untracked_files() {
+  # `--no-optional-locks` keeps `git status` from taking the index lock, as
+  # in `note_landed_candidate`.
+  huf_files="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=normal 2> /dev/null)" \
+    || return 0
+  printf '%s\n' "${huf_files}" | grep -q '^??'
 }
 
 # Usage: dependent_pulls REPO BRANCH

@@ -798,6 +798,22 @@ case "${err}" in
 esac
 rm -rf "${bdir}"
 
+# --remove neither deletes the user's landed branch nor removes its
+# directory, which holds an untracked file; the warning gives the commands.
+branch_dir scratch
+git -C "${work}/seed" push -q origin scratch:main
+git -C "${bdir}" fetch -q origin
+echo "notes" > "${bdir}/notes.txt"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 29 someone/proj')" --remove
+[ -e "${bdir}/notes.txt" ] || fail "--remove removed ${bdir}, which holds an untracked file"
+remote_has scratch || fail "--remove deleted the branch scratch, whose directory holds an untracked file"
+case "${err}" in
+  *"; the directory holds untracked files, which \`git-remove-branch-directory\` would delete; to delete the remote branch and then the directory, run the following"*"
+  git-remove-branch-directory ${bdir}") ;;
+  *) fail "no removal commands for a landed branch whose directory holds an untracked file: [${err}]" ;;
+esac
+rm -rf "${bdir}"
+
 # Two directories hold the same landed branch:  --remove deletes the branch
 # once and removes both directories.
 branch_dir twin
@@ -832,6 +848,17 @@ case "${err}" in
   *) fail "unexpected warning for someone else's branch with an uncommitted change: [${err}]" ;;
 esac
 git -C "${bdir}" checkout -q -- theirs.txt
+# With an untracked file, the directory is neither listed nor removed, and
+# the warning says why.
+echo "notes" > "${bdir}/notes.txt"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 23 someone/proj stranger')" --remove
+[ -e "${bdir}/notes.txt" ] || fail "--remove removed ${bdir}, someone else's branch with an untracked file"
+[ -z "${out}" ] || fail "listed ${bdir}, someone else's branch with an untracked file"
+case "${err}" in
+  *"warning: not listing ${bdir}:"*"; the directory holds untracked files, which \`git-remove-branch-directory\` would delete") ;;
+  *) fail "unexpected warning for someone else's branch with an untracked file: [${err}]" ;;
+esac
+rm "${bdir}/notes.txt"
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 23 someone/proj stranger')" --remove
 [ ! -e "${bdir}" ] || fail "--remove left ${bdir}, someone else's landed branch: [${err}]"
 remote_has theirs || fail "--remove deleted the branch theirs, which is someone else's"
