@@ -2159,8 +2159,9 @@ check_nested_repository() {
 # and no untracked file that its own working tree does not ignore, and if
 # the checks of `remove_branch_directory`, without any `--force` flag,
 # permit its removal.  A `--force` flag waives a check of the directory that
-# a user names, not the refusal of a nested worktree.  A worktree on a branch, such as one that Claude Code adds in an ignored
-# `.claude/worktrees/NAME`, is somebody's work and is not build output.
+# a user names, not the refusal of a nested worktree.  A worktree on a branch,
+# such as one that Claude Code adds in an ignored `.claude/worktrees/NAME`, is
+# somebody's work and is not build output.
 # Returns 1, after `remove_branch_directory` prints why, if the checks of the
 # worktree refuse its removal.
 is_removable_build_worktree() {
@@ -2174,9 +2175,10 @@ is_removable_build_worktree() {
   # As in `check_nested_repository`, the stale remote-tracking refs are found
   # afresh, and standard output is standard error.
   # The `--force` flags are unforced for this check alone.
+  # shellcheck disable=SC2030 # The subshell confines these assignments.
   (check_only=1 && stale_tracking_refs='' && stale_tracking_asked=0 \
-    && force_uncommitted=0 force_unpushed=0 \
-      remove_branch_directory "$1/$2") < /dev/null >&2
+    && force_uncommitted=0 && force_unpushed=0 \
+    && remove_branch_directory "$1/$2") < /dev/null >&2
 }
 
 # The nested worktrees, each an absolute pathname on its own line, that
@@ -2457,6 +2459,7 @@ remove_branch_directory() {
     # Discount the files whose changes are saved by refs that the removal
     # leaves, as `surviving_refs` lists them.  Only a file that `git status`
     # lists and `saved_changes` prints is discounted.
+    # shellcheck disable=SC2031 # A subshell sets it only for a call within the subshell.
     if [ "${remove_status_failed}" -eq 0 ] && [ "${remove_modified_count}" -gt 0 ] \
       && [ "${force_uncommitted}" -eq 0 ]; then
       # `rm -rf` deletes the remote-tracking refs of a clone, so ask which of
@@ -2485,6 +2488,7 @@ remove_branch_directory() {
       echo "${SCRIPT_NAME}: refusing to remove ${remove_dir}: cannot tell whether it holds uncommitted changes to tracked files" >&2
       remove_refusals=1
     elif [ "${remove_modified_count}" -gt 0 ]; then
+      # shellcheck disable=SC2031 # A subshell sets it only for a call within the subshell.
       if [ "${force_uncommitted}" -eq 0 ]; then
         echo "${SCRIPT_NAME}: refusing to remove ${remove_dir}: ${remove_modified_count} tracked file(s) have uncommitted changes; re-run with --force-uncommitted" >&2
         remove_refusals=1
@@ -2587,9 +2591,10 @@ remove_branch_directory() {
         if [ ! -e "${remove_build}" ] && [ ! -L "${remove_build}" ]; then
           continue
         fi
+        # shellcheck disable=SC2030 # The subshell confines these assignments.
         (stale_tracking_refs='' && stale_tracking_asked=0 \
-          && force_uncommitted=0 force_unpushed=0 \
-            remove_branch_directory "${remove_build}") < /dev/null >&2 \
+          && force_uncommitted=0 && force_unpushed=0 \
+          && remove_branch_directory "${remove_build}") < /dev/null >&2 \
           || {
             echo '-'
             break
