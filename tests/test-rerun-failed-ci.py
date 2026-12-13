@@ -7766,9 +7766,13 @@ class LastSuccessTest(RerunTestCase):
         )
 
     def test_unfinished_run(self) -> None:
-        """A run that has not completed does not count as a success, and is still running."""
+        """A commit whose run has not completed the job is still running."""
         self.serve([(2, "success"), (1, "success")])
         self.server.gh[EARLIER_RUNS]["workflow_runs"][0]["status"] = "in_progress"
+        # The job build of the run has not finished.
+        self.server.gh["repos/org/repo/actions/runs/99/jobs?filter=latest&per_page=100"][0]["jobs"][
+            1
+        ]["conclusion"] = None
         output = self.assert_reruns([], self.URL)
         self.assertIn(
             "    last succeeded at commit 111111111 (2 tested commits earlier; still running"
@@ -7776,11 +7780,24 @@ class LastSuccessTest(RerunTestCase):
             output,
         )
 
+    def test_unfinished_run_success(self) -> None:
+        """A job that succeeded in a run that has not completed is the last success."""
+        self.serve([(2, "success"), (1, "success")])
+        self.server.gh[EARLIER_RUNS]["workflow_runs"][0]["status"] = "in_progress"
+        self.server.gh["repos/org/repo/actions/runs/99/jobs?filter=latest&per_page=100"][0][
+            "jobs"
+        ].append({"id": 3000, "name": "test", "conclusion": None})
+        output = self.assert_reruns([], self.URL)
+        self.assertIn("    last succeeded at commit 222222222 (1 tested commit earlier)\n", output)
+
     def test_several_outcomes(self) -> None:
         """The line counts the commits since that had each outcome, in a fixed order."""
         self.serve([(5, None), (4, "skipped"), (3, "success"), (2, "failure"), (1, "success")])
         runs = self.server.gh[EARLIER_RUNS]["workflow_runs"]
         runs[2]["status"] = "in_progress"
+        self.server.gh["repos/org/repo/actions/runs/97/jobs?filter=latest&per_page=100"][0]["jobs"][
+            1
+        ]["conclusion"] = None
         output = self.assert_reruns([], self.URL)
         self.assertIn(
             "    last succeeded at commit 111111111 (5 tested commits earlier; failed at 1,"

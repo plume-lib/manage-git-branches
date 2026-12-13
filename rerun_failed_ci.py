@@ -565,8 +565,9 @@ after that at commit 8d0c2e1a4)".  The outcome at a commit is "failed" if the jo
 and did not succeed in some run of the commit; otherwise "still running" if some run of
 the commit has not completed; otherwise "skipped or cancelled" if some run skipped or
 cancelled the job; and otherwise "not run", if no run of the commit has a job of that
-name.  If the job succeeded in none of those runs, the line is "    no success in the 20
-most recent earlier runs of the branch".  If the workflow has no such run, or if the run
+name.  A job that succeeded or failed counts even if its run has not completed.  If the
+job succeeded in none of those runs, the line is "    no success in the 20 most recent
+earlier runs of the branch".  If the workflow has no such run, or if the run
 has no head branch, there is no line.  This command does not print such a line for an
 Azure Pipelines or CircleCI job.
 
@@ -8078,7 +8079,9 @@ def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str 
     gha_newer_run.  This searches the runs that gha_earlier_branch_runs returns for the
     workflow of `run_json` and that branch, latest first, until a job named `job` of
     one of them succeeded.  The job's outcome at a run is its conclusion in the latest
-    attempt of the run.  If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+    attempt of the run, even if the run has not completed; it is "running" for a run that
+    has not completed if no job named `job` of the run has succeeded or failed.  If `gh`
+    fails, this raises one of request_util.REQUEST_ERRORS.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -8104,20 +8107,23 @@ def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str 
     # For each commit, latest first, the job's outcome there, as for last_success_text.
     outcomes: dict[str, str] = {}
     for r in runs:
-        if r["status"] != "completed":
+        finished = r["status"] == "completed"
+        # gha_finished_run_jobs caches the jobs, so it is only for a run that has finished.
+        jobs = (
+            gha_finished_run_jobs(repo, r["id"]) if finished else gha_jobs(repo, r["id"], "latest")
+        )
+        # The conclusions of the jobs named `job` that have finished.
+        conclusions = {j["conclusion"] for j in jobs if j["name"] == job and j.get("conclusion")}
+        if "success" in conclusions:
+            outcome = "success"
+        elif conclusions & set(GITHUB_FAILED):
+            outcome = "failure"
+        elif not finished:
             outcome = "running"
+        elif conclusions:
+            outcome = "skipped"
         else:
-            conclusions = {
-                j["conclusion"] for j in gha_finished_run_jobs(repo, r["id"]) if j["name"] == job
-            }
-            if "success" in conclusions:
-                outcome = "success"
-            elif conclusions & set(GITHUB_FAILED):
-                outcome = "failure"
-            elif conclusions:
-                outcome = "skipped"
-            else:
-                outcome = "absent"
+            outcome = "absent"
         commit = r["head_sha"]
         if outcome == "success":
             # The commit might have appeared in a later run, so this moves it to the end.
