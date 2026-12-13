@@ -190,11 +190,13 @@
 #  * a directory that contains another worktree of its repository, or a
 #    linked worktree of any other repository, which must be removed first,
 #    by its own name, so that it is checked and its registration and branch
-#    are removed with it.  This command itself removes first, as if a user
-#    had named it, a nested linked worktree of the directory's repository
-#    that is build output:  one in a path that the directory's working tree
-#    ignores, such as `build/covmeasure/jdk11`, with no untracked file that
-#    its own working tree does not ignore;
+#    are removed with it.  This command itself removes, as if a user had
+#    named it, a nested linked worktree of the directory's repository that is
+#    build output:  one in a path that the directory's working tree ignores,
+#    such as `build/covmeasure/jdk11`, whose HEAD is detached, and with no
+#    untracked file that its own working tree does not ignore.  It removes
+#    such a worktree only after every check of the directory permits the
+#    removal;
 #  * a directory that contains a `.git` that git cannot use, or that git
 #    treats as part of some other working tree, since what it holds cannot
 #    be checked;
@@ -2118,6 +2120,10 @@ check_nested_repository() {
     fi
     if [ -z "${check_nested_super}" ] && [ -n "${check_nested_gitdir}" ] \
       && [ "${check_nested_gitdir}" != "${check_nested_common}" ]; then
+      if printf '%s\n' "${remove_build_worktrees}" \
+        | grep -q -x -F -- "${check_nested_dir}"; then
+        return
+      fi
       echo "${SCRIPT_NAME}: refusing to remove $1: it contains the worktree ${check_nested_dir}, which must be removed first" >&2
       echo '-'
       return
@@ -2145,23 +2151,35 @@ check_nested_repository() {
 # Usage: is_removable_build_worktree DIRECTORY RELATIVE
 # Returns 0 (true) if the linked worktree DIRECTORY/RELATIVE, which lies in
 # the directory DIRECTORY that this command is removing, is build output that
-# can go with it, and, unless ${check_only} is 1, removes that worktree as
-# `remove_branch_directory` does.  RELATIVE is a pathname relative to
+# can go with it.  Removes nothing.  RELATIVE is a pathname relative to
 # DIRECTORY, such as `build/covmeasure/jdk11`.  The worktree is build output
-# if DIRECTORY's working tree ignores RELATIVE, and if the worktree has no
-# uncommitted change to a tracked file and no untracked file that its own
-# working tree does not ignore.  Returns 1, after `remove_branch_directory`
-# prints why, if its checks refuse.
+# if DIRECTORY's working tree ignores RELATIVE, if the worktree's HEAD is
+# detached, and if the worktree has no uncommitted change to a tracked file
+# and no untracked file that its own working tree does not ignore.  A
+# worktree on a branch, such as one that Claude Code adds in an ignored
+# `.claude/worktrees/NAME`, is somebody's work and is not build output.
+# Returns 1, after `remove_branch_directory` prints why, if the checks of the
+# worktree refuse its removal.
 is_removable_build_worktree() {
   git -C "$1" check-ignore -q -- "$2" 2> /dev/null || return 1
+  if git -C "$1/$2" symbolic-ref -q HEAD > /dev/null 2>&1; then
+    return 1
+  fi
   irbw_status="$(git --no-optional-locks -C "$1/$2" status --porcelain \
     --untracked-files=normal 2> /dev/null)" || return 1
   [ -z "${irbw_status}" ] || return 1
   # As in `check_nested_repository`, the stale remote-tracking refs are found
   # afresh, and standard output is standard error.
-  (stale_tracking_refs='' && stale_tracking_asked=0 \
+  (check_only=1 && stale_tracking_refs='' && stale_tracking_asked=0 \
     && remove_branch_directory "$1/$2") < /dev/null >&2
 }
+
+# The nested worktrees, each an absolute pathname on its own line, that
+# `remove_branch_directory` removes along with the directory that it is
+# removing, after the checks of that directory permit its removal, because
+# `is_removable_build_worktree` returns 0 for each of them.
+# `check_nested_repository` does not refuse them.
+remove_build_worktrees=''
 
 # 1 while `check_nested_repositories` asks about a nested repository, and 0
 # otherwise.  While it is 1, `remove_branch_directory` makes its checks,
@@ -2334,6 +2352,7 @@ remove_branch_directory() {
     fi
   fi
 
+  remove_build_worktrees=''
   if [ "${remove_kind}" = 'linked-worktree' ] \
     || [ "${remove_kind}" = 'within-working-tree' ]; then
     # A worktree nested in this directory, such as one that a tool added in
@@ -2342,26 +2361,32 @@ remove_branch_directory() {
     # which checks it.  This refusal cannot be waived.  The main working tree
     # is not asked, because the refusal below covers every linked worktree.
     #
-    # A nested worktree that is build output is removed here, though:  one
-    # in a path that this directory's working tree ignores, such as
-    # `build/covmeasure/jdk11`, that holds no untracked file that its own
-    # working tree does not ignore, and that the checks permit removing, as
-    # if a user had named it.  A build that checks out other commits makes
-    # such a worktree, and its commits are on other refs.  It is removed
-    # before the checks of this directory, which can still refuse; that
-    # loses nothing, because the checks of the nested worktree permitted its
-    # removal.  With ${check_only}, the nested worktree is only checked.
+    # A nested worktree that is build output, as `is_removable_build_worktree`
+    # decides, is no reason to refuse, though.  A build that checks out
+    # other commits makes such a worktree, and its commits are on other refs.
+    # It goes into ${remove_build_worktrees}, and it is removed, as if a user
+    # had named it, only after every check of this directory permits the
+    # removal, so that a refusal removes nothing.
     if ! remove_nested="$(nested_worktrees "${remove_dir}")"; then
       echo "${SCRIPT_NAME}: refusing to remove ${remove_dir}: cannot tell whether it contains other worktrees" >&2
       return 1
     fi
-    remove_nested_live="$(printf '%s\n' "${remove_nested}" \
+    # Each line is "B PATHNAME" for a build worktree and "L PATHNAME" for any
+    # other nested worktree.
+    remove_nested_sorted="$(printf '%s\n' "${remove_nested}" \
       | while IFS= read -r remove_nested_rel; do
-        if [ -n "${remove_nested_rel}" ] && [ -d "${remove_dir}/${remove_nested_rel}" ] \
-          && ! is_removable_build_worktree "${remove_dir}" "${remove_nested_rel}"; then
-          printf '%s\n' "${remove_dir}/${remove_nested_rel}"
+        if [ -n "${remove_nested_rel}" ] && [ -d "${remove_dir}/${remove_nested_rel}" ]; then
+          if is_removable_build_worktree "${remove_dir}" "${remove_nested_rel}"; then
+            printf 'B %s\n' "${remove_dir}/${remove_nested_rel}"
+          else
+            printf 'L %s\n' "${remove_dir}/${remove_nested_rel}"
+          fi
         fi
       done)"
+    remove_build_worktrees="$(printf '%s\n' "${remove_nested_sorted}" \
+      | sed -n 's/^B //p')"
+    remove_nested_live="$(printf '%s\n' "${remove_nested_sorted}" \
+      | sed -n 's/^L //p')"
     if [ -n "${remove_nested_live}" ]; then
       echo "${SCRIPT_NAME}: refusing to remove ${remove_dir}: it contains the worktree(s) $(printf '%s\n' "${remove_nested_live}" | awk '{ printf "%s%s", sep, $0; sep = ", " }'), which must be removed first" >&2
       return 1
@@ -2539,6 +2564,25 @@ remove_branch_directory() {
   fi
   if [ "${check_only}" -eq 1 ]; then
     return 0
+  fi
+
+  # The nested build worktrees, which the checks above have permitted
+  # removing.  Each is removed in a subshell, as
+  # `is_removable_build_worktree` checks it, so that this directory's
+  # variables survive, and it is checked again.
+  if [ -n "${remove_build_worktrees}" ]; then
+    remove_build_failed=0
+    remove_build_output="$(printf '%s\n' "${remove_build_worktrees}" \
+      | while IFS= read -r remove_build; do
+        (stale_tracking_refs='' && stale_tracking_asked=0 \
+          && remove_branch_directory "${remove_build}") < /dev/null >&2 \
+          || echo '-'
+      done
+      echo 'removed')" || remove_build_failed=1
+    if [ "${remove_build_failed}" -ne 0 ] || [ "${remove_build_output}" != 'removed' ]; then
+      echo "${SCRIPT_NAME}: refusing to remove ${remove_dir}: cannot remove the build worktree(s) that it contains" >&2
+      return 1
+    fi
   fi
 
   if [ "${remove_kind}" = 'linked-worktree' ]; then
