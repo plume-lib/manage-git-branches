@@ -7717,6 +7717,56 @@ class ClonedRepositoriesTest(unittest.TestCase):
             ],
         )
 
+    def test_failed_clone(self) -> None:
+        """A later clone into the same directory replaces a clone that failed."""
+        fork = (
+            "git-clone-related: About to run: git clone -q -b master -q --single-branch"
+            " --depth 1 https://github.com/mernst/plume-util.git /tmp/plume-util"
+        )
+        self.assertEqual(
+            rerun_failed_ci.cloned_repositories("\n".join([fork, *CLONE_LINES])),
+            [self.PLUME_UTIL, self.JDK],
+        )
+        # A retry of the same clone.
+        self.assertEqual(
+            rerun_failed_ci.cloned_repositories("\n".join([CLONE_LINES[0], *CLONE_LINES])),
+            [self.PLUME_UTIL, self.JDK],
+        )
+
+    def test_shell_operators(self) -> None:
+        """A clone's command ends at the first shell operator."""
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        for command in [
+            "+ git clone https://github.com/ORG/REPO.git || (sleep 60 && git clone URL)",
+            "+ git clone https://github.com/ORG/REPO.git 2>&1",
+            "+ git clone https://github.com/ORG/REPO.git >/dev/null; echo done",
+            "+ git clone https://github.com/ORG/REPO.git | tee log",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories(f"{command}\nREPO is at {commit}\n"),
+                    [rerun_failed_ci.ClonedRepository("ORG/REPO", None, commit)],
+                )
+
+    def test_directory_spellings(self) -> None:
+        """The clone's command and the commit's line can spell a directory differently."""
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        for directory, at_directory in [
+            ("/tmp/plume-util/", "/tmp/plume-util"),
+            ("/tmp/plume-util", "/tmp/plume-util/"),
+            ("./plume-util", "plume-util"),
+            ("plume-util", "./plume-util"),
+        ]:
+            with self.subTest(directory=directory, at_directory=at_directory):
+                log = (
+                    "About to run: git clone https://github.com/plume-lib/plume-util.git"
+                    f" {directory}\n{at_directory} is at {commit}\n"
+                )
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories(log),
+                    [rerun_failed_ci.ClonedRepository("plume-lib/plume-util", None, commit)],
+                )
+
     def test_no_clone(self) -> None:
         """A log that shows no clone shows no cloned repository."""
         self.assertEqual(rerun_failed_ci.cloned_repositories("HEAD is now at 1234567 Fix\n"), [])
