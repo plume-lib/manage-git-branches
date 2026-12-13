@@ -1644,6 +1644,33 @@ holds_kept_dir() {
   return 1
 }
 
+# Reads the output of `git push --porcelain` on standard input and prints,
+# one per line, each URL at which the push deleted a ref.  For each push URL,
+# git prints a line `To URL` and then a line per ref, whose first character
+# is `-` for a deleted ref.  A URL cannot contain a newline.
+porcelain_deleted_urls() {
+  awk '/^To / { url = substr($0, 4); next } /^-\t/ { print url }'
+}
+
+# Usage: restore_branch_at_urls DIRECTORY BRANCH COMMIT REPO URLS
+# Pushes COMMIT to the branch BRANCH at each URL in the newline-separated
+# list URLS, from the repository DIRECTORY, and reports each result.  The
+# empty lease makes git refuse unless the branch is absent at the URL, so
+# that a branch that another client recreated stays as it is.
+restore_branch_at_urls() {
+  while IFS= read -r rbau_url; do
+    [ -n "${rbau_url}" ] || continue
+    if git_batch_ssh "$1" push -q "--force-with-lease=refs/heads/$2:" \
+      "${rbau_url}" "$3:refs/heads/$2" < /dev/null; then
+      echo "${SCRIPT_NAME}: restored the branch $2 of $4 at ${rbau_url}" >&2
+    else
+      echo "${SCRIPT_NAME}: warning: cannot restore the branch $2 of $4 at ${rbau_url}; to restore it, run: git -C $(shell_quote "$1") push $(shell_quote "--force-with-lease=refs/heads/$2:") $(shell_quote "${rbau_url}") $3:$(shell_quote "refs/heads/$2")" >&2
+    fi
+  done << EOF
+$5
+EOF
+}
+
 # The removal phase.  Each directory goes through
 # `git-remove-branch-directory`, which refuses to remove one that holds
 # uncommitted changes or commits that the removal would lose, and says why.
@@ -1691,10 +1718,12 @@ if [ -n "${remove}" ]; then
         # This phase already deleted the branch, for another directory.
         :
       # The lease makes git refuse unless the branch still names the commit,
-      # as for the commands that `removal_commands` prints.
-      elif git_batch_ssh "${removed_dir}" push -q \
+      # as for the commands that `removal_commands` prints.  `--porcelain`
+      # without `-q` reports each push URL, because `-q` would hide the
+      # report of a URL to which the push succeeded.
+      elif deletion_report="$(git_batch_ssh "${removed_dir}" push --porcelain \
         "--force-with-lease=refs/heads/${deleted_branch}:${deleted_commit}" \
-        "${deleted_remote}" --delete "refs/heads/${deleted_branch}" < /dev/null; then
+        "${deleted_remote}" --delete "refs/heads/${deleted_branch}" < /dev/null)"; then
         deleted_branches="${deleted_branches}${deleted_repo} ${deleted_branch}
 "
         echo "${SCRIPT_NAME}: deleted the branch ${deleted_branch} of ${deleted_repo}, whose pull requests landed" >&2
@@ -1702,6 +1731,13 @@ if [ -n "${remove}" ]; then
         echo "${SCRIPT_NAME}: not removing ${removed_dir}, because deleting the branch ${deleted_branch} of ${deleted_repo} failed" >&2
         keep_dir "${removed_dir}"
         status=1
+        # A remote with several push URLs (`remote.<name>.pushurl`) can have
+        # lost the branch at some of them although the push failed, such as
+        # when another client advanced the branch at one URL.  Push the
+        # branch back to each URL where the deletion succeeded.
+        restore_branch_at_urls "${removed_dir}" "${deleted_branch}" \
+          "${deleted_commit}" "${deleted_repo}" \
+          "$(printf '%s\n' "${deletion_report}" | porcelain_deleted_urls)"
         continue
       fi
     fi
@@ -1715,15 +1751,18 @@ if [ -n "${remove}" ]; then
       # only copy of some work, such as a commit pushed after the pull
       # request landed.  Until this phase deleted the remote branch, the
       # remote held that work too, so push it back.
+      # The empty lease makes git refuse unless the branch is absent, so
+      # that a branch that another client recreated stays as it is.
       if [ -n "${deleted_branch}" ] && [ -d "${removed_dir}" ]; then
-        if git_batch_ssh "${removed_dir}" push -q "${deleted_remote}" \
+        if git_batch_ssh "${removed_dir}" push -q \
+          "--force-with-lease=refs/heads/${deleted_branch}:" "${deleted_remote}" \
           "${deleted_commit}:refs/heads/${deleted_branch}" < /dev/null; then
           deleted_branches="$(printf '%s' "${deleted_branches}" \
             | grep -v -x -F -e "${deleted_repo} ${deleted_branch}")
 "
           echo "${SCRIPT_NAME}: restored the branch ${deleted_branch} of ${deleted_repo}" >&2
         else
-          echo "${SCRIPT_NAME}: warning: cannot restore the branch ${deleted_branch} of ${deleted_repo}; to restore it, run: git -C $(shell_quote "${removed_dir}") push $(shell_quote "${deleted_remote}") ${deleted_commit}:$(shell_quote "refs/heads/${deleted_branch}")" >&2
+          echo "${SCRIPT_NAME}: warning: cannot restore the branch ${deleted_branch} of ${deleted_repo}; to restore it, run: git -C $(shell_quote "${removed_dir}") push $(shell_quote "--force-with-lease=refs/heads/${deleted_branch}:") $(shell_quote "${deleted_remote}") ${deleted_commit}:$(shell_quote "refs/heads/${deleted_branch}")" >&2
         fi
       fi
     fi
