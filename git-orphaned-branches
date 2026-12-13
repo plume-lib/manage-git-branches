@@ -6,14 +6,28 @@
 # listed, only branches that have been deleted in the remote (for example,
 # because a pull request has been merged).
 # A directory whose branch still exists in the remote, but whose GitHub pull
-# requests are all closed or merged, is not listed; instead, a warning about
-# it is printed on standard error.  (This needs the `gh` command.)  If one of
-# the pull requests was merged, or was closed and superseded by a pull request
-# that was merged, directly or through pull requests that were closed too,
-# and the directory has no uncommitted changes to tracked files, and its HEAD
-# is the commit that the remote branch names, the warning also gives the
-# commands that delete the remote branch and then remove the directory.  Pull
-# request #N supersedes a pull request if a line of the pull request's
+# requests are all closed or merged, is handled according to who wrote the
+# pull requests.  (This needs the `gh` command.)
+#  * If someone other than the user whom `gh` authenticates wrote each of
+#    them, the remote branch keeps that person's work, so the directory is
+#    listed, if it has no uncommitted change to a tracked file and its HEAD
+#    is the commit that the remote branch names.  The remote branch is never
+#    deleted.
+#  * If the user wrote each of them, and the branch landed -- one of the pull
+#    requests was merged, or was closed and superseded by a pull request that
+#    was merged, directly or through pull requests that were closed too, or
+#    the branch's changes have landed in some remote's default branch anyway,
+#    as `git-outgoing --omitted` decides -- then a warning on standard error
+#    gives the commands that delete the remote branch and then remove the
+#    directory, if the directory has no uncommitted change to a tracked file
+#    and its HEAD is the commit that the remote branch names.  With
+#    --remove, this command runs them instead.
+#  * If the user wrote each of them, and the branch did not land, the
+#    directory is named, in one line, in a warning on standard error.
+#  * Otherwise, as when the user wrote some of them, a warning on standard
+#    error describes the directory and, if the branch landed, gives the
+#    commands, but --remove does not run them.
+# Pull request #N supersedes a pull request if a line of the pull request's
 # description, or of one of its last 100 comments by its author or by an
 # owner, a member, or a collaborator of the repository, starts with
 # "Superseded by #N", "Replaced by #N", or "Closing in favor of #N", as in
@@ -96,7 +110,10 @@
 #
 # With --remove, each directory that this command would list is removed, by
 # running `git-remove-branch-directory` on it, and nothing is printed on
-# standard output.  `git-remove-branch-directory` can leave a directory
+# standard output.  For a directory of the user's branch that landed, as
+# described above, this command first deletes the remote branch; if
+# `git-remove-branch-directory` then refuses to remove the directory, because
+# it holds the only copy of some work, this command pushes the branch back.  `git-remove-branch-directory` can leave a directory
 # behind; if so, this script says why, on standard error, and the exit
 # status is then 1.  None of that script's `--force` flags is passed
 # through.  A directory that contains another reported directory is removed
@@ -380,33 +397,44 @@ note_pr_candidate() {
     *'
 '*) return 0 ;;
   esac
-  pr_candidates="${pr_candidates}${pr_base_repo}	${pr_head_repo}	${pr_head_remote}	${pr_head_branch}	${prs_commit}	${prs_dir}
+  prs_position=''
+  if [ -n "${remove}" ]; then
+    collected=$((collected + 1))
+    prs_position="${collected}"
+  fi
+  pr_candidates="${pr_candidates}${pr_base_repo}	${pr_head_repo}	${pr_head_remote}	${pr_head_branch}	${prs_commit}	${prs_position}	${prs_dir}
 "
 }
 
 # The directories that `note_pr_candidate` has recorded, one per line, each
-# line "BASE<TAB>HEAD<TAB>REMOTE<TAB>BRANCH<TAB>COMMIT<TAB>DIRECTORY", where
-# REMOTE is the name of the directory's remote for HEAD, such as "origin";
-# BRANCH is the branch in the remote, which is the head of the pull requests;
-# and COMMIT is the commit, such as "3f2a9c...", that BRANCH named in the
-# remote when the scan asked, or empty if the remote's answer did not say.  A
+# line "BASE<TAB>HEAD<TAB>REMOTE<TAB>BRANCH<TAB>COMMIT<TAB>POSITION<TAB>DIRECTORY",
+# where REMOTE is the name of the directory's remote for HEAD, such as
+# "origin"; BRANCH is the branch in the remote, which is the head of the pull
+# requests; COMMIT is the commit, such as "3f2a9c...", that BRANCH named in
+# the remote when the scan asked, or empty if the remote's answer did not
+# say; and POSITION is the position, such as 3, that the directory holds in
+# the removal order, or empty without --remove.  A
 # remote's name and a branch name contain no control character, and neither
 # does the name of a GitHub repository.
 pr_candidates=''
 
-# Warns, on standard error, about each directory that `note_pr_candidate`
-# recorded whose branch has pull requests and all of them are closed or
-# merged.  Such a directory is very likely obsolete, but it is not reported:
-# the branch is still in the remote, so its removal is a decision for the
-# user, who may want to reopen the pull request or to delete the remote branch
-# first.  If one of the pull requests was merged, or was closed and a merged
-# pull request supersedes it, as `superseded_pulls` decides, the warning gives
-# the commands that do both, when `removal_commands` prints them.
-# `git-remove-branch-directory`, which the second command runs, asks the same
-# questions of GitHub after the first command has deleted the remote branch.
-# A pull request that was closed without landing, and that no merged pull
-# request supersedes, usually leaves its work in no other ref, so
-# `git-remove-branch-directory` would refuse to remove the directory then.
+# Handles each directory that `note_pr_candidate` recorded whose branch has
+# pull requests and all of them are closed or merged, as the comment at the
+# top of this file describes.  Such a directory is very likely obsolete.
+# Someone else's branch stays in its remote, so the directory is reported if
+# it holds nothing else.  The user's branch that landed -- one of its pull
+# requests was merged, or was closed and a merged pull request supersedes
+# it, as `superseded_pulls` decides, or its changes landed anyway, as
+# `changes_landed` decides -- gets a warning with the commands that delete
+# the remote branch and remove the directory, when `removal_commands` prints
+# them; with --remove, the directory is reported instead, and the removal
+# phase deletes the remote branch first.  `git-remove-branch-directory`,
+# which removes the directory, asks the same questions of GitHub after the
+# remote branch is gone.  The user's pull request that was closed without
+# landing, and that no merged pull request supersedes, usually leaves its
+# work in no other ref, so `git-remove-branch-directory` would refuse to
+# remove the directory then; the directory is named in a one-line entry of a
+# warning instead.
 #
 # One GraphQL query asks about up to 50 branches of one base repository, so
 # that a scan of many branch directories costs a few round trips rather than
@@ -432,7 +460,17 @@ warn_about_closed_prs() {
       wacp_entries="$(printf '%s\n' "${wacp_entries}" | sed -e '1,50d')"
     done
   done
+  if [ -n "${closed_unlanded}" ]; then
+    printf '%s: warning: not listing these directories, whose branches still exist in their remotes, although every pull request from each was closed without landing:\n%s' \
+      "${SCRIPT_NAME}" "${closed_unlanded}" >&2
+  fi
 }
+
+# Lines of the warning that `warn_about_closed_prs` prints last, about the
+# directories of branches whose pull requests are all the user's and were all
+# closed without landing.  Each line is "  DIRECTORY  (BASE #N...)", such as
+# "  /home/me/proj-branch-x  (ORG/proj #7 #12)", and ends with a newline.
+closed_unlanded=
 
 # Usage: warn_about_closed_prs_in BASE ENTRIES
 # Does the work of `warn_about_closed_prs` for ENTRIES, at most 50 lines of
@@ -450,27 +488,32 @@ warn_about_closed_prs_in() {
   while [ -n "${wacpi_rest}" ]; do
     next_pr_candidate
     wacpi_decl="${wacpi_decl}, \$b${wacpi_index}: String!"
-    wacpi_fields="${wacpi_fields} b${wacpi_index}: pullRequests(headRefName: \$b${wacpi_index}, first: 100) { pageInfo { hasNextPage } nodes { number state headRepository { nameWithOwner } } }"
+    wacpi_fields="${wacpi_fields} b${wacpi_index}: pullRequests(headRefName: \$b${wacpi_index}, first: 100) { pageInfo { hasNextPage } nodes { number state author { login } headRepository { nameWithOwner } } }"
     set -- "$@" -f "b${wacpi_index}=${wacpi_branch}"
     wacpi_index=$((wacpi_index + 1))
   done
-  # Each line is "ALIAS MORE STATE NUMBER HEAD" for one pull request, or
+  # The first line is "viewer LOGIN", where LOGIN is the GitHub login of the
+  # user whom `gh` authenticates, such as "octocat".  Each other line is
+  # "ALIAS MORE STATE NUMBER AUTHOR HEAD" for one pull request, or
   # "ALIAS MORE END" after an alias's last one, so that every alias says
-  # whether it has more.  HEAD is the head repository, which is "-" for a
-  # pull request whose head repository was deleted.
+  # whether it has more.  AUTHOR is the pull request's author's login, and
+  # HEAD is the head repository; each is "-" for a pull request whose author's
+  # account or head repository was deleted.
   # shellcheck disable=SC2016 # jq variables, not shell ones.
   wacpi_results="$(gh api graphql \
-    -f query="query(${wacpi_decl}) { repository(owner: \$owner, name: \$name) {${wacpi_fields} } }" \
-    "$@" --hostname github.com --jq '.data.repository | to_entries[] | .key as $k | .value.pageInfo.hasNextPage as $more
-      | ((.value.nodes[] | "\($k) \($more) \(.state) \(.number) \(.headRepository.nameWithOwner // "-")"),
-         "\($k) \($more) END")' \
+    -f query="query(${wacpi_decl}) { viewer { login } repository(owner: \$owner, name: \$name) {${wacpi_fields} } }" \
+    "$@" --hostname github.com --jq '"viewer \(.data.viewer.login // "-")",
+      (.data.repository | to_entries[] | .key as $k | .value.pageInfo.hasNextPage as $more
+      | ((.value.nodes[] | "\($k) \($more) \(.state) \(.number) \(.author.login // "-") \(.headRepository.nameWithOwner // "-")"),
+         "\($k) \($more) END"))' \
     < /dev/null 2> /dev/null)" || return 0
-  # Each line is "INDEX STATE NUMBER" for one pull request from the branch of
-  # the entry at INDEX, such as "3 CLOSED 7", for each entry whose pull
-  # requests are all closed or merged.
+  wacpi_viewer="$(printf '%s\n' "${wacpi_results}" | awk '$1 == "viewer" { print $2; exit }')"
+  # Each line is "INDEX STATE NUMBER AUTHOR" for one pull request from the
+  # branch of the entry at INDEX, such as "3 CLOSED 7 octocat", for each entry
+  # whose pull requests are all closed or merged.
   wacpi_closed=''
   # The numbers of the pull requests of the entries none of whose pull
-  # requests was merged.
+  # requests was merged and all of whose pull requests are the user's.
   wacpi_unmerged=''
   wacpi_index=0
   wacpi_rest="${wacpi_entries}
@@ -486,18 +529,19 @@ warn_about_closed_prs_in() {
         fi
         ;;
     esac
-    # Each line is "STATE NUMBER" for one pull request from this branch.
-    # GitHub ignores the case of a repository's name, so a remote URL may
-    # spell it differently than GitHub's answer does.
+    # Each line is "STATE NUMBER AUTHOR" for one pull request from this
+    # branch.  GitHub ignores the case of a repository's name, so a remote URL
+    # can spell it differently than GitHub's answer does.
     wacpi_states="$(printf '%s\n' "${wacpi_lines}" \
-      | awk -v head="${wacpi_head_repo}" '$3 != "END" && tolower($5) == tolower(head) { print $3 " " $4 }')"
+      | awk -v head="${wacpi_head_repo}" '$3 != "END" && tolower($6) == tolower(head) { print $3 " " $4 " " $5 }')"
     [ -n "${wacpi_states}" ] || continue
     if printf '%s\n' "${wacpi_states}" | grep -q '^OPEN '; then
       continue
     fi
     wacpi_closed="${wacpi_closed}$(printf '%s\n' "${wacpi_states}" | sed -e "s/^/$((wacpi_index - 1)) /")
 "
-    if ! printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
+    if ! printf '%s\n' "${wacpi_states}" | grep -q '^MERGED ' \
+      && [ "$(pr_authors "${wacpi_states}")" = viewer ]; then
       wacpi_unmerged="${wacpi_unmerged} $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')"
     fi
   done
@@ -511,10 +555,18 @@ warn_about_closed_prs_in() {
 "
   while [ -n "${wacpi_rest}" ]; do
     next_pr_candidate
-    wacpi_states="$(printf '%s' "${wacpi_closed}" | awk -v index_="${wacpi_index}" '$1 == index_ { print $2 " " $3 }')"
+    wacpi_states="$(printf '%s' "${wacpi_closed}" | awk -v index_="${wacpi_index}" '$1 == index_ { print $2 " " $3 " " $4 }')"
     wacpi_index=$((wacpi_index + 1))
     [ -n "${wacpi_states}" ] || continue
-    wacpi_numbers="$(printf '%s\n' "${wacpi_states}" | sed -e 's/^\([A-Z]*\) \(.*\)/#\2 (\1)/' \
+    wacpi_authors="$(pr_authors "${wacpi_states}")"
+    if [ "${wacpi_authors}" = others ] \
+      && matches_remote_branch "${wacpi_dir}" "${wacpi_commit}"; then
+      # Someone else's branch, which the remote keeps:  the directory is a
+      # copy of it that holds nothing else.
+      report_branch_dir "${wacpi_dir}" "${wacpi_position}"
+      continue
+    fi
+    wacpi_numbers="$(printf '%s\n' "${wacpi_states}" | sed -e 's/^\([A-Z]*\) \([0-9]*\).*/#\2 (\1)/' \
       | tr '[:upper:]' '[:lower:]' | tr '\n' ' ')"
     wacpi_warning="${SCRIPT_NAME}: warning: not listing ${wacpi_dir}:  every pull request for branch ${wacpi_branch} of ${wacpi_head_repo} is closed or merged (${wacpi_base} ${wacpi_numbers% }), but the branch still exists in the remote"
     wacpi_landed=''
@@ -533,14 +585,32 @@ warn_about_closed_prs_in() {
             if (NF > 2) { printf "and " }
             printf "#%s, which supersedes #%s, was merged", $(NF), $(NF - 1)
           }')"
+      elif [ "${wacpi_authors}" = viewer ] \
+        && changes_landed "${wacpi_dir}" "${wacpi_remote}" "${wacpi_branch}"; then
+        wacpi_landed=1
+        wacpi_warning="${wacpi_warning}; the branch's changes have landed"
       fi
     fi
+    if [ -z "${wacpi_landed}" ] && [ "${wacpi_authors}" = viewer ]; then
+      # The user's own work, which no merged pull request holds.
+      closed_unlanded="${closed_unlanded}  ${wacpi_dir}  (${wacpi_base} $(printf '%s\n' "${wacpi_states}" \
+        | cut -d ' ' -f 2 | sed -e 's/^/#/' | tr '\n' ' ' | sed -e 's/ $//'))
+"
+      continue
+    fi
     wacpi_commands=''
-    if [ -n "${wacpi_landed}" ]; then
+    # Never delete a branch whose pull requests are someone else's.
+    if [ -n "${wacpi_landed}" ] && [ "${wacpi_authors}" != others ]; then
       wacpi_commands="$(removal_commands "${wacpi_dir}" "${wacpi_remote}" \
         "${wacpi_branch}" "${wacpi_commit}" < /dev/null)"
     fi
-    if [ -n "${wacpi_commands}" ]; then
+    if [ -n "${wacpi_commands}" ] && [ -n "${remove}" ] && [ "${wacpi_authors}" = viewer ]; then
+      # The removal phase deletes the remote branch, just before it removes
+      # the directory.
+      printf '%s\t%s\t%s\t%s' "${wacpi_remote}" "${wacpi_branch}" "${wacpi_commit}" \
+        "${wacpi_head_repo}" > "${collect_dir}/${wacpi_position}.delete"
+      report_dir "${wacpi_dir}" "${wacpi_position}"
+    elif [ -n "${wacpi_commands}" ]; then
       printf '%s; to delete the remote branch and then the directory, run the following (the second command refuses if the directory would then hold the only copy of some work):\n%s\n' \
         "${wacpi_warning}" "${wacpi_commands}" >&2
     else
@@ -553,7 +623,7 @@ warn_about_closed_prs_in() {
 # A helper for `warn_about_closed_prs_in`:  removes the first line from
 # ${wacpi_rest}, which holds lines of ${pr_candidates}, each followed by a
 # newline, and sets ${wacpi_head_repo}, ${wacpi_remote}, ${wacpi_branch},
-# ${wacpi_commit}, and ${wacpi_dir} to its fields.
+# ${wacpi_commit}, ${wacpi_position}, and ${wacpi_dir} to its fields.
 next_pr_candidate() {
   npc_line="${wacpi_rest%%
 *}"
@@ -567,6 +637,8 @@ next_pr_candidate() {
   wacpi_branch="${npc_line%%	*}"
   npc_line="${npc_line#*	}"
   wacpi_commit="${npc_line%%	*}"
+  npc_line="${npc_line#*	}"
+  wacpi_position="${npc_line%%	*}"
   wacpi_dir="${npc_line#*	}"
 }
 
@@ -769,29 +841,72 @@ next_landed_candidate() {
 # (`remote.<name>.pushurl`), commits of the branch at a push URL other than
 # the one whose answer the scan used.
 removal_commands() {
-  [ -n "$4" ] || return 0
-  rc_head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 0
-  [ "${rc_head}" = "$4" ] || return 0
-  rc_changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=no 2> /dev/null)" \
-    || return 0
-  [ -z "${rc_changes}" ] || return 0
-  [ -z "$(live_dependent_worktree "$1")" ] || return 0
-  [ -z "$(live_superproject "$1")" ] || return 0
-  # `git worktree lock` writes `locked` in the worktree's administrative
-  # directory, which is its git directory.  A clone's git directory has none.
-  rc_git_dir="$(git -C "$1" rev-parse --git-dir 2> /dev/null)" || return 0
-  case "${rc_git_dir}" in
-    /*) ;;
-    *) rc_git_dir="$1/${rc_git_dir}" ;;
-  esac
-  [ ! -e "${rc_git_dir}/locked" ] || return 0
+  matches_remote_branch "$1" "$4" || return 0
   rc_dir="$(shell_quote "$1")"
   # The full name of the branch, because a short name that is also the name
   # of a tag would be ambiguous.
   printf '  git -C %s push %s %s --delete %s\n' "${rc_dir}" \
-    "$(shell_quote "--force-with-lease=refs/heads/$3:${rc_head}")" \
+    "$(shell_quote "--force-with-lease=refs/heads/$3:$4")" \
     "$(shell_quote "$2")" "$(shell_quote "refs/heads/$3")"
   printf '  git-remove-branch-directory %s\n' "${rc_dir}"
+}
+
+# Usage: matches_remote_branch DIRECTORY COMMIT
+# Returns 0 (true) if the working tree DIRECTORY has no uncommitted change to
+# a tracked file, its HEAD is COMMIT, such as "3f2a9c...", and
+# `git-remove-branch-directory` does not refuse to remove it whatever flags
+# it is given:  DIRECTORY hosts no live linked worktree, is no submodule's
+# working tree, and is no locked linked worktree.  Returns 1 if COMMIT is the
+# empty string.  `removal_commands` says why each condition matters.
+matches_remote_branch() {
+  [ -n "$2" ] || return 1
+  mrb_head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 1
+  [ "${mrb_head}" = "$2" ] || return 1
+  mrb_changes="$(git --no-optional-locks -C "$1" status --porcelain --untracked-files=no 2> /dev/null)" \
+    || return 1
+  [ -z "${mrb_changes}" ] || return 1
+  [ -z "$(live_dependent_worktree "$1")" ] || return 1
+  [ -z "$(live_superproject "$1")" ] || return 1
+  # `git worktree lock` writes `locked` in the worktree's administrative
+  # directory, which is its git directory.  A clone's git directory has none.
+  mrb_git_dir="$(git -C "$1" rev-parse --git-dir 2> /dev/null)" || return 1
+  case "${mrb_git_dir}" in
+    /*) ;;
+    *) mrb_git_dir="$1/${mrb_git_dir}" ;;
+  esac
+  [ ! -e "${mrb_git_dir}/locked" ]
+}
+
+# Usage: pr_authors STATES
+# Prints "viewer" if the user whom `gh` authenticates, whose login is
+# ${wacpi_viewer}, wrote every pull request that STATES describes; "others"
+# if the user wrote none of them; and "mixed" otherwise, or if
+# ${wacpi_viewer} is unknown.  Each line of STATES is "STATE NUMBER AUTHOR",
+# such as "CLOSED 7 octocat", for one pull request.
+pr_authors() {
+  case "${wacpi_viewer}" in
+    '' | -)
+      echo mixed
+      return 0
+      ;;
+  esac
+  printf '%s\n' "$1" | awk -v viewer="${wacpi_viewer}" '
+    { if (tolower($3) == tolower(viewer)) mine++; else theirs++ }
+    END { print (theirs == 0 ? "viewer" : mine == 0 ? "others" : "mixed") }'
+}
+
+# Usage: changes_landed DIRECTORY REMOTE BRANCH
+# Returns 0 (true) if the changes of the branch that the working tree
+# DIRECTORY has checked out have landed in some remote's default branch, as
+# `git-outgoing --omitted` decides, when the remote-tracking ref of the branch
+# BRANCH of the remote REMOTE, such as "origin", does not count.  That ref
+# holds every commit of the branch, so with it `git-outgoing` would find no
+# commit to examine.  Returns 1 if `git-outgoing` fails.
+changes_landed() {
+  cl_branch="$(current_branch "$1")" || return 1
+  cl_omitted="$(cd -- "$1" && "${SCRIPT_DIR}"/git-outgoing --only-branch="${cl_branch}" \
+    --ignore-ref="refs/remotes/$2/$3" --omitted < /dev/null 2> /dev/null)" || return 1
+  printf '%s\n' "${cl_omitted}" | grep -q -x -F -e "refs/heads/${cl_branch}"
 }
 
 # Usage: shell_quote STRING
@@ -809,16 +924,17 @@ shell_quote() {
 }
 
 # Usage: rest_pr_states BASE HEAD BRANCH
-# Prints "- - STATE NUMBER REPOSITORY", one per line, for each pull request to
-# the GitHub repository BASE whose head is the branch BRANCH of the GitHub
-# repository HEAD, as `branch_pulls` finds them.  REPOSITORY is the head
-# repository.  The first two fields stand for the ALIAS and MORE of a line of
+# Prints "- - STATE NUMBER AUTHOR REPOSITORY", one per line, for each pull
+# request to the GitHub repository BASE whose head is the branch BRANCH of the
+# GitHub repository HEAD, as `branch_pulls` finds them.  AUTHOR is the login
+# of the pull request's author, or "-" if the author's account was deleted,
+# and REPOSITORY is the head repository.  The first two fields stand for the ALIAS and MORE of a line of
 # the GraphQL answer in `warn_about_closed_prs_in`, so that one filter reads
 # both.  Fails if the query does.
 rest_pr_states() {
   # shellcheck disable=SC2016 # The expansions are for jq.
   branch_pulls "$1" "$2" "$3" all \
-    '"- - \(if .state == "open" then "OPEN" elif .merged_at then "MERGED" else "CLOSED" end) \(.number)"' \
+    '"- - \(if .state == "open" then "OPEN" elif .merged_at then "MERGED" else "CLOSED" end) \(.number) \(.user.login // "-")"' \
     2> /dev/null
 }
 
@@ -1511,12 +1627,43 @@ if [ -n "${remove}" ]; then
       status=1
       continue
     fi
+    # A directory whose pull requests landed, and whose branch still exists
+    # in its remote, has a file that names the remote, the branch, the commit
+    # that the branch named when the scan asked, and the head repository.
+    deleted_branch=''
+    if [ -e "${collect_dir}/${removed_index}.delete" ]; then
+      IFS='	' read -r deleted_remote deleted_branch deleted_commit deleted_repo \
+        < "${collect_dir}/${removed_index}.delete"
+      # The lease makes git refuse unless the branch still names the commit,
+      # as for the commands that `removal_commands` prints.
+      if ! git -C "${removed_dir}" push -q \
+        "--force-with-lease=refs/heads/${deleted_branch}:${deleted_commit}" \
+        "${deleted_remote}" --delete "refs/heads/${deleted_branch}" < /dev/null; then
+        echo "${SCRIPT_NAME}: not removing ${removed_dir}, because deleting the branch ${deleted_branch} of ${deleted_repo} failed" >&2
+        keep_dir "${removed_dir}"
+        status=1
+        continue
+      fi
+      echo "${SCRIPT_NAME}: deleted the branch ${deleted_branch} of ${deleted_repo}, whose pull requests landed" >&2
+    fi
     # Redirect stdin from /dev/null, because this script must not stop to
     # await input.
     if ! "${SCRIPT_DIR}"/git-remove-branch-directory -- "${removed_dir}" \
       < /dev/null; then
       keep_dir "${removed_dir}"
       status=1
+      # `git-remove-branch-directory` refused because the directory holds the
+      # only copy of some work, such as a commit pushed after the pull
+      # request landed.  Until the push above deleted the remote branch, the
+      # remote held that work too, so push it back.
+      if [ -n "${deleted_branch}" ] && [ -d "${removed_dir}" ]; then
+        if git -C "${removed_dir}" push -q "${deleted_remote}" \
+          "${deleted_commit}:refs/heads/${deleted_branch}" < /dev/null; then
+          echo "${SCRIPT_NAME}: restored the branch ${deleted_branch} of ${deleted_repo}" >&2
+        else
+          echo "${SCRIPT_NAME}: warning: cannot restore the branch ${deleted_branch} of ${deleted_repo}; to restore it, run: git -C $(shell_quote "${removed_dir}") push $(shell_quote "${deleted_remote}") ${deleted_commit}:$(shell_quote "refs/heads/${deleted_branch}")" >&2
+        fi
+      fi
     fi
   done
 fi
