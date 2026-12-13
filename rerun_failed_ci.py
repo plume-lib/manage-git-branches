@@ -511,6 +511,25 @@ RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not c
 (given lines adjust goals in src/JDKTest.covgoals):
 java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".
 
+A job can clone other repositories, such as downstream projects or dependencies, and a
+new commit in one of them, rather than the change under test, can make the job fail.  So,
+if the log of a job that did not fail transiently shows that the job cloned other
+repositories, then this command prints a line that starts with "    cloned: " and names
+each repository and the commit that the job used, as in "    cloned:
+plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  It recognizes a clone
+by the line in which `git-clone-related` (from https://github.com/plume-lib/git-scripts
+) reports that it is about to run `git clone`, or by a shell trace line of `git clone`,
+and it learns the commit from the later line in which `git-clone-related` reports the
+commit that the clone's directory is at.  If the log shows no such later line, then the
+line names the repository's branch instead of its commit, as in "typetools/jdk (branch
+master)".  For a GitHub Actions job, this command reads the job's whole log; for an
+Azure Pipelines or CircleCI job, it reads only the log of the job's failed steps.  For a
+GitHub Actions job that cloned other repositories, a line then gives the result of the
+latest job of the same name on the repository's default branch, among the latest 5
+completed runs of the same workflow there, as in "    on master, the latest
+plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)".  A job that also fails on the
+default branch probably does not fail because of the change under test.
+
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
 failed or cancelled jobs that such jobs require, directly or through other jobs that did
@@ -622,6 +641,7 @@ import operator
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -947,6 +967,56 @@ GHA_CHECKOUT_MERGE_RE = re.compile(
     r"HEAD is now at [0-9a-f]+ Merge (?P<head>[0-9a-f]{40}) into (?P<base>[0-9a-f]{40})\r?$",
     re.MULTILINE,
 )
+# Matches a line in which a script reports that it is about to clone a repository, as
+# `git-clone-related` (from https://github.com/plume-lib/git-scripts ) does in
+# "git-clone-related: About to run: git clone -q -b master -q --single-branch --depth 1
+# https://github.com/plume-lib/plume-util.git /tmp/plume-util", or a shell trace line of
+# such a command, as `set -x` prints it, as in "+ git clone -b main
+# https://github.com/ORG/REPO.git".  The line can follow a log line's time or the prefix
+# that `gh run view` adds.  Group "args" is the command's arguments, as in "-q -b master
+# -q --single-branch --depth 1 https://github.com/plume-lib/plume-util.git
+# /tmp/plume-util".
+CLONE_COMMAND_RE = re.compile(r"(?:About to run: |(?:^|\s)\++ )git clone (?P<args>.*?)\s*$")
+# Matches a line in which `git-clone-related` reports the commit that a clone holds, as in
+# "git-clone-related: /tmp/plume-util is at 31627429c774f4c0e13c20c10a5535f8635096d1".  The
+# line can follow a log line's time or the prefix that `gh run view` adds.  Group
+# "directory" is the clone's directory, as the clone's command names it, such as
+# "/tmp/plume-util", and group "commit" is the full hash of the commit, such as
+# "31627429c774f4c0e13c20c10a5535f8635096d1".
+CLONE_COMMIT_RE = re.compile(r"(?:^|\s)(?P<directory>\S+) is at (?P<commit>[0-9a-f]{40})\s*$")
+# The options of `git clone` that take a value as the next argument, such as "master" in
+# "-b master".
+GIT_CLONE_VALUE_OPTIONS = frozenset(
+    {
+        "-b",
+        "--branch",
+        "-c",
+        "--config",
+        "--depth",
+        "-j",
+        "--jobs",
+        "-o",
+        "--origin",
+        "--reference",
+        "--reference-if-able",
+        "--separate-git-dir",
+        "--server-option",
+        "--shallow-exclude",
+        "--shallow-since",
+        "--template",
+        "-u",
+        "--upload-pack",
+    }
+)
+# Matches the URL of a GitHub repository, as in "https://github.com/plume-lib/plume-util.git"
+# or "git@github.com:plume-lib/plume-util".  Group "slug" is the repository's GitHub slug,
+# such as "plume-lib/plume-util".
+GITHUB_REPOSITORY_URL_RE = re.compile(
+    r"(?:https?://|ssh://git@|git@)github\.com[/:](?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?"
+)
+# How many of the latest completed workflow runs on the default branch
+# gha_default_branch_job_result searches for a job of the same name as a failed job.
+DEFAULT_BRANCH_RUNS = 5
 # The longest time, in seconds, that this command waits for a git command that tells which
 # commit last changed the line of a compiler's error.
 GIT_TIMEOUT = 30
@@ -3429,6 +3499,142 @@ def examine_log(log: str) -> LogExamination:
     )
 
 
+class ClonedRepository(NamedTuple):
+    """A repository that a CI job cloned, as the job's log shows it.
+
+    Attributes:
+        repository: the repository's GitHub slug, such as "plume-lib/plume-util", or for
+            a repository that is not on GitHub, its URL, as the clone's command names it.
+        branch: the branch that the clone's command names, such as "master", or None if
+            the command names none.
+        commit: the full hash of the commit that the clone holds, such as
+            "31627429c774f4c0e13c20c10a5535f8635096d1", or None if the log does not
+            show it.
+    """
+
+    repository: str
+    branch: str | None
+    commit: str | None
+
+    def description(self) -> str:
+        """Return the description of the clone that a report shows.
+
+        Returns:
+            repository, followed by " at " and the abbreviated commit if commit is not
+            None, as in "plume-lib/plume-util at 31627429c"; or else by " (branch " and
+            branch and ")" if branch is not None, as in "typetools/jdk (branch
+            master)".
+        """
+        if self.commit:
+            return f"{self.repository} at {self.commit[:SHORT_SHA_LENGTH]}"
+        if self.branch:
+            return f"{self.repository} (branch {self.branch})"
+        return self.repository
+
+
+def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
+    """Return the repository that a `git clone` command clones, and the clone's directory.
+
+    Args:
+        args: the arguments of a `git clone` command, as group "args" of
+            CLONE_COMMAND_RE gives them, such as "-q -b master --depth 1
+            https://github.com/plume-lib/plume-util.git /tmp/plume-util".
+
+    The command ends at the first shell operator, such as "||" in "URL || (sleep 60 &&
+    git clone URL)" or ">&" in "URL 2>&1".
+
+    Returns:
+        The repository, whose commit is None, and the directory, as `args` names it or,
+        if `args` names none, as `git clone` derives it from the URL, such as
+        "/tmp/plume-util"; or None if `args` cannot be split into words as a shell
+        does or names no URL.
+    """
+    lexer = shlex.shlex(args, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    words = []
+    try:
+        for word in lexer:
+            if word and all(c in lexer.punctuation_chars for c in word):
+                # A redirection's file descriptor, such as "2" in "2>&1", is not an
+                # argument of the command.
+                if ("<" in word or ">" in word) and words and words[-1].isdigit():
+                    words.pop()
+                break
+            words.append(word)
+    except ValueError:
+        return None
+    branch = None
+    positional = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            positional.extend(words[i + 1 :])
+            break
+        if word in GIT_CLONE_VALUE_OPTIONS and i + 1 < len(words):
+            if word in {"-b", "--branch"}:
+                branch = words[i + 1]
+            i += 2
+            continue
+        if word.startswith("--branch="):
+            branch = word.removeprefix("--branch=")
+        elif not word.startswith("-"):
+            positional.append(word)
+        i += 1
+    if not positional:
+        return None
+    url = positional[0]
+    directory = (
+        positional[1]
+        if len(positional) > 1
+        else url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+    )
+    match = GITHUB_REPOSITORY_URL_RE.fullmatch(url)
+    repository = match["slug"] if match else url
+    return ClonedRepository(repository, branch, None), directory
+
+
+def cloned_repositories(log: str) -> list[ClonedRepository]:
+    """Return the repositories that the log of a CI job shows that the job cloned.
+
+    A line that CLONE_COMMAND_RE matches shows a clone.  The first later line that
+    CLONE_COMMIT_RE matches and that names the clone's directory, before another clone
+    into that directory, shows the commit that the clone holds.  A line that
+    CLONE_COMMIT_RE matches but that follows no clone into its directory shows nothing,
+    because the log does not show which repository the directory holds.  A clone into a
+    directory whose earlier clone's commit the log has not shown replaces that earlier
+    clone, which failed or was retried.  The two lines can spell a directory differently,
+    as "/tmp/plume-util/" and "/tmp/plume-util" or as "./jdk" and "jdk".
+
+    Args:
+        log: a log of a CI job, such as its whole log.
+
+    Returns:
+        The repositories, in the order of their clones, without duplicates.
+    """
+    clones: list[ClonedRepository] = []
+    # For each directory into which a clone's command cloned a repository and whose
+    # commit the log has not shown yet, the index of the clone in `clones`.  Each key is
+    # normalized by posixpath.normpath.
+    pending: dict[str, int] = {}
+    for line in log.splitlines():
+        if command := CLONE_COMMAND_RE.search(line):
+            parsed = parse_clone_command(command["args"])
+            if parsed is not None:
+                clone, directory = parsed
+                directory = posixpath.normpath(directory)
+                if directory in pending:
+                    clones[pending[directory]] = clone
+                else:
+                    pending[directory] = len(clones)
+                    clones.append(clone)
+        elif (at := CLONE_COMMIT_RE.search(line)) and (
+            index := pending.pop(posixpath.normpath(at["directory"]), None)
+        ) is not None:
+            clones[index] = clones[index]._replace(commit=at["commit"])
+    return list(dict.fromkeys(clones))
+
+
 class SourceLocation(NamedTuple):
     """A line of a source file that a compiler's diagnostic names.
 
@@ -3850,6 +4056,25 @@ def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
     return unchanged is not None
 
 
+@functools.cache
+def gha_whole_job_log(repo: str, job: int) -> str | None:
+    """Return the whole log of GitHub Actions job `job`, from the GitHub API.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of a run of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+
+    Returns:
+        The log, each of whose lines starts with a time, such as
+        "2026-12-06T06:31:06.2239290Z", or None if the GitHub API does not serve it.
+    """
+    try:
+        return request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    except request_util.REQUEST_ERRORS:
+        return None
+
+
 def gha_merged_base(repo: str, job: int, head: str) -> str | None:
     """Return the commit into which GitHub Actions job `job` merged commit `head`.
 
@@ -3870,9 +4095,8 @@ def gha_merged_base(repo: str, job: int, head: str) -> str | None:
         matches, or None if the GitHub API does not serve the job's log or if the log
         shows no checkout of a merge of `head`.
     """
-    try:
-        log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
-    except request_util.REQUEST_ERRORS:
+    log = gha_whole_job_log(repo, job)
+    if log is None:
         return None
     return next(
         (match["base"] for match in GHA_CHECKOUT_MERGE_RE.finditer(log) if match["head"] == head),
@@ -5019,6 +5243,8 @@ class Rerunner:
         timed_out: bool = False,
         commit: str | None = None,
         get_merged_base: Callable[[], str | None] | None = None,
+        clone_log: str | Callable[[], str | None] | None = None,
+        get_default_branch_result: Callable[[], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -5031,6 +5257,15 @@ class Rerunner:
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  If examination.test_failure is not None, it
         follows on another line, after "    first test failure: ".
+
+        If `clone_log` shows that the job cloned other repositories, as
+        cloned_repositories returns them, then a line follows that starts with
+        "    cloned: " and gives each repository's description, as
+        ClonedRepository.description returns it, separated by ", ", as in "    cloned:
+        plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
+        then tell whether a change in a cloned repository, rather than in the code that
+        the job built, made the job fail.  Then, if `get_default_branch_result` is not
+        None and returns a line, that line follows, after "    ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -5046,6 +5281,18 @@ class Rerunner:
             get_merged_base: a function of no arguments that returns the full hash of the
                 commit into which the job merged `commit`, or None if it cannot tell
                 which commit; or None if the job built `commit` itself.
+            clone_log: a log of the job that shows the commands that it ran before it
+                failed, such as its whole log or the log of its failed steps; or a
+                function of no arguments that returns such a log, or None if the log
+                cannot be read; or None if no such log exists.  This calls such a
+                function only here, because it can read a log.
+            get_default_branch_result: a function of no arguments that returns the
+                line that describes the result of the latest run of the job of the same
+                name on the repository's default branch, such as "on master, the latest
+                plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)", or None if it
+                cannot tell; or None if the CI service is not supported.  This calls it
+                only if the job cloned other repositories, because it asks the CI
+                service.
         """
         if commit and examination.error:
             examination = examination._replace(
@@ -5061,6 +5308,15 @@ class Rerunner:
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
         if examination.test_failure:
             print(f"    first test failure: {examination.test_failure}")
+        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        cloned = cloned_repositories(log) if log else []
+        if cloned:
+            print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
+            default_branch_result = (
+                get_default_branch_result() if get_default_branch_result else None
+            )
+            if default_branch_result:
+                print(f"    {default_branch_result}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
@@ -5461,7 +5717,9 @@ class Rerunner:
                 # The commit that the build built, which for a build of a pull request is a
                 # merge of the pull request's head into its base.
                 commit = build_json.get("sourceVersion")
-                self.report_real_failure(job["name"], examination, commit=commit)
+                self.report_real_failure(
+                    job["name"], examination, commit=commit, clone_log=log.text
+                )
                 self.record_failed_steps(
                     job["name"],
                     f"{build_url}&view=logs&j={job['id']}",
@@ -5779,7 +6037,10 @@ class Rerunner:
                 reason = examination.transient
                 if reason is None:
                     self.report_real_failure(
-                        job["name"], examination, commit=details.get("vcs_revision")
+                        job["name"],
+                        examination,
+                        commit=details.get("vcs_revision"),
+                        clone_log=log,
                     )
                     self.record_failed_steps(
                         job["name"],
@@ -6243,7 +6504,15 @@ class Rerunner:
                     elif run_json.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
                         commit = None
                     self.report_real_failure(
-                        job["name"], examination, timed_out, commit, get_merged_base
+                        job["name"],
+                        examination,
+                        timed_out,
+                        commit,
+                        get_merged_base,
+                        functools.partial(gha_whole_job_log, repo, job["id"]),
+                        functools.partial(
+                            gha_default_branch_job_result, repo, run_json, job["name"]
+                        ),
                     )
                     record_job_failed_steps()
                     if self.stopped:
@@ -7782,6 +8051,79 @@ def gha_reference_runs(repo: str, workflow: int) -> tuple[int, ...]:
     )
     runs = request_util.gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?{query}")
     return tuple(r["id"] for r in runs["workflow_runs"])
+
+
+@functools.cache
+def gha_default_branch_runs(repo: str, workflow: int) -> tuple[dict[str, Any], ...]:
+    """Return the latest completed runs of `workflow` on the default branch of `repo`.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        workflow: the id of a workflow of the repository, as for gha_reference_runs.
+
+    Returns:
+        At most DEFAULT_BRANCH_RUNS runs, latest first, each as a dict parsed from the
+        GitHub API's JSON, with keys such as "id", "event", "head_sha", and
+        "created_at".  A run can be of a pull request whose head branch, in a fork, has
+        the name of the default branch.
+    """
+    query = urllib.parse.urlencode(
+        {"branch": gha_default_branch(repo), "status": "completed", "per_page": DEFAULT_BRANCH_RUNS}
+    )
+    runs = request_util.gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?{query}")
+    return tuple(runs["workflow_runs"])
+
+
+def gha_default_branch_job_result(repo: str, run_json: dict[str, Any], job: str) -> str | None:
+    """Return the line that describes the latest result of `job` on the default branch.
+
+    The result is that of the latest job named `job` that succeeded or failed, in the
+    runs that gha_default_branch_runs returns for the workflow of `run_json`, other than
+    `run_json` itself, that tested a commit of the default branch of `repo` itself:  each
+    such run is for an event of GITHUB_EVENTS_BUILDING_HEAD, and its head repository is
+    `repo`.  A job that also fails on the default branch probably does not fail because
+    of the change that `run_json` tested.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
+        job: the name of a job, of the run, that did not fail transiently, such as
+            "plume_lib_jdk25".
+
+    Returns:
+        "on BRANCH, the latest JOB succeeded (commit SHA, DATE)", or "failed" or "timed
+        out" in place of "succeeded", as in "on master, the latest plume_lib_jdk25
+        succeeded (commit 57e7305c6, 2026-12-12)", where SHA is the abbreviated commit
+        that the job's run tested and DATE is the day on which the run was created;
+        or None if no such job exists or if `gh` fails.
+    """
+    try:
+        branch = gha_default_branch(repo)
+        for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
+            if (
+                run["id"] == run_json["id"]
+                or run.get("event") not in GITHUB_EVENTS_BUILDING_HEAD
+                or (run.get("head_repository") or {}).get("full_name") != repo
+            ):
+                continue
+            for j in gha_finished_run_jobs(repo, run["id"]):
+                if j["name"] == job and j.get("conclusion") in {"success", *GITHUB_FAILED}:
+                    result = {"success": "succeeded", "failure": "failed"}.get(
+                        j["conclusion"], "timed out"
+                    )
+                    date = run.get("created_at", "")[:10]
+                    commit = run.get("head_sha", "")[:SHORT_SHA_LENGTH]
+                    details = ", ".join(
+                        d for d in [f"commit {commit}" if commit else "", date] if d
+                    )
+                    return f"on {branch}, the latest {job} {result}" + (
+                        f" ({details})" if details else ""
+                    )
+    except request_util.REQUEST_ERRORS:
+        return None
+    return None
 
 
 @functools.cache
