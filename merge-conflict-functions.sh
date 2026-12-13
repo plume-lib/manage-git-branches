@@ -875,7 +875,14 @@ Finish with a summary that says, for each conflict, what each side changed and h
       fi
     done)"
     if [ -n "${rwa_bad_files}" ]; then
-      reject_agent_work "conflict markers remain in, or ${rmc_with} deleted, these conflicted files: $(backquoted_list "${rwa_bad_files}")"
+      # A file name is copied into AGENT-TODO.md only if it contains only
+      # characters that cannot form instructions to a reader of the file
+      # (see `other_program_could_change`).
+      if printf '%s\n' "${rwa_bad_files}" | LC_ALL=C grep -q -v -E '^[A-Za-z0-9._+@/-]+$'; then
+        reject_agent_work "conflict markers remain in, or ${rmc_with} deleted, $(printf '%s\n' "${rwa_bad_files}" | wc -l | tr -d ' ') of the conflicted files"
+      else
+        reject_agent_work "conflict markers remain in, or ${rmc_with} deleted, these conflicted files: $(backquoted_list "${rwa_bad_files}")"
+      fi
       rwa_ok=0
     fi
   fi
@@ -1670,7 +1677,11 @@ rerere_replayed() {
   # directory and file in rr-cache with only hexadecimal digits, letters,
   # and ".".
   find "${replayed_cache}" -mindepth 2 -maxdepth 2 -type f -name 'thisimage*' \
-    -newer "${replayed_auto_merge}" 2> /dev/null | {
+    -newer "${replayed_auto_merge}" 2> /dev/null | (
+    # The parentheses make the loop a subshell in every shell, so that
+    # `exit` ends only the loop.  A shell such as ksh93 runs a pipeline's
+    # last command, such as a braced group, in the current shell, where
+    # `exit` would end the script.
     while IFS= read -r replayed_this; do
       replayed_suffix="${replayed_this##*/thisimage}"
       replayed_dir="${replayed_this%/*}"
@@ -1689,7 +1700,7 @@ rerere_replayed() {
       fi
     done
     exit 1
-  }
+  )
 }
 
 ## Usage: changed_conflicted_files
