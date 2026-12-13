@@ -245,22 +245,32 @@ stop_stale_gradle_daemons() {
 # repeat that.
 gradle_killed_regex="Gradle build daemon disappeared unexpectedly|Process '(Gradle [A-Za-z ]+ [0-9]+|command '([^']*/)?java')' finished with non-zero exit value (137|143)([^0-9]|\$)"
 
+# Matches a line of Gradle's standard error that reports nothing wrong, and
+# that `run_copying_errors` omits:  "Caught exception: Already watching path:
+# DIR", which Gradle's file-system watching prints when the project's source
+# tree reaches the directory DIR twice, as through a symbolic link to a
+# directory.  Gradle watches DIR once, and the build is unaffected.
+gradle_noise_regex='^Caught exception: Already watching path: '
+
 # Runs the command given by the arguments, with standard input from /dev/null,
 # and copies its standard error to file $gradle_errors as well as to standard
-# error.  Returns the exit status of the command.
+# error, except each line that ${gradle_noise_regex} matches.  Returns the
+# exit status of the command.
 run_copying_errors() {
   # The command's standard output goes to file descriptor 3, which is this
-  # function's standard output, and its standard error goes to `tee`.  `tee`
-  # ignores signals for the reason given where the builds' output is copied,
-  # below.  A pipeline does not pass on the status of its first command in
-  # POSIX sh, so the status goes through a file.
+  # function's standard output, and its standard error goes to `grep` and
+  # then to `tee`.  `grep --line-buffered` passes on each line at once, so
+  # that the order of the lines of standard output and standard error is
+  # kept.  `grep` and `tee` ignore signals for the reason given where the
+  # builds' output is copied, below.  A pipeline does not pass on the status
+  # of its first command in POSIX sh, so the status goes through a file.
   {
     {
       "$@" < /dev/null 2>&1 1>&3 3>&-
       echo "$?" > "${gradle_status_file}"
     } | (
       trap '' HUP INT TERM
-      exec tee "${gradle_errors}"
+      grep --line-buffered -v -E -e "${gradle_noise_regex}" | tee "${gradle_errors}"
     ) >&2
   } 3>&1
   run_copying_errors_status="$(cat "${gradle_status_file}" 2> /dev/null)"
@@ -298,7 +308,7 @@ run_gradle() {
   else
     return "${run_gradle_status}"
   fi
-  "${run_gradle_command}" --project-dir "${run_gradle_dir}" "$@" < /dev/null
+  run_copying_errors "${run_gradle_command}" --project-dir "${run_gradle_dir}" "$@"
 }
 
 # Returns 0 if a Gradle buildfile of the project in directory $1 refers to
