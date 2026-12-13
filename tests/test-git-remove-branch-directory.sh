@@ -1215,6 +1215,12 @@ rm -f "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
 git -C "${work}/myrepo-branch-wtbuild/build/jdk2" commit -q --allow-empty -m 'Unheld commit'
 run_command 'a build worktree with an unheld commit' 1 "${work}/myrepo-branch-wtbuild"
 check_present 'a build worktree with an unheld commit' "${work}/myrepo-branch-wtbuild/build/jdk2"
+run_command 'a build worktree with an unheld commit, with --force' 1 --force \
+  "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree with an unheld commit, with --force' \
+  "${work}/myrepo-branch-wtbuild/build/jdk2"
+check_message 'a build worktree with an unheld commit, with --force' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
 git -C "${work}/myrepo-branch-wtbuild/build/jdk2" checkout -q --detach wtbuild
 echo 'uncommitted' >> "${work}/myrepo-branch-wtbuild/file.txt"
 run_command 'build worktrees in a dirty linked worktree' 1 "${work}/myrepo-branch-wtbuild"
@@ -1234,6 +1240,10 @@ check_message 'an ignored nested worktree on a branch' \
   "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
 run_command 'an ignored nested worktree on a branch, by name' 0 \
   "${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
+# A build worktree nested in another build worktree goes with it.
+printf 'build/\n.gitignore\n' > "${work}/myrepo-branch-wtbuild/build/jdk1/.gitignore"
+git -C "${wthost}" worktree add -q --detach \
+  "${work}/myrepo-branch-wtbuild/build/jdk1/build/inner" wtbuild
 run_command 'a linked worktree that contains build worktrees' 0 "${work}/myrepo-branch-wtbuild"
 check_gone 'a linked worktree that contains build worktrees' "${work}/myrepo-branch-wtbuild"
 if git -C "${wthost}" worktree list --porcelain | grep -q -F "${work}/myrepo-branch-wtbuild/build/"; then
