@@ -725,6 +725,14 @@ The commands are:
   job because another job failed.  It counts only the commits that runs of
   the workflow tested, and it searches at most the 20 latest earlier runs of
   the workflow for the branch.
+  If the log of a job that did not fail transiently shows that the job
+  cloned other repositories (as `git-clone-related` does), then a line
+  names the commit of each, as in "    cloned: plume-lib/plume-util at
+  31627429c, typetools/jdk at f5258d178", so that a reader can tell whether
+  a change in a cloned repository made the job fail.  For a GitHub Actions
+  job, another line gives the result of the latest job of the same name on
+  the default branch, as in "    on master, the latest plume_lib_jdk25
+  succeeded (commit 57e7305c6, 2026-12-12)".
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
