@@ -689,6 +689,8 @@ class RerunTestCase(unittest.TestCase):
         for cached in [
             rerun_failed_ci.gha_default_branch,
             rerun_failed_ci.gha_reference_runs,
+            rerun_failed_ci.gha_default_branch_runs,
+            rerun_failed_ci.gha_whole_job_log,
             rerun_failed_ci.gha_finished_run_jobs,
         ]:
             cached.cache_clear()
@@ -7633,6 +7635,269 @@ class SameFailureTest(RerunTestCase):
         output = self.assert_reruns([], "5")
         self.assertNotIn("same failure", output)
         self.assertIn(f"  job21: not transient; error: {error}\n", output)
+
+
+# The lines in which git-clone-related reports two clones, of which only the first shows
+# its commit, as a log of a job of typetools/checker-framework shows them.
+CLONE_LINES = [
+    (
+        "git-clone-related: About to run: git clone -q -b master -q --single-branch --depth 1"
+        " https://github.com/plume-lib/plume-util.git /tmp/plume-util"
+    ),
+    "git-clone-related:   in directory /__w/checker-framework/checker-framework",
+    "git-clone-related: /tmp/plume-util is at 31627429c774f4c0e13c20c10a5535f8635096d1",
+    (
+        "git-clone-related: About to run: git clone -q -b master -q --single-branch --depth 1"
+        " https://github.com/typetools/jdk.git ../jdk"
+    ),
+    "git-clone-related:   in directory /__w/checker-framework/checker-framework",
+]
+
+
+class ClonedRepositoriesTest(unittest.TestCase):
+    """Tests for cloned_repositories."""
+
+    PLUME_UTIL = rerun_failed_ci.ClonedRepository(
+        "plume-lib/plume-util", "master", "31627429c774f4c0e13c20c10a5535f8635096d1"
+    )
+    JDK = rerun_failed_ci.ClonedRepository("typetools/jdk", "master", None)
+
+    def test_git_clone_related(self) -> None:
+        """A clone's line is paired with the later line that names its directory's commit."""
+        for log in [
+            # As `gh run view` prints it.
+            "".join(
+                f"job\tstep\t\ufeff2026-12-12T13:39:57.3265176Z {line}\n" for line in CLONE_LINES
+            ),
+            # As the GitHub API serves it.
+            "\ufeff" + "".join(f"2026-12-12T13:39:57.3265176Z {line}\r\n" for line in CLONE_LINES),
+            "\n".join(CLONE_LINES),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories(log), [self.PLUME_UTIL, self.JDK]
+                )
+
+    def test_description(self) -> None:
+        """A clone's description gives its commit if it is known, and else its branch."""
+        self.assertEqual(self.PLUME_UTIL.description(), "plume-lib/plume-util at 31627429c")
+        self.assertEqual(self.JDK.description(), "typetools/jdk (branch master)")
+        self.assertEqual(self.JDK._replace(branch=None).description(), "typetools/jdk")
+
+    def test_duplicates(self) -> None:
+        """A repository that a job cloned twice in the same way is reported once."""
+        log = "\n".join(CLONE_LINES + CLONE_LINES)
+        self.assertEqual(rerun_failed_ci.cloned_repositories(log), [self.PLUME_UTIL, self.JDK])
+
+    def test_commit_without_clone(self) -> None:
+        """A line that names a directory's commit, without a clone into it, shows nothing."""
+        log = "\n".join([CLONE_LINES[2], CLONE_LINES[0]])
+        self.assertEqual(
+            rerun_failed_ci.cloned_repositories(log),
+            [self.PLUME_UTIL._replace(commit=None)],
+        )
+
+    def test_other_commands(self) -> None:
+        """A shell trace of `git clone` is a clone, and other repositories are named by URL."""
+        log = (
+            "+ git clone --branch=main --depth 1 'git@github.com:ORG/REPO.git'\n"
+            "REPO is at 0123456789abcdef0123456789abcdef01234567\n"
+            "++ git clone -q https://gitlab.com/ORG/OTHER.git -- other\n"
+            "Cloning git clone https://github.com/ORG/NOT-A-CLONE.git\n"
+            "About to run: git clone 'unterminated\n"
+            "About to run: git clone --depth 1\n"
+        )
+        self.assertEqual(
+            rerun_failed_ci.cloned_repositories(log),
+            [
+                rerun_failed_ci.ClonedRepository(
+                    "ORG/REPO", "main", "0123456789abcdef0123456789abcdef01234567"
+                ),
+                rerun_failed_ci.ClonedRepository("https://gitlab.com/ORG/OTHER.git", None, None),
+            ],
+        )
+
+    def test_failed_clone(self) -> None:
+        """A later clone into the same directory replaces a clone that failed."""
+        fork = (
+            "git-clone-related: About to run: git clone -q -b master -q --single-branch"
+            " --depth 1 https://github.com/mernst/plume-util.git /tmp/plume-util"
+        )
+        self.assertEqual(
+            rerun_failed_ci.cloned_repositories("\n".join([fork, *CLONE_LINES])),
+            [self.PLUME_UTIL, self.JDK],
+        )
+        # A retry of the same clone.
+        self.assertEqual(
+            rerun_failed_ci.cloned_repositories("\n".join([CLONE_LINES[0], *CLONE_LINES])),
+            [self.PLUME_UTIL, self.JDK],
+        )
+
+    def test_shell_operators(self) -> None:
+        """A clone's command ends at the first shell operator."""
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        for command in [
+            "+ git clone https://github.com/ORG/REPO.git || (sleep 60 && git clone URL)",
+            "+ git clone https://github.com/ORG/REPO.git 2>&1",
+            "+ git clone https://github.com/ORG/REPO.git >/dev/null; echo done",
+            "+ git clone https://github.com/ORG/REPO.git | tee log",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories(f"{command}\nREPO is at {commit}\n"),
+                    [rerun_failed_ci.ClonedRepository("ORG/REPO", None, commit)],
+                )
+
+    def test_directory_spellings(self) -> None:
+        """The clone's command and the commit's line can spell a directory differently."""
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        for directory, at_directory in [
+            ("/tmp/plume-util/", "/tmp/plume-util"),
+            ("/tmp/plume-util", "/tmp/plume-util/"),
+            ("./plume-util", "plume-util"),
+            ("plume-util", "./plume-util"),
+        ]:
+            with self.subTest(directory=directory, at_directory=at_directory):
+                log = (
+                    "About to run: git clone https://github.com/plume-lib/plume-util.git"
+                    f" {directory}\n{at_directory} is at {commit}\n"
+                )
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories(log),
+                    [rerun_failed_ci.ClonedRepository("plume-lib/plume-util", None, commit)],
+                )
+
+    def test_no_clone(self) -> None:
+        """A log that shows no clone shows no cloned repository."""
+        self.assertEqual(rerun_failed_ci.cloned_repositories("HEAD is now at 1234567 Fix\n"), [])
+
+
+class ClonedRerunTest(RerunTestCase):
+    """Tests for the lines that name the repositories that a failed job cloned."""
+
+    # The path of the request for the latest completed runs of workflow 7 on main.
+    MAIN_RUNS = "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=5"
+    URL = "https://github.com/org/repo/actions/runs/100"
+
+    def serve(self, whole_log: list[str]) -> None:
+        """Serve GitHub Actions run 100, whose job 101, named a, did not fail transiently.
+
+        Args:
+            whole_log: the lines of the whole log of job 101, without times.
+        """
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(101, "Test failed")
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = "\ufeff" + "".join(
+            f"2026-12-12T13:36:00.4940402Z {line}\r\n" for line in whole_log
+        )
+
+    def serve_main_runs(self, *runs: tuple[int, str, str, str | None]) -> None:
+        """Serve the latest completed runs of workflow 7 on main, each with one job.
+
+        Args:
+            runs: for each run, latest first, its id, its event, the name of its job,
+                and the job's conclusion.
+        """
+        s = self.server
+        s.gh[self.MAIN_RUNS] = {
+            "workflow_runs": [
+                {
+                    "id": run,
+                    "event": event,
+                    "head_repository": {"full_name": "org/repo"},
+                    "head_sha": f"{run:x}" * 40,
+                    "created_at": "2026-12-11T10:00:00Z",
+                }
+                for run, event, _, _ in runs
+            ]
+        }
+        for run, _, job, conclusion in runs:
+            if run == 100:
+                # Run 100 is the run that is examined, which serve serves.
+                continue
+            s.gh[f"repos/org/repo/actions/runs/{run}/jobs?filter=latest&per_page=100"] = [
+                {
+                    "jobs": [
+                        {
+                            "id": run * 10,
+                            "name": job,
+                            "status": "completed",
+                            "conclusion": conclusion,
+                        }
+                    ]
+                }
+            ]
+
+    def test_cloned(self) -> None:
+        """A job that cloned other repositories names them, and the job's result on main."""
+        self.serve(CLONE_LINES)
+        self.serve_main_runs(
+            (300, "push", "a", None),
+            (200, "push", "other", "failure"),
+            (100, "push", "a", "failure"),
+            (190, "pull_request", "a", "failure"),
+            (180, "push", "a", "success"),
+        )
+        output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "  a: not transient\n"
+            "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n"
+            "    on main, the latest a succeeded (commit b4b4b4b4b, 2026-12-11)\n",
+            output,
+        )
+        self.serve_main_runs((150, "schedule", "a", "timed_out"))
+        output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
+        )
+
+    def test_no_main_result(self) -> None:
+        """A job that cloned other repositories but has no result on main says nothing more."""
+        self.serve(CLONE_LINES)
+        output = self.assert_reruns([], self.URL)
+        self.assertTrue(
+            output.endswith(
+                "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n"
+            ),
+            output,
+        )
+        self.assertNotIn("on main", output)
+        self.serve_main_runs((200, "push", "other", "failure"))
+        output = self.assert_reruns([], self.URL)
+        self.assertNotIn("on main", output)
+
+    def test_not_cloned(self) -> None:
+        """A job that cloned no other repository asks nothing about main."""
+        self.serve(["Test failed"])
+        output = self.assert_reruns([], self.URL)
+        self.assertNotIn("cloned:", output)
+        self.assertNotIn(self.MAIN_RUNS, self.server.gh_requests)
+        # The whole log cannot be read.
+        del self.server.gh["repos/org/repo/actions/jobs/101/logs"]
+        output = self.assert_reruns([], self.URL)
+        self.assertNotIn("cloned:", output)
+
+    def test_transient(self) -> None:
+        """A job that failed transiently is not examined for clones."""
+        self.serve(CLONE_LINES)
+        self.server.gha_job(101, "Connection reset by peer")
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.URL)
+        self.assertNotIn("cloned:", output)
+        self.assertNotIn("repos/org/repo/actions/jobs/101/logs", self.server.gh_requests)
+
+    def test_circleci(self) -> None:
+        """A CircleCI job whose failed step cloned other repositories names them."""
+        s = self.server
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed")])
+        s.circleci_job(41, "\n".join([*CLONE_LINES, "Test failed"]))
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
+        self.assertIn(
+            "  job41: not transient\n"
+            "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n",
+            output,
+        )
 
 
 class BlockedTest(RerunTestCase):

@@ -716,6 +716,14 @@ The commands are:
   jobs' lines show the same error, so that a reader needs to read only one
   of the logs.  If neither line shows an error, the job's line ends with
   "; JOB in BUILD also failed, possibly in the same way".
+  If the log of a job that did not fail transiently shows that the job
+  cloned other repositories (as `git-clone-related` does), then a line
+  names the commit of each, as in "    cloned: plume-lib/plume-util at
+  31627429c, typetools/jdk at f5258d178", so that a reader can tell whether
+  a change in a cloned repository made the job fail.  For a GitHub Actions
+  job, another line gives the result of the latest job of the same name on
+  the default branch, as in "    on master, the latest plume_lib_jdk25
+  succeeded (commit 57e7305c6, 2026-12-12)".
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
