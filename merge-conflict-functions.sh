@@ -378,6 +378,9 @@ resolve_merge_conflicts() {
     # 1 once `resolve_with_agent` has started the agent.  If it failed
     # before then, a rerun can succeed, so the note asks for no help.
     rwa_agent_ran=0
+    # The reasons why `resolve_with_agent` rejected the agent's work, one per
+    # line (see `reject_agent_work`).
+    rwa_reasons=''
     if ! resolve_with_agent; then
       # An agent that `run_agent` reports as status 3 tried nothing that a
       # person must take over, and it left no session to continue, so the
@@ -391,6 +394,15 @@ resolve_merge_conflicts() {
         # safe.
         rmc_agent_reason="$(tree_changes_reason)"
         rmc_note="$(merge_in_progress_note "${rmc_agent_reason}")"
+      elif [ -n "${rwa_reasons}" ]; then
+        # The note that was composed before the agent ran gets the reasons
+        # without a git command, which might be unsafe now.
+        rmc_rejection="$(rejection_sentence)"
+        rmc_agent_reason="${rmc_rejection}
+${rmc_agent_reason}"
+        rmc_note="$(printf '%s\n' "${rmc_note}" | REJECTION="${rmc_rejection}" awk '
+          { print }
+          NR == 1 { print ENVIRON["REJECTION"] }')"
       fi
       if [ -n "${agent_session_ids:-}" ]; then
         report_agent_session "Resolve the conflicts in the merge of ${rmc_source}" "${rmc_note}"
@@ -461,6 +473,36 @@ tree_changes_reason() {
     "${rmc_with}" "${SCRIPT_NAME}" "$(printf '%s\n' "${rwa_changes}" | awk '
       NR > 1 { printf "; " }
       { sub(/: /, ": `"); printf "%s`", $0 }')"
+}
+
+## Usage: reject_agent_work REASON
+## For `resolve_with_agent`:  appends REASON, a phrase that says why
+## `resolve_with_agent` rejects the work of the AI agent ${rmc_with}, such as
+## "claude changed the index", as a line to ${rwa_reasons}, which
+## `rejection_sentence` reads.  REASON names no file that the agent created,
+## because the entry of AGENT-TODO.md that copies REASON is read as
+## instructions by a later agent, and the agent chose that file's name.
+reject_agent_work() {
+  rwa_reasons="${rwa_reasons}${rwa_reasons:+
+}$1"
+}
+
+## Usage: rejection_sentence
+## For `resolve_merge_conflicts`:  prints a sentence for an entry of
+## AGENT-TODO.md that gives each reason in ${rwa_reasons} (see
+## `reject_agent_work`), such as "git-push-to rejected the work of claude,
+## because claude changed the index; conflict markers remain in `a.txt`."
+## Runs no git command.
+rejection_sentence() {
+  printf '%s rejected the work of %s, because %s.\n' "${SCRIPT_NAME}" "${rmc_with}" \
+    "$(printf '%s\n' "${rwa_reasons}" | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }')"
+}
+
+## Usage: backquoted_list LINES
+## Prints LINES, one item per line, as a list in which each item is in
+## backquotes and the items are separated by ", ", such as "`a.txt`, `b.txt`".
+backquoted_list() {
+  printf '%s\n' "$1" | awk 'length { printf "%s`%s`", (n++ ? ", " : ""), $0 }'
 }
 
 ## Usage: other_program_could_change CHANGES TRACKED HOOKS
@@ -675,13 +717,19 @@ Finish with a summary that says, for each conflict, what each side changed and h
       review_notice "${rmc_with} ${rwa_change}"
     done
     rwa_tree_ok=0
-    if ! other_program_could_change "${rwa_changes}" "${rwa_tracked}" "${rwa_hooks}"; then
+    if other_program_could_change "${rwa_changes}" "${rwa_tracked}" "${rwa_hooks}"; then
+      # Each pathname contains only characters that cannot form instructions
+      # to a reader of AGENT-TODO.md.
+      reject_agent_work "files that ${rmc_with} must not change were created, changed, or deleted while it ran: $(backquoted_list "$(printf '%s\n' "${rwa_changes}" | sed -e 's/^[a-z]* a file: //')")"
+    else
+      reject_agent_work "files that ${rmc_with} must not change were created, changed, or deleted while it ran"
       rwa_ok=0
     fi
   fi
   if [ "${rwa_agent_status}" -eq 2 ]; then
     # The agent changed what names the commands that git runs, so no git
     # command runs until someone has checked it.
+    reject_agent_work "${rmc_with} changed git's configuration of the commands that git runs, so ${SCRIPT_NAME} ran no git command to check its work"
     return 1
   fi
   rwa_refs_ok=1
@@ -689,11 +737,13 @@ Finish with a summary that says, for each conflict, what each side changed and h
     || [ "$(git rev-parse --verify --quiet MERGE_HEAD)" != "${rmc_merge_head}" ] \
     || [ "$(git rev-parse --verify --quiet AUTO_MERGE)" != "${rmc_auto_merge}" ]; then
     review_notice "${rmc_with} changed HEAD, MERGE_HEAD, or AUTO_MERGE"
+    reject_agent_work "${rmc_with} changed HEAD, MERGE_HEAD, or AUTO_MERGE"
     rwa_refs_ok=0
     rwa_ok=0
   fi
   if [ "$(index_digest)" != "${rwa_index}" ]; then
     review_notice "${rmc_with} changed the index"
+    reject_agent_work "${rmc_with} changed the index"
     rwa_ok=0
   fi
   # The agent's changes outside the conflict regions deserve the user's
@@ -720,6 +770,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
     # listed, and so cannot be checked.
     if ! rwa_agent_other="$(resolve_other_changes "${rmc_conflicted}")"; then
       echo "${SCRIPT_NAME}: cannot list the files that ${rmc_with} changed in $(pwd)" >&2
+      reject_agent_work "the files that ${rmc_with} changed could not be listed"
       rwa_ok=0
     fi
     printf '%s\n' "${rwa_agent_other}" | while IFS= read -r rwa_other_file; do
@@ -804,6 +855,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
       done
       [ "${rwa_loop_ok}" -eq 1 ]
     }; then
+      reject_agent_work "a file that ${rmc_with} changed or created, other than a conflicted file, contains a conflict marker line that git's merge did not put there"
       rwa_ok=0
     fi
   fi
@@ -815,18 +867,20 @@ Finish with a summary that says, for each conflict, what each side changed and h
     :
   elif [ "${rwa_agent_status}" -ne 0 ]; then
     report_unresolved "${rmc_conflicted}" check_agent_resolution
-  elif ! printf '%s\n' "${rmc_conflicted}" | {
-    rwa_loop_ok=1
-    while IFS= read -r rwa_conflicted_file; do
-      if ! check_agent_resolution "${rwa_conflicted_file}"; then
-        rwa_loop_ok=0
+  else
+    # The conflicted files that are not acceptably resolved, one per line.
+    rwa_bad_files="$(printf '%s\n' "${rmc_conflicted}" | while IFS= read -r rwa_conflicted_file; do
+      if ! check_agent_resolution "${rwa_conflicted_file}" >&2; then
+        printf '%s\n' "${rwa_conflicted_file}"
       fi
-    done
-    [ "${rwa_loop_ok}" -eq 1 ]
-  }; then
-    rwa_ok=0
+    done)"
+    if [ -n "${rwa_bad_files}" ]; then
+      reject_agent_work "conflict markers remain in, or ${rmc_with} deleted, these conflicted files: $(backquoted_list "${rwa_bad_files}")"
+      rwa_ok=0
+    fi
   fi
   if [ "${rwa_agent_status}" -ne 0 ]; then
+    reject_agent_work "${rmc_with} failed"
     return 1
   fi
   if [ "${rwa_ok}" -eq 0 ] || [ "${rwa_tree_ok}" -eq 0 ]; then
@@ -1572,23 +1626,87 @@ forget_conflicted_files() {
   fi
 }
 
+## Usage: conflicts_recorded
+## Returns 0 if `record_conflicted_files` recorded the conflicted files of the
+## merge in progress in the current directory, the top level of a working
+## tree, and 1 otherwise, as when a person or a program other than this
+## package's scripts started the merge.  Sets ${recorded_conflicts} to the
+## pathname of the record.
+conflicts_recorded() {
+  recorded_conflicts="$(git rev-parse --git-path manage-git-branches-conflicts)" \
+    && [ -f "${recorded_conflicts}" ] \
+    && recorded_merge_head="$(git rev-parse --verify --quiet MERGE_HEAD)" \
+    && [ "$(head -n 1 "${recorded_conflicts}")" = "merge ${recorded_merge_head}" ]
+}
+
+## Usage: rerere_replayed FILE
+## Returns 0 if FILE, a conflicted file of the merge in progress in the
+## current directory, the top level of a working tree, is exactly the result
+## of a replay by `git rerere` of a recorded resolution, and 1 otherwise.
+## `git rerere` replays a resolution when `git merge` or `git pull` stops at
+## conflicts, if `rerere.enabled` is true, without staging FILE when
+## `rerere.autoUpdate` is false.  The directory rr-cache/ID, where ID
+## identifies a conflict, such as "ab2abadfbff2d5efacb5220529061571a8d6ff8b",
+## holds the conflict's normalized form when the resolution was recorded
+## ("preimage"), the resolution ("postimage"), and the normalized form of
+## FILE's conflict at the replay ("thisimage"); a second resolution of a
+## conflict with the same ID has a suffix such as ".1".  `git rerere` writes
+## to FILE the three-way merge of thisimage and postimage, based on preimage,
+## which `git merge-file` recomputes.  It removes FILE from MERGE_RR, the
+## list of IDs of the merge in progress, so this function tries each
+## thisimage that is newer than AUTO_MERGE, which git writes just before
+## `git rerere` runs.  Another working tree of the repository, which shares
+## rr-cache, can overwrite thisimage, as when it replays the same
+## resolution; then FILE no longer matches, and this function returns 1.
+rerere_replayed() {
+  if [ ! -f "$1" ] \
+    || ! replayed_auto_merge="$(git rev-parse --git-path AUTO_MERGE)" \
+    || [ ! -f "${replayed_auto_merge}" ] \
+    || ! replayed_cache="$(git rev-parse --git-path rr-cache)" \
+    || [ ! -d "${replayed_cache}" ]; then
+    return 1
+  fi
+  # A pathname from `find` contains no newline, because git names each
+  # directory and file in rr-cache with only hexadecimal digits, letters,
+  # and ".".
+  find "${replayed_cache}" -mindepth 2 -maxdepth 2 -type f -name 'thisimage*' \
+    -newer "${replayed_auto_merge}" 2> /dev/null | {
+    while IFS= read -r replayed_this; do
+      replayed_suffix="${replayed_this##*/thisimage}"
+      replayed_dir="${replayed_this%/*}"
+      replayed_pre="${replayed_dir}/preimage${replayed_suffix}"
+      replayed_post="${replayed_dir}/postimage${replayed_suffix}"
+      if [ ! -f "${replayed_pre}" ] || [ ! -f "${replayed_post}" ]; then
+        continue
+      fi
+      # `git merge-file` fails if the merge has conflicts, in which case
+      # `git rerere` replays nothing.  It runs a second time to print the
+      # merge, so that the comparison need not store the merge in a file.
+      if git merge-file -q -p -- "${replayed_this}" "${replayed_pre}" "${replayed_post}" > /dev/null 2>&1 \
+        && git merge-file -q -p -- "${replayed_this}" "${replayed_pre}" "${replayed_post}" 2> /dev/null \
+        | cmp -s - "$1"; then
+        exit 0
+      fi
+    done
+    exit 1
+  }
+}
+
 ## Usage: changed_conflicted_files
 ## Prints, one per line, each conflicted file of the merge in progress in the
 ## current directory, the top level of a working tree, whose content in the
-## working tree differs both from its version in AUTO_MERGE, git's automatic
-## merge, which contains the conflict markers, and from the content that
-## `record_conflicted_files` recorded for this merge.  Such a file was changed
+## working tree differs from its version in AUTO_MERGE, git's automatic
+## merge, which contains the conflict markers; from the content that
+## `record_conflicted_files` recorded for this merge; and from the result of
+## a replay by `git rerere` (see `rerere_replayed`).  Such a file was changed
 ## after git, `git rerere`, and this package's scripts last left it:  for
 ## example, by an AI agent whose work a script rejected, or by a person.  A
 ## file that was deleted is printed too.  Returns 1, without printing
 ## anything, if the conflicted files cannot be listed.
 changed_conflicted_files() {
   changed_record=''
-  if changed_conflicts="$(git rev-parse --git-path manage-git-branches-conflicts)" \
-    && [ -f "${changed_conflicts}" ] \
-    && changed_merge_head="$(git rev-parse --verify --quiet MERGE_HEAD)" \
-    && [ "$(head -n 1 "${changed_conflicts}")" = "merge ${changed_merge_head}" ]; then
-    changed_record="$(sed -e 1d "${changed_conflicts}")"
+  if conflicts_recorded; then
+    changed_record="$(sed -e 1d "${recorded_conflicts}")"
   fi
   if ! changed_files="$(conflicted_files)"; then
     return 1
@@ -1605,6 +1723,9 @@ changed_conflicted_files() {
     if [ -n "${changed_record}" ] \
       && changed_hash="$(git hash-object --no-filters -- "${changed_file}" 2> /dev/null)" \
       && printf '%s\n' "${changed_record}" | grep -F -x -q -- "$(printf '%s\t%s' "${changed_hash}" "${changed_file}")"; then
+      continue
+    fi
+    if rerere_replayed "${changed_file}"; then
       continue
     fi
     printf '%s\n' "${changed_file}"

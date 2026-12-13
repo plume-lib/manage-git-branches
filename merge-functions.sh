@@ -423,8 +423,12 @@ merge_work() {
     echo "Its conflicted files could not be listed."
     return 0
   fi
-  if [ -n "${work_changed}" ]; then
+  if [ -n "${work_changed}" ] && conflicts_recorded; then
     echo "Its conflicted files changed after the merge stopped:  $(printf '%s\n' "${work_changed}" | paste -s -d ' ' -)."
+    return 0
+  fi
+  if [ -n "${work_changed}" ]; then
+    echo "Its conflicted files differ from git's automatic merge and from any resolution that \`git rerere\` replayed, but no script of this package recorded them, so who changed them is unknown:  $(printf '%s\n' "${work_changed}" | paste -s -d ' ' -)."
     return 0
   fi
   work_other="$(resolve_other_changes "${work_files}")"

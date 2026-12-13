@@ -750,8 +750,13 @@ finish_merge_in_progress() {
     printf '%s\n' "${finish_changed}" | while IFS= read -r finish_file; do
       echo "${SCRIPT_NAME}: changed after the merge stopped: ${finish_file}" >&2
     done
-    stop_at_merge "${finish_in_progress}, and its conflicted files changed after the merge stopped, as when an AI agent's work was rejected; finish the merge, or abort it with \`git merge --abort\`" \
-      "Its conflicted files changed after the merge stopped:  $(printf '%s\n' "${finish_changed}" | paste -s -d ' ' -)."
+    if conflicts_recorded; then
+      stop_at_merge "${finish_in_progress}, and its conflicted files changed after the merge stopped, as when an AI agent's work was rejected; finish the merge, or abort it with \`git merge --abort\`" \
+        "Its conflicted files changed after the merge stopped:  $(printf '%s\n' "${finish_changed}" | paste -s -d ' ' -)."
+    else
+      stop_at_merge "${finish_in_progress}, and its conflicted files differ from git's automatic merge and from any resolution that \`git rerere\` replayed, but no script of this package recorded them, so who changed them is unknown; finish the merge, or abort it with \`git merge --abort\`" \
+        "Its conflicted files differ from git's automatic merge and from any resolution that \`git rerere\` replayed, but no script of this package recorded them, so who changed them is unknown:  $(printf '%s\n' "${finish_changed}" | paste -s -d ' ' -)."
+    fi
     return 1
   fi
   # Every conflicted file is as git and `git rerere` left it, so `git rerere`

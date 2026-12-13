@@ -439,6 +439,12 @@ check_todo_merge "AGENT-TODO.md with an agent"
 if ! grep -q '^cd .* && claude --resume ' "${feature_dir}/AGENT-TODO.md"; then
   fail "AGENT-TODO.md with an agent: no command: $(cat "${feature_dir}/AGENT-TODO.md")"
 fi
+# The backquotes are Markdown, not a command substitution.
+# shellcheck disable=SC2016
+if ! grep -q -x -F 'git-push-to rejected the work of claude, because conflict markers remain in, or claude deleted, these conflicted files: `file.txt`.' \
+  "${feature_dir}/AGENT-TODO.md"; then
+  fail "AGENT-TODO.md with an agent: no reason for the rejection: $(cat "${feature_dir}/AGENT-TODO.md")"
+fi
 push_to good --no-llm
 check_todo_merge "AGENT-TODO.md with an agent, rerun"
 
@@ -473,6 +479,56 @@ git -C "${case_dir}/other" add file.txt
 git -C "${case_dir}/other" commit -q --no-edit > /dev/null 2>&1
 push_to good --no-llm
 check_resolved "" "rerun with a resolution that rerere recorded later"
+
+## Usage: merge_outside_scripts
+## Starts, in ${feature_dir}, the merge of main into feature, as a person
+## would, without this package's scripts, so that no script records its
+## conflicted files.
+merge_outside_scripts() {
+  git -C "${feature_dir}" fetch -q origin main
+  git -C "${feature_dir}" -c rerere.autoUpdate=false merge -q -m "Merge branch 'main' into feature" \
+    "$(git -C "${main_dir}" rev-parse HEAD)" > /dev/null 2>&1 || true
+  if ! git -C "${feature_dir}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+    fail "merge_outside_scripts: no merge is in progress"
+  fi
+}
+
+## A rerun finishes a merge that no script of this package started, whose
+## conflicted file `git rerere` resolved when the merge stopped, by replaying
+## a resolution recorded in another working tree of the same repository.
+setup_case rerun-rerere-unrecorded
+git -C "${feature_dir}" config rerere.enabled true
+git -C "${feature_dir}" fetch -q origin main
+git -C "${feature_dir}" worktree add -q --detach "${case_dir}/other" "${feature_head}"
+git -C "${case_dir}/other" merge -q "$(git -C "${main_dir}" rev-parse HEAD)" > /dev/null 2>&1 || true
+write_file "${case_dir}/other/file.txt" ONE two three four five six SEVEN-feature SEVEN-main eight nine
+git -C "${case_dir}/other" add file.txt
+git -C "${case_dir}/other" commit -q --no-edit > /dev/null 2>&1
+merge_outside_scripts
+if grep -q '^<<<<<<<' "${feature_dir}/file.txt"; then
+  fail "rerun after a replay by rerere: rerere did not resolve file.txt"
+fi
+push_to good --no-llm
+check_resolved "" "rerun after a replay by rerere"
+
+## A rerun leaves alone a merge that no script of this package started, whose
+## conflicted file somebody changed, and says that who changed it is unknown.
+setup_case rerun-unrecorded
+merge_outside_scripts
+write_file "${feature_dir}/file.txt" ONE two three four five six SEVEN-feature SEVEN-main eight nine
+push_to good --llm
+check_not_resolved "rerun after an unrecorded change"
+case "${push_output}" in
+  *"but no script of this package recorded them, so who changed them is unknown"*) ;;
+  *) fail "rerun after an unrecorded change: wrong diagnostic: ${push_output}" ;;
+esac
+if ! grep -q -F 'but no script of this package recorded them, so who changed them is unknown:  file.txt.' \
+  "${feature_dir}/AGENT-TODO.md"; then
+  fail "rerun after an unrecorded change: AGENT-TODO.md lacks the reason: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+fi
+if [ -s "${STUB_LOG}" ]; then
+  fail "rerun after an unrecorded change: an agent ran: $(cat "${STUB_LOG}")"
+fi
 
 ## The merge's message loses git's list of conflicts whatever the comment
 ## character.
