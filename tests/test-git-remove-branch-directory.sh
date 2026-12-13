@@ -1192,6 +1192,33 @@ run_command 'a linked worktree whose nested worktree is gone' 0 \
 check_gone 'a linked worktree whose nested worktree is gone' \
   "${work}/myrepo-branch-wtouter"
 
+# A linked worktree that contains worktrees in an ignored build directory, as
+# a build that checks out other commits makes:  each nested worktree with a
+# detached HEAD on a commit that a branch holds is removed first, and then the
+# outer one.  A nested worktree with an untracked file that its working tree
+# does not ignore, or with a commit that nothing else holds, is not removed,
+# and neither is the outer one.
+git -C "${wthost}" worktree add -q -b wtbuild "${work}/myrepo-branch-wtbuild"
+mark_created wtbuild
+echo 'build/' > "${work}/myrepo-branch-wtbuild/.gitignore"
+git -C "${wthost}" worktree add -q --detach "${work}/myrepo-branch-wtbuild/build/jdk1" wtbuild
+git -C "${wthost}" worktree add -q --detach "${work}/myrepo-branch-wtbuild/build/jdk2" wtbuild
+echo 'scratch' > "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
+run_command 'a build worktree with an untracked file' 1 "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree with an untracked file' "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
+check_message 'a build worktree with an untracked file' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+rm -f "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" commit -q --allow-empty -m 'Unheld commit'
+run_command 'a build worktree with an unheld commit' 1 "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree with an unheld commit' "${work}/myrepo-branch-wtbuild/build/jdk2"
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" checkout -q --detach wtbuild
+run_command 'a linked worktree that contains build worktrees' 0 "${work}/myrepo-branch-wtbuild"
+check_gone 'a linked worktree that contains build worktrees' "${work}/myrepo-branch-wtbuild"
+if git -C "${wthost}" worktree list --porcelain | grep -q -F "${work}/myrepo-branch-wtbuild/build/"; then
+  fail "a linked worktree that contains build worktrees: a build worktree is still registered"
+fi
+
 # A clone nested in a branch directory, such as one in an ignored directory,
 # is an untracked directory to the checks of the outer directory's own
 # repository.  Each nested clone is checked as if it were named, so removing
