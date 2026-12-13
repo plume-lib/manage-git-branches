@@ -513,7 +513,7 @@ warn_about_closed_prs_in() {
   # whose pull requests are all closed or merged.
   wacpi_closed=''
   # The numbers of the pull requests of the entries none of whose pull
-  # requests was merged and all of whose pull requests are the user's.
+  # requests was merged.
   wacpi_unmerged=''
   wacpi_index=0
   wacpi_rest="${wacpi_entries}
@@ -540,8 +540,7 @@ warn_about_closed_prs_in() {
     fi
     wacpi_closed="${wacpi_closed}$(printf '%s\n' "${wacpi_states}" | sed -e "s/^/$((wacpi_index - 1)) /")
 "
-    if ! printf '%s\n' "${wacpi_states}" | grep -q '^MERGED ' \
-      && [ "$(pr_authors "${wacpi_states}")" = viewer ]; then
+    if ! printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
       wacpi_unmerged="${wacpi_unmerged} $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')"
     fi
   done
@@ -604,7 +603,22 @@ warn_about_closed_prs_in() {
       wacpi_commands="$(removal_commands "${wacpi_dir}" "${wacpi_remote}" \
         "${wacpi_branch}" "${wacpi_commit}" < /dev/null)"
     fi
-    if [ -n "${wacpi_commands}" ] && [ -n "${remove}" ] && [ "${wacpi_authors}" = viewer ]; then
+    # Deleting a branch makes GitHub close each open pull request whose base
+    # is that branch, such as the next pull request of a stack.
+    wacpi_dependents_known=1
+    if [ -n "${wacpi_commands}" ]; then
+      if wacpi_dependents="$(dependent_pulls "${wacpi_head_repo}" "${wacpi_branch}")"; then
+        if [ -n "${wacpi_dependents}" ]; then
+          wacpi_warning="${wacpi_warning}; not deleting the branch, because GitHub would then close the open pull requests whose base it is (${wacpi_head_repo} ${wacpi_dependents})"
+          wacpi_commands=''
+        fi
+      else
+        wacpi_dependents_known=''
+        wacpi_warning="${wacpi_warning}; asking GitHub whether an open pull request has the branch as its base failed, and deleting the branch would make GitHub close any such pull request"
+      fi
+    fi
+    if [ -n "${wacpi_commands}" ] && [ -n "${remove}" ] && [ "${wacpi_authors}" = viewer ] \
+      && [ -n "${wacpi_dependents_known}" ]; then
       # The removal phase deletes the remote branch, just before it removes
       # the directory.
       printf '%s\t%s\t%s\t%s' "${wacpi_remote}" "${wacpi_branch}" "${wacpi_commit}" \
@@ -875,6 +889,20 @@ matches_remote_branch() {
     *) mrb_git_dir="$1/${mrb_git_dir}" ;;
   esac
   [ ! -e "${mrb_git_dir}/locked" ]
+}
+
+# Usage: dependent_pulls REPO BRANCH
+# Prints the numbers of the open pull requests whose base is the branch BRANCH
+# of a GitHub repository REPO, whose GitHub slug is "ORG/REPO", such as
+# "#12 #15", or nothing if there is none.  Returns non-zero if it cannot ask
+# GitHub.
+dependent_pulls() {
+  # shellcheck disable=SC2016 # GraphQL variables, not shell ones.
+  gh api graphql \
+    -f query='query($owner: String!, $name: String!, $branch: String!) { repository(owner: $owner, name: $name) { pullRequests(baseRefName: $branch, states: OPEN, first: 100) { nodes { number } } } }' \
+    -f "owner=${1%%/*}" -f "name=${1#*/}" -f "branch=$2" --hostname github.com \
+    --jq '[.data.repository.pullRequests.nodes[] | "#\(.number)"] | join(" ")' \
+    < /dev/null 2> /dev/null
 }
 
 # Usage: pr_authors STATES
@@ -1613,6 +1641,10 @@ holds_kept_dir() {
 # one that was kept is kept as well, since removing it would destroy what
 # those checks just refused to destroy.
 if [ -n "${remove}" ]; then
+  # Lines "REPO BRANCH", such as "me/proj feature", for each branch that this
+  # phase deleted and did not restore.  Two directories, such as a clone and
+  # its linked worktree, can hold the same branch.
+  deleted_branches=''
   removed_index=$((collected + 1))
   while [ "${removed_index}" -gt 1 ]; do
     removed_index=$((removed_index - 1))
@@ -1634,17 +1666,23 @@ if [ -n "${remove}" ]; then
     if [ -e "${collect_dir}/${removed_index}.delete" ]; then
       IFS='	' read -r deleted_remote deleted_branch deleted_commit deleted_repo \
         < "${collect_dir}/${removed_index}.delete"
+      if printf '%s\n' "${deleted_branches}" | grep -q -x -F -e "${deleted_repo} ${deleted_branch}"; then
+        # This phase already deleted the branch, for another directory.
+        :
       # The lease makes git refuse unless the branch still names the commit,
       # as for the commands that `removal_commands` prints.
-      if ! git -C "${removed_dir}" push -q \
+      elif git_batch_ssh "${removed_dir}" push -q \
         "--force-with-lease=refs/heads/${deleted_branch}:${deleted_commit}" \
         "${deleted_remote}" --delete "refs/heads/${deleted_branch}" < /dev/null; then
+        deleted_branches="${deleted_branches}${deleted_repo} ${deleted_branch}
+"
+        echo "${SCRIPT_NAME}: deleted the branch ${deleted_branch} of ${deleted_repo}, whose pull requests landed" >&2
+      else
         echo "${SCRIPT_NAME}: not removing ${removed_dir}, because deleting the branch ${deleted_branch} of ${deleted_repo} failed" >&2
         keep_dir "${removed_dir}"
         status=1
         continue
       fi
-      echo "${SCRIPT_NAME}: deleted the branch ${deleted_branch} of ${deleted_repo}, whose pull requests landed" >&2
     fi
     # Redirect stdin from /dev/null, because this script must not stop to
     # await input.
@@ -1654,11 +1692,14 @@ if [ -n "${remove}" ]; then
       status=1
       # `git-remove-branch-directory` refused because the directory holds the
       # only copy of some work, such as a commit pushed after the pull
-      # request landed.  Until the push above deleted the remote branch, the
+      # request landed.  Until this phase deleted the remote branch, the
       # remote held that work too, so push it back.
       if [ -n "${deleted_branch}" ] && [ -d "${removed_dir}" ]; then
-        if git -C "${removed_dir}" push -q "${deleted_remote}" \
+        if git_batch_ssh "${removed_dir}" push -q "${deleted_remote}" \
           "${deleted_commit}:refs/heads/${deleted_branch}" < /dev/null; then
+          deleted_branches="$(printf '%s' "${deleted_branches}" \
+            | grep -v -x -F -e "${deleted_repo} ${deleted_branch}")
+"
           echo "${SCRIPT_NAME}: restored the branch ${deleted_branch} of ${deleted_repo}" >&2
         else
           echo "${SCRIPT_NAME}: warning: cannot restore the branch ${deleted_branch} of ${deleted_repo}; to restore it, run: git -C $(shell_quote "${removed_dir}") push $(shell_quote "${deleted_remote}") ${deleted_commit}:$(shell_quote "refs/heads/${deleted_branch}")" >&2

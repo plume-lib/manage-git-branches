@@ -40,8 +40,9 @@ sanitize_git_env "${work}"
 # ${FAKE_GH_PARENT} or, if that is empty, the repository itself, and the
 # default branch, ${FAKE_GH_DEFAULT} or "main"; `gh api graphql` runs
 # fake-gh-superseded for a query of pull requests' comments or of the states
-# of issues and pull requests, and prints ${FAKE_GH_PRS} for any other query;
-# and
+# of issues and pull requests, prints ${FAKE_GH_DEPENDENTS} for a query of the
+# open pull requests whose base is a branch (and fails if it is "fail"), and
+# prints ${FAKE_GH_PRS} for any other query; and
 # any other `gh api` prints ${FAKE_GH_REST}, the lines that the real `gh`
 # would print after applying the `--jq` filter.  All fail if ${FAKE_GH_FAIL}
 # is non-empty.  Each call's arguments are appended to ${work}/gh.log.  The
@@ -57,6 +58,11 @@ case "\$1 \$2" in
   'api graphql')
     case "\$*" in
       *'comments('* | *issueOrPullRequest*) exec "${TESTS_DIR}/fake-gh-superseded" "\$@" ;;
+      *baseRefName*)
+        if [ "\${FAKE_GH_DEPENDENTS}" = fail ]; then exit 1; fi
+        printf '%s\n' "\${FAKE_GH_DEPENDENTS}"
+        exit 0
+        ;;
     esac
     if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}"; fi
     ;;
@@ -228,6 +234,17 @@ else
     || ! grep -q -F -- 'p9: issueOrPullRequest(number: 9)' "${work}/gh.log"; then
     fail "did not ask about #7's comments and #9's state: $(cat "${work}/gh.log")"
   fi
+
+  # The same, when the branch also has a closed pull request by someone else.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'CLOSED 8 someone/proj stranger')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Fix the bug.' me NONE 'Superseded by #9.'
+      pull_json 8 stranger 'Fix it too.') | jq -s add)" \
+    FAKE_GH_STATES='9 MERGED'
+  case "${err}" in
+    *"(someone/proj #7 (closed) #8 (closed)), but the branch still exists in the remote; #9, which supersedes #7, was merged; to delete the remote branch and then the directory, run the following"*"
+  git-remove-branch-directory ${dir}") ;;
+    *) fail "no removal commands for a superseded pull request beside someone else's: [${err}]" ;;
+  esac
 
   # Each form of reference counts, in the description and in a comment by a
   # member of the repository, but not in a comment by someone else.
@@ -755,6 +772,45 @@ case "${err}" in
   *) fail "--remove did not say that it restored the branch later: [${err}]" ;;
 esac
 rm -rf "${bdir}"
+
+# Deleting a branch would make GitHub close each open pull request whose base
+# is that branch, so neither --remove nor the warning deletes the branch
+# stacked, and the warning names the open pull request.
+branch_dir stacked
+git -C "${work}/seed" push -q origin stacked:main
+git -C "${bdir}" fetch -q origin
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 26 someone/proj')" FAKE_GH_DEPENDENTS='#27' --remove
+[ -e "${bdir}" ] || fail "--remove removed ${bdir}, whose branch is the base of an open pull request"
+remote_has stacked || fail "--remove deleted the branch stacked, the base of an open pull request"
+case "${err}" in
+  *"(someone/proj #26 (merged)), but the branch still exists in the remote; not deleting the branch, because GitHub would then close the open pull requests whose base it is (someone/proj #27)") ;;
+  *) fail "unexpected warning for a branch that is the base of an open pull request: [${err}]" ;;
+esac
+# If GitHub cannot say, --remove deletes nothing, and the warning gives the
+# commands.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 26 someone/proj')" FAKE_GH_DEPENDENTS=fail --remove
+[ -e "${bdir}" ] || fail "--remove removed ${bdir}, although GitHub did not say what pull requests its branch is the base of"
+remote_has stacked || fail "--remove deleted the branch stacked, although GitHub did not say what pull requests it is the base of"
+case "${err}" in
+  *"asking GitHub whether an open pull request has the branch as its base failed"*"
+  git-remove-branch-directory ${bdir}") ;;
+  *) fail "no removal commands when GitHub did not say what pull requests a branch is the base of: [${err}]" ;;
+esac
+rm -rf "${bdir}"
+
+# Two directories hold the same landed branch:  --remove deletes the branch
+# once and removes both directories.
+branch_dir twin
+git -C "${work}/seed" push -q origin twin:main
+git -C "${bdir}" fetch -q origin
+git clone -q -b twin 'https://github.com/someone/proj' "${bdir}-copy"
+git -C "${bdir}-copy" fetch -q origin
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$( (prs b0 false 'MERGED 28 someone/proj'
+  prs b1 false 'MERGED 28 someone/proj') | sort -u)" --remove
+[ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for --remove of two directories of one landed branch: [${err}]"
+[ ! -e "${bdir}" ] || fail "--remove left ${bdir}, whose pull request landed: [${err}]"
+[ ! -e "${bdir}-copy" ] || fail "--remove left ${bdir}-copy, whose pull request landed: [${err}]"
+remote_has twin && fail "--remove left the branch twin, whose pull request landed"
 
 # Someone else's branch whose pull request landed or was closed:  the
 # directory is listed, with no warning, and --remove removes it but leaves the

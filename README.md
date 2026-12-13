@@ -566,7 +566,12 @@ The commands are:
   refuses to remove the directory.
   If the user wrote each of them, and the branch did not land, one line of a
   warning names the directory and its pull requests.
-  Otherwise, a warning describes the directory.
+  Otherwise, a warning describes the directory, and if the branch landed, the
+  warning gives the commands but `--remove` does not run them.
+  The script neither deletes, nor gives the commands that delete, a branch
+  that is the base of an open pull request, because GitHub would then close
+  that pull request; if the script cannot ask GitHub, the warning gives the
+  commands but `--remove` does not run them.
   Pull request #N supersedes a pull request if a line
   of the pull request's description, or of one of its last 100 comments
   whose author is the pull request's author or an owner, a member, or a
