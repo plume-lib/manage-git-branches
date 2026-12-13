@@ -40,8 +40,9 @@ sanitize_git_env "${work}"
 # ${FAKE_GH_PARENT} or, if that is empty, the repository itself, and the
 # default branch, ${FAKE_GH_DEFAULT} or "main"; `gh api graphql` runs
 # fake-gh-superseded for a query of pull requests' comments or of the states
-# of issues and pull requests, and prints ${FAKE_GH_PRS} for any other query;
-# and
+# of issues and pull requests, prints ${FAKE_GH_DEPENDENTS} for a query of the
+# open pull requests whose base is a branch (and fails if it is "fail"), and
+# prints ${FAKE_GH_PRS} for any other query; and
 # any other `gh api` prints ${FAKE_GH_REST}, the lines that the real `gh`
 # would print after applying the `--jq` filter.  All fail if ${FAKE_GH_FAIL}
 # is non-empty.  Each call's arguments are appended to ${work}/gh.log.  The
@@ -57,6 +58,11 @@ case "\$1 \$2" in
   'api graphql')
     case "\$*" in
       *'comments('* | *issueOrPullRequest*) exec "${TESTS_DIR}/fake-gh-superseded" "\$@" ;;
+      *baseRefName*)
+        if [ "\${FAKE_GH_DEPENDENTS}" = fail ]; then exit 1; fi
+        printf '%s\n' "\${FAKE_GH_DEPENDENTS}"
+        exit 0
+        ;;
     esac
     if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}"; fi
     ;;
@@ -84,14 +90,19 @@ if [ "$(git -C "${dir}" config --get remote.origin.url)" != 'https://github.com/
 fi
 
 # Prints the lines of ${FAKE_GH_PRS} for the branch whose GraphQL alias is
-# $1:  one "ALIAS MORE STATE NUMBER HEAD" for each "STATE NUMBER HEAD"
-# argument after $2, followed by "ALIAS MORE END", where MORE is $2.
+# $1:  "viewer me", which says that the user's GitHub login is "me"; then one
+# "ALIAS MORE STATE NUMBER AUTHOR HEAD" for each "STATE NUMBER HEAD [AUTHOR]"
+# argument after $2, where AUTHOR defaults to "me"; and then
+# "ALIAS MORE END", where MORE is $2.
 prs() {
   prs_alias="$1"
   prs_more="$2"
   shift 2
+  echo 'viewer me'
   for prs_pr in "$@"; do
-    printf '%s %s %s\n' "${prs_alias}" "${prs_more}" "${prs_pr}"
+    # shellcheck disable=SC2086 # Split the argument into its fields.
+    set -- ${prs_pr} me
+    printf '%s %s %s %s %s %s\n' "${prs_alias}" "${prs_more}" "$1" "$2" "$4" "$3"
   done
   printf '%s %s END\n' "${prs_alias}" "${prs_more}"
 }
@@ -131,14 +142,14 @@ scan_run() {
   "${GIT_ORPHANED_BRANCHES}" "$@" 2> "${work}/err"
 }
 
-# Every pull request is closed or merged:  a warning, and nothing listed.
+# Every pull request is the user's and was closed without landing:  a
+# one-line entry in a warning, and nothing listed.
+closed_header="git-orphaned-branches: warning: not listing these directories, whose branches still exist in their remotes, although every pull request from each was closed without landing:"
 scan FAKE_GH_PARENT='upstream/proj' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'MERGED 9 upstream/proj')"
 [ "${scan_status}" -eq 0 ] || fail "status ${scan_status} with closed pull requests"
 [ -z "${out}" ] || fail "listed [${out}] with closed pull requests"
-case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged (upstream/proj #7 (closed))"*) ;;
-  *) fail "unexpected warning with closed pull requests: [${err}]" ;;
-esac
+[ "${err}" = "${closed_header}
+  ${dir}  (upstream/proj #7)" ] || fail "unexpected warning with closed pull requests: [${err}]"
 if ! grep -q -F -- 'owner=upstream -f name=proj -f b0=feature' "${work}/gh.log"; then
   fail "gh api graphql did not ask the parent repository: $(cat "${work}/gh.log")"
 fi
@@ -223,6 +234,17 @@ else
     || ! grep -q -F -- 'p9: issueOrPullRequest(number: 9)' "${work}/gh.log"; then
     fail "did not ask about #7's comments and #9's state: $(cat "${work}/gh.log")"
   fi
+
+  # The same, when the branch also has a closed pull request by someone else.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'CLOSED 8 someone/proj stranger')" \
+    FAKE_GH_PULLS_JSON="$( (pull_json 7 me 'Fix the bug.' me NONE 'Superseded by #9.'
+      pull_json 8 stranger 'Fix it too.') | jq -s add)" \
+    FAKE_GH_STATES='9 MERGED'
+  case "${err}" in
+    *"(someone/proj #7 (closed) #8 (closed)), but the branch still exists in the remote; #9, which supersedes #7, was merged; to delete the remote branch and then the directory, run the following"*"
+  git-remove-branch-directory ${dir}") ;;
+    *) fail "no removal commands for a superseded pull request beside someone else's: [${err}]" ;;
+  esac
 
   # Each form of reference counts, in the description and in a comment by a
   # member of the repository, but not in a comment by someone else.
@@ -477,12 +499,15 @@ git -C "${dir}" worktree remove "${work}/hosted"
 scan FAKE_GH_PARENT='upstream/proj' FAKE_GH_PRS="$(prs b0 false 'MERGED 9 upstream/proj')"
 [ -z "${err}" ] || fail "warned about a pull request from the base repository: [${err}]"
 
-# --remove keeps the directory.
-scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 9 someone/proj')" --remove
-[ -d "${dir}" ] || fail "--remove removed ${dir}"
+# Someone else also wrote a pull request from the branch:  the warning gives
+# the commands, but --remove does not run them.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 9 someone/proj' 'CLOSED 8 someone/proj stranger')" --remove
+[ -d "${dir}" ] || fail "--remove removed ${dir}, whose pull requests are partly someone else's"
+git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/feature > /dev/null \
+  || fail "--remove deleted the branch feature, whose pull requests are partly someone else's"
 case "${err}" in
-  *"warning: not listing ${dir}:"*) ;;
-  *) fail "--remove did not warn: [${err}]" ;;
+  *"warning: not listing ${dir}:"*"git-remove-branch-directory ${dir}") ;;
+  *) fail "--remove did not warn about pull requests that are partly someone else's: [${err}]" ;;
 esac
 
 # An open pull request:  no warning.
@@ -493,7 +518,7 @@ scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'OPEN
 # repository does not count.
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'OPEN 8 other/proj' 'OPEN 10 -')"
 case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged (someone/proj #7 (closed))"*) ;;
+  *"  ${dir}  (someone/proj #7)") ;;
   *) fail "unexpected warning with another owner's open pull request: [${err}]" ;;
 esac
 
@@ -501,7 +526,7 @@ esac
 # URL's.
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 SomeOne/Proj')"
 case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged (someone/proj #7 (closed))"*) ;;
+  *"  ${dir}  (someone/proj #7)") ;;
   *) fail "unexpected warning with the repository in another case: [${err}]" ;;
 esac
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'OPEN 8 SomeOne/Proj')"
@@ -512,7 +537,7 @@ scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'OPEN
 # not count.
 scan FAKE_GH_PARENT='someone/upstream' FAKE_GH_PRS="$(prs b0 false 'CLOSED 7 someone/proj' 'OPEN 8 someone/upstream')"
 case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged (someone/upstream #7 (closed))"*) ;;
+  *"  ${dir}  (someone/upstream #7)") ;;
   *) fail "unexpected warning with the same owner's open pull request: [${err}]" ;;
 esac
 scan FAKE_GH_PARENT='someone/upstream' FAKE_GH_PRS="$(prs b0 false 'CLOSED 8 someone/upstream')"
@@ -521,7 +546,7 @@ scan FAKE_GH_PARENT='someone/upstream' FAKE_GH_PRS="$(prs b0 false 'CLOSED 8 som
 # More pull requests than one GraphQL answer holds:  the REST API, which
 # filters by owner, is asked instead, and it finds an open one.
 : > "${work}/gh.log"
-scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 true 'CLOSED 7 someone/proj')" FAKE_GH_REST='- - OPEN 12 someone/proj'
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 true 'CLOSED 7 someone/proj')" FAKE_GH_REST='- - OPEN 12 me someone/proj'
 [ -z "${err}" ] || fail "warned though the REST API found an open pull request: [${err}]"
 if ! grep -q -F -- 'api -X GET repos/someone/proj/pulls -f head=someone:feature' "${work}/gh.log"; then
   fail "the REST API was not asked about someone:feature: $(cat "${work}/gh.log")"
@@ -531,7 +556,7 @@ if ! grep '^api -X GET' "${work}/gh.log" | grep -q -F -- '--hostname github.com'
 fi
 # The REST API's answer, too, is filtered by head repository.
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 true 'OPEN 8 other/proj')" \
-  FAKE_GH_REST="$(printf '%s\n' '- - MERGED 9 someone/proj' '- - OPEN 12 someone/other' '- - OPEN 13 -')"
+  FAKE_GH_REST="$(printf '%s\n' '- - MERGED 9 me someone/proj' '- - OPEN 12 me someone/other' '- - OPEN 13 me -')"
 case "${err}" in
   *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged (someone/proj #9 (merged))"*) ;;
   *) fail "unexpected warning from the REST API's answer: [${err}]" ;;
@@ -559,7 +584,7 @@ if ! grep -q -F -- '-f b0=renamed' "${work}/gh.log"; then
   fail "gh api graphql did not ask about the upstream renamed: $(cat "${work}/gh.log")"
 fi
 case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch renamed of someone/proj is closed or merged"*) ;;
+  *"  ${dir}  (someone/proj #7)") ;;
   *) fail "unexpected warning for a branch pushed under another name: [${err}]" ;;
 esac
 git -C "${dir}" push -q origin --delete renamed
@@ -575,7 +600,7 @@ if ! grep -q -F -- '-f b0=feature ' "${work}/gh.log"; then
   fail "gh api graphql did not ask about the branch feature: $(cat "${work}/gh.log")"
 fi
 case "${err}" in
-  *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged"*) ;;
+  *"  ${dir}  (someone/proj #7)") ;;
   *) fail "unexpected warning for an upstream that is another branch: [${err}]" ;;
 esac
 git -C "${dir}" config branch.feature.merge refs/heads/feature
@@ -589,7 +614,8 @@ if [ "$(grep '^api graphql' "${work}/gh.log" | grep -c -F 'headRefName')" -ne 1 
   fail "not one GraphQL query for two directories: $(cat "${work}/gh.log")"
 fi
 case "${err}" in
-  *"not listing ${dir}:  every pull request for branch feature of"*"not listing ${dir2}:  every pull request for branch feature2 of"*) ;;
+  *"not listing ${dir2}:  every pull request for branch feature2 of"*"${closed_header}
+  ${dir}  (someone/proj #7)") ;;
   *) fail "did not warn about both directories: [${err}]" ;;
 esac
 # Two queries ask whether merged pull requests supersede the closed pull
@@ -692,6 +718,172 @@ if git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/feature3 > 
   fail "the removal commands left the remote branch feature3"
 fi
 [ -e "${dir3}/file.txt" ] || fail "the removal commands removed ${dir3}, which holds the only copy of a commit"
+
+rm -rf "${dir3}"
+
+# Usage: branch_dir BRANCH
+# Pushes the branch BRANCH, with a commit that changes BRANCH.txt, from
+# origin/main of ${work}/seed, clones it into ${work}/scan/proj-branch-BRANCH,
+# and sets ${bdir} to that directory.
+branch_dir() {
+  git -C "${work}/seed" fetch -q origin
+  git -C "${work}/seed" checkout -q -B "$1" origin/main
+  echo "$1" > "${work}/seed/$1.txt"
+  git -C "${work}/seed" add "$1.txt"
+  git -C "${work}/seed" commit -q -m "Work on $1"
+  git -C "${work}/seed" push -q origin "$1"
+  bdir="${work}/scan/proj-branch-$1"
+  git clone -q -b "$1" 'https://github.com/someone/proj' "${bdir}"
+}
+
+# Usage: remote_has BRANCH
+# Returns 0 (true) if the remote has the branch BRANCH.
+remote_has() {
+  git -C "${work}/remote.git" rev-parse --verify --quiet "refs/heads/$1" > /dev/null
+}
+
+# --remove deletes the user's remote branch whose pull request landed, and
+# then the directory.  Landing it put its commit on main.
+branch_dir mine
+git -C "${work}/seed" push -q origin mine:main
+git -C "${bdir}" fetch -q origin
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 21 someone/proj')" --remove
+[ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for --remove of a landed branch: [${err}]"
+[ ! -e "${bdir}" ] || fail "--remove left ${bdir}, whose pull request landed: [${err}]"
+remote_has mine && fail "--remove left the branch mine, whose pull request landed"
+case "${err}" in
+  *"deleted the branch mine of someone/proj, whose pull requests landed"*) ;;
+  *) fail "--remove did not say that it deleted the branch mine: [${err}]" ;;
+esac
+
+# --remove pushes the branch back if `git-remove-branch-directory` refuses
+# to remove the directory, which holds the only copy of a commit that was
+# pushed after the pull request landed.  The fake `gh` reports no landed pull
+# request at that commit.
+branch_dir later
+later_head="$(git -C "${bdir}" rev-parse HEAD)"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 22 someone/proj')" --remove
+[ "${scan_status}" -eq 1 ] || fail "status ${scan_status} for --remove of a directory that holds the only copy of a commit"
+[ -e "${bdir}/later.txt" ] || fail "--remove removed ${bdir}, which holds the only copy of a commit"
+[ "$(git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/later)" = "${later_head}" ] \
+  || fail "--remove did not restore the branch later: [${err}]"
+case "${err}" in
+  *"restored the branch later of someone/proj"*) ;;
+  *) fail "--remove did not say that it restored the branch later: [${err}]" ;;
+esac
+rm -rf "${bdir}"
+
+# Deleting a branch would make GitHub close each open pull request whose base
+# is that branch, so neither --remove nor the warning deletes the branch
+# stacked, and the warning names the open pull request.
+branch_dir stacked
+git -C "${work}/seed" push -q origin stacked:main
+git -C "${bdir}" fetch -q origin
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 26 someone/proj')" FAKE_GH_DEPENDENTS='#27' --remove
+[ -e "${bdir}" ] || fail "--remove removed ${bdir}, whose branch is the base of an open pull request"
+remote_has stacked || fail "--remove deleted the branch stacked, the base of an open pull request"
+case "${err}" in
+  *"(someone/proj #26 (merged)), but the branch still exists in the remote; not deleting the branch, because GitHub would then close the open pull requests whose base it is (someone/proj #27)") ;;
+  *) fail "unexpected warning for a branch that is the base of an open pull request: [${err}]" ;;
+esac
+# If GitHub cannot say, --remove deletes nothing, and the warning gives the
+# commands.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 26 someone/proj')" FAKE_GH_DEPENDENTS=fail --remove
+[ -e "${bdir}" ] || fail "--remove removed ${bdir}, although GitHub did not say what pull requests its branch is the base of"
+remote_has stacked || fail "--remove deleted the branch stacked, although GitHub did not say what pull requests it is the base of"
+case "${err}" in
+  *"asking GitHub whether an open pull request has the branch as its base failed"*"
+  git-remove-branch-directory ${bdir}") ;;
+  *) fail "no removal commands when GitHub did not say what pull requests a branch is the base of: [${err}]" ;;
+esac
+rm -rf "${bdir}"
+
+# --remove neither deletes the user's landed branch nor removes its
+# directory, which holds an untracked file; the warning gives the commands.
+branch_dir scratch
+git -C "${work}/seed" push -q origin scratch:main
+git -C "${bdir}" fetch -q origin
+echo "notes" > "${bdir}/notes.txt"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 29 someone/proj')" --remove
+[ -e "${bdir}/notes.txt" ] || fail "--remove removed ${bdir}, which holds an untracked file"
+remote_has scratch || fail "--remove deleted the branch scratch, whose directory holds an untracked file"
+case "${err}" in
+  *"; the directory holds untracked files, which \`git-remove-branch-directory\` would delete; to delete the remote branch and then the directory, run the following"*"
+  git-remove-branch-directory ${bdir}") ;;
+  *) fail "no removal commands for a landed branch whose directory holds an untracked file: [${err}]" ;;
+esac
+rm -rf "${bdir}"
+
+# Two directories hold the same landed branch:  --remove deletes the branch
+# once and removes both directories.
+branch_dir twin
+git -C "${work}/seed" push -q origin twin:main
+git -C "${bdir}" fetch -q origin
+git clone -q -b twin 'https://github.com/someone/proj' "${bdir}-copy"
+git -C "${bdir}-copy" fetch -q origin
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$( (prs b0 false 'MERGED 28 someone/proj'
+  prs b1 false 'MERGED 28 someone/proj') | sort -u)" --remove
+[ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for --remove of two directories of one landed branch: [${err}]"
+[ ! -e "${bdir}" ] || fail "--remove left ${bdir}, whose pull request landed: [${err}]"
+[ ! -e "${bdir}-copy" ] || fail "--remove left ${bdir}-copy, whose pull request landed: [${err}]"
+remote_has twin && fail "--remove left the branch twin, whose pull request landed"
+
+# Someone else's branch whose pull request landed or was closed:  the
+# directory is listed, with no warning, and --remove removes it but leaves the
+# remote branch.
+branch_dir theirs
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 23 someone/proj stranger')"
+[ "${out}" = "${bdir}" ] || fail "did not list ${bdir}, someone else's landed branch: [${out}]"
+[ -z "${err}" ] || fail "warned about someone else's landed branch: [${err}]"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 24 someone/proj stranger')"
+[ "${out}" = "${bdir}" ] || fail "did not list ${bdir}, someone else's closed branch: [${out}]"
+[ -z "${err}" ] || fail "warned about someone else's closed branch: [${err}]"
+# With an uncommitted change, the directory is not listed, and the warning
+# gives no commands.
+echo "changed" >> "${bdir}/theirs.txt"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 23 someone/proj stranger')"
+[ -z "${out}" ] || fail "listed ${bdir}, someone else's branch with an uncommitted change"
+case "${err}" in
+  *"warning: not listing ${bdir}:  every pull request for branch theirs of someone/proj is closed or merged (someone/proj #23 (merged)), but the branch still exists in the remote") ;;
+  *) fail "unexpected warning for someone else's branch with an uncommitted change: [${err}]" ;;
+esac
+git -C "${bdir}" checkout -q -- theirs.txt
+# With an untracked file, the directory is neither listed nor removed, and
+# the warning says why.
+echo "notes" > "${bdir}/notes.txt"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 23 someone/proj stranger')" --remove
+[ -e "${bdir}/notes.txt" ] || fail "--remove removed ${bdir}, someone else's branch with an untracked file"
+[ -z "${out}" ] || fail "listed ${bdir}, someone else's branch with an untracked file"
+case "${err}" in
+  *"warning: not listing ${bdir}:"*"; the directory holds untracked files, which \`git-remove-branch-directory\` would delete") ;;
+  *) fail "unexpected warning for someone else's branch with an untracked file: [${err}]" ;;
+esac
+rm "${bdir}/notes.txt"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 23 someone/proj stranger')" --remove
+[ ! -e "${bdir}" ] || fail "--remove left ${bdir}, someone else's landed branch: [${err}]"
+remote_has theirs || fail "--remove deleted the branch theirs, which is someone else's"
+
+# The user's closed pull request whose changes landed anyway, in a commit of
+# main that makes the same change:  the warning says so and gives the
+# commands.
+branch_dir redone
+git -C "${work}/seed" checkout -q -B redo origin/main
+echo redone > "${work}/seed/redone.txt"
+git -C "${work}/seed" add redone.txt
+git -C "${work}/seed" commit -q -m "Redo the work of the branch redone"
+git -C "${work}/seed" push -q origin redo:main
+git -C "${bdir}" fetch -q origin
+redone_head="$(git -C "${bdir}" rev-parse HEAD)"
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 25 someone/proj')"
+case "${err}" in
+  *"(someone/proj #25 (closed)), but the branch still exists in the remote; the branch's changes have landed; to delete the remote branch and then the directory, run the following"*"
+  git -C ${bdir} push --force-with-lease=refs/heads/redone:${redone_head} origin --delete refs/heads/redone
+  git-remove-branch-directory ${bdir}") ;;
+  *) fail "no removal commands for a closed branch whose changes landed: [${err}]" ;;
+esac
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'CLOSED 25 someone/proj')" --remove
+[ ! -e "${bdir}" ] || fail "--remove left ${bdir}, whose changes landed: [${err}]"
+remote_has redone && fail "--remove left the branch redone, whose changes landed"
 
 if [ "${status}" = 0 ]; then
   echo "${SCRIPT_NAME}: OK"

@@ -549,14 +549,32 @@ The commands are:
   below it are still examined.
 
   A directory whose branch still exists in the remote, but whose GitHub pull
-  requests are all closed or merged, is neither listed nor removed; a warning
-  about it is printed instead.
-  If one of the pull requests was merged, or was closed and a merged pull
-  request supersedes it (directly or through pull requests that were closed
-  too), and the directory has no uncommitted changes to tracked files, and
-  its HEAD is the commit that the remote branch names, the warning also
-  gives the commands that delete the remote branch and then remove the
-  directory.  Pull request #N supersedes a pull request if a line
+  requests are all closed or merged, is handled according to who wrote the
+  pull requests.
+  If someone else wrote each of them, the remote branch keeps that person's
+  work, so the directory is listed (or removed) if it has no uncommitted
+  changes to tracked files, no untracked files that git does not ignore, and
+  its HEAD is the commit that the remote branch names; the remote branch is
+  never deleted.
+  If the user wrote each of them, and the branch landed -- one of the pull
+  requests was merged, or was closed and a merged pull request supersedes it
+  (directly or through pull requests that were closed too), or the branch's
+  changes landed anyway, as `git-outgoing --omitted` decides -- and the
+  directory has no uncommitted changes to tracked files, and its HEAD is the
+  commit that the remote branch names, a warning gives the commands that
+  delete the remote branch and then remove the directory; `--remove` runs
+  them instead, and pushes the branch back if `git-remove-branch-directory`
+  refuses to remove the directory.
+  If the user wrote each of them, and the branch did not land, one line of a
+  warning names the directory and its pull requests.
+  Otherwise, a warning describes the directory, and if the branch landed, the
+  warning gives the commands but `--remove` does not run them.
+  The script neither deletes, nor gives the commands that delete, a branch
+  that is the base of an open pull request, because GitHub would then close
+  that pull request; if the script cannot ask GitHub, or if the directory
+  holds untracked files that git does not ignore, the warning gives the
+  commands but `--remove` does not run them.
+  Pull request #N supersedes a pull request if a line
   of the pull request's description, or of one of its last 100 comments
   whose author is the pull request's author or an owner, a member, or a
   collaborator of the repository, starts with "Superseded by #N",
