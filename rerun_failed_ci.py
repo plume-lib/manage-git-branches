@@ -8325,10 +8325,11 @@ def last_success_text(
         COMMIT, or by "; OUTCOME1 at N1, OUTCOME2 at N2, and ... of the M tested commits
         since" otherwise, where each OUTCOME is a value of LAST_SUCCESS_OUTCOMES; and
         then by "; first failed after that at commit FIRST" if `first_failure` is not
-        None, where FIRST is `first_failure`.  An example is "last succeeded at commit 2b7f55687 (5 tested
-        commits earlier; skipped or cancelled at the 4 tested commits since)".  If the
-        job succeeded at no commit, the result is "no success in the R most recent
-        earlier runs of the branch", where R is `runs`; or None if `runs` is 0.
+        None, where FIRST is `first_failure`.  An example is "last succeeded at commit
+        2b7f55687 (5 tested commits earlier; skipped or cancelled at the 4 tested commits
+        since)".  If the job succeeded at no commit, the result is "no success in the R
+        most recent earlier runs of the branch", where R is `runs`; or None if `runs` is
+        0.
     """
     if runs == 0:
         return None
