@@ -716,6 +716,15 @@ The commands are:
   jobs' lines show the same error, so that a reader needs to read only one
   of the logs.  If neither line shows an error, the job's line ends with
   "; JOB in BUILD also failed, possibly in the same way".
+  For a GitHub Actions job that did not fail transiently, it also names the
+  latest earlier commit of the branch at which a job of the same name
+  succeeded, ignoring the runs that skipped or cancelled the job, as in
+  "last succeeded at commit 2b7f55687 (5 tested commits earlier; skipped or
+  cancelled at the 4 tested commits since)", so that a reader looks at the
+  right changes:  the commit before the failed one might have skipped the
+  job because another job failed.  It counts only the commits that runs of
+  the workflow tested, and it searches at most the 20 latest earlier runs of
+  the workflow for the branch.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some

@@ -542,6 +542,34 @@ own build has the same name, as when a GitHub Actions workflow runs on both push
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
 
+A job can fail at a commit after it was skipped or cancelled at several earlier commits,
+as when another job that it needs failed there, so the commit before the failed one is
+not necessarily where the job last succeeded.  So, for a GitHub Actions job that did
+not fail transiently, this command prints, after the job's line and any "    first test
+failure: " line, a line that names the latest earlier commit of the same branch at which
+a job of the same name succeeded, as in "    last succeeded at commit 2b7f55687 (5
+tested commits earlier; skipped or cancelled at the 4 tested commits since)".  A reader
+can then look at the changes since that commit.  The tested commits that this line
+counts are the commits that runs of the same workflow tested, not every commit of the
+branch:  a push of several commits starts one run, of its last commit.  After a
+force-push, a tested commit need not be an ancestor of the failed one.  The branch is
+the run's head branch in the run's head repository.  This command searches only the
+LAST_SUCCESS_RUNS latest runs of the workflow for the branch that were created before
+the run and that tested another commit, among the runs of the workflow for a branch of
+that name in any repository that the first LAST_SUCCESS_PAGES requests return, and it
+reads the jobs of each run until it finds the success.  If the job did not have the same
+outcome at each commit since, then the line says at how many commits it had each, as in
+"    last succeeded at commit 2b7f55687 (5 tested commits earlier; failed at 2, still
+running at 1, and skipped or cancelled at 1 of the 4 tested commits since; first failed
+after that at commit 8d0c2e1a4)".  The outcome at a commit is "failed" if the job failed
+and did not succeed in some run of the commit; otherwise "still running" if some run of
+the commit has not completed; otherwise "skipped or cancelled" if some run skipped or
+cancelled the job; and otherwise "not run", if no run of the commit has a job of that
+name.  If the job succeeded in none of those runs, the line is "    no success in the 20
+most recent earlier runs of the branch".  If the workflow has no such run, or if the run
+has no head branch, there is no line.  This command does not print such a line for an
+Azure Pipelines or CircleCI job.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -1027,6 +1055,15 @@ SLOW_RUNNER_MIN_SECONDS = 1.0
 # How many of the latest successful workflow runs on the default branch
 # gha_slow_runner_reason searches for a reference job.
 SLOW_RUNNER_REFERENCE_RUNS = 5
+# How many of the latest earlier workflow runs of a branch gha_last_success_line searches
+# for a run in which a job of the same name as a failed job succeeded.  Each run that it
+# searches costs a request.
+LAST_SUCCESS_RUNS = 20
+# How many runs of a workflow for a branch name gha_earlier_branch_runs requests at once, and
+# at most how many such requests it makes.  Runs of a branch of the same name in another
+# repository also match each request.
+LAST_SUCCESS_PAGE_SIZE = 100
+LAST_SUCCESS_PAGES = 3
 # Matches the line in which javac reports that it failed because it issued a warning and
 # the -Werror command-line option was given, as in "error: warnings found and -Werror
 # specified" or, from Maven, "[ERROR] warnings found and -Werror specified".
@@ -5019,6 +5056,7 @@ class Rerunner:
         timed_out: bool = False,
         commit: str | None = None,
         get_merged_base: Callable[[], str | None] | None = None,
+        last_success: Callable[[], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -5030,7 +5068,12 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  If examination.test_failure is not None, it
-        follows on another line, after "    first test failure: ".
+        follows on another line, after "    first test failure: ".  If `last_success`
+        returns a line, it follows on another line, after "    ", as in "    last
+        succeeded at commit 2b7f55687 (2 tested commits earlier; skipped or cancelled at
+        the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
+        the line is instead "    cannot read the earlier runs of the branch: " and the
+        failure.
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -5046,6 +5089,10 @@ class Rerunner:
             get_merged_base: a function of no arguments that returns the full hash of the
                 commit into which the job merged `commit`, or None if it cannot tell
                 which commit; or None if the job built `commit` itself.
+            last_success: a function of no arguments that returns the line that says at
+                which earlier commit of the branch a job of the same name last succeeded,
+                as gha_last_success_line returns it, or None for no line; or None if the
+                CI service of the job is not supported.
         """
         if commit and examination.error:
             examination = examination._replace(
@@ -5061,6 +5108,13 @@ class Rerunner:
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
         if examination.test_failure:
             print(f"    first test failure: {examination.test_failure}")
+        if last_success is not None:
+            try:
+                line = last_success()
+            except request_util.REQUEST_ERRORS as e:
+                line = f"cannot read the earlier runs of the branch: {request_util.failure(e)}"
+            if line is not None:
+                print(f"    {line}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
@@ -6243,7 +6297,12 @@ class Rerunner:
                     elif run_json.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
                         commit = None
                     self.report_real_failure(
-                        job["name"], examination, timed_out, commit, get_merged_base
+                        job["name"],
+                        examination,
+                        timed_out,
+                        commit,
+                        get_merged_base,
+                        functools.partial(gha_last_success_line, repo, run_json, job["name"]),
                     )
                     record_job_failed_steps()
                     if self.stopped:
@@ -7884,6 +7943,190 @@ def gha_newer_run(repo: str, run_json: dict[str, Any]) -> str | None:
         ),
         None,
     )
+
+
+# The outcomes of a job at a commit, as gha_last_success_line computes them, from the most
+# to the least informative, each with the words that last_success_text uses for it.  When
+# runs of one commit give different outcomes, the commit's outcome is the first of them in
+# this order.
+LAST_SUCCESS_OUTCOMES = {
+    "success": "succeeded",
+    "failure": "failed",
+    "running": "still running",
+    "skipped": "skipped or cancelled",
+    "absent": "not run",
+}
+
+
+def last_success_text(outcomes: list[tuple[str, str]], runs: int) -> str | None:
+    """Return the line that says at which earlier commit of a branch a job last succeeded.
+
+    Args:
+        outcomes: for each commit that some earlier run of the branch tested, latest
+            first, ending with the first commit at which the job succeeded if there is
+            one:  the commit's SHA, such as "2b7f55687d...", and the job's outcome at
+            the commit, a key of LAST_SUCCESS_OUTCOMES:  "success" if the job succeeded
+            in some run of the commit, "failure" if it failed in some run and succeeded
+            in none, "running" if some run of the commit has not completed, "skipped" if
+            some run skipped or cancelled the job, and "absent" if no run of the commit
+            has a job of that name.
+        runs: the number of earlier runs whose jobs were searched; used for diagnostics.
+
+    Returns:
+        "last succeeded at commit COMMIT (N tested commits earlier)", where N counts the
+        commits in `outcomes`, followed before the ")" by "; OUTCOME at the M tested
+        commits since" if the job had the same outcome at each of the M commits since
+        COMMIT, or by "; OUTCOME1 at N1, OUTCOME2 at N2, and ... of the M tested commits
+        since" otherwise, where each OUTCOME is a value of LAST_SUCCESS_OUTCOMES; and
+        then by "; first failed after that at commit FIRST" if the job failed at some
+        commit since.  An example is "last succeeded at commit 2b7f55687 (5 tested
+        commits earlier; skipped or cancelled at the 4 tested commits since)".  If the
+        job succeeded at no commit, the result is "no success in the R most recent
+        earlier runs of the branch", where R is `runs`; or None if `runs` is 0.
+    """
+    if runs == 0:
+        return None
+    if not outcomes or outcomes[-1][1] != "success":
+        if runs == 1:
+            return "no success in the most recent earlier run of the branch"
+        return f"no success in the {runs} most recent earlier runs of the branch"
+    commit = outcomes[-1][0][:SHORT_SHA_LENGTH]
+    commits = len(outcomes)
+    plural = "s" if commits > 1 else ""
+    text = f"last succeeded at commit {commit} ({commits} tested commit{plural} earlier"
+    # The commits since, oldest first, and the job's outcome at each.
+    since = outcomes[-2::-1]
+    if not since:
+        return text + ")"
+    the_commits = "the tested commit" if len(since) == 1 else f"the {len(since)} tested commits"
+    counts = collections.Counter(o for _, o in since)
+    if len(counts) == 1:
+        text += f"; {LAST_SUCCESS_OUTCOMES[since[0][1]]} at {the_commits} since"
+    else:
+        parts = [
+            f"{words} at {counts[outcome]}"
+            for outcome, words in LAST_SUCCESS_OUTCOMES.items()
+            if counts[outcome]
+        ]
+        listed = ", ".join(parts[:-1]) + ("," if len(parts) > 2 else "") + " and " + parts[-1]
+        text += f"; {listed} of {the_commits} since"
+    failed = [c for c, o in since if o == "failure"]
+    if failed:
+        text += f"; first failed after that at commit {failed[0][:SHORT_SHA_LENGTH]}"
+    return text + ")"
+
+
+@functools.cache
+def gha_earlier_branch_runs(
+    repo: str, workflow: int, branch: str, head_repo: str | None, created: str, head_sha: str
+) -> tuple[dict[str, Any], ...]:
+    """Return the latest runs of `workflow` for `branch` of `head_repo` before `created`.
+
+    The runs are those that were created before `created` and that tested a commit other
+    than `head_sha`.  This reads at most LAST_SUCCESS_PAGES pages of
+    LAST_SUCCESS_PAGE_SIZE runs of the workflow for a branch named `branch`, because a
+    run of a branch of that name in another repository, such as a fork's "main", also
+    matches the request.  If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        workflow: the id of a workflow of the repository, an integer such as 7, as the
+            "workflow_id" of a workflow run gives it.
+        branch: a branch name, such as "feature", as the "head_branch" of a workflow run
+            gives it.
+        head_repo: the GitHub slug of the repository that holds the branch, such as
+            "ME/REPO", as the "full_name" of the "head_repository" of a workflow run
+            gives it, or None if the run does not give it.
+        created: a timestamp such as "2026-11-24T22:40:03Z", as the "created_at" of a
+            workflow run gives it.
+        head_sha: the SHA of a commit, such as "2b7f55687d...", as the "head_sha" of a
+            workflow run gives it.
+
+    Returns:
+        At most LAST_SUCCESS_RUNS runs, latest first, each a dict parsed from the GitHub
+        API's JSON, with keys such as "id", "status", "head_sha", and "head_repository".
+    """
+    result: list[dict[str, Any]] = []
+    for page in range(1, LAST_SUCCESS_PAGES + 1):
+        query = urllib.parse.urlencode(
+            {
+                "branch": branch,
+                "created": f"<{created}",
+                "per_page": LAST_SUCCESS_PAGE_SIZE,
+                "page": page,
+            }
+        )
+        runs = request_util.gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?{query}")[
+            "workflow_runs"
+        ]
+        result += [
+            r
+            for r in runs
+            if r.get("head_branch") == branch
+            and (r.get("head_repository") or {}).get("full_name") == head_repo
+            and r.get("head_sha") != head_sha
+        ]
+        if len(result) >= LAST_SUCCESS_RUNS or len(runs) < LAST_SUCCESS_PAGE_SIZE:
+            break
+    return tuple(result[:LAST_SUCCESS_RUNS])
+
+
+def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str | None:
+    """Return the line that says at which earlier commit of a branch job `job` last succeeded.
+
+    The branch is the head branch of `run_json` in its head repository, as for
+    gha_newer_run.  This searches the runs that gha_earlier_branch_runs returns for the
+    workflow of `run_json` and that branch, latest first, until a job named `job` of
+    one of them succeeded.  The job's outcome at a run is its conclusion in the latest
+    attempt of the run.  If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
+        job: the name of a job of the run, such as "build".
+
+    Returns:
+        The line, as last_success_text returns it, or None if the run has no head branch
+        or no earlier run.
+    """
+    branch = run_json.get("head_branch")
+    if not branch:
+        return None
+    runs = gha_earlier_branch_runs(
+        repo,
+        run_json["workflow_id"],
+        branch,
+        (run_json.get("head_repository") or {}).get("full_name"),
+        run_json["created_at"],
+        run_json["head_sha"],
+    )
+    ranks = list(LAST_SUCCESS_OUTCOMES)
+    # For each commit, latest first, the job's outcome there, as for last_success_text.
+    outcomes: dict[str, str] = {}
+    for r in runs:
+        if r["status"] != "completed":
+            outcome = "running"
+        else:
+            conclusions = {
+                j["conclusion"] for j in gha_finished_run_jobs(repo, r["id"]) if j["name"] == job
+            }
+            if "success" in conclusions:
+                outcome = "success"
+            elif conclusions & set(GITHUB_FAILED):
+                outcome = "failure"
+            elif conclusions:
+                outcome = "skipped"
+            else:
+                outcome = "absent"
+        commit = r["head_sha"]
+        if outcome == "success":
+            # The commit might have appeared in a later run, so this moves it to the end.
+            outcomes.pop(commit, None)
+            outcomes[commit] = outcome
+            break
+        if commit not in outcomes or ranks.index(outcome) < ranks.index(outcomes[commit]):
+            outcomes[commit] = outcome
+    return last_success_text(list(outcomes.items()), len(runs))
 
 
 ###########################################################################
