@@ -2984,8 +2984,15 @@ def gradle_failure(lines: list[str]) -> str | None:
     # The numbers that the detail accounts for:  one error, or under -Werror, one warning
     # and the error that reports that -Werror made the build fail.
     shown = {"error": 1} if error else {"error": 1, "warning": 1} if warning else None
+    # A slow.typechecking warning only shows how busy the CI machine was, so it does not
+    # count as a diagnostic that the detail hides.
+    slow = sum(
+        1
+        for line in details
+        if COMPILER_WARNING_RE.match(line) and SLOW_TYPECHECKING_RE.search(line)
+    )
     suffix = ""
-    if shown and counts and sum(counts.values()) > sum(shown.values()):
+    if shown and counts and sum(counts.values()) - slow > sum(shown.values()):
         suffix = "; the compiler reported " + ", ".join(
             f"{number} {kind}{'' if number == 1 else 's'}" for kind, number in counts.items()
         )

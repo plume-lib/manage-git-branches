@@ -4649,7 +4649,8 @@ class ExamineLogTest(unittest.TestCase):
                 f"Gradle task :compileJava failed: {werror_warning}",
             ),
             # A slow.typechecking warning, which only shows how busy the CI machine was, is
-            # not the detail when another warning made the build fail under -Werror.
+            # not the detail when another warning made the build fail under -Werror, and it
+            # does not count as a hidden diagnostic.
             (
                 (
                     "/src/B.java:201: warning: [compilermessages:slow.typechecking]"
@@ -4663,9 +4664,26 @@ class ExamineLogTest(unittest.TestCase):
                     " typechecking took 48 seconds\n"
                     f"  {werror_warning}\n  1 error\n  2 warnings\n\n* Try:"
                 ),
+                f"Gradle task :compileJava failed: {werror_warning}",
+            ),
+            # Beside a slow.typechecking warning, a second real warning is a hidden
+            # diagnostic.
+            (
+                (
+                    "error: warnings found and -Werror specified\n1 error\n3 warnings\n\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /src/B.java:201: warning: [compilermessages:slow.typechecking]"
+                    " typechecking took 48 seconds\n"
+                    f"  {werror_warning}\n"
+                    "  /src/C.java:7: warning: [ReferenceEquality] Comparison using"
+                    " reference equality instead of value equality\n"
+                    "  1 error\n  3 warnings\n\n* Try:"
+                ),
                 (
                     f"Gradle task :compileJava failed: {werror_warning}; the compiler reported"
-                    " 1 error, 2 warnings"
+                    " 1 error, 3 warnings"
                 ),
             ),
             # Without -Werror, a warning is not the detail.
