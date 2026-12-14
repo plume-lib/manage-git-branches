@@ -5700,17 +5700,46 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertEqual(
                     self.last_change(error, with_mod),
-                    f"commit {with_mod[:10]} (Add mod) last changed line 2",
+                    f"commit {with_mod[:10]} (Add mod) added line 2",
                 )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
             self.last_change("src/A.java:2: error: x", self.repo.later),
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
-        # A root commit, in a clone that holds the whole history, last changed the line.
+        # A root commit, in a clone that holds the whole history, added the line.
         self.assertEqual(
             self.last_change("src/A.java:3: error: x"),
-            f"commit {self.repo.root[:10]} (Add A) last changed line 3",
+            f"commit {self.repo.root[:10]} (Add A) added line 3",
+        )
+
+    def test_added_line(self) -> None:
+        """The description says "added" for a line that a commit inserted into a file."""
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
+        inserted = self.repo.commit("Insert a line")
+        self.assertEqual(
+            self.last_change("src/A.java:3: error: x", inserted),
+            f"commit {inserted[:10]} (Insert a line) added line 3",
+        )
+        # The line after the inserted line moved, but the commit did not change it.
+        self.assertEqual(
+            self.last_change("src/A.java:4: error: x", inserted),
+            f"commit {self.repo.root[:10]} (Add A) added line 4",
+        )
+        # A commit that replaces a line changes it rather than adding it.
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x", inserted),
+            f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
+        )
+
+    def test_added_line_with_color(self) -> None:
+        """The description says "added" even if the configuration forces colored output."""
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
+        inserted = self.repo.commit("Insert a line")
+        self.repo.git("-C", str(self.repo.directory), "config", "color.ui", "always")
+        self.assertEqual(
+            self.last_change("src/A.java:3: error: x", inserted),
+            f"commit {inserted[:10]} (Insert a line) added line 3",
         )
 
     def test_unknown(self) -> None:
@@ -5736,7 +5765,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertIsNone(self.last_change(error, commit))
         self.assertEqual(
             self.last_change("Top.java:1: error: x"),
-            f"commit {self.repo.root[:10]} (Add A) last changed line 1",
+            f"commit {self.repo.root[:10]} (Add A) added line 1",
         )
 
     def commit_by(self, name: str, email: str, path: str, text: str, message: str) -> str:
@@ -5830,7 +5859,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         )
         self.assertEqual(
             self.last_change("B.java:1: error: x"),
-            f"commit {self.repo.built[:10]} (Add B) last changed line 1",
+            f"commit {self.repo.built[:10]} (Add B) added line 1",
         )
         for error in [
             # No file of the tree has the name.

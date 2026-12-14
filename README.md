@@ -693,6 +693,9 @@ The commands are:
   line also names the commit that last changed the line of the error, as in
   "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
   reader can tell whether the pull request's own commits caused the error.
+  If that commit added the line, rather than changing it, the line says
+  "added line" instead, as in "; commit 4f1c2a7e90 (Add a test) added line
+  12".
   If that commit is one of the pull request's own commits and its author
   did not write the pull request's first commit, the line names the author
   too, as in "; commit 2273347509 (Add a test), by Jane Doe rather than by
