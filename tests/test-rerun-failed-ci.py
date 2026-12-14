@@ -8103,6 +8103,33 @@ class ClonedRepositoriesTest(unittest.TestCase):
         """A log that shows no clone shows no cloned repository."""
         self.assertEqual(rerun_failed_ci.cloned_repositories("HEAD is now at 1234567 Fix\n"), [])
 
+    def test_clone_containing(self) -> None:
+        """A file is in the clone into an absolute directory that contains it."""
+        log = "\n".join(CLONE_LINES)
+        for file, expected in [
+            ("/tmp/plume-util/src/A.java", self.PLUME_UTIL),
+            ("/tmp/plume-util/../plume-util/src/A.java", self.PLUME_UTIL),
+            ("/tmp/plume-util-2/src/A.java", None),
+            ("/tmp/plume-util", None),
+            # The directory of the clone of typetools/jdk, "../jdk", is relative.
+            ("../jdk/src/A.java", None),
+            ("/__w/checker-framework/jdk/src/A.java", None),
+            ("src/A.java", None),
+        ]:
+            with self.subTest(file=file):
+                self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
+        # The last clone into a directory is the one that holds the file.
+        fork = (
+            "git-clone-related: About to run: git clone -q -b master -q --single-branch"
+            " --depth 1 https://github.com/mernst/plume-util.git /tmp/plume-util"
+        )
+        self.assertEqual(
+            rerun_failed_ci.clone_containing(
+                "\n".join([*CLONE_LINES, fork]), "/tmp/plume-util/src/A.java"
+            ),
+            rerun_failed_ci.ClonedRepository("mernst/plume-util", "master", None),
+        )
+
 
 class ClonedRerunTest(RerunTestCase):
     """Tests for the lines that name the repositories that a failed job cloned."""
@@ -8183,6 +8210,24 @@ class ClonedRerunTest(RerunTestCase):
         self.assertIn(
             "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
         )
+
+    def test_error_in_clone(self) -> None:
+        """A job whose error is in a file of a cloned repository says so."""
+        self.serve(CLONE_LINES)
+        self.server.gha_job(
+            101, "/tmp/plume-util/src/A.java:69: error: [purity.incorrect] m may side-effect f"
+        )
+        output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n"
+            "    error is in a file of plume-lib/plume-util at 31627429c, which the job"
+            " cloned\n",
+            output,
+        )
+        self.server.gha_job(101, "src/A.java:69: error: cannot find symbol")
+        output = self.assert_reruns([], self.URL)
+        self.assertIn("    cloned: ", output)
+        self.assertNotIn("error is in a file of", output)
 
     def test_no_main_result(self) -> None:
         """A job that cloned other repositories but has no result on main says nothing more."""

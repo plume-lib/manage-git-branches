@@ -747,7 +747,11 @@ The commands are:
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
   31627429c, typetools/jdk at f5258d178", so that a reader can tell whether
-  a change in a cloned repository made the job fail.  For a GitHub Actions
+  a change in a cloned repository made the job fail.  If the file that the
+  job's error names is in one of those clones, as an absolute file name such
+  as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
+  a line says so, as in "    error is in a file of plume-lib/plume-util at
+  31627429c, which the job cloned".  For a GitHub Actions
   job, another line gives the result of the latest job of the same name on
   the default branch, as in "    on master, the latest plume_lib_jdk25
   succeeded (commit 57e7305c6, 2026-12-12)".

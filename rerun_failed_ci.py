@@ -526,8 +526,12 @@ by the line in which `git-clone-related` (from https://github.com/plume-lib/git-
 and it learns the commit from the later line in which `git-clone-related` reports the
 commit that the clone's directory is at.  If the log shows no such later line, then the
 line names the repository's branch instead of its commit, as in "typetools/jdk (branch
-master)".  For a GitHub Actions job, this command reads the job's whole log; for an
-Azure Pipelines or CircleCI job, it reads only the log of the job's failed steps.  For a
+master)".  If the file that the job's error names is in the directory of one of those
+clones, as an absolute file name such as "/tmp/plume-util/src/A.java" is in a clone into
+"/tmp/plume-util", then a line says so, as in "    error is in a file of
+plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
+this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
+only the log of the job's failed steps.  For a
 GitHub Actions job that cloned other repositories, a line then gives the result of the
 latest job of the same name on the repository's default branch, among the latest 5
 completed runs of the same workflow there, as in "    on master, the latest
@@ -3697,8 +3701,22 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     return ClonedRepository(repository, branch, None), directory
 
 
-def cloned_repositories(log: str) -> list[ClonedRepository]:
-    """Return the repositories that the log of a CI job shows that the job cloned.
+class Clone(NamedTuple):
+    """A clone that a CI job made, as the job's log shows it.
+
+    Attributes:
+        directory: the directory into which the job cloned the repository, as the clone's
+            command names it, normalized by posixpath.normpath, such as "/tmp/plume-util"
+            or "../jdk".
+        repository: the repository that the clone holds.
+    """
+
+    directory: str
+    repository: ClonedRepository
+
+
+def clones(log: str) -> list[Clone]:
+    """Return the clones that the log of a CI job shows.
 
     A line that CLONE_COMMAND_RE matches shows a clone.  The first later line that
     CLONE_COMMIT_RE matches and that names the clone's directory, before another clone
@@ -3713,29 +3731,75 @@ def cloned_repositories(log: str) -> list[ClonedRepository]:
         log: a log of a CI job, such as its whole log.
 
     Returns:
-        The repositories, in the order of their clones, without duplicates.
+        The clones, in their order in the log, possibly with duplicates.
     """
-    clones: list[ClonedRepository] = []
+    result: list[Clone] = []
     # For each directory into which a clone's command cloned a repository and whose
-    # commit the log has not shown yet, the index of the clone in `clones`.  Each key is
+    # commit the log has not shown yet, the index of the clone in `result`.  Each key is
     # normalized by posixpath.normpath.
     pending: dict[str, int] = {}
     for line in log.splitlines():
         if command := CLONE_COMMAND_RE.search(line):
             parsed = parse_clone_command(command["args"])
             if parsed is not None:
-                clone, directory = parsed
-                directory = posixpath.normpath(directory)
-                if directory in pending:
-                    clones[pending[directory]] = clone
+                repository, directory = parsed
+                clone = Clone(posixpath.normpath(directory), repository)
+                if clone.directory in pending:
+                    result[pending[clone.directory]] = clone
                 else:
-                    pending[directory] = len(clones)
-                    clones.append(clone)
+                    pending[clone.directory] = len(result)
+                    result.append(clone)
         elif (at := CLONE_COMMIT_RE.search(line)) and (
             index := pending.pop(posixpath.normpath(at["directory"]), None)
         ) is not None:
-            clones[index] = clones[index]._replace(commit=at["commit"])
-    return list(dict.fromkeys(clones))
+            clone = result[index]
+            result[index] = clone._replace(
+                repository=clone.repository._replace(commit=at["commit"])
+            )
+    return result
+
+
+def cloned_repositories(log: str) -> list[ClonedRepository]:
+    """Return the repositories that the log of a CI job shows that the job cloned.
+
+    `clones` describes which lines of the log show a clone and its commit.
+
+    Args:
+        log: a log of a CI job, such as its whole log.
+
+    Returns:
+        The repositories, in the order of their clones, without duplicates.
+    """
+    return list(dict.fromkeys(clone.repository for clone in clones(log)))
+
+
+def clone_containing(log: str, file: str) -> ClonedRepository | None:
+    """Return the repository, of those that the job of `log` cloned, that holds `file`.
+
+    Only a clone whose directory is absolute, such as "/tmp/plume-util", can hold `file`,
+    because the log does not reliably show the directory against which a relative
+    directory, such as "../jdk", is resolved.
+
+    Args:
+        log: a log of a CI job, such as its whole log.
+        file: the name of a file, such as
+            "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
+            a compiler's diagnostic.
+
+    Returns:
+        The repository that the last clone into a directory that contains `file` holds,
+        as `clones` returns it; or None if `file` is not absolute or if no
+        clone's absolute directory contains it.
+    """
+    if not file.startswith("/"):
+        return None
+    name = posixpath.normpath(file)
+    result = None
+    for clone in clones(log):
+        directory = clone.directory
+        if posixpath.isabs(directory) and name.startswith(directory.rstrip("/") + "/"):
+            result = clone.repository
+    return result
 
 
 class SourceLocation(NamedTuple):
@@ -5373,8 +5437,13 @@ class Rerunner:
         ClonedRepository.description returns it, separated by ", ", as in "    cloned:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
-        the job built, made the job fail.  Then, if `get_default_branch_result` is not
-        None and returns a line, that line follows, after "    ".
+        the job built, made the job fail.  If the file that examination.error names is
+        in the directory of one of those clones, as clone_containing determines, then a
+        line follows that starts with "    error is in a file of " and gives that
+        repository's description, followed by ", which the job cloned", as in "    error
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  Then,
+        if `get_default_branch_result` is not None and returns a line, that line
+        follows, after "    ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -5432,6 +5501,12 @@ class Rerunner:
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
+            location = (
+                SourceLocation.from_diagnostic(examination.error) if examination.error else None
+            )
+            clone = clone_containing(log, location.file) if log and location else None
+            if clone:
+                print(f"    error is in a file of {clone.description()}, which the job cloned")
             default_branch_result = (
                 get_default_branch_result() if get_default_branch_result else None
             )
