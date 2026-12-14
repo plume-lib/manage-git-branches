@@ -513,7 +513,13 @@ java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".  I
 message is only the name of an exception's class, as for an assertion that has no
 message, then the line also gives the location of the first frame of the stack trace in
 the test's class, as in "    first test failure: CheckRepMemberClassTest > testTypesMatch:
-java.lang.AssertionError at CheckRepMemberClassTest.java:177".
+java.lang.AssertionError at CheckRepMemberClassTest.java:177".  A failure of each test
+class can have its own cause, so for each other class of which some test failed, up to
+3 of them, a line follows that starts with "    first failure of another test class: "
+and names the first test of that class that failed, in the same form, as in "    first
+failure of another test class: SideEffectsOnlyTest > run[...]: java.lang.AssertionError:
+146 out of 146 expected diagnostics were found. 1 unexpected diagnostic was found:
+UnrepresentableArgument.java:41: error: [assignment] ...".
 
 A job can clone other repositories, such as downstream projects or dependencies, and a
 new commit in one of them, rather than the change under test, can make the job fail.  So,
@@ -553,8 +559,8 @@ other job.  The note is "; same failure as JOB in BUILD", as in
 "  plume_lib_jdk25: not transient; error: src/A.java:12: error: cannot find symbol;
 same failure as plume_lib_jdk25 in GitHub Actions workflow run CI", if the two jobs
 failed the same way:  each job's line, apart from the "; commit " suffix and the note,
-is the same, as is the line that starts with "    first test failure: " that follows
-each job's line, if any.  A reader then needs to read the log of only one of the jobs.
+is the same, as are the lines that name the first test failures and that follow each
+job's line, if any.  A reader then needs to read the log of only one of the jobs.
 If each job's line is just "  JOB: not transient" (or "  JOB: timed out, not
 transient"), then this command extracted no error from either log, so it cannot tell
 whether the jobs failed the same way, and the note is "; JOB in BUILD also failed,
@@ -647,7 +653,7 @@ it prints "not transient" and the suffixes "; formatting check failed: ",
 "; Checker Framework crashed: ", "; Gradle task "
 (or "; Gradle build failed: "), and "; failed tests: " that are described above,
 as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
-line that starts with "    first test failure: " that is described above.  It does not
+lines that name the first test failures, which are described above.  It does not
 recognize a run that its concurrency group cancelled, because that requires asking
 GitHub about newer runs.  It omits the "; commit " suffix, because a log file does not
 show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
@@ -885,8 +891,11 @@ STACK_TRACE_FRAME_RE = re.compile(r"\s+at (?P<method>[^()]+)\((?P<location>[^()]
 # Matches a failure message that is only the name of an exception's class, as in
 # "java.lang.AssertionError" or "org.example.Outer$Failure".
 EXCEPTION_CLASS_RE = re.compile(r"[\w$]+(?:\.[\w$]+)*")
-# The most lines of a failure message that first_test_failure reports.
+# The most lines of a failure message that first_test_failures reports.
 MAX_TEST_FAILURE_LINES = 5
+# The most test classes other than the class of the first test that failed, of which
+# examine_log reports the first test that failed.
+MAX_OTHER_CLASS_FAILURES = 3
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
 # from javac or "src/a.c:3:5: error: expected ';'" from a C compiler, but not a warning.
 COMPILER_ERROR_RE = re.compile(r":\d+(?::\d+)?: error: ")
@@ -3113,19 +3122,20 @@ def failed_tests(lines: list[str]) -> str | None:
     return text(count)[:300]
 
 
-def first_test_failure(lines: list[ExaminedLine]) -> str | None:
-    """Return the first test that failed in the last failed build by Gradle in `lines`, and why.
+def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
+    """Return the first test of each class that failed in the last failed Gradle build in `lines`.
 
     This procedure examines the same output, and finds the same failed tests, as
     failed_tests does for the lines of `lines` that are not comments, but the output
-    includes the comments between them.  The first test that failed is the failed test
-    whose first report of a failure comes first.  The failure message of a test is the
-    indented lines that follow the last line that reports the test, up to the first
-    line that STACK_TRACE_LINE_RE matches, a blank line, a line that is indented less
-    than the message's first line, or a line that GRADLE_TEST_RESULT_RE matches after its
-    indentation, and at most MAX_TEST_FAILURE_LINES of them.  The message includes a line
-    of other output that comes between the lines of the message, if the line is indented
-    as much as the message's first line, as a test's printing can be.
+    includes the comments between them.  The first test of a class that failed is the
+    failed test of the class whose first report of a failure comes first.  The failure
+    message of a test is the indented lines that follow the last line that reports the
+    test, up to the first line that STACK_TRACE_LINE_RE matches, a blank line, a line that
+    is indented less than the message's first line, or a line that GRADLE_TEST_RESULT_RE
+    matches after its indentation, and at most MAX_TEST_FAILURE_LINES of them.  The
+    message includes a line of other output that comes between the lines of the message,
+    if the line is indented as much as the message's first line, as a test's printing can
+    be.
 
     If the message is only the name of an exception's class, as in
     "java.lang.AssertionError" from an assertion that has no message, then this procedure
@@ -3139,14 +3149,16 @@ def first_test_failure(lines: list[ExaminedLine]) -> str | None:
             the message includes a line that starts with "#", as in "    # of items: 3".
 
     Returns:
-        The first test that failed, as Gradle names it, as in "RandoopSystemTest >
-        runJDKTest", followed by ": " and its failure message, with the lines of the
-        message stripped of leading and trailing white space and separated by " ", as in
-        "RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not
-        covered" or "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at
-        CheckRepMemberClassTest.java:177"; or None if no test failed.  The text omits ": "
-        if the failure message is empty, and this procedure truncates the text to 300
-        characters.
+        For each class of which some test failed, in the order of the first reports of
+        their failures, the first test of the class that failed, as Gradle names it, as
+        in "RandoopSystemTest > runJDKTest", followed by ": " and its failure message,
+        with the lines of the message stripped of leading and trailing white space and
+        separated by " ", as in "RandoopSystemTest > runJDKTest:
+        java.lang.AssertionError: Expected methods not covered" or
+        "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at
+        CheckRepMemberClassTest.java:177"; or an empty list if no test failed.  A text
+        omits ": " if the failure message is empty, and this procedure truncates each
+        text to 300 characters.
     """
     # The index in `lines` of each line that is not a comment.
     uncommented = [i for i, line in enumerate(lines) if not line.comment]
@@ -3167,37 +3179,50 @@ def first_test_failure(lines: list[ExaminedLine]) -> str | None:
         for test, result in results.items()
         if result.failed and result.first_failure is not None
     }
-    if not first_failures:
-        return None
-    test = min(first_failures, key=first_failures.__getitem__)
-    message: list[str] = []
-    # The length of the indentation of the message's first line.
-    indentation = 0
-    # The lines that follow the last line that reports the test.
-    following = output[results[test].last + 1 :]
-    # The index in `following` of the line after the message.
-    end = len(following)
-    for i, line in enumerate(following):
-        stripped = line.lstrip()
-        if (
-            len(message) == MAX_TEST_FAILURE_LINES
-            or not stripped
-            or stripped == line
-            or (message and len(line) - len(stripped) < indentation)
-            or STACK_TRACE_LINE_RE.match(line)
-            or GRADLE_TEST_RESULT_RE.match(stripped)
-        ):
-            end = i
-            break
-        if not message:
-            indentation = len(line) - len(stripped)
-        message.append(stripped.rstrip())
-    if len(message) == 1 and EXCEPTION_CLASS_RE.fullmatch(message[0]):
-        location = test_class_frame_location(test.cls, following[end:])
-        if location:
-            message.append(f"at {location}")
-    name = f"{test.cls} > {test.rest}"
-    return (f"{name}: {' '.join(message)}" if message else name)[:300]
+
+    def failure_text(test: GradleTest) -> str:
+        """Return `test`, as Gradle names it, followed by ": " and its failure message.
+
+        Args:
+            test: a failed test of `results`.
+
+        Returns:
+            the text for `test`, as described for first_test_failures.
+        """
+        message: list[str] = []
+        # The length of the indentation of the message's first line.
+        indentation = 0
+        # The lines that follow the last line that reports the test.
+        following = output[results[test].last + 1 :]
+        # The index in `following` of the line after the message.
+        end = len(following)
+        for i, line in enumerate(following):
+            stripped = line.lstrip()
+            if (
+                len(message) == MAX_TEST_FAILURE_LINES
+                or not stripped
+                or stripped == line
+                or (message and len(line) - len(stripped) < indentation)
+                or STACK_TRACE_LINE_RE.match(line)
+                or GRADLE_TEST_RESULT_RE.match(stripped)
+            ):
+                end = i
+                break
+            if not message:
+                indentation = len(line) - len(stripped)
+            message.append(stripped.rstrip())
+        if len(message) == 1 and EXCEPTION_CLASS_RE.fullmatch(message[0]):
+            location = test_class_frame_location(test.cls, following[end:])
+            if location:
+                message.append(f"at {location}")
+        name = f"{test.cls} > {test.rest}"
+        return (f"{name}: {' '.join(message)}" if message else name)[:300]
+
+    # The first test of each class that failed, in the order of their first failures.
+    firsts: dict[str, GradleTest] = {}
+    for test in sorted(first_failures, key=first_failures.__getitem__):
+        firsts.setdefault(test.cls, test)
+    return [failure_text(test) for test in firsts.values()]
 
 
 def test_class_frame_location(cls: str, lines: list[str]) -> str | None:
@@ -3448,8 +3473,15 @@ class LogExamination(NamedTuple):
             or None if gradle is None or if the log shows no failed test.
         hooks: the pre-commit or prek hooks that failed, as failed_hooks returns them,
             or None if the log shows no failed hook.
-        test_failure: the first test that failed, and its failure message, as
-            first_test_failure returns them, or None if tests is None.
+        test_failure: the first test that failed, and its failure message, as the
+            first element of the list that first_test_failures returns, or None if tests
+            is None.
+        other_class_failures: for each other class of which some test failed, the first
+            test of the class that failed, and its failure message, as the other elements
+            of the list that first_test_failures returns, but at most
+            MAX_OTHER_CLASS_FAILURES of them, such as ("SideEffectsOnlyTest > run[...]:
+            java.lang.AssertionError: 146 out of 146 expected diagnostics were found.",);
+            or () if tests is None.  A failure of each class can have its own cause.
         last_change: the commit that last changed the line of error, as
             error_line_last_change returns it, such as one whose description is "commit
             d3cf9464bf (Fix a bug) last changed line 12", or None if error is None, if
@@ -3471,7 +3503,20 @@ class LogExamination(NamedTuple):
     hooks: str | None = None
     test_failure: str | None = None
     last_change: LineLastChange | None = None
+    other_class_failures: tuple[str, ...] = ()
     crash: str | None = None
+
+    def print_test_failures(self) -> None:
+        """Print test_failure and other_class_failures, each on its own line.
+
+        The line of test_failure starts with "    first test failure: ", and the line of
+        each element of other_class_failures starts with "    first failure of another
+        test class: ".  This prints nothing if test_failure is None.
+        """
+        if self.test_failure:
+            print(f"    first test failure: {self.test_failure}")
+        for failure in self.other_class_failures:
+            print(f"    first failure of another test class: {failure}")
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -3592,13 +3637,22 @@ def examine_log(log: str) -> LogExamination:
     else:
         transient = transient_reason(lines)
     hooks = failed_hooks(lines)
-    test_failure = (
-        first_test_failure([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
+    test_failures = (
+        first_test_failures([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
         if tests
-        else None
+        else []
     )
     return LogExamination(
-        transient, formatting, error, gradle, lint_diff, tests, hooks, test_failure, crash=crash
+        transient,
+        formatting,
+        error,
+        gradle,
+        lint_diff,
+        tests,
+        hooks,
+        test_failures[0] if test_failures else None,
+        crash=crash,
+        other_class_failures=tuple(test_failures[1 : 1 + MAX_OTHER_CLASS_FAILURES]),
     )
 
 
@@ -4898,8 +4952,8 @@ def classify(files: list[str]) -> int:
     transient" followed by the suffix that LogExamination.not_transient_suffix returns,
     as in "FILE: not transient; formatting check failed: The following files had format
     violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  If LogExamination.test_failure is not None, it follows on another line,
-    after "    first test failure: ".  For any other log, this prints nothing.
+    symbol".  Then this prints the lines of LogExamination.print_test_failures, if any.
+    For any other log, this prints nothing.
 
     Args:
         files: a list of the names of log files, in which "-" means standard input; an
@@ -4926,8 +4980,7 @@ def classify(files: list[str]) -> int:
         suffix = examination.not_transient_suffix()
         if suffix:
             print(f"{name}: not transient{suffix}")
-        if examination.test_failure:
-            print(f"    first test failure: {examination.test_failure}")
+        examination.print_test_failures()
     return status
 
 
@@ -4974,12 +5027,15 @@ class ReportedFailure(NamedTuple):
             extracts.
         test_failure: the first test that failed, as LogExamination.test_failure, or
             None if no test failed.
+        other_class_failures: the first failed test of each other class, as
+            LogExamination.other_class_failures.
     """
 
     header: str
     timed_out: bool
     suffix: str
     test_failure: str | None
+    other_class_failures: tuple[str, ...]
 
     def build(self) -> str:
         """Return the name of the job's build: header without its URL and commit.
@@ -5359,8 +5415,8 @@ class Rerunner:
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
-        same_failure_note returns, if any.  If examination.test_failure is not None, it
-        follows on another line, after "    first test failure: ".  If `last_success`
+        same_failure_note returns, if any.  The lines of
+        LogExamination.print_test_failures follow, if any.  If `last_success`
         returns a line, it follows on another line, after "    ", as in "    last
         succeeded at commit 2b7f55687 (2 tested commits earlier; skipped or cancelled at
         the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
@@ -5419,8 +5475,7 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
-        if examination.test_failure:
-            print(f"    first test failure: {examination.test_failure}")
+        examination.print_test_failures()
         if last_success is not None:
             try:
                 line = last_success()
@@ -5473,6 +5528,7 @@ class Rerunner:
             timed_out,
             examination._replace(last_change=None).not_transient_suffix(),
             examination.test_failure,
+            examination.other_class_failures,
         )
         earlier = self.reported_failures.setdefault((self.commit, job), [])
         same = next(

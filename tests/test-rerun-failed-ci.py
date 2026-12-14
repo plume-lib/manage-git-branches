@@ -1244,6 +1244,28 @@ class ClassifyTest(unittest.TestCase):
             ),
         )
 
+    def test_first_failure_of_another_test_class(self) -> None:
+        """A log of failed Gradle tests of two classes yields the first failure of each class."""
+        log = (
+            "ATest > t() FAILED\n    a1\nATest > u() FAILED\n    a2\n"
+            "BTest > t() FAILED\n    b1\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        self.assertEqual(
+            self.classify(log),
+            (
+                1,
+                (
+                    "not transient; Gradle task :test failed: There were failing tests.;"
+                    " failed tests: ATest.t, ATest.u, BTest.t\n"
+                    "    first test failure: ATest > t(): a1\n"
+                    "    first failure of another test class: BTest > t(): b1"
+                ),
+            ),
+        )
+
     def test_gradle_failure(self) -> None:
         """A log of a failed Gradle build yields the task that failed and the first error."""
         log = (
@@ -5029,6 +5051,47 @@ class ExamineLogTest(unittest.TestCase):
         ]:
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).test_failure, expected)
+
+    def test_other_class_failures(self) -> None:
+        """examine_log names the first failed test of each other class, up to a limit."""
+        report = (
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        for log, expected_first, expected_others in [
+            # A single failed class yields no other class.
+            (
+                "ATest > t() FAILED\n    a\nATest > u() FAILED\n    b\n" + report,
+                "ATest > t(): a",
+                (),
+            ),
+            # The classes are in the order of their first failures, and a class appears
+            # once, with its first failed test.
+            (
+                (
+                    "BTest > t() FAILED\n    b1\nATest > t() FAILED\n    a1\n"
+                    "BTest > u() FAILED\n    b2\nCTest > t() FAILED\n    c1\n" + report
+                ),
+                "BTest > t(): b1",
+                ("ATest > t(): a1", "CTest > t(): c1"),
+            ),
+            # examine_log names at most MAX_OTHER_CLASS_FAILURES other classes.
+            (
+                "".join(f"T{i}Test > t() FAILED\n    m{i}\n" for i in range(6)) + report,
+                "T0Test > t(): m0",
+                tuple(
+                    f"T{i}Test > t(): m{i}"
+                    for i in range(1, 1 + rerun_failed_ci.MAX_OTHER_CLASS_FAILURES)
+                ),
+            ),
+            # examine_log names no class if Gradle reports no failure.
+            ("ATest > t() FAILED\n    a\nBTest > t() FAILED\n    b\nBUILD SUCCESSFUL", None, ()),
+        ]:
+            with self.subTest(log=log):
+                examination = rerun_failed_ci.examine_log(log)
+                self.assertEqual(examination.test_failure, expected_first)
+                self.assertEqual(examination.other_class_failures, expected_others)
 
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
