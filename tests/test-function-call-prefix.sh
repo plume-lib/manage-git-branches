@@ -108,7 +108,12 @@ if [ "${status}" -ne 0 ]; then
 ${SCRIPT_NAME}: To fix such a call, if the function runs a command, pass the
 assignment to that command through env, as in
 "some_function env VAR=value command ...".  Otherwise, set the variable before
-the call and restore it after, or make the call in a subshell.
+the call and restore it after, or make the call in a subshell, as in
+"(VAR=value && some_function ...)".  For a call in a subshell, shellcheck
+reports SC2030 at the assignment and SC2031 at a later read of the variable;
+suppress each with a directive whose justification says that the subshell
+confines the assignment, as in
+"# shellcheck disable=SC2030 # The subshell confines this assignment."
 EOF
 fi
 

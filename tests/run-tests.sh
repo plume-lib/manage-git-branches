@@ -4,6 +4,10 @@
 # `test-`; it passes if it exits with status 0.  A test whose name ends in `.py`
 # is run by `python3`; any other test must be executable and is run directly.
 #
+# Each test starts in an empty directory of its own, outside any git
+# repository, so that a test that runs a command in its current directory, as
+# `git -C ""` does, cannot change the repository that holds this script.
+#
 # The tests run in parallel, JOBS at a time (by default, the number of
 # processors).  As each test finishes, this script prints a line that says
 # whether it passed.  After every test has finished, this script prints the
@@ -36,8 +40,8 @@ case "${jobs}" in
     ;;
 esac
 
-# Holds, for each test TEST, its output in TEST.log and its exit status in
-# TEST.status.
+# Holds, for each test TEST, its output in TEST.log, its exit status in
+# TEST.status, and the directory TEST.cwd in which it starts.
 LOG_DIR="$(mktemp -d)"
 trap 'rm -rf "${LOG_DIR}"' EXIT
 trap 'rm -rf "${LOG_DIR}"; trap - INT; kill -s INT "$$"' INT
@@ -63,8 +67,9 @@ for test_script_absolute in "${TESTS_DIR}"/test-*; do
 done
 
 # A shell script that runs one test.  Its arguments are this directory, the log
-# directory, and the test.  It saves the test's output and exit status in the
-# log directory, and it prints a line that says whether the test passed.
+# directory, and the test.  It runs the test in a new directory within the log
+# directory, saves the test's output and exit status in the log directory, and
+# prints a line that says whether the test passed.
 # shellcheck disable=SC2016 # The shell that xargs starts expands the variables.
 RUN_TEST='
   tests_dir="$1"
@@ -74,7 +79,9 @@ RUN_TEST='
     *.py) set -- python3 "${tests_dir}/${test_script}" ;;
     *) set -- "${tests_dir}/${test_script}" ;;
   esac
-  if "$@" > "${log_dir}/${test_script}.log" 2>&1 < /dev/null; then
+  if mkdir -- "${log_dir}/${test_script}.cwd" \
+    && cd -- "${log_dir}/${test_script}.cwd" \
+    && "$@" > "${log_dir}/${test_script}.log" 2>&1 < /dev/null; then
     test_status=0
     echo "Passed: ${test_script}"
   else

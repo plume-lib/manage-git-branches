@@ -135,6 +135,14 @@ add_unpushed_commit() {
   git -C "$1" reset -q --hard HEAD~1
 }
 
+## Usage: make_nested_clone DIRECTORY
+## Clones the remote's `main` into DIRECTORY/deps/inner, and prints the new
+## clone's directory.
+make_nested_clone() {
+  git clone -q -b main "${remote}" "$1/deps/inner"
+  printf '%s\n' "$1/deps/inner"
+}
+
 ## Usage: squash_merge DIRECTORY
 ## Squash-merges the HEAD of DIRECTORY into the remote's `main`, as landing a
 ## pull request does, and fetches the result into DIRECTORY.
@@ -1192,19 +1200,95 @@ run_command 'a linked worktree whose nested worktree is gone' 0 \
 check_gone 'a linked worktree whose nested worktree is gone' \
   "${work}/myrepo-branch-wtouter"
 
+# A linked worktree that contains worktrees in an ignored build directory, as
+# a build that checks out other commits makes:  each nested worktree with a
+# detached HEAD on a commit that a branch holds is removed, and then the outer
+# one.  A nested worktree with an untracked file that its working tree does
+# not ignore, or with a commit that nothing else holds, is not removed, and
+# neither is the outer one.  A refusal removes no build worktree, not even
+# one that could go.  A nested worktree on a branch is not build output, even
+# in an ignored directory such as `.claude/worktrees`.
+git -C "${wthost}" worktree add -q -b wtbuild "${work}/myrepo-branch-wtbuild"
+mark_created wtbuild
+echo 'build/' > "${work}/myrepo-branch-wtbuild/.gitignore"
+git -C "${wthost}" worktree add -q --detach "${work}/myrepo-branch-wtbuild/build/jdk1" wtbuild
+git -C "${wthost}" worktree add -q --detach "${work}/myrepo-branch-wtbuild/build/jdk2" wtbuild
+echo 'scratch' > "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
+run_command 'a build worktree with an untracked file' 1 "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree with an untracked file' "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
+check_present 'a build worktree with an untracked file' "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_message 'a build worktree with an untracked file' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+rm -f "${work}/myrepo-branch-wtbuild/build/jdk2/notes.txt"
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" commit -q --allow-empty -m 'Unheld commit'
+run_command 'a build worktree with an unheld commit' 1 "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree with an unheld commit' "${work}/myrepo-branch-wtbuild/build/jdk2"
+run_command 'a build worktree with an unheld commit, with --force' 1 --force \
+  "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree with an unheld commit, with --force' \
+  "${work}/myrepo-branch-wtbuild/build/jdk2"
+check_message 'a build worktree with an unheld commit, with --force' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" checkout -q --detach wtbuild
+echo 'uncommitted' >> "${work}/myrepo-branch-wtbuild/file.txt"
+run_command 'build worktrees in a dirty linked worktree' 1 "${work}/myrepo-branch-wtbuild"
+check_present 'build worktrees in a dirty linked worktree' "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_present 'build worktrees in a dirty linked worktree' "${work}/myrepo-branch-wtbuild/build/jdk2"
+check_message 'build worktrees in a dirty linked worktree' 'have uncommitted changes'
+git -C "${work}/myrepo-branch-wtbuild" checkout -q -- file.txt
+echo '.claude/' >> "${work}/myrepo-branch-wtbuild/.gitignore"
+git -C "${wthost}" worktree add -q -b wtagent \
+  "${work}/myrepo-branch-wtbuild/.claude/worktrees/agent" wtbuild
+mark_created wtagent
+run_command 'an ignored nested worktree on a branch' 1 "${work}/myrepo-branch-wtbuild"
+check_present 'an ignored nested worktree on a branch' \
+  "${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
+check_present 'an ignored nested worktree on a branch' "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_message 'an ignored nested worktree on a branch' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
+run_command 'an ignored nested worktree on a branch, by name' 0 \
+  "${work}/myrepo-branch-wtbuild/.claude/worktrees/agent"
+# A `--force` flag waives no check of a build worktree, so a build worktree
+# that contains a clone with an unpushed commit is not build output, and a
+# refusal removes no other build worktree.
+printf 'deps/\n.gitignore\n' > "${work}/myrepo-branch-wtbuild/build/jdk2/.gitignore"
+wtbuild_inner="$(make_nested_clone "${work}/myrepo-branch-wtbuild/build/jdk2")"
+add_unpushed_commit "${wtbuild_inner}"
+run_command 'a build worktree that contains a clone, with --force-unpushed' 1 \
+  --force-unpushed "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree that contains a clone, with --force-unpushed' \
+  "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_present 'a build worktree that contains a clone, with --force-unpushed' \
+  "${wtbuild_inner}"
+check_message 'a build worktree that contains a clone, with --force-unpushed' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+rm -rf "${work}/myrepo-branch-wtbuild/build/jdk2/deps" \
+  "${work}/myrepo-branch-wtbuild/build/jdk2/.gitignore"
+# A build worktree in which an operation is in progress, such as a bisection,
+# is somebody's work, though its HEAD is detached and its working tree clean.
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" bisect start > /dev/null
+run_command 'a build worktree in which a bisection is in progress' 1 \
+  "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree in which a bisection is in progress' \
+  "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_message 'a build worktree in which a bisection is in progress' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" bisect reset > /dev/null 2>&1
+# A build worktree nested in another build worktree goes with it.
+printf 'build/\n.gitignore\n' > "${work}/myrepo-branch-wtbuild/build/jdk1/.gitignore"
+git -C "${wthost}" worktree add -q --detach \
+  "${work}/myrepo-branch-wtbuild/build/jdk1/build/inner" wtbuild
+run_command 'a linked worktree that contains build worktrees' 0 "${work}/myrepo-branch-wtbuild"
+check_gone 'a linked worktree that contains build worktrees' "${work}/myrepo-branch-wtbuild"
+if git -C "${wthost}" worktree list --porcelain | grep -q -F "${work}/myrepo-branch-wtbuild/build/"; then
+  fail "a linked worktree that contains build worktrees: a build worktree is still registered"
+fi
+
 # A clone nested in a branch directory, such as one in an ignored directory,
 # is an untracked directory to the checks of the outer directory's own
 # repository.  Each nested clone is checked as if it were named, so removing
 # the outer directory is refused while a nested clone holds a commit that no
 # other ref holds, and `--force-unpushed` waives that refusal.
-
-## Usage: make_nested_clone DIRECTORY
-## Clones the remote's `main` into DIRECTORY/deps/inner, and prints the new
-## clone's directory.
-make_nested_clone() {
-  git clone -q -b main "${remote}" "$1/deps/inner"
-  printf '%s\n' "$1/deps/inner"
-}
 
 git -C "${work}/seed" push -q origin main:refs/heads/nestedclone
 nestedclone="$(make_clone nestedclone)"
