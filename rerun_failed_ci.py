@@ -390,12 +390,15 @@ diagnostics in " suffix, if any) this command writes "; commit ", the first 10
 hexadecimal digits of the hash of the commit that last changed the line that the error
 names, that commit's subject in parentheses, " last changed line ", and the line number,
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
-d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git log -L` on
-the commit that the job built to learn which commit last changed the line.  The suffix
-tells a reader whether the pull request's own commits caused the error, or another
-commit did, such as one that the pull request's branch merged from another branch.  If
-the error names its file by a relative name, without a ".." component, of a file in the
-built commit's tree, that is the file.  Otherwise, the file is the one in the tree whose
+d3cf9464bf (Rename foo to bar) last changed line 12".  If that commit added the line,
+rather than changing a line that an earlier commit added, then " added line " replaces "
+last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  This
+command runs `git log -L` on the commit that the job built to learn which commit last
+changed the line, and whether it added the line.  The suffix tells a reader whether the
+pull request's own commits caused the error, or another commit did, such as one that
+the pull request's branch merged from another branch.  If the error names its file by a
+relative name, without a ".." component, of a file in the built commit's tree, that is
+the file.  Otherwise, the file is the one in the tree whose
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
@@ -490,7 +493,12 @@ it issued a warning and the -Werror command-line option was given (as in "error:
 warnings found and -Werror specified"), then the first compiler warning in the report
 replaces the first of the report's details, as in "  build: not transient; Gradle task
 :compileJava failed: /src/A.java:12: warning: [ReferenceEquality] Comparison using
-reference equality instead of value equality".  If the report names no task, the suffix
+reference equality instead of value equality".  Gradle's report can omit some of the
+compiler's diagnostics, such as a warning, so if the compiler's counts of errors and
+warnings in the report, such as "2 errors" and "1 warning", exceed the diagnostics that
+the line shows, then "; the compiler reported " and the counts follow, as in "; the
+compiler reported 2 errors, 1 warning".  Such a count shows a diagnostic that the line
+does not, such as a warning that -Werror made an error.  If the report names no task, the suffix
 is "; Gradle build failed: " and the report's first line.  This suffix follows
 any "; formatting check failed: ", "; error: ", and "; Checker Framework crashed: "
 suffixes.
@@ -532,8 +540,12 @@ by the line in which `git-clone-related` (from https://github.com/plume-lib/git-
 and it learns the commit from the later line in which `git-clone-related` reports the
 commit that the clone's directory is at.  If the log shows no such later line, then the
 line names the repository's branch instead of its commit, as in "typetools/jdk (branch
-master)".  For a GitHub Actions job, this command reads the job's whole log; for an
-Azure Pipelines or CircleCI job, it reads only the log of the job's failed steps.  For a
+master)".  If the file that the job's error names is in the directory of one of those
+clones, as an absolute file name such as "/tmp/plume-util/src/A.java" is in a clone into
+"/tmp/plume-util", then a line says so, as in "    error is in a file of
+plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
+this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
+only the log of the job's failed steps.  For a
 GitHub Actions job that cloned other repositories, a line then gives the result of the
 latest job of the same name on the repository's default branch, among the latest 5
 completed runs of the same workflow there, as in "    on master, the latest
@@ -570,6 +582,15 @@ without its URL, as in "GitHub Actions workflow run CI", or with its URL if the 
 own build has the same name, as when a GitHub Actions workflow runs on both push and
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
+
+If the first failed test of a job is a test that the pull request added, then a line
+follows the "    first test failure: " line that names the commit of the pull request
+that added the test, as in "    ValueTest.testFoo was added by commit 28a43d2b9 (Test a
+misnamed class), which the base branch does not hold".  The test then fails because of
+the pull request's own commits, not because of a commit that a merge brought in from the
+base branch.  This command finds that commit with git, in the repository of the current
+directory, only for a test whose method it can find declared in a Java file named for the
+test's class.
 
 A job can fail at a commit after it was skipped or cancelled at several earlier commits,
 as when another job that it needs failed there, so the commit before the failed one is
@@ -1006,6 +1027,9 @@ LINE_NUMBER_RE = re.compile(r":\s?[(\[]?(?P<line>\d+)")
 # Matches a full commit hash (SHA-1 or SHA-256), as in "d3cf9464bf...", which a CI
 # service reports for the commit that a job built.
 COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Matches the header of a hunk of a diff that removes no line of the old file, as
+# "@@ -1006,0 +1023,1 @@" does, at the start of a line.
+ADDED_LINE_HUNK_RE = re.compile(r"^@@ -\d+,0 \+", re.MULTILINE)
 # Matches the drive letter at the start of a Windows file name in which "/" separates
 # directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
 WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
@@ -1162,6 +1186,10 @@ LAST_SUCCESS_PAGES = 3
 # the -Werror command-line option was given, as in "error: warnings found and -Werror
 # specified" or, from Maven, "[ERROR] warnings found and -Werror specified".
 WERROR_RE = re.compile(r"warnings found and -Werror specified")
+# Matches a line in which javac reports how many errors or how many warnings it issued,
+# as in "2 errors" or "1 warning".  Group 1 is the number, and group 2 is "error" or
+# "warning".
+COMPILER_COUNT_RE = re.compile(r"(\d+) (error|warning)s?")
 # Matches a line that contains a javac warning or error, such as "Foo.java:5: error:
 # cannot find symbol", "[WARNING] /a/b/Foo.java:[5,13] [deprecation] ...", as Maven
 # reports a diagnostic, or "warning: [options] source value 8 is obsolete", which names
@@ -2931,9 +2959,18 @@ def gradle_failure(lines: list[str]) -> str | None:
         not, which reports a warning that -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
-        to 300 characters.  None if there is no such block, if the block has only
-        blank lines, or if a later run of Gradle succeeded, as shown by a line after the
-        report that GRADLE_SUCCESS_RE matches.
+        to 300 characters.  If the detail is a compiler error or warning, and the
+        block's lines in which the compiler reports how many errors and warnings it
+        issued, such as "2 errors" and "1 warning", count more diagnostics than the
+        detail accounts for (one error, or under -Werror, one warning and the error that
+        reports that -Werror made the build fail), then the text ends with "; the
+        compiler reported " and those counts, as in "; the compiler reported 2 errors, 1
+        warning", which the truncation preserves.  Gradle's report can omit some of the
+        compiler's diagnostics, so such a count shows that the compiler issued a
+        diagnostic, such as a warning that -Werror made an error, that the text does not
+        show.  None if there is no such block, if the block has only blank lines, or if
+        a later run of Gradle succeeded, as shown by a line after the report that
+        GRADLE_SUCCESS_RE matches.
     """
     build = last_gradle_build(lines)
     report = build.report
@@ -2946,23 +2983,49 @@ def gradle_failure(lines: list[str]) -> str | None:
     task = GRADLE_FAILED_TASK_RE.match(block[0])
     summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
     details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
-    detail = (
-        next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
-        or (
-            next(
-                (
-                    line
-                    for line in details
-                    if COMPILER_WARNING_RE.match(line) and not SLOW_TYPECHECKING_RE.search(line)
-                ),
-                None,
-            )
-            if any(WERROR_RE.search(line) for line in build.output)
-            else None
+    werror = any(WERROR_RE.search(line) for line in build.output)
+    error = next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
+    warning = (
+        next(
+            (
+                line
+                for line in details
+                if COMPILER_WARNING_RE.match(line) and not SLOW_TYPECHECKING_RE.search(line)
+            ),
+            None,
         )
+        if werror and not error
+        else None
+    )
+    detail = (
+        error
+        or warning
         or next((line.removeprefix(">").strip() for line in details if line.startswith(">")), None)
     )
-    return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
+    if not detail:
+        return summary[:300]
+    # The number of errors and of warnings that the compiler reports, if the report
+    # gives them.
+    counts = {
+        match[2]: int(match[1]) for line in details if (match := COMPILER_COUNT_RE.fullmatch(line))
+    }
+    # The numbers that the detail accounts for:  one error, or under -Werror, one warning
+    # and the error that reports that -Werror made the build fail.
+    shown = {"error": 1} if error else {"error": 1, "warning": 1} if warning else None
+    # A slow.typechecking warning only shows how busy the CI machine was, so it does not
+    # count as a diagnostic that the detail hides.
+    slow = sum(
+        1
+        for line in details
+        if COMPILER_WARNING_RE.match(line) and SLOW_TYPECHECKING_RE.search(line)
+    )
+    suffix = ""
+    if shown and counts and sum(counts.values()) - slow > sum(shown.values()):
+        suffix = "; the compiler reported " + ", ".join(
+            f"{number} {kind}{'' if number == 1 else 's'}" for kind, number in counts.items()
+        )
+    text = f"{summary.rstrip('.:')}: {detail}"
+    return text[: 300 - len(suffix)] + suffix
 
 
 class GradleTest(NamedTuple):
@@ -3508,15 +3571,21 @@ class LogExamination(NamedTuple):
     other_class_failures: tuple[str, ...] = ()
     crash: str | None = None
 
-    def print_test_failures(self) -> None:
+    def print_test_failures(self, added: str | None = None) -> None:
         """Print test_failure and other_class_failures, each on its own line.
 
         The line of test_failure starts with "    first test failure: ", and the line of
         each element of other_class_failures starts with "    first failure of another
         test class: ".  This prints nothing if test_failure is None.
+
+        Args:
+            added: a line that follows the line of test_failure, after "    ", such as
+                the line that test_added_line returns, or None for no line.
         """
         if self.test_failure:
             print(f"    first test failure: {self.test_failure}")
+            if added:
+                print(f"    {added}")
         for failure in self.other_class_failures:
             print(f"    first failure of another test class: {failure}")
 
@@ -3753,8 +3822,22 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     return ClonedRepository(repository, branch, None), directory
 
 
-def cloned_repositories(log: str) -> list[ClonedRepository]:
-    """Return the repositories that the log of a CI job shows that the job cloned.
+class Clone(NamedTuple):
+    """A clone that a CI job made, as the job's log shows it.
+
+    Attributes:
+        directory: the directory into which the job cloned the repository, as the clone's
+            command names it, normalized by posixpath.normpath, such as "/tmp/plume-util"
+            or "../jdk".
+        repository: the repository that the clone holds.
+    """
+
+    directory: str
+    repository: ClonedRepository
+
+
+def clones(log: str) -> list[Clone]:
+    """Return the clones that the log of a CI job shows.
 
     A line that CLONE_COMMAND_RE matches shows a clone.  The first later line that
     CLONE_COMMIT_RE matches and that names the clone's directory, before another clone
@@ -3769,29 +3852,75 @@ def cloned_repositories(log: str) -> list[ClonedRepository]:
         log: a log of a CI job, such as its whole log.
 
     Returns:
-        The repositories, in the order of their clones, without duplicates.
+        The clones, in their order in the log, possibly with duplicates.
     """
-    clones: list[ClonedRepository] = []
+    result: list[Clone] = []
     # For each directory into which a clone's command cloned a repository and whose
-    # commit the log has not shown yet, the index of the clone in `clones`.  Each key is
+    # commit the log has not shown yet, the index of the clone in `result`.  Each key is
     # normalized by posixpath.normpath.
     pending: dict[str, int] = {}
     for line in log.splitlines():
         if command := CLONE_COMMAND_RE.search(line):
             parsed = parse_clone_command(command["args"])
             if parsed is not None:
-                clone, directory = parsed
-                directory = posixpath.normpath(directory)
-                if directory in pending:
-                    clones[pending[directory]] = clone
+                repository, directory = parsed
+                clone = Clone(posixpath.normpath(directory), repository)
+                if clone.directory in pending:
+                    result[pending[clone.directory]] = clone
                 else:
-                    pending[directory] = len(clones)
-                    clones.append(clone)
+                    pending[clone.directory] = len(result)
+                    result.append(clone)
         elif (at := CLONE_COMMIT_RE.search(line)) and (
             index := pending.pop(posixpath.normpath(at["directory"]), None)
         ) is not None:
-            clones[index] = clones[index]._replace(commit=at["commit"])
-    return list(dict.fromkeys(clones))
+            clone = result[index]
+            result[index] = clone._replace(
+                repository=clone.repository._replace(commit=at["commit"])
+            )
+    return result
+
+
+def cloned_repositories(log: str) -> list[ClonedRepository]:
+    """Return the repositories that the log of a CI job shows that the job cloned.
+
+    `clones` describes which lines of the log show a clone and its commit.
+
+    Args:
+        log: a log of a CI job, such as its whole log.
+
+    Returns:
+        The repositories, in the order of their clones, without duplicates.
+    """
+    return list(dict.fromkeys(clone.repository for clone in clones(log)))
+
+
+def clone_containing(log: str, file: str) -> ClonedRepository | None:
+    """Return the repository, of those that the job of `log` cloned, that holds `file`.
+
+    Only a clone whose directory is absolute, such as "/tmp/plume-util", can hold `file`,
+    because the log does not reliably show the directory against which a relative
+    directory, such as "../jdk", is resolved.
+
+    Args:
+        log: a log of a CI job, such as its whole log.
+        file: the name of a file, such as
+            "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
+            a compiler's diagnostic.
+
+    Returns:
+        The repository that the last clone into a directory that contains `file` holds,
+        as `clones` returns it; or None if `file` is not absolute or if no
+        clone's absolute directory contains it.
+    """
+    if not file.startswith("/"):
+        return None
+    name = posixpath.normpath(file)
+    result = None
+    for clone in clones(log):
+        directory = clone.directory
+        if posixpath.isabs(directory) and name.startswith(directory.rstrip("/") + "/"):
+            result = clone.repository
+    return result
 
 
 class SourceLocation(NamedTuple):
@@ -4009,6 +4138,10 @@ class LineLastChange(NamedTuple):
             request's branch; otherwise None.  The pull request's author is the author
             of its first commit, and two authors are the same if their email addresses,
             as .mailmap maps them, are equal regardless of case.
+        added: True if the commit added the line, rather than changing a line that an
+            earlier commit added.  A line that a pull request's own commit added, such as
+            a line of a new test, often shows that the pull request, not a commit that it
+            merged, caused the diagnostic.
     """
 
     commit: str
@@ -4016,6 +4149,7 @@ class LineLastChange(NamedTuple):
     line: int
     in_base: bool = False
     other_author: str | None = None
+    added: bool = False
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -4023,7 +4157,9 @@ class LineLastChange(NamedTuple):
         Returns:
             "commit ", the first 10 hexadecimal digits of the commit's hash, the subject
             in parentheses, " last changed line ", and the line number, as in "commit
-            d3cf9464bf (Fix a bug) last changed line 12".  If in_base is True, then ",
+            d3cf9464bf (Fix a bug) last changed line 12".  If added is True, then "
+            added line " replaces " last changed line ", as in "commit d3cf9464bf (Add a
+            test) added line 12".  If in_base is True, then ",
             which the pull request's base branch holds," follows the subject, and ", so
             the pull request does not change that line" follows the line number, as in
             "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
@@ -4033,16 +4169,17 @@ class LineLastChange(NamedTuple):
             bug), by Jane Doe rather than by the pull request's author, last changed line
             12".
         """
+        verb = "added" if self.added else "last changed"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
-                f" than by the pull request's author, last changed line {self.line}"
+                f" than by the pull request's author, {verb} line {self.line}"
             )
         if not self.in_base:
-            return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
+            return f"commit {self.commit[:10]} ({self.subject}) {verb} line {self.line}"
         return (
             f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
-            f" branch holds, last changed line {self.line}, so the pull request does not"
+            f" branch holds, {verb} line {self.line}, so the pull request does not"
             " change that line"
         )
 
@@ -4127,7 +4264,7 @@ def error_line_last_change(
     # `git log -L` resolves the file's name from the current directory.
     output = git_output(
         [
-            *("-C", top_level, "log", "-1", "--no-show-signature"),
+            *("-C", top_level, "log", "-1", "--no-show-signature", "--no-color"),
             *("--format=%H%x00%P%x00%aE%x00%an%x00%s", "-L", f"{line},{line}:{path}", commit),
         ]
     )
@@ -4135,7 +4272,11 @@ def error_line_last_change(
         return None
     # The first line holds the commit's hash, its parents' hashes, its author's email
     # address (as .mailmap maps it) and name, and its subject; the diff of the line follows.
-    hash_, parents, email, author, summary = output.split("\n", 1)[0].split("\0", 4)
+    header, _, diff = output.partition("\n")
+    hash_, parents, email, author, summary = header.split("\0", 4)
+    # The commit added the line if the hunk of the line's diff replaces no line of the
+    # parent, as "@@ -1006,0 +1023,1 @@" does.
+    added = ADDED_LINE_HUNK_RE.search(diff) is not None
     # A commit without parents is a root commit, which did last change the line, or the
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
@@ -4170,7 +4311,137 @@ def error_line_last_change(
         )
         if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
             other_author = author
-    return LineLastChange(hash_, summary, line, in_base, other_author)
+    return LineLastChange(hash_, summary, line, in_base, other_author, added)
+
+
+def git_tree_contains(commit: str, text: str, pathspec: str) -> bool | None:
+    """Return True if a file of `commit` that `pathspec` matches contains `text`.
+
+    `git grep`, run in the current directory, searches the files.  Like git_output, this
+    does not let git prompt for credentials or fetch an object that a partial clone lacks.
+
+    Args:
+        commit: the full hash of a commit, such as "d3cf9464bf...".
+        text: the text to search for, such as "void testFoo(".
+        pathspec: a git pathspec, such as ":(glob)**/ValueTest.java".
+
+    Returns:
+        True if some file contains `text`, False if no file does, or None if git cannot
+        be run, runs longer than GIT_TIMEOUT seconds, or cannot read a file that it
+        searches.  If git cannot read a file, it still exits with status 1, as when it
+        finds no match, but it writes an error message.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "grep", "-q", "-F", "-e", text, commit, "--", pathspec],
+            capture_output=True,
+            check=False,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return True
+    return False if result.returncode == 1 and not result.stderr else None
+
+
+# Matches the start of the description of a failed test, as first_test_failures returns it,
+# such as "org.example.ValueTest > testFoo()" in "org.example.ValueTest > testFoo():
+# java.lang.AssertionError", and captures the simple name of the test's class, such as
+# "ValueTest", as "cls" and the name of the test's method, such as "testFoo", as "method".
+TEST_FAILURE_METHOD_RE = re.compile(
+    r"(?:[\w$]+\.)*(?P<cls>[A-Za-z_$][\w$]*) > (?P<method>[A-Za-z_$][\w$]*)(?:\(\))?(?::|$)"
+)
+
+
+def test_added_line(
+    test_failure: str,
+    commit: str,
+    get_merged_base: Callable[[], str | None] | None,
+    get_base: Callable[[], str | None] | None,
+) -> str | None:
+    """Return the line that says which commit of a pull request added the test of `test_failure`.
+
+    The test's method is declared, as in "void testFoo(", in a file whose name is the
+    simple name of the test's class followed by ".java", as in "ValueTest.java".  The
+    base commit is the commit that `get_merged_base` returns, if `get_merged_base` is not
+    None, and otherwise the commit that `get_base` returns.  The pull request added the
+    test if the base commit has no such declaration and `commit` has one.  The commit
+    that added it is the oldest of the pull request's own commits that changes the
+    number of such declarations, as `git log -S` finds, in the repository of the current
+    directory.  The pull request's own commits are the commits other than merges that
+    `commit` descends from through first parents and that the base commit does not
+    hold.  A failed test that the pull request added fails because of the pull
+    request's own commits, not because of a commit that a merge brought in from the base
+    branch or from another branch.  A call of `get_merged_base` can be costly, so this
+    calls it only if the clone is not shallow.
+
+    Args:
+        test_failure: the first test that failed, and its failure message, as
+            LogExamination.test_failure holds them, such as "ValueTest > testFoo:
+            java.lang.AssertionError".
+        commit: the full hash of the commit that the CI job built, or of the head commit
+            that the job merged into the commit that `get_merged_base` returns, such as
+            "d3cf9464bf...".
+        get_merged_base: a function of no arguments that returns the full hash of the
+            commit into which the CI job merged `commit`, such as "95251ff41f...", or
+            None if it cannot tell which commit; or None if the job built `commit`
+            itself.
+        get_base: a function of no arguments that returns the full hash of the head
+            commit of the base branch of the pull request that the CI job tested, such
+            as "95251ff41f...", or None if it cannot tell which commit; or None if the
+            job tested no pull request.
+
+    Returns:
+        "CLASS.METHOD was added by commit HASH (SUBJECT), which the base branch does not
+        hold", where CLASS is the simple name of the test's class and HASH is the first
+        SHORT_SHA_LENGTH characters of the commit's hash, as in "ValueTest.testFoo was
+        added by commit 28a43d2b9 (Test a misnamed class), which the base branch does
+        not hold"; or None if `test_failure` names no method, if `commit` or the base
+        commit is not a full commit hash, if the clone is shallow, if the repository
+        does not hold the base commit, if the base commit declares the method, if
+        `commit` does not, if git fails, or if none of the pull request's own commits
+        changes the number of declarations, as when a merge brought the test in.
+    """
+    match = TEST_FAILURE_METHOD_RE.match(test_failure)
+    if match is None or not COMMIT_HASH_RE.fullmatch(commit):
+        return None
+    get_tested_base = get_merged_base if get_merged_base is not None else get_base
+    if get_tested_base is None:
+        return None
+    # In a shallow clone, `git log -S` treats each commit at the clone's boundary as a
+    # root commit, whose diff adds every file, so it can name the wrong commit.
+    if git_output(["rev-parse", "--is-shallow-repository"]) != "false\n":
+        return None
+    base = get_tested_base()
+    if base is None or not COMMIT_HASH_RE.fullmatch(base):
+        return None
+    if git_output(["cat-file", "-e", f"{base}^{{commit}}"]) is None:
+        return None
+    declaration = f"void {match['method']}("
+    pathspec = f":(glob)**/{match['cls']}.java"
+    if git_tree_contains(base, declaration, pathspec) is not False:
+        return None
+    if git_tree_contains(commit, declaration, pathspec) is not True:
+        return None
+    # `--first-parent` and `--no-merges` restrict the search to the pull request's own
+    # commits, as error_line_last_change does.
+    output = git_output(
+        [
+            *("log", "--no-show-signature", "--first-parent", "--no-merges", "--reverse"),
+            *("--format=%H%x00%s", "-S", declaration, f"{base}..{commit}", "--", pathspec),
+        ]
+    )
+    if not output:
+        return None
+    hash_, summary = output.split("\n", 1)[0].split("\0", 1)
+    return (
+        f"{match['cls']}.{match['method']} was added by commit"
+        f" {hash_[:SHORT_SHA_LENGTH]} ({summary}), which the base branch does not hold"
+    )
 
 
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
@@ -5418,7 +5689,10 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  The lines of
-        LogExamination.print_test_failures follow, if any.  If `last_success`
+        LogExamination.print_test_failures follow, if any; if `commit` is not None and
+        test_added_line returns a line for examination.test_failure, `commit`,
+        `get_merged_base`, and pr_base, that line follows the line of
+        examination.test_failure, after "    ".  If `last_success`
         returns a line, it follows on another line, after "    ", as in "    last
         succeeded at commit 2b7f55687 (2 tested commits earlier; skipped or cancelled at
         the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
@@ -5431,8 +5705,13 @@ class Rerunner:
         ClonedRepository.description returns it, separated by ", ", as in "    cloned:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
-        the job built, made the job fail.  Then, if `get_default_branch_result` is not
-        None and returns a line, that line follows, after "    ".
+        the job built, made the job fail.  If the file that examination.error names is
+        in the directory of one of those clones, as clone_containing determines, then a
+        line follows that starts with "    error is in a file of " and gives that
+        repository's description, followed by ", which the job cloned", as in "    error
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  Then,
+        if `get_default_branch_result` is not None and returns a line, that line
+        follows, after "    ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -5465,6 +5744,9 @@ class Rerunner:
                 only if the job cloned other repositories, because it asks the CI
                 service.
         """
+        if get_merged_base is not None:
+            # Both error_line_last_change and test_added_line can call it.
+            get_merged_base = functools.cache(get_merged_base)
         if commit and examination.error:
             examination = examination._replace(
                 last_change=error_line_last_change(
@@ -5477,7 +5759,12 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
-        examination.print_test_failures()
+        added = (
+            test_added_line(examination.test_failure, commit, get_merged_base, self.pr_base)
+            if commit and examination.test_failure
+            else None
+        )
+        examination.print_test_failures(added)
         if last_success is not None:
             try:
                 line = last_success()
@@ -5489,6 +5776,12 @@ class Rerunner:
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
+            location = (
+                SourceLocation.from_diagnostic(examination.error) if examination.error else None
+            )
+            clone = clone_containing(log, location.file) if log and location else None
+            if clone:
+                print(f"    error is in a file of {clone.description()}, which the job cloned")
             default_branch_result = (
                 get_default_branch_result() if get_default_branch_result else None
             )

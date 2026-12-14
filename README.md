@@ -693,6 +693,9 @@ The commands are:
   line also names the commit that last changed the line of the error, as in
   "; commit d3cf9464bf (Rename foo to bar) last changed line 12", so that a
   reader can tell whether the pull request's own commits caused the error.
+  If that commit added the line, rather than changing it, the line says
+  "added line" instead, as in "; commit 4f1c2a7e90 (Add a test) added line
+  12".
   If that commit is one of the pull request's own commits and its author
   did not write the pull request's first commit, the line names the author
   too, as in "; commit 2273347509 (Add a test), by Jane Doe rather than by
@@ -747,7 +750,11 @@ The commands are:
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
   31627429c, typetools/jdk at f5258d178", so that a reader can tell whether
-  a change in a cloned repository made the job fail.  For a GitHub Actions
+  a change in a cloned repository made the job fail.  If the file that the
+  job's error names is in one of those clones, as an absolute file name such
+  as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
+  a line says so, as in "    error is in a file of plume-lib/plume-util at
+  31627429c, which the job cloned".  For a GitHub Actions
   job, another line gives the result of the latest job of the same name on
   the default branch, as in "    on master, the latest plume_lib_jdk25
   succeeded (commit 57e7305c6, 2026-12-12)".

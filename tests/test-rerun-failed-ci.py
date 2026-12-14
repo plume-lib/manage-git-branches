@@ -4615,7 +4615,43 @@ class ExamineLogTest(unittest.TestCase):
                     "  /src/A.java:3: warning: [deprecation] f() is deprecated\n"
                     f"  {compiler_error}\n  2 errors\n\n* Try:\n> Run with --scan."
                 ),
-                f"Gradle task :framework:checkInterning failed: {compiler_error}",
+                (
+                    f"Gradle task :framework:checkInterning failed: {compiler_error}; the"
+                    " compiler reported 2 errors"
+                ),
+            ),
+            # Under -Werror, the report quotes an error but not a warning that -Werror made
+            # an error; the compiler's counts show the warning, as in a GitHub Actions job
+            # of typetools/checker-framework.
+            (
+                (
+                    "/src/B.java:2222: warning: [interning:unnecessary.equals] use of .equals"
+                    " can be safely replaced by ==/!=\n"
+                    "error: warnings found and -Werror specified\n\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':framework:checkInterning'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    f"  {compiler_error}\n        return previous == right;\n"
+                    "               ^\n  2 errors\n  1 warning\n\n* Try:"
+                ),
+                (
+                    f"Gradle task :framework:checkInterning failed: {compiler_error}; the"
+                    " compiler reported 2 errors, 1 warning"
+                ),
+            ),
+            # The detail is truncated, but not the compiler's counts.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    f"  /src/A.java:1: error: {'x' * 400}\n  3 errors\n\n* Try:"
+                ),
+                (
+                    f"{'Gradle task :compileJava failed: /src/A.java:1: error: ' + 'x' * 400}"[
+                        : 300 - len("; the compiler reported 3 errors")
+                    ]
+                    + "; the compiler reported 3 errors"
+                ),
             ),
             # A warning that -Werror made an error is the detail, as in a CircleCI job of
             # randoop/randoop.
@@ -4635,7 +4671,8 @@ class ExamineLogTest(unittest.TestCase):
                 f"Gradle task :compileJava failed: {werror_warning}",
             ),
             # A slow.typechecking warning, which only shows how busy the CI machine was, is
-            # not the detail when another warning made the build fail under -Werror.
+            # not the detail when another warning made the build fail under -Werror, and it
+            # does not count as a hidden diagnostic.
             (
                 (
                     "/src/B.java:201: warning: [compilermessages:slow.typechecking]"
@@ -4650,6 +4687,26 @@ class ExamineLogTest(unittest.TestCase):
                     f"  {werror_warning}\n  1 error\n  2 warnings\n\n* Try:"
                 ),
                 f"Gradle task :compileJava failed: {werror_warning}",
+            ),
+            # Beside a slow.typechecking warning, a second real warning is a hidden
+            # diagnostic.
+            (
+                (
+                    "error: warnings found and -Werror specified\n1 error\n3 warnings\n\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /src/B.java:201: warning: [compilermessages:slow.typechecking]"
+                    " typechecking took 48 seconds\n"
+                    f"  {werror_warning}\n"
+                    "  /src/C.java:7: warning: [ReferenceEquality] Comparison using"
+                    " reference equality instead of value equality\n"
+                    "  1 error\n  3 warnings\n\n* Try:"
+                ),
+                (
+                    f"Gradle task :compileJava failed: {werror_warning}; the compiler reported"
+                    " 1 error, 3 warnings"
+                ),
             ),
             # Without -Werror, a warning is not the detail.
             (
@@ -5646,6 +5703,151 @@ class BlameRepository:
         return commit
 
 
+class TestAddedLineTest(unittest.TestCase):
+    """Tests for test_added_line."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a base commit and two commits of a pull request.
+
+        The base commit declares the test method testOld in src/ValueTest.java.  The
+        pull request's first commit adds testNew, and its second commit changes another
+        file.
+        """
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root(
+            "src/ValueTest.java", "void testOld() {}\n", "Add testOld"
+        )
+        self.added = self.repo.commit_on(
+            self.base,
+            "src/ValueTest.java",
+            "void testOld() {}\nvoid testNew() {}\n",
+            "Add testNew",
+        )
+        self.head = self.repo.commit_on(self.added, "src/B.java", "b2\n", "Change B")
+
+    def added_line(self, test_failure: str, base: str | None = None) -> str | None:
+        """Return what test_added_line returns for `test_failure` at the head commit.
+
+        Args:
+            test_failure: a failed test and its failure message, as an element of the
+                list that first_test_failures returns.
+            base: the base commit; by default, the commit "Add testOld".
+
+        Returns:
+            The line, or None.
+        """
+        base = base or self.base
+        return rerun_failed_ci.test_added_line(test_failure, self.head, None, lambda: base)
+
+    def test_added_by_pull_request(self) -> None:
+        """The line names the pull request's commit that added the failed test."""
+        expected = (
+            f"ValueTest.testNew was added by commit {self.added[:9]} (Add testNew), which"
+            " the base branch does not hold"
+        )
+        for test_failure in [
+            "ValueTest > testNew: java.lang.AssertionError: compilation failed",
+            "org.example.ValueTest > testNew(): java.lang.AssertionError",
+            "ValueTest > testNew",
+        ]:
+            with self.subTest(test_failure=test_failure):
+                self.assertEqual(self.added_line(test_failure), expected)
+
+    def test_in_base(self) -> None:
+        """There is no line for a failed test that the base commit declares."""
+        self.assertIsNone(self.added_line("ValueTest > testOld: java.lang.AssertionError"))
+
+    def test_undeclared(self) -> None:
+        """There is no line for a test that no file named for its class declares."""
+        self.assertIsNone(self.added_line("OtherTest > testNew: java.lang.AssertionError"))
+        self.assertIsNone(self.added_line("ValueTest > [1] x: java.lang.AssertionError"))
+
+    def test_no_base(self) -> None:
+        """There is no line if the base commit is unknown or absent from the repository."""
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        self.assertIsNone(rerun_failed_ci.test_added_line(failure, self.head, None, None))
+        self.assertIsNone(rerun_failed_ci.test_added_line(failure, self.head, None, lambda: None))
+        self.assertIsNone(self.added_line(failure, "0" * 40))
+
+    def test_shallow_clone(self) -> None:
+        """There is no line in a shallow clone, whose boundary commit seems to add every file."""
+        # The head commit "Change B" is the boundary of the shallow clone, so its diff
+        # seems to add src/ValueTest.java.
+        (self.repo.directory / ".git" / "shallow").write_text(f"{self.head}\n")
+        get_merged_base = mock.Mock(return_value=self.base)
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        self.assertIsNone(self.added_line(failure))
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(failure, self.head, get_merged_base, None)
+        )
+        get_merged_base.assert_not_called()
+
+    def test_unreadable_base(self) -> None:
+        """There is no line if git cannot read the base commit's file.
+
+        The base branch, after the pull request branched from it, changed
+        src/ValueTest.java, and the repository lacks the base's version of the file, as a
+        partial clone can.  The pull request's commit "Overload testOld" changes the
+        number of declarations of testOld, which the base declares.
+        """
+        overload = self.repo.commit_on(
+            self.head,
+            "src/ValueTest.java",
+            "void testOld() {}\nvoid testOld(int i) {}\nvoid testNew() {}\n",
+            "Overload testOld",
+        )
+        base = self.repo.commit_on(
+            self.base, "src/ValueTest.java", "void testOld() { }\n", "Reformat testOld"
+        )
+        blob = self.repo.git("rev-parse", f"{base}:src/ValueTest.java").strip()
+        (self.repo.directory / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(
+                "ValueTest > testOld: java.lang.AssertionError", overload, None, lambda: base
+            )
+        )
+
+    def test_added_by_merge(self) -> None:
+        """There is no line for a test that a merge of another branch brought in."""
+        other = self.repo.commit_on(
+            self.base,
+            "src/ValueTest.java",
+            "void testUp() {}\nvoid testOld() {}\n",
+            "Add testUp",
+        )
+        directory = str(self.repo.directory)
+        self.repo.git("-C", directory, "checkout", "-q", "--detach", self.head)
+        self.repo.git("-C", directory, "merge", "-q", "--no-edit", other)
+        merge = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        self.repo.git("-C", directory, "checkout", "-q", "-")
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(
+                "ValueTest > testUp: java.lang.AssertionError", merge, None, lambda: self.base
+            )
+        )
+
+    def test_merged_base(self) -> None:
+        """The merged base, which the job tested, decides, not the base branch's head."""
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        expected = (
+            f"ValueTest.testNew was added by commit {self.added[:9]} (Add testNew), which"
+            " the base branch does not hold"
+        )
+        # The base branch's head declares the test, but the merged base does not.
+        self.assertEqual(
+            rerun_failed_ci.test_added_line(
+                failure, self.head, lambda: self.base, lambda: self.head
+            ),
+            expected,
+        )
+        # The merged base declares the test, but the base branch's head does not.
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(
+                failure, self.head, lambda: self.head, lambda: self.base
+            )
+        )
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 
@@ -5706,17 +5908,46 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertEqual(
                     self.last_change(error, with_mod),
-                    f"commit {with_mod[:10]} (Add mod) last changed line 2",
+                    f"commit {with_mod[:10]} (Add mod) added line 2",
                 )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
             self.last_change("src/A.java:2: error: x", self.repo.later),
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
-        # A root commit, in a clone that holds the whole history, last changed the line.
+        # A root commit, in a clone that holds the whole history, added the line.
         self.assertEqual(
             self.last_change("src/A.java:3: error: x"),
-            f"commit {self.repo.root[:10]} (Add A) last changed line 3",
+            f"commit {self.repo.root[:10]} (Add A) added line 3",
+        )
+
+    def test_added_line(self) -> None:
+        """The description says "added" for a line that a commit inserted into a file."""
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
+        inserted = self.repo.commit("Insert a line")
+        self.assertEqual(
+            self.last_change("src/A.java:3: error: x", inserted),
+            f"commit {inserted[:10]} (Insert a line) added line 3",
+        )
+        # The line after the inserted line moved, but the commit did not change it.
+        self.assertEqual(
+            self.last_change("src/A.java:4: error: x", inserted),
+            f"commit {self.repo.root[:10]} (Add A) added line 4",
+        )
+        # A commit that replaces a line changes it rather than adding it.
+        self.assertEqual(
+            self.last_change("src/A.java:2: error: x", inserted),
+            f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
+        )
+
+    def test_added_line_with_color(self) -> None:
+        """The description says "added" even if the configuration forces colored output."""
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
+        inserted = self.repo.commit("Insert a line")
+        self.repo.git("-C", str(self.repo.directory), "config", "color.ui", "always")
+        self.assertEqual(
+            self.last_change("src/A.java:3: error: x", inserted),
+            f"commit {inserted[:10]} (Insert a line) added line 3",
         )
 
     def test_unknown(self) -> None:
@@ -5742,7 +5973,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertIsNone(self.last_change(error, commit))
         self.assertEqual(
             self.last_change("Top.java:1: error: x"),
-            f"commit {self.repo.root[:10]} (Add A) last changed line 1",
+            f"commit {self.repo.root[:10]} (Add A) added line 1",
         )
 
     def commit_by(self, name: str, email: str, path: str, text: str, message: str) -> str:
@@ -5836,7 +6067,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         )
         self.assertEqual(
             self.last_change("B.java:1: error: x"),
-            f"commit {self.repo.built[:10]} (Add B) last changed line 1",
+            f"commit {self.repo.built[:10]} (Add B) added line 1",
         )
         for error in [
             # No file of the tree has the name.
@@ -8166,6 +8397,33 @@ class ClonedRepositoriesTest(unittest.TestCase):
         """A log that shows no clone shows no cloned repository."""
         self.assertEqual(rerun_failed_ci.cloned_repositories("HEAD is now at 1234567 Fix\n"), [])
 
+    def test_clone_containing(self) -> None:
+        """A file is in the clone into an absolute directory that contains it."""
+        log = "\n".join(CLONE_LINES)
+        for file, expected in [
+            ("/tmp/plume-util/src/A.java", self.PLUME_UTIL),
+            ("/tmp/plume-util/../plume-util/src/A.java", self.PLUME_UTIL),
+            ("/tmp/plume-util-2/src/A.java", None),
+            ("/tmp/plume-util", None),
+            # The directory of the clone of typetools/jdk, "../jdk", is relative.
+            ("../jdk/src/A.java", None),
+            ("/__w/checker-framework/jdk/src/A.java", None),
+            ("src/A.java", None),
+        ]:
+            with self.subTest(file=file):
+                self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
+        # The last clone into a directory is the one that holds the file.
+        fork = (
+            "git-clone-related: About to run: git clone -q -b master -q --single-branch"
+            " --depth 1 https://github.com/mernst/plume-util.git /tmp/plume-util"
+        )
+        self.assertEqual(
+            rerun_failed_ci.clone_containing(
+                "\n".join([*CLONE_LINES, fork]), "/tmp/plume-util/src/A.java"
+            ),
+            rerun_failed_ci.ClonedRepository("mernst/plume-util", "master", None),
+        )
+
 
 class ClonedRerunTest(RerunTestCase):
     """Tests for the lines that name the repositories that a failed job cloned."""
@@ -8246,6 +8504,24 @@ class ClonedRerunTest(RerunTestCase):
         self.assertIn(
             "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
         )
+
+    def test_error_in_clone(self) -> None:
+        """A job whose error is in a file of a cloned repository says so."""
+        self.serve(CLONE_LINES)
+        self.server.gha_job(
+            101, "/tmp/plume-util/src/A.java:69: error: [purity.incorrect] m may side-effect f"
+        )
+        output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n"
+            "    error is in a file of plume-lib/plume-util at 31627429c, which the job"
+            " cloned\n",
+            output,
+        )
+        self.server.gha_job(101, "src/A.java:69: error: cannot find symbol")
+        output = self.assert_reruns([], self.URL)
+        self.assertIn("    cloned: ", output)
+        self.assertNotIn("error is in a file of", output)
 
     def test_no_main_result(self) -> None:
         """A job that cloned other repositories but has no result on main says nothing more."""
