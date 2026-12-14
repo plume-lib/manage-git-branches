@@ -53,7 +53,9 @@ plume-lib/plume-scripts reported that it does, or if it is in a public repositor
 as Maven Central, and serves the artifact when this command requests it.  A job's
 failure is also transient if the last run of Maven failed only because it did not find
 some artifacts, and each one is in a public repository where Maven did not find it, and
-that repository serves it when this command requests it.  If the log shows that
+that repository serves it when this command requests it, even if Gradle then failed
+only because the process that ran Maven failed, as when a Gradle task runs `make`,
+which runs Maven.  If the log shows that
 `gradlew-retry` ran Gradle again, then only the output of the last run of Gradle is
 examined, except for the reports of `gradlew-retry` about locations that serve
 artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
@@ -1295,6 +1297,19 @@ COULD_NOT_RESOLVE_RE = re.compile(r"Could not resolve all ")
 # Matches the line in which Gradle (or Ant) reports that a run failed, such as "BUILD
 # FAILED in 3s".
 BUILD_FAILED_RE = re.compile(r"\bBUILD FAILED\b")
+# Matches the line in which Gradle reports that a process that a task ran, such as a
+# task of type Exec, exited with a nonzero status, such as "> Process 'command 'make''
+# finished with non-zero exit value 2".
+GRADLE_PROCESS_FAILED_RE = re.compile(
+    r"\s*> Process '.*' finished with non-zero exit value \d+\s*$"
+)
+# Matches a line that Maven writes, such as "[INFO] Total time:  2.345 s" or "[ERROR] ->
+# [Help 1]".
+MAVEN_LOG_LINE_RE = re.compile(r"\s*\[(?:INFO|WARNING|ERROR)\]")
+# Matches a line in which `make` reports that a recipe failed, such as "make: ***
+# [Makefile:23: compile] Error 2", or that it leaves a directory, such as "make[1]:
+# Leaving directory '/src/checker'".
+MAKE_STATUS_RE = re.compile(r"\s*make(?:\[\d+\])?: (?:\*\*\* .* Error \d+|Leaving directory\b)")
 
 # Matches the line in which Maven reports that a run failed, "[INFO] BUILD FAILURE".
 MAVEN_BUILD_FAILURE_RE = re.compile(r"\s*\[INFO\] BUILD FAILURE\s*$")
@@ -2514,6 +2529,51 @@ def maven_artifact_url(artifact: str, repository: str) -> str | None:
     return f"{repository.rstrip('/')}/{path}"
 
 
+def is_maven_process_failure(lines: list[str]) -> bool:
+    """Return True if `lines` show that Gradle failed only because a process that ran Maven failed.
+
+    That is the case if Gradle described one failure, as failure_blocks returns it, and
+    that description has two nonblank lines:  one that GRADLE_FAILED_TASK_RE matches, such
+    as "Execution failed for task ':checker:exampleTests'.", and then one that
+    GRADLE_PROCESS_FAILED_RE matches, such as "> Process 'command 'make'' finished with
+    non-zero exit value 2".  Such a failure comes from a task that runs a process, such as
+    a task of type Exec.  In addition, each line before Gradle's description of the
+    failure must be blank or match MAVEN_LOG_LINE_RE, MAKE_STATUS_RE, GRADLE_TASK_RE, or
+    GRADLE_REPORT_RE, so that no output of another program shows another failure, such as
+    a failure of a later recipe of `make`.  A failure that prints only lines of those
+    kinds, such as a command that fails silently after a command that runs Maven and
+    whose failure `make` ignores, is not detected.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job that follow Maven's
+            report of a failed run, such as "[INFO] BUILD FAILURE".
+
+    Returns:
+        True if Gradle reported exactly one failure in `lines`, that failure is the
+        failure of a process that a task ran, and no other line of `lines` before
+        Gradle's report shows another failure.
+    """
+    blocks = failure_blocks(lines)
+    if len(blocks) != 1:
+        return False
+    nonblank = [line for line in blocks[0] if line.strip()]
+    if not (
+        len(nonblank) == 2
+        and GRADLE_FAILED_TASK_RE.match(nonblank[0])
+        and GRADLE_PROCESS_FAILED_RE.fullmatch(nonblank[1])
+    ):
+        return False
+    report_start = next(i for i, line in enumerate(lines) if WHAT_WENT_WRONG_RE.search(line))
+    return all(
+        not line.strip()
+        or MAVEN_LOG_LINE_RE.match(line)
+        or MAKE_STATUS_RE.match(line)
+        or GRADLE_TASK_RE.match(line)
+        or GRADLE_REPORT_RE.match(line)
+        for line in lines[:report_start]
+    )
+
+
 def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     """Return the line that shows that the artifacts that Maven did not find exist.
 
@@ -2558,8 +2618,12 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     failure of a later run of Gradle, which is shown by a line that matches
     WHAT_WENT_WRONG_RE or BUILD_FAILED_RE.  Another failure that prints no line that
     MAVEN_ERROR_RE matches, such as a failure of a later step of the CI job, is not
-    detected.  Only a file that PROBED_LOCATION_RE matches is requested, so an artifact in
-    a repository that is not public prevents a transient failure.
+    detected.  But a failure of Gradle does not prevent a transient failure if
+    is_maven_process_failure returns True for the lines after the last run of Maven,
+    because then Gradle failed only because a process that Gradle ran failed, and that
+    process ran Maven, as when a task of type Exec runs `make`, which runs Maven.  Only a
+    file that PROBED_LOCATION_RE matches is requested, so an artifact in a repository
+    that is not public prevents a transient failure.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job.
@@ -2582,12 +2646,13 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
         return None
     after_failure = lines[last_failure + 1 :]
     if any(
-        MAVEN_BUILD_SUCCESS_RE.match(line)
-        or MAVEN_RUN_START_RE.match(line)
-        or WHAT_WENT_WRONG_RE.search(line)
-        or BUILD_FAILED_RE.search(line)
+        MAVEN_BUILD_SUCCESS_RE.match(line) or MAVEN_RUN_START_RE.match(line)
         for line in after_failure
     ):
+        return None
+    if any(
+        WHAT_WENT_WRONG_RE.search(line) or BUILD_FAILED_RE.search(line) for line in after_failure
+    ) and not is_maven_process_failure(after_failure):
         return None
     # Pairs of the text after the "[ERROR]" prefix of a line that MAVEN_ERROR_RE matches,
     # and the description in that text, without leading and trailing whitespace and

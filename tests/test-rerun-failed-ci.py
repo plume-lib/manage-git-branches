@@ -2370,6 +2370,25 @@ class ClassifyTest(unittest.TestCase):
             "\n"
             "BUILD FAILED in 3s"
         )
+        # Gradle's report of a failure of a process that a task ran, as when a task runs
+        # `make`, which runs Maven, as in a log of a Checker Framework CI job.
+        gradle_process_failure = (
+            "make: *** [Makefile:23: compile] Error 2\n"
+            "\n"
+            "> Task :checker:exampleTests FAILED\n"
+            "\n"
+            "FAILURE: Build failed with an exception.\n"
+            "\n"
+            "* What went wrong:\n"
+            "Execution failed for task ':checker:exampleTests' (registered in build file"
+            " 'checker/build.gradle').\n"
+            "> Process 'command 'make'' finished with non-zero exit value 2\n"
+            "\n"
+            "* Try:\n"
+            "> Run with --stacktrace option to get the stack trace.\n"
+            "\n"
+            "BUILD FAILED in 1m 27s"
+        )
         # A failure that is not about a missing artifact.
         compilation_failure = (
             "[ERROR] Failed to execute goal"
@@ -2533,6 +2552,64 @@ class ClassifyTest(unittest.TestCase):
             (f"{foo_not_found}\n{gradle_failure}", (foo_jar,), (1, "")),
             # A later run of Gradle failed, and the log shows only the last line of its report.
             (f"{foo_not_found}\nBUILD FAILED in 3s", (foo_jar,), (1, "")),
+            # Gradle failed only because the process that ran Maven failed.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\nTrying again:\n{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    f"{gradle_process_failure}"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (0, f"{CLEAN_PLUGIN_JAR} exists now."),
+            ),
+            # Likewise, but Maven Central does not serve the plugin.
+            (f"{CLEAN_PLUGIN_NOT_FOUND}\n{gradle_process_failure}", (), (1, "")),
+            # The process that Gradle ran failed because of another failure, which a later
+            # recipe of `make` printed after `make` ignored the failure of Maven.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "make: [Makefile:23: compile] Error 1 (ignored)\n"
+                    "./run-example-tests\n"
+                    "3 of 40 examples gave unexpected output\n"
+                    f"{gradle_process_failure}"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # Maven's output and the status of `make` precede Gradle's report.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[INFO] Total time:  2.345 s\n"
+                    "make[1]: *** [Makefile:12: install] Error 1\n"
+                    "make[1]: Leaving directory '/src/checker'\n"
+                    f"{gradle_process_failure}"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (0, f"{CLEAN_PLUGIN_JAR} exists now."),
+            ),
+            # Gradle also reported another failure, with `--continue`.
+            (
+                f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                + gradle_process_failure.replace(
+                    "\n* Try:",
+                    "\n* What went wrong:\n"
+                    "Execution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler error output for details.\n"
+                    "\n* Try:",
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # Gradle reported a failed process together with another cause.
+            (
+                f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                + gradle_process_failure.replace(
+                    "exit value 2\n", "exit value 2\n> Compilation failed.\n"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
         ]:
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify_transience(log, existing), expected)
