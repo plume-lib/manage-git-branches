@@ -390,12 +390,15 @@ diagnostics in " suffix, if any) this command writes "; commit ", the first 10
 hexadecimal digits of the hash of the commit that last changed the line that the error
 names, that commit's subject in parentheses, " last changed line ", and the line number,
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
-d3cf9464bf (Rename foo to bar) last changed line 12".  This command runs `git log -L` on
-the commit that the job built to learn which commit last changed the line.  The suffix
-tells a reader whether the pull request's own commits caused the error, or another
-commit did, such as one that the pull request's branch merged from another branch.  If
-the error names its file by a relative name, without a ".." component, of a file in the
-built commit's tree, that is the file.  Otherwise, the file is the one in the tree whose
+d3cf9464bf (Rename foo to bar) last changed line 12".  If that commit added the line,
+rather than changing a line that an earlier commit added, then " added line " replaces "
+last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  This
+command runs `git log -L` on the commit that the job built to learn which commit last
+changed the line, and whether it added the line.  The suffix tells a reader whether the
+pull request's own commits caused the error, or another commit did, such as one that
+the pull request's branch merged from another branch.  If the error names its file by a
+relative name, without a ".." component, of a file in the built commit's tree, that is
+the file.  Otherwise, the file is the one in the tree whose
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
@@ -997,6 +1000,9 @@ LINE_NUMBER_RE = re.compile(r":\s?[(\[]?(?P<line>\d+)")
 # Matches a full commit hash (SHA-1 or SHA-256), as in "d3cf9464bf...", which a CI
 # service reports for the commit that a job built.
 COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Matches the header of a hunk of a diff that removes no line of the old file, as
+# "@@ -1006,0 +1023,1 @@" does, at the start of a line.
+ADDED_LINE_HUNK_RE = re.compile(r"^@@ -\d+,0 \+", re.MULTILINE)
 # Matches the drive letter at the start of a Windows file name in which "/" separates
 # directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
 WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
@@ -3953,6 +3959,10 @@ class LineLastChange(NamedTuple):
             request's branch; otherwise None.  The pull request's author is the author
             of its first commit, and two authors are the same if their email addresses,
             as .mailmap maps them, are equal regardless of case.
+        added: True if the commit added the line, rather than changing a line that an
+            earlier commit added.  A line that a pull request's own commit added, such as
+            a line of a new test, often shows that the pull request, not a commit that it
+            merged, caused the diagnostic.
     """
 
     commit: str
@@ -3960,6 +3970,7 @@ class LineLastChange(NamedTuple):
     line: int
     in_base: bool = False
     other_author: str | None = None
+    added: bool = False
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -3967,7 +3978,9 @@ class LineLastChange(NamedTuple):
         Returns:
             "commit ", the first 10 hexadecimal digits of the commit's hash, the subject
             in parentheses, " last changed line ", and the line number, as in "commit
-            d3cf9464bf (Fix a bug) last changed line 12".  If in_base is True, then ",
+            d3cf9464bf (Fix a bug) last changed line 12".  If added is True, then "
+            added line " replaces " last changed line ", as in "commit d3cf9464bf (Add a
+            test) added line 12".  If in_base is True, then ",
             which the pull request's base branch holds," follows the subject, and ", so
             the pull request does not change that line" follows the line number, as in
             "commit d3cf9464bf (Fix a bug), which the pull request's base branch holds,
@@ -3977,16 +3990,17 @@ class LineLastChange(NamedTuple):
             bug), by Jane Doe rather than by the pull request's author, last changed line
             12".
         """
+        verb = "added" if self.added else "last changed"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
-                f" than by the pull request's author, last changed line {self.line}"
+                f" than by the pull request's author, {verb} line {self.line}"
             )
         if not self.in_base:
-            return f"commit {self.commit[:10]} ({self.subject}) last changed line {self.line}"
+            return f"commit {self.commit[:10]} ({self.subject}) {verb} line {self.line}"
         return (
             f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
-            f" branch holds, last changed line {self.line}, so the pull request does not"
+            f" branch holds, {verb} line {self.line}, so the pull request does not"
             " change that line"
         )
 
@@ -4079,7 +4093,11 @@ def error_line_last_change(
         return None
     # The first line holds the commit's hash, its parents' hashes, its author's email
     # address (as .mailmap maps it) and name, and its subject; the diff of the line follows.
-    hash_, parents, email, author, summary = output.split("\n", 1)[0].split("\0", 4)
+    header, _, diff = output.partition("\n")
+    hash_, parents, email, author, summary = header.split("\0", 4)
+    # The commit added the line if the hunk of the line's diff replaces no line of the
+    # parent, as "@@ -1006,0 +1023,1 @@" does.
+    added = ADDED_LINE_HUNK_RE.search(diff) is not None
     # A commit without parents is a root commit, which did last change the line, or the
     # oldest commit of a shallow clone, which need not have.
     if not parents and shallow != "false":
@@ -4114,7 +4132,7 @@ def error_line_last_change(
         )
         if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
             other_author = author
-    return LineLastChange(hash_, summary, line, in_base, other_author)
+    return LineLastChange(hash_, summary, line, in_base, other_author, added)
 
 
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
