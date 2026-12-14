@@ -5640,6 +5640,151 @@ class BlameRepository:
         return commit
 
 
+class TestAddedLineTest(unittest.TestCase):
+    """Tests for test_added_line."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a base commit and two commits of a pull request.
+
+        The base commit declares the test method testOld in src/ValueTest.java.  The
+        pull request's first commit adds testNew, and its second commit changes another
+        file.
+        """
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root(
+            "src/ValueTest.java", "void testOld() {}\n", "Add testOld"
+        )
+        self.added = self.repo.commit_on(
+            self.base,
+            "src/ValueTest.java",
+            "void testOld() {}\nvoid testNew() {}\n",
+            "Add testNew",
+        )
+        self.head = self.repo.commit_on(self.added, "src/B.java", "b2\n", "Change B")
+
+    def added_line(self, test_failure: str, base: str | None = None) -> str | None:
+        """Return what test_added_line returns for `test_failure` at the head commit.
+
+        Args:
+            test_failure: a failed test and its failure message, as first_test_failure
+                returns them.
+            base: the base commit; by default, the commit "Add testOld".
+
+        Returns:
+            The line, or None.
+        """
+        base = base or self.base
+        return rerun_failed_ci.test_added_line(test_failure, self.head, None, lambda: base)
+
+    def test_added_by_pull_request(self) -> None:
+        """The line names the pull request's commit that added the failed test."""
+        expected = (
+            f"ValueTest.testNew was added by commit {self.added[:9]} (Add testNew), which"
+            " the base branch does not hold"
+        )
+        for test_failure in [
+            "ValueTest > testNew: java.lang.AssertionError: compilation failed",
+            "org.example.ValueTest > testNew(): java.lang.AssertionError",
+            "ValueTest > testNew",
+        ]:
+            with self.subTest(test_failure=test_failure):
+                self.assertEqual(self.added_line(test_failure), expected)
+
+    def test_in_base(self) -> None:
+        """There is no line for a failed test that the base commit declares."""
+        self.assertIsNone(self.added_line("ValueTest > testOld: java.lang.AssertionError"))
+
+    def test_undeclared(self) -> None:
+        """There is no line for a test that no file named for its class declares."""
+        self.assertIsNone(self.added_line("OtherTest > testNew: java.lang.AssertionError"))
+        self.assertIsNone(self.added_line("ValueTest > [1] x: java.lang.AssertionError"))
+
+    def test_no_base(self) -> None:
+        """There is no line if the base commit is unknown or absent from the repository."""
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        self.assertIsNone(rerun_failed_ci.test_added_line(failure, self.head, None, None))
+        self.assertIsNone(rerun_failed_ci.test_added_line(failure, self.head, None, lambda: None))
+        self.assertIsNone(self.added_line(failure, "0" * 40))
+
+    def test_shallow_clone(self) -> None:
+        """There is no line in a shallow clone, whose boundary commit seems to add every file."""
+        # The head commit "Change B" is the boundary of the shallow clone, so its diff
+        # seems to add src/ValueTest.java.
+        (self.repo.directory / ".git" / "shallow").write_text(f"{self.head}\n")
+        get_merged_base = mock.Mock(return_value=self.base)
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        self.assertIsNone(self.added_line(failure))
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(failure, self.head, get_merged_base, None)
+        )
+        get_merged_base.assert_not_called()
+
+    def test_unreadable_base(self) -> None:
+        """There is no line if git cannot read the base commit's file.
+
+        The base branch, after the pull request branched from it, changed
+        src/ValueTest.java, and the repository lacks the base's version of the file, as a
+        partial clone can.  The pull request's commit "Overload testOld" changes the
+        number of declarations of testOld, which the base declares.
+        """
+        overload = self.repo.commit_on(
+            self.head,
+            "src/ValueTest.java",
+            "void testOld() {}\nvoid testOld(int i) {}\nvoid testNew() {}\n",
+            "Overload testOld",
+        )
+        base = self.repo.commit_on(
+            self.base, "src/ValueTest.java", "void testOld() { }\n", "Reformat testOld"
+        )
+        blob = self.repo.git("rev-parse", f"{base}:src/ValueTest.java").strip()
+        (self.repo.directory / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(
+                "ValueTest > testOld: java.lang.AssertionError", overload, None, lambda: base
+            )
+        )
+
+    def test_added_by_merge(self) -> None:
+        """There is no line for a test that a merge of another branch brought in."""
+        other = self.repo.commit_on(
+            self.base,
+            "src/ValueTest.java",
+            "void testUp() {}\nvoid testOld() {}\n",
+            "Add testUp",
+        )
+        directory = str(self.repo.directory)
+        self.repo.git("-C", directory, "checkout", "-q", "--detach", self.head)
+        self.repo.git("-C", directory, "merge", "-q", "--no-edit", other)
+        merge = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        self.repo.git("-C", directory, "checkout", "-q", "-")
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(
+                "ValueTest > testUp: java.lang.AssertionError", merge, None, lambda: self.base
+            )
+        )
+
+    def test_merged_base(self) -> None:
+        """The merged base, which the job tested, decides, not the base branch's head."""
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        expected = (
+            f"ValueTest.testNew was added by commit {self.added[:9]} (Add testNew), which"
+            " the base branch does not hold"
+        )
+        # The base branch's head declares the test, but the merged base does not.
+        self.assertEqual(
+            rerun_failed_ci.test_added_line(
+                failure, self.head, lambda: self.base, lambda: self.head
+            ),
+            expected,
+        )
+        # The merged base declares the test, but the base branch's head does not.
+        self.assertIsNone(
+            rerun_failed_ci.test_added_line(
+                failure, self.head, lambda: self.head, lambda: self.base
+            )
+        )
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 
