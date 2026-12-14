@@ -4085,7 +4085,7 @@ def error_line_last_change(
     # `git log -L` resolves the file's name from the current directory.
     output = git_output(
         [
-            *("-C", top_level, "log", "-1", "--no-show-signature"),
+            *("-C", top_level, "log", "-1", "--no-show-signature", "--no-color"),
             *("--format=%H%x00%P%x00%aE%x00%an%x00%s", "-L", f"{line},{line}:{path}", commit),
         ]
     )

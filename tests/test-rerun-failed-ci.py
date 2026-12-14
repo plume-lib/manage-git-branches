@@ -5675,6 +5675,16 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.later[:10]} (Change a2 again) last changed line 2",
         )
 
+    def test_added_line_with_color(self) -> None:
+        """The description says "added" even if the configuration forces colored output."""
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
+        inserted = self.repo.commit("Insert a line")
+        self.repo.git("-C", str(self.repo.directory), "config", "color.ui", "always")
+        self.assertEqual(
+            self.last_change("src/A.java:3: error: x", inserted),
+            f"commit {inserted[:10]} (Insert a line) added line 3",
+        )
+
     def test_unknown(self) -> None:
         """The description is None if git cannot name the commit that last changed the line."""
         for error, commit in [
