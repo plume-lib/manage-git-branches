@@ -490,7 +490,12 @@ it issued a warning and the -Werror command-line option was given (as in "error:
 warnings found and -Werror specified"), then the first compiler warning in the report
 replaces the first of the report's details, as in "  build: not transient; Gradle task
 :compileJava failed: /src/A.java:12: warning: [ReferenceEquality] Comparison using
-reference equality instead of value equality".  If the report names no task, the suffix
+reference equality instead of value equality".  Gradle's report can omit some of the
+compiler's diagnostics, such as a warning, so if the compiler's counts of errors and
+warnings in the report, such as "2 errors" and "1 warning", exceed the diagnostics that
+the line shows, then "; the compiler reported " and the counts follow, as in "; the
+compiler reported 2 errors, 1 warning".  Such a count shows a diagnostic that the line
+does not, such as a warning that -Werror made an error.  If the report names no task, the suffix
 is "; Gradle build failed: " and the report's first line.  This suffix follows
 any "; formatting check failed: ", "; error: ", and "; Checker Framework crashed: "
 suffixes.
@@ -1157,6 +1162,10 @@ LAST_SUCCESS_PAGES = 3
 # the -Werror command-line option was given, as in "error: warnings found and -Werror
 # specified" or, from Maven, "[ERROR] warnings found and -Werror specified".
 WERROR_RE = re.compile(r"warnings found and -Werror specified")
+# Matches a line in which javac reports how many errors or how many warnings it issued,
+# as in "2 errors" or "1 warning".  Group 1 is the number, and group 2 is "error" or
+# "warning".
+COMPILER_COUNT_RE = re.compile(r"(\d+) (error|warning)s?")
 # Matches a line that contains a javac warning or error, such as "Foo.java:5: error:
 # cannot find symbol", "[WARNING] /a/b/Foo.java:[5,13] [deprecation] ...", as Maven
 # reports a diagnostic, or "warning: [options] source value 8 is obsolete", which names
@@ -2926,9 +2935,18 @@ def gradle_failure(lines: list[str]) -> str | None:
         not, which reports a warning that -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
-        to 300 characters.  None if there is no such block, if the block has only
-        blank lines, or if a later run of Gradle succeeded, as shown by a line after the
-        report that GRADLE_SUCCESS_RE matches.
+        to 300 characters.  If the detail is a compiler error or warning, and the
+        block's lines in which the compiler reports how many errors and warnings it
+        issued, such as "2 errors" and "1 warning", count more diagnostics than the
+        detail accounts for (one error, or under -Werror, one warning and the error that
+        reports that -Werror made the build fail), then the text ends with "; the
+        compiler reported " and those counts, as in "; the compiler reported 2 errors, 1
+        warning", which the truncation preserves.  Gradle's report can omit some of the
+        compiler's diagnostics, so such a count shows that the compiler issued a
+        diagnostic, such as a warning that -Werror made an error, that the text does not
+        show.  None if there is no such block, if the block has only blank lines, or if
+        a later run of Gradle succeeded, as shown by a line after the report that
+        GRADLE_SUCCESS_RE matches.
     """
     build = last_gradle_build(lines)
     report = build.report
@@ -2941,23 +2959,49 @@ def gradle_failure(lines: list[str]) -> str | None:
     task = GRADLE_FAILED_TASK_RE.match(block[0])
     summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
     details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
-    detail = (
-        next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
-        or (
-            next(
-                (
-                    line
-                    for line in details
-                    if COMPILER_WARNING_RE.match(line) and not SLOW_TYPECHECKING_RE.search(line)
-                ),
-                None,
-            )
-            if any(WERROR_RE.search(line) for line in build.output)
-            else None
+    werror = any(WERROR_RE.search(line) for line in build.output)
+    error = next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
+    warning = (
+        next(
+            (
+                line
+                for line in details
+                if COMPILER_WARNING_RE.match(line) and not SLOW_TYPECHECKING_RE.search(line)
+            ),
+            None,
         )
+        if werror and not error
+        else None
+    )
+    detail = (
+        error
+        or warning
         or next((line.removeprefix(">").strip() for line in details if line.startswith(">")), None)
     )
-    return (f"{summary.rstrip('.:')}: {detail}" if detail else summary)[:300]
+    if not detail:
+        return summary[:300]
+    # The number of errors and of warnings that the compiler reports, if the report
+    # gives them.
+    counts = {
+        match[2]: int(match[1]) for line in details if (match := COMPILER_COUNT_RE.fullmatch(line))
+    }
+    # The numbers that the detail accounts for:  one error, or under -Werror, one warning
+    # and the error that reports that -Werror made the build fail.
+    shown = {"error": 1} if error else {"error": 1, "warning": 1} if warning else None
+    # A slow.typechecking warning only shows how busy the CI machine was, so it does not
+    # count as a diagnostic that the detail hides.
+    slow = sum(
+        1
+        for line in details
+        if COMPILER_WARNING_RE.match(line) and SLOW_TYPECHECKING_RE.search(line)
+    )
+    suffix = ""
+    if shown and counts and sum(counts.values()) - slow > sum(shown.values()):
+        suffix = "; the compiler reported " + ", ".join(
+            f"{number} {kind}{'' if number == 1 else 's'}" for kind, number in counts.items()
+        )
+    text = f"{summary.rstrip('.:')}: {detail}"
+    return text[: 300 - len(suffix)] + suffix
 
 
 class GradleTest(NamedTuple):
