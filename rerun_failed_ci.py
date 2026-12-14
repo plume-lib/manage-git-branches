@@ -3128,14 +3128,16 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
     This procedure examines the same output, and finds the same failed tests, as
     failed_tests does for the lines of `lines` that are not comments, but the output
     includes the comments between them.  The first test of a class that failed is the
-    failed test of the class whose first report of a failure comes first.  The failure
-    message of a test is the indented lines that follow the last line that reports the
-    test, up to the first line that STACK_TRACE_LINE_RE matches, a blank line, a line that
-    is indented less than the message's first line, or a line that GRADLE_TEST_RESULT_RE
-    matches after its indentation, and at most MAX_TEST_FAILURE_LINES of them.  The
-    message includes a line of other output that comes between the lines of the message,
-    if the line is indented as much as the message's first line, as a test's printing can
-    be.
+    failed test of the class whose first report of a failure comes first.  A class whose
+    tests fail in several Gradle tasks, such as ":test" and ":testJdk21", yields one text,
+    for the first of those failures, because such failures usually have the same cause.
+    The failure message of a test is the indented lines that follow the last line that
+    reports the test, up to the first line that STACK_TRACE_LINE_RE matches, a blank line,
+    a line that is indented less than the message's first line, or a line that
+    GRADLE_TEST_RESULT_RE matches after its indentation, and at most
+    MAX_TEST_FAILURE_LINES of them.  The message includes a line of other output that
+    comes between the lines of the message, if the line is indented as much as the
+    message's first line, as a test's printing can be.
 
     If the message is only the name of an exception's class, as in
     "java.lang.AssertionError" from an assertion that has no message, then this procedure
