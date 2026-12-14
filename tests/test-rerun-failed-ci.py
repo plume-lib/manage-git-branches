@@ -4593,7 +4593,43 @@ class ExamineLogTest(unittest.TestCase):
                     "  /src/A.java:3: warning: [deprecation] f() is deprecated\n"
                     f"  {compiler_error}\n  2 errors\n\n* Try:\n> Run with --scan."
                 ),
-                f"Gradle task :framework:checkInterning failed: {compiler_error}",
+                (
+                    f"Gradle task :framework:checkInterning failed: {compiler_error}; the"
+                    " compiler reported 2 errors"
+                ),
+            ),
+            # Under -Werror, the report quotes an error but not a warning that -Werror made
+            # an error; the compiler's counts show the warning, as in a GitHub Actions job
+            # of typetools/checker-framework.
+            (
+                (
+                    "/src/B.java:2222: warning: [interning:unnecessary.equals] use of .equals"
+                    " can be safely replaced by ==/!=\n"
+                    "error: warnings found and -Werror specified\n\n"
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "Execution failed for task ':framework:checkInterning'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    f"  {compiler_error}\n        return previous == right;\n"
+                    "               ^\n  2 errors\n  1 warning\n\n* Try:"
+                ),
+                (
+                    f"Gradle task :framework:checkInterning failed: {compiler_error}; the"
+                    " compiler reported 2 errors, 1 warning"
+                ),
+            ),
+            # The detail is truncated, but not the compiler's counts.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    f"  /src/A.java:1: error: {'x' * 400}\n  3 errors\n\n* Try:"
+                ),
+                (
+                    f"{'Gradle task :compileJava failed: /src/A.java:1: error: ' + 'x' * 400}"[
+                        : 300 - len("; the compiler reported 3 errors")
+                    ]
+                    + "; the compiler reported 3 errors"
+                ),
             ),
             # A warning that -Werror made an error is the detail, as in a CircleCI job of
             # randoop/randoop.
@@ -4627,7 +4663,10 @@ class ExamineLogTest(unittest.TestCase):
                     " typechecking took 48 seconds\n"
                     f"  {werror_warning}\n  1 error\n  2 warnings\n\n* Try:"
                 ),
-                f"Gradle task :compileJava failed: {werror_warning}",
+                (
+                    f"Gradle task :compileJava failed: {werror_warning}; the compiler reported"
+                    " 1 error, 2 warnings"
+                ),
             ),
             # Without -Werror, a warning is not the detail.
             (
