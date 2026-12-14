@@ -380,6 +380,33 @@ case "${killed_output}" in
   *) fail "no notice about building again after a Gradle process was killed: ${killed_output}" ;;
 esac
 
+# The output of a Gradle build omits the line that Gradle's file-system
+# watching prints for a directory that the source tree reaches twice, but
+# keeps Gradle's other lines, including in a second run after a Gradle
+# process was killed.
+noise="${tmpdir}/noise"
+mkdir -p "${noise}"
+cat > "${noise}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${noise}/attempts"
+echo "Caught exception: Already watching path: ${noise}/src/lib" >&2
+echo "a real warning" >&2
+if [ "\$(grep -c . "${noise}/attempts")" -eq 1 ]; then
+  echo "Gradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)" >&2
+  exit 1
+fi
+EOF
+chmod +x "${noise}/gradlew"
+if ! noise_output="$("${COMPILE_PROJECT}" "${noise}" 2>&1)"; then
+  fail "a Gradle build that prints file-watching noise failed: ${noise_output}"
+fi
+case "${noise_output}" in
+  *"Already watching path"*) fail "the file-watching noise was not omitted: ${noise_output}" ;;
+esac
+if [ "$(printf '%s\n' "${noise_output}" | grep -c -x 'a real warning')" -ne 2 ]; then
+  fail "Gradle's other lines of standard error were not kept in both runs: ${noise_output}"
+fi
+
 # A Gradle build whose daemon disappears every time is run only twice.
 rm -f "${killed}/attempts"
 cat > "${killed}/gradlew" << EOF
