@@ -2563,6 +2563,31 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Likewise, but Maven Central does not serve the plugin.
             (f"{CLEAN_PLUGIN_NOT_FOUND}\n{gradle_process_failure}", (), (1, "")),
+            # The process that Gradle ran failed because of another failure, which a later
+            # recipe of `make` printed after `make` ignored the failure of Maven.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "make: [Makefile:23: compile] Error 1 (ignored)\n"
+                    "./run-example-tests\n"
+                    "3 of 40 examples gave unexpected output\n"
+                    f"{gradle_process_failure}"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (1, ""),
+            ),
+            # Maven's output and the status of `make` precede Gradle's report.
+            (
+                (
+                    f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+                    "[INFO] Total time:  2.345 s\n"
+                    "make[1]: *** [Makefile:12: install] Error 1\n"
+                    "make[1]: Leaving directory '/src/checker'\n"
+                    f"{gradle_process_failure}"
+                ),
+                (CLEAN_PLUGIN_JAR,),
+                (0, f"{CLEAN_PLUGIN_JAR} exists now."),
+            ),
             # Gradle also reported another failure, with `--continue`.
             (
                 f"{CLEAN_PLUGIN_NOT_FOUND}\n"
