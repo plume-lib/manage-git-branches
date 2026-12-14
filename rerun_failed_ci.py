@@ -565,6 +565,15 @@ own build has the same name, as when a GitHub Actions workflow runs on both push
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
 
+If the first failed test of a job is a test that the pull request added, then a line
+follows the "    first test failure: " line that names the commit of the pull request
+that added the test, as in "    ValueTest.testFoo was added by commit 28a43d2b9 (Test a
+misnamed class), which the base branch does not hold".  The test then fails because of
+the pull request's own commits, not because of a commit that a merge brought in from the
+base branch.  This command finds that commit with git, in the repository of the current
+directory, only for a test whose method it can find declared in a Java file named for the
+test's class.
+
 A job can fail at a commit after it was skipped or cancelled at several earlier commits,
 as when another job that it needs failed there, so the commit before the failed one is
 not necessarily where the job last succeeded.  So, for a GitHub Actions job that did
@@ -4117,6 +4126,80 @@ def error_line_last_change(
     return LineLastChange(hash_, summary, line, in_base, other_author)
 
 
+# Matches the start of the description of a failed test, as first_test_failure returns it,
+# such as "org.example.ValueTest > testFoo()" in "org.example.ValueTest > testFoo():
+# java.lang.AssertionError", and captures the simple name of the test's class, such as
+# "ValueTest", as "cls" and the name of the test's method, such as "testFoo", as "method".
+TEST_FAILURE_METHOD_RE = re.compile(
+    r"(?:[\w$]+\.)*(?P<cls>[A-Za-z_$][\w$]*) > (?P<method>[A-Za-z_$][\w$]*)(?:\(\))?(?::|$)"
+)
+
+
+def test_added_line(
+    test_failure: str, commit: str, get_base: Callable[[], str | None] | None
+) -> str | None:
+    """Return the line that says which commit of a pull request added the test of `test_failure`.
+
+    The test's method is declared, as in "void testFoo(", in a file whose name is the
+    simple name of the test's class followed by ".java", as in "ValueTest.java".  The
+    pull request added the test if the base commit has no such declaration and
+    `commit` has one.  The commit that added it is the oldest commit that `git log -S`
+    finds among the commits that `commit` descends from and that the base commit does
+    not hold, in the repository of the current directory.  A failed test that the pull
+    request added fails because of the pull request's own commits, not because of a
+    commit that a merge brought in from the base branch.
+
+    Args:
+        test_failure: the first test that failed, and its failure message, as
+            first_test_failure returns them, such as "ValueTest > testFoo:
+            java.lang.AssertionError".
+        commit: the full hash of the commit that the CI job built, or of the head commit
+            that the job merged into the base commit, such as "d3cf9464bf...".
+        get_base: a function of no arguments that returns the full hash of the head
+            commit of the base branch of the pull request that the CI job tested, such
+            as "95251ff41f...", or None if it cannot tell which commit; or None if the
+            job tested no pull request.
+
+    Returns:
+        "CLASS.METHOD was added by commit HASH (SUBJECT), which the base branch does not
+        hold", where CLASS is the simple name of the test's class and HASH is the first
+        SHORT_SHA_LENGTH characters of the commit's hash, as in "ValueTest.testFoo was
+        added by commit 28a43d2b9 (Test a misnamed class), which the base branch does
+        not hold"; or None if `test_failure` names no method, if `commit` or the base
+        commit is not a full commit hash, if the repository does not hold the base
+        commit, if the base commit declares the method, if `commit` does not, or if git
+        finds no commit that added the declaration, as in a shallow clone.
+    """
+    match = TEST_FAILURE_METHOD_RE.match(test_failure)
+    if match is None or not COMMIT_HASH_RE.fullmatch(commit) or get_base is None:
+        return None
+    base = get_base()
+    if base is None or not COMMIT_HASH_RE.fullmatch(base):
+        return None
+    if git_output(["cat-file", "-e", f"{base}^{{commit}}"]) is None:
+        return None
+    declaration = f"void {match['method']}("
+    pathspec = f":(glob)**/{match['cls']}.java"
+    # `git grep -q` exits with status 1, so git_output returns None, if it finds no match.
+    if git_output(["grep", "-q", "-F", "-e", declaration, base, "--", pathspec]) is not None:
+        return None
+    if git_output(["grep", "-q", "-F", "-e", declaration, commit, "--", pathspec]) is None:
+        return None
+    output = git_output(
+        [
+            *("log", "--no-show-signature", "--reverse", "--format=%H%x00%s"),
+            *("-S", declaration, f"{base}..{commit}", "--", pathspec),
+        ]
+    )
+    if not output:
+        return None
+    hash_, summary = output.split("\n", 1)[0].split("\0", 1)
+    return (
+        f"{match['cls']}.{match['method']} was added by commit"
+        f" {hash_[:SHORT_SHA_LENGTH]} ({summary}), which the base branch does not hold"
+    )
+
+
 def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
     """Return True if a merge of `head` into `base` has the same file `path` as `head` has.
 
@@ -5360,7 +5443,9 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  If examination.test_failure is not None, it
-        follows on another line, after "    first test failure: ".  If `last_success`
+        follows on another line, after "    first test failure: ", and if `commit` is
+        not None and test_added_line returns a line for the test, `commit`, and pr_base,
+        that line follows, after "    ".  If `last_success`
         returns a line, it follows on another line, after "    ", as in "    last
         succeeded at commit 2b7f55687 (2 tested commits earlier; skipped or cancelled at
         the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
@@ -5421,6 +5506,11 @@ class Rerunner:
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
         if examination.test_failure:
             print(f"    first test failure: {examination.test_failure}")
+            added = (
+                test_added_line(examination.test_failure, commit, self.pr_base) if commit else None
+            )
+            if added:
+                print(f"    {added}")
         if last_success is not None:
             try:
                 line = last_success()

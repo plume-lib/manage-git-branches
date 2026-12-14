@@ -5583,6 +5583,73 @@ class BlameRepository:
         return commit
 
 
+class TestAddedLineTest(unittest.TestCase):
+    """Tests for test_added_line."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a base commit and two commits of a pull request.
+
+        The base commit declares the test method testOld in src/ValueTest.java.  The
+        pull request's first commit adds testNew, and its second commit changes another
+        file.
+        """
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root(
+            "src/ValueTest.java", "void testOld() {}\n", "Add testOld"
+        )
+        self.added = self.repo.commit_on(
+            self.base,
+            "src/ValueTest.java",
+            "void testOld() {}\nvoid testNew() {}\n",
+            "Add testNew",
+        )
+        self.head = self.repo.commit_on(self.added, "src/B.java", "b2\n", "Change B")
+
+    def added_line(self, test_failure: str, base: str | None = None) -> str | None:
+        """Return what test_added_line returns for `test_failure` at the head commit.
+
+        Args:
+            test_failure: a failed test and its failure message, as first_test_failure
+                returns them.
+            base: the base commit; by default, the commit "Add testOld".
+
+        Returns:
+            The line, or None.
+        """
+        base = base or self.base
+        return rerun_failed_ci.test_added_line(test_failure, self.head, lambda: base)
+
+    def test_added_by_pull_request(self) -> None:
+        """The line names the pull request's commit that added the failed test."""
+        expected = (
+            f"ValueTest.testNew was added by commit {self.added[:9]} (Add testNew), which"
+            " the base branch does not hold"
+        )
+        for test_failure in [
+            "ValueTest > testNew: java.lang.AssertionError: compilation failed",
+            "org.example.ValueTest > testNew(): java.lang.AssertionError",
+            "ValueTest > testNew",
+        ]:
+            with self.subTest(test_failure=test_failure):
+                self.assertEqual(self.added_line(test_failure), expected)
+
+    def test_in_base(self) -> None:
+        """There is no line for a failed test that the base commit declares."""
+        self.assertIsNone(self.added_line("ValueTest > testOld: java.lang.AssertionError"))
+
+    def test_undeclared(self) -> None:
+        """There is no line for a test that no file named for its class declares."""
+        self.assertIsNone(self.added_line("OtherTest > testNew: java.lang.AssertionError"))
+        self.assertIsNone(self.added_line("ValueTest > [1] x: java.lang.AssertionError"))
+
+    def test_no_base(self) -> None:
+        """There is no line if the base commit is unknown or absent from the repository."""
+        failure = "ValueTest > testNew: java.lang.AssertionError"
+        self.assertIsNone(rerun_failed_ci.test_added_line(failure, self.head, None))
+        self.assertIsNone(rerun_failed_ci.test_added_line(failure, self.head, lambda: None))
+        self.assertIsNone(self.added_line(failure, "0" * 40))
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 
