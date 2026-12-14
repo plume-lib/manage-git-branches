@@ -509,7 +509,11 @@ some test failed, then after the job's line this command prints a line that star
 lines of its failure message, up to its stack trace, as in "    first test failure:
 RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not covered
 (given lines adjust goals in src/JDKTest.covgoals):
-java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".
+java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".  If the
+message is only the name of an exception's class, as for an assertion that has no
+message, then the line also gives the location of the first frame of the stack trace in
+the test's class, as in "    first test failure: CheckRepMemberClassTest > testTypesMatch:
+java.lang.AssertionError at CheckRepMemberClassTest.java:177".
 
 A job can clone other repositories, such as downstream projects or dependencies, and a
 new commit in one of them, rather than the change under test, can make the job fail.  So,
@@ -872,6 +876,15 @@ STACK_TRACE_LINE_RE = re.compile(
     r"\((?:[^()]*:\d+|[^()]*\.\w+|Unknown Source|Native Method)\)\s*$"
     r"|\.\.\. \d+ more\s*$)"
 )
+# Matches a line of a stack trace that STACK_TRACE_LINE_RE matches and that gives a line
+# number, as in "        at app//org.example.ValueTest.testFoo(ValueTest.java:42)".  The
+# group "method" is the method, qualified by its class and preceded by any class loader
+# and module, as in "app//org.example.ValueTest.testFoo"; the group "location" is the file
+# name and the line number, as in "ValueTest.java:42".
+STACK_TRACE_FRAME_RE = re.compile(r"\s+at (?P<method>[^()]+)\((?P<location>[^()]*:\d+)\)\s*$")
+# Matches a failure message that is only the name of an exception's class, as in
+# "java.lang.AssertionError" or "org.example.Outer$Failure".
+EXCEPTION_CLASS_RE = re.compile(r"[\w$]+(?:\.[\w$]+)*")
 # The most lines of a failure message that first_test_failure reports.
 MAX_TEST_FAILURE_LINES = 5
 # Matches a compiler's error message, as in "/src/A.java:12: error: cannot find symbol"
@@ -3114,6 +3127,12 @@ def first_test_failure(lines: list[ExaminedLine]) -> str | None:
     of other output that comes between the lines of the message, if the line is indented
     as much as the message's first line, as a test's printing can be.
 
+    If the message is only the name of an exception's class, as in
+    "java.lang.AssertionError" from an assertion that has no message, then this procedure
+    appends "at " and the location of the first frame of the stack trace that follows the
+    message whose class is the test's class, as test_class_frame_location returns it, so
+    that the text says which assertion failed.
+
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_log_lines
             returns them, without shell trace lines.  The lines include comments, so that
@@ -3124,8 +3143,10 @@ def first_test_failure(lines: list[ExaminedLine]) -> str | None:
         runJDKTest", followed by ": " and its failure message, with the lines of the
         message stripped of leading and trailing white space and separated by " ", as in
         "RandoopSystemTest > runJDKTest: java.lang.AssertionError: Expected methods not
-        covered"; or None if no test failed.  The text omits ": " if the failure message
-        is empty, and this procedure truncates the text to 300 characters.
+        covered" or "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at
+        CheckRepMemberClassTest.java:177"; or None if no test failed.  The text omits ": "
+        if the failure message is empty, and this procedure truncates the text to 300
+        characters.
     """
     # The index in `lines` of each line that is not a comment.
     uncommented = [i for i, line in enumerate(lines) if not line.comment]
@@ -3152,7 +3173,11 @@ def first_test_failure(lines: list[ExaminedLine]) -> str | None:
     message: list[str] = []
     # The length of the indentation of the message's first line.
     indentation = 0
-    for line in output[results[test].last + 1 :]:
+    # The lines that follow the last line that reports the test.
+    following = output[results[test].last + 1 :]
+    # The index in `following` of the line after the message.
+    end = len(following)
+    for i, line in enumerate(following):
         stripped = line.lstrip()
         if (
             len(message) == MAX_TEST_FAILURE_LINES
@@ -3162,12 +3187,48 @@ def first_test_failure(lines: list[ExaminedLine]) -> str | None:
             or STACK_TRACE_LINE_RE.match(line)
             or GRADLE_TEST_RESULT_RE.match(stripped)
         ):
+            end = i
             break
         if not message:
             indentation = len(line) - len(stripped)
         message.append(stripped.rstrip())
+    if len(message) == 1 and EXCEPTION_CLASS_RE.fullmatch(message[0]):
+        location = test_class_frame_location(test.cls, following[end:])
+        if location:
+            message.append(f"at {location}")
     name = f"{test.cls} > {test.rest}"
     return (f"{name}: {' '.join(message)}" if message else name)[:300]
+
+
+def test_class_frame_location(cls: str, lines: list[str]) -> str | None:
+    """Return the location of the first frame in class `cls` of the stack trace that starts `lines`.
+
+    The stack trace is the lines at the start of `lines` that STACK_TRACE_LINE_RE matches.
+    A frame is in the class if the simple name of the frame's class is the simple name of
+    `cls`, or starts with it and "$", as for a nested class or a lambda in the class.
+
+    Args:
+        cls: a test's class, as GradleTest.cls names it, as in "ValueTest" or
+            "org.example.ValueTest".
+        lines: lines of a log that follow a test's failure message.
+
+    Returns:
+        The frame's file name and line number, as in "ValueTest.java:42", or None if no
+        frame of the stack trace is in the class or gives a line number.
+    """
+    simple_name = cls.rsplit(".", 1)[-1]
+    for line in lines:
+        if not STACK_TRACE_LINE_RE.match(line):
+            break
+        match = STACK_TRACE_FRAME_RE.match(line)
+        if match is None:
+            continue
+        # The frame's method, qualified by its class, after any class loader and module.
+        method = match["method"].rsplit("/", 1)[-1]
+        frame_class = method.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+        if frame_class == simple_name or frame_class.startswith(f"{simple_name}$"):
+            return match["location"]
+    return None
 
 
 def compiler_error_index(lines: list[str]) -> int | None:

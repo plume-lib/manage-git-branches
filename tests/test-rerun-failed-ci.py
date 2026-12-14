@@ -4942,6 +4942,54 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 "ATest > adds two numbers(): java.lang.AssertionError: x",
             ),
+            # examine_log gives the location of the first frame in the test's class when
+            # the message is only the name of an exception's class.
+            (
+                (
+                    "CheckRepMemberClassTest > testTypesMatch FAILED\n"
+                    "    java.lang.AssertionError\n"
+                    "        at org.junit.Assert.fail(Assert.java:87)\n"
+                    "        at app//randoop.test.CheckRepMemberClassTest.testTypesMatch"
+                    f"(CheckRepMemberClassTest.java:177)\n{report}"
+                ),
+                (
+                    "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at"
+                    " CheckRepMemberClassTest.java:177"
+                ),
+            ),
+            # It matches a frame of a nested class of the test's class, and a test's class
+            # that Gradle names by its fully qualified name.
+            (
+                (
+                    "org.example.ATest > t() FAILED\n    java.lang.AssertionError\n"
+                    f"        at org.example.ATest$Inner.check(ATest.java:12)\n{report}"
+                ),
+                "org.example.ATest > t(): java.lang.AssertionError at ATest.java:12",
+            ),
+            # It gives no location if the message has more than the exception's class, or
+            # if no frame of the stack trace is in the test's class, or if the frame gives
+            # no line number.
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError: x\n"
+                    f"        at ATest.t(ATest.java:3)\n{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError: x",
+            ),
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError\n"
+                    f"        at BTest.t(BTest.java:3)\n{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError",
+            ),
+            (
+                (
+                    "ATest > t() FAILED\n    java.lang.AssertionError\n"
+                    f"        at ATest.t(Unknown Source)\n{report}"
+                ),
+                "ATest > t(): java.lang.AssertionError",
+            ),
             # examine_log names the test whose first failure comes first, even if an
             # earlier line reports that another failed test passed.
             (
