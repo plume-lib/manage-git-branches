@@ -3204,8 +3204,10 @@ def test_class_frame_location(cls: str, lines: list[str]) -> str | None:
     """Return the location of the first frame in class `cls` of the stack trace that starts `lines`.
 
     The stack trace is the lines at the start of `lines` that STACK_TRACE_LINE_RE matches.
-    A frame is in the class if the simple name of the frame's class is the simple name of
-    `cls`, or starts with it and "$", as for a nested class or a lambda in the class.
+    A frame is in the class if the frame's class is `cls`, or starts with `cls` and "$", as
+    for a nested class or a lambda in the class.  If `cls` is a simple name, as in
+    "ValueTest", this procedure compares it with the simple name of the frame's class;
+    otherwise, it compares it with the fully qualified name of the frame's class.
 
     Args:
         cls: a test's class, as GradleTest.cls names it, as in "ValueTest" or
@@ -3216,7 +3218,6 @@ def test_class_frame_location(cls: str, lines: list[str]) -> str | None:
         The frame's file name and line number, as in "ValueTest.java:42", or None if no
         frame of the stack trace is in the class or gives a line number.
     """
-    simple_name = cls.rsplit(".", 1)[-1]
     for line in lines:
         if not STACK_TRACE_LINE_RE.match(line):
             break
@@ -3225,8 +3226,10 @@ def test_class_frame_location(cls: str, lines: list[str]) -> str | None:
             continue
         # The frame's method, qualified by its class, after any class loader and module.
         method = match["method"].rsplit("/", 1)[-1]
-        frame_class = method.rsplit(".", 1)[0].rsplit(".", 1)[-1]
-        if frame_class == simple_name or frame_class.startswith(f"{simple_name}$"):
+        frame_class = method.rsplit(".", 1)[0]
+        if "." not in cls:
+            frame_class = frame_class.rsplit(".", 1)[-1]
+        if frame_class == cls or frame_class.startswith(f"{cls}$"):
             return match["location"]
     return None
 

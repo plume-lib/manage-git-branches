@@ -4966,6 +4966,17 @@ class ExamineLogTest(unittest.TestCase):
                 ),
                 "org.example.ATest > t(): java.lang.AssertionError at ATest.java:12",
             ),
+            # It skips a frame of a class in another package that has the same simple name
+            # as the test's class, when Gradle names the test's class by its fully
+            # qualified name.
+            (
+                (
+                    "org.example.ATest > t() FAILED\n    java.lang.AssertionError\n"
+                    "        at app//helpers.ATest.check(ATest.java:9)\n"
+                    f"        at app//org.example.ATest.t(ATest.java:40)\n{report}"
+                ),
+                "org.example.ATest > t(): java.lang.AssertionError at ATest.java:40",
+            ),
             # It gives no location if the message has more than the exception's class, or
             # if no frame of the stack trace is in the test's class, or if the frame gives
             # no line number.
