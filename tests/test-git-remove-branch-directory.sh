@@ -1264,6 +1264,16 @@ check_message 'a build worktree that contains a clone, with --force-unpushed' \
   "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
 rm -rf "${work}/myrepo-branch-wtbuild/build/jdk2/deps" \
   "${work}/myrepo-branch-wtbuild/build/jdk2/.gitignore"
+# A build worktree in which an operation is in progress, such as a bisection,
+# is somebody's work, though its HEAD is detached and its working tree clean.
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" bisect start > /dev/null
+run_command 'a build worktree in which a bisection is in progress' 1 \
+  "${work}/myrepo-branch-wtbuild"
+check_present 'a build worktree in which a bisection is in progress' \
+  "${work}/myrepo-branch-wtbuild/build/jdk1"
+check_message 'a build worktree in which a bisection is in progress' \
+  "it contains the worktree(s) ${work}/myrepo-branch-wtbuild/build/jdk2"
+git -C "${work}/myrepo-branch-wtbuild/build/jdk2" bisect reset > /dev/null 2>&1
 # A build worktree nested in another build worktree goes with it.
 printf 'build/\n.gitignore\n' > "${work}/myrepo-branch-wtbuild/build/jdk1/.gitignore"
 git -C "${wthost}" worktree add -q --detach \

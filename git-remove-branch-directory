@@ -2157,7 +2157,8 @@ check_nested_repository() {
 # can go with it.  Removes nothing.  RELATIVE is a pathname relative to
 # DIRECTORY, such as `build/covmeasure/jdk11`.  The worktree is build output
 # if DIRECTORY's working tree ignores RELATIVE, if the worktree's HEAD is
-# detached, and if the worktree has no uncommitted change to a tracked file
+# detached, if no operation is in progress in the worktree, and if the
+# worktree has no uncommitted change to a tracked file
 # and no untracked file that its own working tree does not ignore, and if
 # the checks of `remove_branch_directory`, without any `--force` flag,
 # permit its removal.  Those checks include the search for repositories
@@ -2166,7 +2167,11 @@ check_nested_repository() {
 # flag waives a check of the directory that a user names, not the refusal of
 # a nested worktree.  A worktree on a branch, such as one that Claude Code
 # adds in an ignored `.claude/worktrees/NAME`, is somebody's work and is not
-# build output.
+# build output.  So is a worktree in which an operation is in progress, such
+# as a rebase, a bisection, `git am`, a merge, a cherry-pick, or a revert:
+# each of those can leave HEAD detached and the working tree clean, and
+# removing the worktree would lose the operation's state, such as a rebase's
+# list of commits to apply.
 # Returns 1, after `remove_branch_directory` prints why, if the checks of the
 # worktree refuse its removal.
 is_removable_build_worktree() {
@@ -2174,6 +2179,14 @@ is_removable_build_worktree() {
   if git -C "$1/$2" symbolic-ref -q HEAD > /dev/null 2>&1; then
     return 1
   fi
+  irbw_gitdir="$(git -C "$1/$2" rev-parse --path-format=absolute --git-dir \
+    2> /dev/null)" || return 1
+  for irbw_state in rebase-merge rebase-apply BISECT_LOG BISECT_START \
+    MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer; do
+    if [ -e "${irbw_gitdir}/${irbw_state}" ]; then
+      return 1
+    fi
+  done
   irbw_status="$(git --no-optional-locks -C "$1/$2" status --porcelain \
     --untracked-files=normal 2> /dev/null)" || return 1
   [ -z "${irbw_status}" ] || return 1
