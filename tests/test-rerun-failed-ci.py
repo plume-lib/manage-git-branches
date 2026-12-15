@@ -5944,11 +5944,13 @@ class UntestedChangeTextTest(unittest.TestCase):
 
         Args:
             commit: a commit's hash.
-            **kwargs: other fields of the result, such as in_base.
+            **kwargs: other fields of the result, such as in_base, which is False unless
+                kwargs gives it.
 
         Returns:
             The LineLastChange.
         """
+        kwargs.setdefault("in_base", False)
         return rerun_failed_ci.LineLastChange(commit, "subject", 281, added=True, **kwargs)
 
     def test_untested(self) -> None:
@@ -5959,7 +5961,7 @@ class UntestedChangeTextTest(unittest.TestCase):
             ),
             f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
         )
-        changed = rerun_failed_ci.LineLastChange(self.added, "subject", 281)
+        changed = rerun_failed_ci.LineLastChange(self.added, "subject", 281, in_base=False)
         self.assertEqual(
             rerun_failed_ci.untested_change_text(changed, {self.head}, self.success),
             f"; commit {self.added[:10]}, which last changed line 281, is not among the"
@@ -5976,6 +5978,9 @@ class UntestedChangeTextTest(unittest.TestCase):
             (self.change(self.added), {self.head}, self.head),
             # The base branch holds the commit.
             (self.change(self.added, in_base=True), {self.head}, self.success),
+            # It is unknown whether the base branch holds the commit, as when the job
+            # tested no pull request and the commit came in through a merge.
+            (self.change(self.added, in_base=None), {self.head}, self.success),
             # The repository does not hold the succeeded commit.
             (self.change(self.added), {self.head}, "1" * 40),
         ]:
@@ -6410,11 +6415,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             (self.repo.root, False),
             (other, False),
             # The repository does not hold the base.
-            ("1" * 40, False),
+            ("1" * 40, None),
             # The base is not a full hash.
-            (self.repo.later[:10], False),
+            (self.repo.later[:10], None),
             # The base is unknown.
-            (None, False),
+            (None, None),
         ]:
             with self.subTest(base=base):
                 change = rerun_failed_ci.error_line_last_change(
@@ -8280,6 +8285,22 @@ class LastSuccessTest(RerunTestCase):
             rerun_failed_ci.gha_last_success_line("org/repo", run_json, "build"),
             "last succeeded at commit 111111111 (2 tested commits earlier; skipped or"
             " cancelled at the tested commit since)",
+        )
+
+    def test_untested_commits(self) -> None:
+        """A commit counts as tested only if the job succeeded or failed at it."""
+        self.serve([(5, "cancelled"), (4, None), (3, "failure"), (2, "skipped"), (1, "success")])
+        run_json = self.server.gh["repos/org/repo/actions/runs/100"]
+        last_change = rerun_failed_ci.LineLastChange(sha(4), "subject", 281, in_base=False)
+        with mock.patch.object(
+            rerun_failed_ci, "untested_change_text", return_value="; untested"
+        ) as untested:
+            line = rerun_failed_ci.gha_last_success_line("org/repo", run_json, "build", last_change)
+        self.assertIsNotNone(line)
+        assert line
+        self.assertTrue(line.endswith("; untested"), line)
+        untested.assert_called_once_with(
+            last_change, {run_json["head_sha"], sha(3), sha(1)}, sha(1)
         )
 
     def test_no_success(self) -> None:

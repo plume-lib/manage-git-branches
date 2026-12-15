@@ -4063,6 +4063,34 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
+    """Return True if commit `ancestor` is an ancestor of commit `descendant`.
+
+    A commit is an ancestor of itself.  git runs in the current directory, as for
+    git_output.
+
+    Args:
+        ancestor: a commit, such as "d3cf9464bf..." or "HEAD".
+        descendant: another commit, such as "95251ff41f...".
+
+    Returns:
+        True or False, as `git merge-base --is-ancestor` exits with status 0 or 1; or None
+        if git cannot be run, exits with another status (as when the repository does not
+        hold a commit), or runs longer than GIT_TIMEOUT seconds.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False}.get(result.returncode)
+
+
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
@@ -4203,7 +4231,8 @@ class LineLastChange(NamedTuple):
         subject: the subject of the commit's message, such as "Fix a bug".
         line: the number of the line, such as 12.
         in_base: True if the pull request's base branch holds the commit, so that the
-            pull request's own commits do not change the line.
+            pull request's own commits do not change the line; False if it does not; or
+            None if it is unknown, as when the job tested no pull request.
         other_author: the name of the commit's author, such as "Jane Doe", if the commit
             is one of the pull request's own commits and that author is not the
             pull request's author, as when a reviewer pushed a commit to the pull
@@ -4219,7 +4248,7 @@ class LineLastChange(NamedTuple):
     commit: str
     subject: str
     line: int
-    in_base: bool = False
+    in_base: bool | None = None
     other_author: str | None = None
     added: bool = False
 
@@ -4279,10 +4308,10 @@ def error_line_last_change(
 
     If `get_base` is not None, then the result's in_base is True if the commit that last
     changed the line is an ancestor of the base commit and `commit` is not, in the
-    repository of the current directory.  The base commit is the commit that
-    `get_merged_base` returns, if `get_merged_base` is not None, and otherwise the commit
-    that `get_base` returns.  This calls `get_base` only if `get_merged_base` is None and
-    git names the commit that last changed the line.
+    repository of the current directory, and False if git finds otherwise.  The base
+    commit is the commit that `get_merged_base` returns, if `get_merged_base` is not
+    None, and otherwise the commit that `get_base` returns.  This calls `get_base` only
+    if `get_merged_base` is None and git names the commit that last changed the line.
 
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
@@ -4300,20 +4329,19 @@ def error_line_last_change(
             job tested no pull request.
 
     Returns:
-        The commit that last changed the line.  Its in_base is False if `get_base` is
-        None, if the base commit is None, or if the repository does not hold the base
-        commit.  Its other_author is the name of its author if the base commit is known, the
-        base commit does not hold the commit that last changed the line, and that
-        commit's author differs from the author of the oldest commit that `commit`
-        descends from through first parents and that the base commit does not hold (the
-        pull request's first commit), comparing email addresses as .mailmap maps them,
-        regardless of case.  None if
-        `commit` is not a full commit hash, if `error` names no line, if tree_path
-        returns None, if the file has fewer lines than the line number, if git fails,
-        if the clone is shallow and its history ends before the commit that last
-        changed the line, so that git cannot name that commit, or if `get_merged_base`
-        is not None and the clone is shallow, `get_merged_base` returns None, or
-        merge_keeps_file returns False.
+        The commit that last changed the line.  Its in_base is None if `get_base` is
+        None, if the base commit is None, if the repository does not hold the base
+        commit, or if git fails.  Its other_author is the name of its author if its
+        in_base is False, the base commit does not hold the commit that last changed
+        the line, and that commit's author differs from the author of the oldest commit
+        that `commit` descends from through first parents and that the base commit does
+        not hold (the pull request's first commit), comparing email addresses as
+        .mailmap maps them, regardless of case.  None if `commit` is not a full commit
+        hash, if `error` names no line, if tree_path returns None, if the file has fewer
+        lines than the line number, if git fails, if the clone is shallow and its
+        history ends before the commit that last changed the line, so that git cannot
+        name that commit, or if `get_merged_base` is not None and the clone is shallow,
+        `get_merged_base` returns None, or merge_keeps_file returns False.
     """
     location = SourceLocation.from_diagnostic(error)
     if not COMMIT_HASH_RE.fullmatch(commit) or not location:
@@ -4360,17 +4388,16 @@ def error_line_last_change(
         base = merged_base if merged_base is not None else get_base()
         if base is not None and not COMMIT_HASH_RE.fullmatch(base):
             base = None
-    # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
-    # its first argument is not an ancestor of base, and with status 128 if the
-    # repository does not hold base.  If base holds `commit`, as after the pull request
-    # landed, then base holds the pull request's own commits too.
-    in_base = (
-        base is not None
-        and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
-        and git_output(["merge-base", "--is-ancestor", commit, base]) is None
-    )
+    # If base holds `commit`, as after the pull request landed, then base holds the pull
+    # request's own commits too.
+    in_base = None
+    if base is not None:
+        in_base = git_is_ancestor(hash_, base)
+        if in_base:
+            holds_commit = git_is_ancestor(commit, base)
+            in_base = None if holds_commit is None else not holds_commit
     other_author = None
-    if base is not None and not in_base:
+    if in_base is False:
         # The pull request's own commits are those that `commit` descends from through
         # first parents and that base does not hold; `--first-parent` omits the commits
         # that a merge of the base branch into the pull request's branch brings in.  The
@@ -8989,7 +9016,11 @@ def gha_last_success_line(
     line = last_success_text(list(outcomes.items()), len(runs), first_failure)
     if line is not None and last_change is not None and success is not None:
         if outcomes[success] == "success":
-            tested = {run_json["head_sha"]} | {r["head_sha"] for r in runs}
+            # A run whose job was skipped, cancelled, absent, or still running did not
+            # test its commit.
+            tested = {run_json["head_sha"]} | {
+                c for c, outcome in outcomes.items() if outcome in ("success", "failure")
+            }
             line += untested_change_text(last_change, tested, success)
     return line
 
@@ -9004,8 +9035,9 @@ def untested_change_text(last_change: LineLastChange, tested: set[str], success:
     Args:
         last_change: the commit that last changed the line of a job's error, as
             error_line_last_change returns it.
-        tested: the SHAs of the commits that runs of the job's workflow for the branch
-            tested, such as "2b7f55687d...", including the failed run's own commit.
+        tested: the SHAs of the commits at which the job succeeded or failed in runs of
+            its workflow for the branch, such as "2b7f55687d...", including the failed
+            run's own commit.
         success: the SHA of the latest commit before the failed run's commit at which
             the job succeeded, such as "2b7f55687d...".
 
@@ -9014,21 +9046,18 @@ def untested_change_text(last_change: LineLastChange, tested: set[str], success:
         is the first 10 hexadecimal digits of the commit's hash and N is the line, as in
         "; commit 52cd104ef8, which added line 281, is not among the tested commits"; "
         last changed " replaces " added " if the commit did not add the line.  The result
-        is the empty string if the pull request's base branch holds the commit, if
-        `tested` holds the commit, or unless the repository of the current directory
-        holds commit `success` and the commit is not an ancestor of it.  When the commit
+        is the empty string if the in_base of `last_change` is True or None (None when
+        no pull request's base branch is known, so that the commit might be one that a
+        merge of another branch brought in), if `tested` holds the commit, or unless
+        git, run in the current directory, finds that the commit is not an ancestor of
+        commit `success`.  When the commit
         is an ancestor of `success`, the job succeeded with the commit's change, and the
         runs that `tested` comes from need not reach back to the commit.
     """
     commit = last_change.commit
-    if last_change.in_base or commit in tested:
+    if last_change.in_base is not False or commit in tested:
         return ""
-    # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
-    # its first argument is not an ancestor of its second, and with status 128 if the
-    # repository does not hold a commit.
-    if git_output(["cat-file", "-e", f"{success}^{{commit}}"]) is None:
-        return ""
-    if git_output(["merge-base", "--is-ancestor", commit, success]) is not None:
+    if git_is_ancestor(commit, success) is not False:
         return ""
     verb = "added" if last_change.added else "last changed"
     return (
