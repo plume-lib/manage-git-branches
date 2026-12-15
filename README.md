@@ -724,6 +724,13 @@ The commands are:
   change that line.  If `ci-lint-diff` reported the error (it reports each
   diagnostic on a changed line or near one), the line also says that
   `ci-lint-diff` reported it because the pull request changes a nearby line.
+  If `ci-lint-diff` reported other errors or warnings too, the line gives
+  their numbers, because the job fails until a change fixes each of them,
+  including each warning.
+  If a test of the Checker Framework's test harness found few of its
+  expected diagnostics and javac itself, rather than a checker, reported
+  an unexpected error, a line says that the error can have kept the checker
+  from checking the test's files, so that fixing it can reveal more failures.
   A job whose log shows that the Checker Framework or a type system that it
   runs crashed did not fail transiently either, unless a line after the
   crash report shows a transient failure.  Its line shows the key lines of
