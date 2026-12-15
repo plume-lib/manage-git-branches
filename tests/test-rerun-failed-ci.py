@@ -8367,6 +8367,36 @@ class SameFailureTest(RerunTestCase):
             output,
         )
 
+    def test_same_test_failure_except_hash_code(self) -> None:
+        """Test failures that differ only in the hash codes of objects are the same failure."""
+
+        def log(hash_code: str, loader: str = "ALoader") -> str:
+            """Return the log of a job in which a test of each of two classes failed.
+
+            Args:
+                hash_code: the hash code of a class loader, such as "3c918156".
+                loader: the name of the class of the class loader.
+
+            Returns:
+                The log.
+            """
+            return (
+                f"ATest > t() FAILED\n    java.lang.Error: in loader {loader} @{hash_code})\n\n"
+                f"BTest > u() FAILED\n    java.lang.Error: {loader}@{hash_code}\n\n"
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':test'.\n> There were failing tests.\n\n* Try:\n"
+            )
+
+        note = "; same failure as job21 in GitHub Actions workflow run CI\n"
+        self.serve(log("3c918156"), log("5e9199f"))
+        output = self.assert_reruns([], "5")
+        self.assertIn(note, output)
+        # The report shows each hash code as it is in the log.
+        self.assertIn("in loader ALoader @3c918156)", output)
+        self.assertIn("in loader ALoader @5e9199f)", output)
+        self.serve(log("3c918156"), log("3c918156", "BLoader"))
+        self.assertNotIn("same failure", self.assert_reruns([], "5"))
+
     def test_no_error(self) -> None:
         """A job whose line, like the earlier job's, shows no error says that both failed."""
         self.serve("Test failed", "Test failed")

@@ -952,6 +952,10 @@ MAX_TEST_FAILURE_LINES = 5
 # long and can end with its most useful part:  the message of an IllegalAccessError names
 # two classes, each twice, and then the class loader of each, in about 400 characters.
 MAX_TEST_FAILURE_CHARACTERS = 1000
+# Matches the identity hash code of a Java object, as in "@3c918156" of
+# "ATest$MissingArgLoader @3c918156" or "java.lang.Object@3c918156".  The hash code of
+# an object usually differs on each run of a program.
+IDENTITY_HASH_CODE_RE = re.compile(r"@[0-9a-f]{1,8}\b")
 # The most test classes other than the class of the first test that failed, of which
 # examine_log reports the first test that failed.
 MAX_OTHER_CLASS_FAILURES = 3
@@ -5659,7 +5663,8 @@ class DeferredRerun(NamedTuple):
 class ReportedFailure(NamedTuple):
     """A job that report_real_failure reported as not transient, and how its line read.
 
-    Two jobs failed the same way if their attributes other than header are equal.
+    Two jobs failed the same way if their attributes other than header are equal,
+    ignoring the identity hash codes of Java objects.
 
     Attributes:
         header: the line that names the job's build, workflow, or workflow run, as
@@ -5702,9 +5707,37 @@ class ReportedFailure(NamedTuple):
             other: a ReportedFailure.
 
         Returns:
-            True if the attributes of this and `other` other than header are equal.
+            True if the attributes of this and `other` other than header are equal, when
+            each identity hash code of a Java object, such as "@3c918156", is replaced by
+            the same text.
         """
-        return self._replace(header="") == other._replace(header="")
+        return self.comparison_key() == other.comparison_key()
+
+    def comparison_key(self) -> ReportedFailure:
+        """Return this without the parts that differ between jobs that failed the same way.
+
+        Returns:
+            a copy of this whose header is "" and in whose other attributes "@N" replaces
+            each match of IDENTITY_HASH_CODE_RE.
+        """
+
+        def normalize(text: str) -> str:
+            """Return `text` with "@N" in place of each identity hash code.
+
+            Args:
+                text: a text that describes a failure.
+
+            Returns:
+                `text`, with each match of IDENTITY_HASH_CODE_RE replaced by "@N".
+            """
+            return IDENTITY_HASH_CODE_RE.sub("@N", text)
+
+        return self._replace(
+            header="",
+            suffix=normalize(self.suffix),
+            test_failure=None if self.test_failure is None else normalize(self.test_failure),
+            other_class_failures=tuple(normalize(f) for f in self.other_class_failures),
+        )
 
     def has_excerpt(self) -> bool:
         """Return True if the job's line shows more than that the job did not fail transiently.
