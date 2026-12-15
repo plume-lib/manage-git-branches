@@ -1017,10 +1017,12 @@ UNEXPECTED_DIAGNOSTICS_RE = re.compile(r"\bunexpected diagnostics? (?:was|were) 
 # prints, in which javac itself, rather than a checker, reports an error, as in "
 # A.java:38: error: [annotation value not of an allowable type]".  The harness puts
 # javac's message in the brackets in which it puts a checker's message key, such as
-# "[assignment]", and a message key contains no space.  The group "diagnostic" starts
-# after the leading whitespace.
+# "[assignment]", and a message key contains no space.  A javac message can span several
+# lines, as in "  A.java:38: error: [cannot find symbol" followed by "    symbol: ..." and
+# "    location: ...]", so the closing bracket can be on a later line.  The group
+# "diagnostic" starts after the leading whitespace.
 JAVAC_ERROR_ITEM_RE = re.compile(
-    rf"\s*(?P<diagnostic>{_SOURCE_FILE}:\d+: error: \[[^\]\s]*\s[^\]]*\])"
+    rf"\s*(?P<diagnostic>{_SOURCE_FILE}:\d+: error: \[[^\]\s]*\s[^\]]*\]?)"
 )
 # Matches the start of the name of a file in the working tree of a CI job's repository:
 # a "file://" prefix, if any, and the directory that holds the working tree on the CI
@@ -3462,14 +3464,30 @@ def compiler_error_index(lines: list[str]) -> int | None:
             continue
         list_indentation = indentation if MISSING_DIAGNOSTICS_RE.search(line) else None
         match = compiler_error_match(line)
-        if (
-            match
-            and not FORMATTING_RE.search(line)
-            and not AUTOCONF_PROBE_RE.fullmatch(match["file"])
-            and not TEST_RESOURCE_RE.fullmatch(match["file"])
-        ):
+        if match and not is_ignored_diagnostic(line, match):
             return i
     return None
+
+
+def is_ignored_diagnostic(line: str, match: re.Match[str]) -> bool:
+    """Return true if `line`, in which a compiler reports a diagnostic, does not count.
+
+    The diagnostic does not count if FORMATTING_RE matches `line`, or if AUTOCONF_PROBE_RE
+    or TEST_RESOURCE_RE matches the name of the file in which the compiler reports it.
+
+    Args:
+        line: a line of a log of the failed steps of a CI job.
+        match: the match of a regular expression of COMPILER_ERROR_RES, or of
+            COMPILER_WARNING_RE, against the line, with a group "file".
+
+    Returns:
+        True if the diagnostic does not count.
+    """
+    return bool(
+        FORMATTING_RE.search(line)
+        or AUTOCONF_PROBE_RE.fullmatch(match["file"])
+        or TEST_RESOURCE_RE.fullmatch(match["file"])
+    )
 
 
 def compiler_error_match(line: str) -> re.Match[str] | None:
@@ -3610,16 +3628,18 @@ def javac_error_hiding_diagnostics(lines: list[str]) -> str | None:
     # it is less than the second; otherwise None.
     found: re.Match[str] | None = None
     # The indentation of the line that starts a list of unexpected diagnostics, while this
-    # loop examines the list; otherwise None.
+    # loop examines the list; otherwise None.  The list continues through each line that
+    # is indented more than that line:  each item, and each continuation line of an
+    # item's message, such as "  found   : @Nullable String" or javac's "  symbol: ...".
     list_indentation: int | None = None
     for line in lines:
         indentation = len(line) - len(line.lstrip())
-        if (
-            list_indentation is not None
-            and indentation > list_indentation
-            and DIAGNOSTIC_LIST_ITEM_RE.match(line)
-        ):
-            if found and (item := JAVAC_ERROR_ITEM_RE.match(line)):
+        if list_indentation is not None and indentation > list_indentation:
+            if (
+                found
+                and DIAGNOSTIC_LIST_ITEM_RE.match(line)
+                and (item := JAVAC_ERROR_ITEM_RE.match(line))
+            ):
                 return (
                     f"javac error {item['diagnostic']} is not a checker's diagnostic, and only"
                     f" {found['found']} of {found['expected']} expected diagnostics were"
@@ -3875,7 +3895,11 @@ def examine_log(log: str) -> LogExamination:
             ),
             None,
         )
-    lint_diff_other_errors = lint_diff_other_warnings = 0
+    # Each other diagnostic that ci-lint-diff printed, in the form that compiler_error
+    # returns, so that a diagnostic that the log shows more than once counts once, as when
+    # ci-lint-diff runs twice on the same file.
+    lint_diff_other_errors: set[str] = set()
+    lint_diff_other_warnings: set[str] = set()
     if error_index is None:
         error = lint_diff = None
     else:
@@ -3883,12 +3907,16 @@ def examine_log(log: str) -> LogExamination:
         lint_diff = lint_diff_files_of_lines[error_index]
         if lint_diff:
             for i, line in enumerate(lines):
-                if i == error_index or lint_diff_files_of_lines[i] != lint_diff:
+                if lint_diff_files_of_lines[i] != lint_diff:
                     continue
-                if compiler_error_match(line):
-                    lint_diff_other_errors += 1
-                elif COMPILER_WARNING_RE.match(line):
-                    lint_diff_other_warnings += 1
+                if match := compiler_error_match(line):
+                    others = lint_diff_other_errors
+                elif match := COMPILER_WARNING_RE.match(line):
+                    others = lint_diff_other_warnings
+                else:
+                    continue
+                if not is_ignored_diagnostic(line, match) and compiler_error(line) != error:
+                    others.add(compiler_error(line))
     crash = checker_framework_crash(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
@@ -3925,8 +3953,8 @@ def examine_log(log: str) -> LogExamination:
         test_failures[0] if test_failures else None,
         crash=crash,
         other_class_failures=tuple(test_failures[1 : 1 + MAX_OTHER_CLASS_FAILURES]),
-        lint_diff_other_errors=lint_diff_other_errors,
-        lint_diff_other_warnings=lint_diff_other_warnings,
+        lint_diff_other_errors=len(lint_diff_other_errors),
+        lint_diff_other_warnings=len(lint_diff_other_warnings),
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
     )
 

@@ -5530,6 +5530,10 @@ class ExamineLogTest(unittest.TestCase):
         error = "/__w/repo/repo/src/A.java:12: error: [nullness:argument] x\n"
         warning = "/__w/repo/repo/src/A.java:20: warning: [nullness:redundant.anno] y\n"
         other_error = "/__w/repo/repo/src/A.java:30: error: [nullness:argument] z\n"
+        other_warning = "/__w/repo/repo/src/A.java:40: warning: [nullness:redundant.anno] w\n"
+        resource_error = (
+            "/__w/repo/repo/build/resources/test/T.java:5: error: [nullness:argument] r\n"
+        )
         for log, expected in [
             # ci-lint-diff printed only the error.
             (lint_diff + error, ""),
@@ -5540,7 +5544,17 @@ class ExamineLogTest(unittest.TestCase):
                 " and 2 other diagnostics (1 error, 1 warning)",
             ),
             # ci-lint-diff printed only warnings, the first of which is the error.
-            (lint_diff + warning + warning, " and 1 other diagnostic (0 errors, 1 warning)"),
+            (
+                lint_diff + warning + other_warning,
+                " and 1 other diagnostic (0 errors, 1 warning)",
+            ),
+            # ci-lint-diff ran twice, so the log shows each diagnostic twice.
+            (
+                (lint_diff + error + other_error + warning) * 2,
+                " and 2 other diagnostics (1 error, 1 warning)",
+            ),
+            # A diagnostic in a test resource does not count.
+            (lint_diff + error + resource_error, ""),
             # Another command printed the warning, so ci-lint-diff did not.
             (warning + lint_diff + error, ""),
         ]:
@@ -5571,8 +5585,30 @@ class ExamineLogTest(unittest.TestCase):
             " such an error can keep the checker from checking the test's files, so fixing"
             " it can reveal more failures"
         )
+        multiline_hidden = (
+            "javac error A.java:39: error: [cannot find symbol is not a checker's diagnostic,"
+            " and only 65 of 384 expected diagnostics were found; such an error can keep the"
+            " checker from checking the test's files, so fixing it can reveal more failures"
+        )
         for found, items, expected in [
             ("65 out of 384", javac_error + checker_error, hidden),
+            # The javac error follows a checker's diagnostic whose message continues on
+            # more-indented lines.
+            (
+                "65 out of 384",
+                checker_error
+                + "        found   : @Nullable String\n        required: String]\n"
+                + javac_error,
+                hidden,
+            ),
+            # javac's message spans several lines.
+            (
+                "65 out of 384",
+                checker_error
+                + "      A.java:39: error: [cannot find symbol\n"
+                + "        symbol:   class Foo\n        location: class A]\n",
+                multiline_hidden,
+            ),
             # The javac error follows a checker's diagnostic in the list.
             ("65 out of 384", checker_error + javac_error, hidden),
             # The test found every expected diagnostic.
