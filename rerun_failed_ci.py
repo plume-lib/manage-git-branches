@@ -585,14 +585,17 @@ own build has the same name, as when a GitHub Actions workflow runs on both push
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
 
-If the first failed test of a job is a test that the pull request added, then a line
-follows the "    first test failure: " line that names the commit of the pull request
-that added the test, as in "    ValueTest.testFoo was added by commit 28a43d2b9 (Test a
-misnamed class), which the base branch does not hold".  The test then fails because of
-the pull request's own commits, not because of a commit that a merge brought in from the
-base branch.  This command finds that commit with git, in the repository of the current
-directory, only for a test whose method it can find declared in a Java file named for the
-test's class.
+If the first failed test of a job, or the first failed test of another test class, is a
+test that the pull request added, then a line follows the "    first test failure: " or
+"    first failure of another test class: " line that names the commit of the pull
+request that added the test, as in "    ValueTest.testFoo was added by commit 28a43d2b9
+(Test a misnamed class), which the base branch does not hold".  The test then fails
+because of the pull request's own commits, not because of a commit that a merge brought
+in from the base branch.  If that commit is the one that the job built, then the line
+ends with "; the job tested that commit, so no CI run of an earlier commit ran the
+test":  the test might never have passed.  This command finds the commit with git, in
+the repository of the current directory, only for a test whose method it can find
+declared in a Java file named for the test's class.
 
 A job can fail at a commit after it was skipped or cancelled at several earlier commits,
 as when another job that it needs failed there, so the commit before the failed one is
@@ -3636,7 +3639,9 @@ class LogExamination(NamedTuple):
     other_class_failures: tuple[str, ...] = ()
     crash: str | None = None
 
-    def print_test_failures(self, added: str | None = None) -> None:
+    def print_test_failures(
+        self, added: Callable[[str], str | None] = lambda _failure: None
+    ) -> None:
         """Print test_failure and other_class_failures, each on its own line.
 
         The line of test_failure starts with "    first test failure: ", and the line of
@@ -3644,15 +3649,21 @@ class LogExamination(NamedTuple):
         test class: ".  This prints nothing if test_failure is None.
 
         Args:
-            added: a line that follows the line of test_failure, after "    ", such as
-                the line that test_added_line returns, or None for no line.
+            added: a function that returns the line that follows the line of a failure,
+                after "    ", such as the line that test_added_line returns, or None for
+                no line.  Its argument is test_failure or an element of
+                other_class_failures.
         """
         if self.test_failure:
             print(f"    first test failure: {self.test_failure}")
-            if added:
-                print(f"    {added}")
+            line = added(self.test_failure)
+            if line:
+                print(f"    {line}")
         for failure in self.other_class_failures:
             print(f"    first failure of another test class: {failure}")
+            line = added(failure)
+            if line:
+                print(f"    {line}")
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -4465,11 +4476,14 @@ def test_added_line(
         hold", where CLASS is the simple name of the test's class and HASH is the first
         SHORT_SHA_LENGTH characters of the commit's hash, as in "ValueTest.testFoo was
         added by commit 28a43d2b9 (Test a misnamed class), which the base branch does
-        not hold"; or None if `test_failure` names no method, if `commit` or the base
-        commit is not a full commit hash, if the clone is shallow, if the repository
-        does not hold the base commit, if the base commit declares the method, if
-        `commit` does not, if git fails, or if none of the pull request's own commits
-        changes the number of declarations, as when a merge brought the test in.
+        not hold".  If the commit is `commit` itself, then "; the job tested that
+        commit, so no CI run of an earlier commit ran the test" follows, because the
+        test might never have passed.  The result is None if `test_failure` names no
+        method, if `commit` or the base commit is not a full commit hash, if the clone
+        is shallow, if the repository does not hold the base commit, if the base commit
+        declares the method, if `commit` does not, if git fails, or if none of the pull
+        request's own commits changes the number of declarations, as when a merge
+        brought the test in.
     """
     match = TEST_FAILURE_METHOD_RE.match(test_failure)
     if match is None or not COMMIT_HASH_RE.fullmatch(commit):
@@ -4503,9 +4517,15 @@ def test_added_line(
     if not output:
         return None
     hash_, summary = output.split("\n", 1)[0].split("\0", 1)
+    untested = (
+        "; the job tested that commit, so no CI run of an earlier commit ran the test"
+        if hash_ == commit
+        else ""
+    )
     return (
         f"{match['cls']}.{match['method']} was added by commit"
         f" {hash_[:SHORT_SHA_LENGTH]} ({summary}), which the base branch does not hold"
+        f"{untested}"
     )
 
 
@@ -5824,12 +5844,11 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
-        added = (
-            test_added_line(examination.test_failure, commit, get_merged_base, self.pr_base)
-            if commit and examination.test_failure
-            else None
+        examination.print_test_failures(
+            lambda failure: (
+                test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
+            )
         )
-        examination.print_test_failures(added)
         if last_success is not None:
             try:
                 line = last_success()
