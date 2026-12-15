@@ -301,6 +301,21 @@ run_command 'a failing gh' 1 "${work}/failing"
 check_kept 'a failing gh' failing 1
 unset FAKE_GH_FAIL
 
+# A repository with thousands of pull requests, and a clone with thousands of
+# copies of them, as a clone of a large project that fetched every pull
+# request has.  Either list is too large for an environment variable, which
+# Linux limits to 128 KiB.  Every copy is of the last commit of pull
+# request 7.
+pull_7="$(make_pull 7)"
+make_clone many
+fetch_pull many 7 refs/pr/7
+seq 1000 4999 | awk -v commit="${pull_7}" '{ print "create refs/pull/" $1 "/head", commit }' \
+  | git -C "${github}" update-ref --stdin
+seq 1000 4999 | awk -v commit="${pull_7}" '{ print "create refs/pr/" $1, commit }' \
+  | git -C "${work}/many" update-ref --stdin
+run_command 'thousands of pull requests' 0 "${work}/many"
+check_removed 'thousands of pull requests' many
+
 if [ "${status}" -eq 0 ]; then
   echo "${SCRIPT_NAME}: all tests passed"
 fi

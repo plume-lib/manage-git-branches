@@ -764,15 +764,19 @@ ${github_upstream_repo}"
   for pull_holders_repo in ${pull_holders_repos}; do
     pull_heads "${pull_holders_dir}" "${pull_holders_repo}" || continue
     # The last commits of the pull requests whose numbers the copies' names
-    # end with.
-    pull_holders_needed="$(printf '%s\n' "${pull_holders_copies}" \
-      | heads="${pull_heads_lines}" awk '
-          BEGIN {
-            n = split(ENVIRON["heads"], line, "\n")
-            for (i = 1; i <= n; i++) {
-              split(line[i], field, " ")
-              head[field[1]] = field[2]
-            }
+    # end with.  The pull requests reach awk on standard input, before a
+    # "--" line and the copies, rather than in an environment variable, whose
+    # size Linux limits to 128 KiB:  a repository with thousands of pull
+    # requests exceeds that limit.
+    pull_holders_needed="$({
+      printf '%s\n' "${pull_heads_lines}"
+      echo '--'
+      printf '%s\n' "${pull_holders_copies}"
+    } | awk '
+          !in_copies {
+            if ($0 == "--") in_copies = 1
+            else head[$1] = $2
+            next
           }
           ($2 in head) && !seen[head[$2]]++ { print head[$2] }')"
     [ -n "${pull_holders_needed}" ] || continue
@@ -823,15 +827,19 @@ unheld_copies() {
   unheld_copies_dir="$1"
   unheld_copies_lines="$2"
   shift 2
-  printf '%s\n' "${unheld_copies_lines}" | cut -d ' ' -f 1 | sort -u \
-    | git -C "${unheld_copies_dir}" rev-list --stdin "$@" 2> /dev/null \
-    | copies="${unheld_copies_lines}" awk '
-        BEGIN {
-          n = split(ENVIRON["copies"], line, "\n")
-          for (i = 1; i <= n; i++) {
-            split(line[i], field, " ")
-            copy[field[1]] = copy[field[1]] line[i] "\n"
-          }
+  # The copies reach awk on standard input, before a "--" line and the
+  # output of `git rev-list`, rather than in an environment variable, whose
+  # size Linux limits to 128 KiB.
+  {
+    printf '%s\n' "${unheld_copies_lines}"
+    echo '--'
+    printf '%s\n' "${unheld_copies_lines}" | cut -d ' ' -f 1 | sort -u \
+      | git -C "${unheld_copies_dir}" rev-list --stdin "$@" 2> /dev/null
+  } | awk '
+        !in_commits {
+          if ($0 == "--") in_commits = 1
+          else copy[$1] = copy[$1] $0 "\n"
+          next
         }
         $0 in copy {
           printf "%s", copy[$0]
