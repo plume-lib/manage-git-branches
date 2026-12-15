@@ -724,6 +724,13 @@ The commands are:
   change that line.  If `ci-lint-diff` reported the error (it reports each
   diagnostic on a changed line or near one), the line also says that
   `ci-lint-diff` reported it because the pull request changes a nearby line.
+  If `ci-lint-diff` reported other errors or warnings too, the line gives
+  their numbers, because the job fails until a change fixes each of them,
+  including each warning.
+  If a test of the Checker Framework's test harness found few of its
+  expected diagnostics and javac itself, rather than a checker, reported
+  an unexpected error, a line says that the error can have kept the checker
+  from checking the test's files, so that fixing it can reveal more failures.
   A job whose log shows that the Checker Framework or a type system that it
   runs crashed did not fail transiently either, unless a line after the
   crash report shows a transient failure.  Its line shows the key lines of
@@ -745,7 +752,11 @@ The commands are:
   right changes:  the commit before the failed one might have skipped the
   job because another job failed.  It counts only the commits that runs of
   the workflow tested, and it searches at most the 20 latest earlier runs of
-  the workflow for the branch.
+  the workflow for the branch.  If no run tested the pull request's commit
+  that changed the line of the job's error, the line says so, as in "...;
+  commit 52cd104ef8, which added line 281, is not among the tested
+  commits", because that commit, not a later one such as a merge, might
+  have caused the error.
   If the log of a job that did not fail transiently shows that the job
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
