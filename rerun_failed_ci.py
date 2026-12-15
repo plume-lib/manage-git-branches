@@ -940,6 +940,11 @@ STACK_TRACE_FRAME_RE = re.compile(r"\s+at (?P<method>[^()]+)\((?P<location>[^()]
 EXCEPTION_CLASS_RE = re.compile(r"[\w$]+(?:\.[\w$]+)*")
 # The most lines of a failure message that first_test_failures reports.
 MAX_TEST_FAILURE_LINES = 5
+# The most characters of the description of a failed test, which is its name and its
+# failure message, that first_test_failures reports.  A single line of a message can be
+# long and can end with its most useful part:  the message of an IllegalAccessError names
+# two classes, each twice, and then the class loader of each, in about 400 characters.
+MAX_TEST_FAILURE_CHARACTERS = 1000
 # The most test classes other than the class of the first test that failed, of which
 # examine_log reports the first test that failed.
 MAX_OTHER_CLASS_FAILURES = 3
@@ -3335,7 +3340,7 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
         "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at
         CheckRepMemberClassTest.java:177"; or an empty list if no test failed.  A text
         omits ": " if the failure message is empty, and this procedure truncates each
-        text to 300 characters.
+        text to MAX_TEST_FAILURE_CHARACTERS characters.
     """
     # The index in `lines` of each line that is not a comment.
     uncommented = [i for i, line in enumerate(lines) if not line.comment]
@@ -3393,7 +3398,8 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
             if location:
                 message.append(f"at {location}")
         name = f"{test.cls} > {test.rest}"
-        return (f"{name}: {' '.join(message)}" if message else name)[:300]
+        text = f"{name}: {' '.join(message)}" if message else name
+        return text[:MAX_TEST_FAILURE_CHARACTERS]
 
     # The first test of each class that failed, in the order of their first failures.
     firsts: dict[str, GradleTest] = {}

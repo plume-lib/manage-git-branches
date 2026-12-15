@@ -5030,6 +5030,14 @@ class ExamineLogTest(unittest.TestCase):
             " in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals(java.lang.Object,"
             " java.lang.Object) exclude25"
         )
+        illegal_access = (
+            "java.lang.IllegalAccessError: failed to access class"
+            " randoop.types.GenericClassTypeTest$NumberOuter from class"
+            " randoop.types.ClassOrInterfaceTypeTest"
+            " (randoop.types.GenericClassTypeTest$NumberOuter is in unnamed module of loader"
+            " 'app'; randoop.types.ClassOrInterfaceTypeTest is in unnamed module of loader"
+            " randoop.types.ClassOrInterfaceTypeTest$MissingArgLoader @3c918156)"
+        )
         for log, expected in [
             # examine_log reports the message up to the stack trace.
             (
@@ -5054,6 +5062,17 @@ class ExamineLogTest(unittest.TestCase):
             (
                 "ATest > t() FAILED\n" + "".join(f"    {i}\n" for i in range(9)) + report,
                 "ATest > t(): 0 1 2 3 4",
+            ),
+            # examine_log reports the end of a long line, such as one that ends by naming
+            # the class loaders of two classes.
+            (
+                f"ATest > t() FAILED\n    {illegal_access}\n{report}",
+                f"ATest > t(): {illegal_access}",
+            ),
+            # examine_log truncates the name and the message to 1000 characters in all.
+            (
+                f"ATest > t() FAILED\n    {'x' * 2000}\n{report}",
+                f"ATest > t(): {'x' * 2000}"[:1000],
             ),
             ("ATest > t() FAILED\nnot indented\n" + report, "ATest > t()"),
             # examine_log reports a line of the message that starts with "at" or "#", and
