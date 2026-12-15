@@ -5524,6 +5524,81 @@ class ExamineLogTest(unittest.TestCase):
         self.assertEqual(examination.error, "src/B.java:3: error: cannot find symbol")
         self.assertIsNone(examination.lint_diff)
 
+    def test_lint_diff_others(self) -> None:
+        """The report counts the other diagnostics that ci-lint-diff printed."""
+        lint_diff = "+ ci-lint-diff /tmp/w.txt\n"
+        error = "/__w/repo/repo/src/A.java:12: error: [nullness:argument] x\n"
+        warning = "/__w/repo/repo/src/A.java:20: warning: [nullness:redundant.anno] y\n"
+        other_error = "/__w/repo/repo/src/A.java:30: error: [nullness:argument] z\n"
+        for log, expected in [
+            # ci-lint-diff printed only the error.
+            (lint_diff + error, ""),
+            # A warning precedes the error, and another error and an indented detail line
+            # follow it.
+            (
+                lint_diff + warning + error + "  found   : @Nullable Tree\n" + other_error,
+                " and 2 other diagnostics (1 error, 1 warning)",
+            ),
+            # ci-lint-diff printed only warnings, the first of which is the error.
+            (lint_diff + warning + warning, " and 1 other diagnostic (0 errors, 1 warning)"),
+            # Another command printed the warning, so ci-lint-diff did not.
+            (warning + lint_diff + error, ""),
+        ]:
+            with self.subTest(log=log):
+                examination = rerun_failed_ci.examine_log(log)
+                self.assertEqual(examination.lint_diff_others_text(), expected)
+                self.assertIn(
+                    f"; ci-lint-diff reported it{expected}, from the diagnostics in /tmp/w.txt",
+                    examination.not_transient_suffix(),
+                )
+        # Without ci-lint-diff, the other diagnostics are not counted.
+        examination = rerun_failed_ci.examine_log(error + other_error)
+        self.assertEqual(examination.lint_diff_others_text(), "")
+
+    def test_javac_error_hiding_diagnostics(self) -> None:
+        """A javac error in a test of diagnostics can hide the test's other failures."""
+        javac_error = "      A.java:38: error: [annotation value not of an allowable type]\n"
+        checker_error = "      A.java:40: error: [creates.mustcall.for.invalid.target] Cannot\n"
+        missing = "    1 expected diagnostic was not found:\n      B.java:48: error: [x]\n"
+        report = (
+            "> Task :checker:test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':checker:test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        hidden = (
+            "javac error A.java:38: error: [annotation value not of an allowable type] is"
+            " not a checker's diagnostic, and only 65 of 384 expected diagnostics were found;"
+            " such an error can keep the checker from checking the test's files, so fixing"
+            " it can reveal more failures"
+        )
+        for found, items, expected in [
+            ("65 out of 384", javac_error + checker_error, hidden),
+            # The javac error follows a checker's diagnostic in the list.
+            ("65 out of 384", checker_error + javac_error, hidden),
+            # The test found every expected diagnostic.
+            ("384 out of 384", javac_error, None),
+            # Every unexpected diagnostic is a checker's.
+            ("65 out of 384", checker_error, None),
+        ]:
+            log = (
+                "ResourceLeakTest > run[/r] FAILED\n"
+                f"    java.lang.AssertionError: {found} expected diagnostics were found.\n"
+                "    2 unexpected diagnostics were found:\n"
+                f"{items}{missing}{report}"
+            )
+            with self.subTest(found=found, items=items):
+                self.assertEqual(rerun_failed_ci.examine_log(log).hidden_failures, expected)
+        # A list of missing diagnostics is not a list of unexpected ones.
+        self.assertIsNone(
+            rerun_failed_ci.javac_error_hiding_diagnostics(
+                [
+                    "    java.lang.AssertionError: 65 out of 384 expected diagnostics were found.",
+                    "    1 expected diagnostic was not found:",
+                    javac_error.rstrip("\n"),
+                ]
+            )
+        )
+
     # The start of a report of the Checker Framework's crash, in the form of a GitHub
     # Actions log of a plume_lib_jdk25 job of typetools/checker-framework, without the
     # line prefixes and timestamps.

@@ -384,7 +384,12 @@ last shell trace line before it shows a run of `ci-lint-diff`, or a run of
 `lint-diff.py`, which `ci-lint-diff` runs last, on the same file.  If the log shows no
 compiler's error, then a compiler's warning that `ci-lint-diff` printed, such as
 "src/A.java:12: warning: [nullness:argument] ...", likewise shows that the job did not
-fail transiently, and the warning follows "; error: ".
+fail transiently, and the warning follows "; error: ".  If `ci-lint-diff` printed other
+compiler's errors or warnings from the same file, then " and ", their number, " other
+diagnostics", and the numbers of errors and of warnings among them follow "reported it",
+as in "; ci-lint-diff reported it and 6 other diagnostics (2 errors, 4 warnings), from
+the diagnostics in /tmp/warnings-checkNullness.txt", because a fix of the job must fix
+each of them, including each warning.
 
 If the current directory is in a git repository that holds the commit that the job
 built, then after the "; error: " suffix (and its "; ci-lint-diff reported it, from the
@@ -523,7 +528,19 @@ java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".  I
 message is only the name of an exception's class, as for an assertion that has no
 message, then the line also gives the location of the first frame of the stack trace in
 the test's class, as in "    first test failure: CheckRepMemberClassTest > testTypesMatch:
-java.lang.AssertionError at CheckRepMemberClassTest.java:177".  A failure of each test
+java.lang.AssertionError at CheckRepMemberClassTest.java:177".  The Checker Framework's
+test harness compiles all the files of a test at once, so an error that javac itself
+reports, rather than a checker, can stop the compilation before the checker checks any
+file, and then fixing the error can reveal other failures of the test.  So, if the log
+shows that the harness found fewer expected diagnostics than the test expects, as in "65
+out of 384 expected diagnostics were found.", and that one of the unexpected diagnostics
+is an error of javac, whose message the harness puts in brackets, as in "A.java:38:
+error: [annotation value not of an allowable type]", rather than a checker's message key,
+which contains no space, as in "[assignment]", then a line follows that starts with "
+javac error ", as in "    javac error A.java:38: error: [annotation value not of an
+allowable type] is not a checker's diagnostic, and only 65 of 384 expected diagnostics
+were found; such an error can keep the checker from checking the test's files, so fixing
+it can reveal more failures".  A failure of each test
 class can have its own cause, so for each other class of which some test failed, up to
 3 of them, a line follows that starts with "    first failure of another test class: "
 and names the first test of that class that failed, in the same form, as in "    first
@@ -984,6 +1001,27 @@ MISSING_DIAGNOSTICS_RE = re.compile(r"\bexpected diagnostics? (?:was|were) not f
 # prints, as in "  MyTest.java:16: error: (assignment)" or "  MyTest.java:20: warning:
 # (cast.unsafe)".
 DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*{_SOURCE_FILE}:\d+: [\w-]+:")
+# Matches the line in which the Checker Framework's test harness reports how many of a
+# test's expected diagnostics it found, as in "java.lang.AssertionError: 65 out of 384
+# expected diagnostics were found.".  The groups "found" and "expected" are the two
+# numbers, such as "65" and "384".
+FOUND_DIAGNOSTICS_RE = re.compile(
+    r"\b(?P<found>\d+) out of (?P<expected>\d+) expected diagnostics? (?:was|were) found\b"
+)
+# Matches the line with which the Checker Framework's test harness starts a list of
+# diagnostics that the compiler issued and that the test did not expect, as in "2
+# unexpected diagnostics were found:".  Each item of the list is a line that
+# DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than this line.
+UNEXPECTED_DIAGNOSTICS_RE = re.compile(r"\bunexpected diagnostics? (?:was|were) found:\s*$")
+# Matches an item of a list of diagnostics that the Checker Framework's test harness
+# prints, in which javac itself, rather than a checker, reports an error, as in "
+# A.java:38: error: [annotation value not of an allowable type]".  The harness puts
+# javac's message in the brackets in which it puts a checker's message key, such as
+# "[assignment]", and a message key contains no space.  The group "diagnostic" starts
+# after the leading whitespace.
+JAVAC_ERROR_ITEM_RE = re.compile(
+    rf"\s*(?P<diagnostic>{_SOURCE_FILE}:\d+: error: \[[^\]\s]*\s[^\]]*\])"
+)
 # Matches the start of the name of a file in the working tree of a CI job's repository:
 # a "file://" prefix, if any, and the directory that holds the working tree on the CI
 # service's runner, such as "/home/runner/work/REPO/REPO/" (GitHub Actions on Linux),
@@ -3546,6 +3584,55 @@ def checker_framework_crash(lines: list[str]) -> str | None:
     return f"{summary}: {'; '.join(detail[:200] for detail in details)}" if details else summary
 
 
+def javac_error_hiding_diagnostics(lines: list[str]) -> str | None:
+    """Return a report of an error of javac that can have kept a checker from checking a test.
+
+    The Checker Framework's test harness compiles all the files of a test at once, so an
+    error that javac itself reports, rather than a checker, such as "[annotation value not
+    of an allowable type]", can stop the compilation before the checker checks any file.
+    Then the test finds few of its expected diagnostics, and its other failures stay
+    hidden until the error is fixed.
+
+    Args:
+        lines: lines of a log of the failed steps of a CI job.
+
+    Returns:
+        A report that names the first item of a list of unexpected diagnostics that
+        JAVAC_ERROR_ITEM_RE matches and the numbers of the line before the list that
+        FOUND_DIAGNOSTICS_RE matches, as in "javac error A.java:38: error: [annotation
+        value not of an allowable type] is not a checker's diagnostic, and only 65 of 384
+        expected diagnostics were found; such an error can keep the checker from checking
+        the test's files, so fixing it can reveal more failures"; or None if the log shows
+        no such item that follows such a line in which the first number is less than the
+        second.
+    """
+    # The match of the last line that FOUND_DIAGNOSTICS_RE matches, if the first number in
+    # it is less than the second; otherwise None.
+    found: re.Match[str] | None = None
+    # The indentation of the line that starts a list of unexpected diagnostics, while this
+    # loop examines the list; otherwise None.
+    list_indentation: int | None = None
+    for line in lines:
+        indentation = len(line) - len(line.lstrip())
+        if (
+            list_indentation is not None
+            and indentation > list_indentation
+            and DIAGNOSTIC_LIST_ITEM_RE.match(line)
+        ):
+            if found and (item := JAVAC_ERROR_ITEM_RE.match(line)):
+                return (
+                    f"javac error {item['diagnostic']} is not a checker's diagnostic, and only"
+                    f" {found['found']} of {found['expected']} expected diagnostics were"
+                    " found; such an error can keep the checker from checking the test's"
+                    " files, so fixing it can reveal more failures"
+                )
+            continue
+        list_indentation = indentation if UNEXPECTED_DIAGNOSTICS_RE.search(line) else None
+        if match := FOUND_DIAGNOSTICS_RE.search(line):
+            found = match if int(match["found"]) < int(match["expected"]) else None
+    return None
+
+
 def lint_diff_files(lines: list[str]) -> list[str | None]:
     """Return, for each line of `lines`, the file from which `ci-lint-diff` printed it.
 
@@ -3622,6 +3709,15 @@ class LogExamination(NamedTuple):
         crash: the key lines of the first report of the Checker Framework's crash, as
             checker_framework_crash returns them, or None if the log shows no such
             report.
+        lint_diff_other_errors: the number of compiler's errors other than error that
+            `ci-lint-diff` printed from lint_diff, such as 2; or 0 if lint_diff is None.
+        lint_diff_other_warnings: the number of compiler's warnings other than error
+            that `ci-lint-diff` printed from lint_diff, such as 4; or 0 if lint_diff is
+            None.  `ci-lint-diff` fails because of a warning, too.
+        hidden_failures: a report of an error of javac that can have kept a checker from
+            checking the files of a test, as javac_error_hiding_diagnostics returns it,
+            or None if test_failure is None or if javac_error_hiding_diagnostics returns
+            None.
     """
 
     transient: str | None
@@ -3635,13 +3731,17 @@ class LogExamination(NamedTuple):
     last_change: LineLastChange | None = None
     other_class_failures: tuple[str, ...] = ()
     crash: str | None = None
+    lint_diff_other_errors: int = 0
+    lint_diff_other_warnings: int = 0
+    hidden_failures: str | None = None
 
     def print_test_failures(self, added: str | None = None) -> None:
-        """Print test_failure and other_class_failures, each on its own line.
+        """Print test_failure, hidden_failures, and other_class_failures, each on its own line.
 
-        The line of test_failure starts with "    first test failure: ", and the line of
-        each element of other_class_failures starts with "    first failure of another
-        test class: ".  This prints nothing if test_failure is None.
+        The line of test_failure starts with "    first test failure: ", the line of
+        hidden_failures starts with "    ", and the line of each element of
+        other_class_failures starts with "    first failure of another test class: ".
+        This prints nothing if test_failure is None.
 
         Args:
             added: a line that follows the line of test_failure, after "    ", such as
@@ -3651,8 +3751,33 @@ class LogExamination(NamedTuple):
             print(f"    first test failure: {self.test_failure}")
             if added:
                 print(f"    {added}")
+            if self.hidden_failures:
+                print(f"    {self.hidden_failures}")
         for failure in self.other_class_failures:
             print(f"    first failure of another test class: {failure}")
+
+    def lint_diff_others_text(self) -> str:
+        """Return the text that names the other diagnostics that `ci-lint-diff` printed.
+
+        Returns:
+            " and ", the number of other diagnostics, " other diagnostics (", and the
+            numbers of errors and of warnings among them, and ")", as in " and 6 other
+            diagnostics (2 errors, 4 warnings)" or " and 1 other diagnostic (0 errors, 1
+            warning)"; or "" if lint_diff_other_errors and lint_diff_other_warnings are
+            0.
+        """
+        others = self.lint_diff_other_errors + self.lint_diff_other_warnings
+        if not others:
+            return ""
+
+        def count(number: int, noun: str) -> str:
+            return f"{number} {noun}{'' if number == 1 else 's'}"
+
+        return (
+            f" and {count(others, 'other diagnostic')}"
+            f" ({count(self.lint_diff_other_errors, 'error')},"
+            f" {count(self.lint_diff_other_warnings, 'warning')})"
+        )
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -3661,8 +3786,9 @@ class LogExamination(NamedTuple):
             "; formatting check failed: " and formatting, if formatting is not None
             (without a colon at its end if gradle is not None), followed by "; " and
             hooks, if hooks is not None, followed by "; error: " and error, if error is
-            not None, followed by "; ci-lint-diff reported it, from the diagnostics in "
-            and lint_diff, if lint_diff is not None, followed by "; " and the description
+            not None, followed by "; ci-lint-diff reported it", the text that
+            lint_diff_others_text returns, ", from the diagnostics in ", and lint_diff,
+            if lint_diff is not None, followed by "; " and the description
             of last_change, if last_change is not None (followed by ", and ci-lint-diff
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
@@ -3690,7 +3816,8 @@ class LogExamination(NamedTuple):
         hooks = f"; {self.hooks}" if self.hooks else ""
         error = f"; error: {self.error}" if self.error else ""
         lint_diff = (
-            f"; ci-lint-diff reported it, from the diagnostics in {self.lint_diff}"
+            f"; ci-lint-diff reported it{self.lint_diff_others_text()}, from the diagnostics"
+            f" in {self.lint_diff}"
             if self.lint_diff
             else ""
         )
@@ -3748,11 +3875,20 @@ def examine_log(log: str) -> LogExamination:
             ),
             None,
         )
+    lint_diff_other_errors = lint_diff_other_warnings = 0
     if error_index is None:
         error = lint_diff = None
     else:
         error = compiler_error(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
+        if lint_diff:
+            for i, line in enumerate(lines):
+                if i == error_index or lint_diff_files_of_lines[i] != lint_diff:
+                    continue
+                if compiler_error_match(line):
+                    lint_diff_other_errors += 1
+                elif COMPILER_WARNING_RE.match(line):
+                    lint_diff_other_warnings += 1
     crash = checker_framework_crash(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
@@ -3789,6 +3925,9 @@ def examine_log(log: str) -> LogExamination:
         test_failures[0] if test_failures else None,
         crash=crash,
         other_class_failures=tuple(test_failures[1 : 1 + MAX_OTHER_CLASS_FAILURES]),
+        lint_diff_other_errors=lint_diff_other_errors,
+        lint_diff_other_warnings=lint_diff_other_warnings,
+        hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
     )
 
 
