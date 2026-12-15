@@ -528,7 +528,14 @@ java7.util7.TreeMap.valEquals(java.lang.Object, java.lang.Object) exclude25".  I
 message is only the name of an exception's class, as for an assertion that has no
 message, then the line also gives the location of the first frame of the stack trace in
 the test's class, as in "    first test failure: CheckRepMemberClassTest > testTypesMatch:
-java.lang.AssertionError at CheckRepMemberClassTest.java:177".  The Checker Framework's
+java.lang.AssertionError at CheckRepMemberClassTest.java:177".  If the message lists
+diagnostics, as the Checker Framework's test harness does in "8 unexpected diagnostics
+were found:" and "2 expected diagnostics were not found:", and a list names more than one
+file, then the line ends with "; " and a summary of the list that names each file (up
+to 5 of them) and the number of the list's diagnostics in it, as in "; unexpected
+diagnostics in ComparisonCallEffects.java (7), SideEffectsOnlyWholeObjectAlias.java (1)",
+because the truncated message can omit every diagnostic in a file other than the first.
+The Checker Framework's
 test harness compiles all the files of a test at once, so an error that javac itself
 reports, rather than a checker, can stop the compilation before the checker checks any
 file, and then fixing the error can reveal other failures of the test.  So, if the log
@@ -1007,10 +1014,23 @@ TEST_RESOURCE_RE = re.compile(r"(?:.*[/\\])?build[/\\]resources[/\\]test[/\\].+"
 # that DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than this line, such as
 # "  MyTest.java:16: error: (assignment)".
 MISSING_DIAGNOSTICS_RE = re.compile(r"\bexpected diagnostics? (?:was|were) not found:\s*$")
+# Matches the line with which the Checker Framework's test harness starts a list of
+# diagnostics, either of expected diagnostics that a test did not find, as in "2 expected
+# diagnostics were not found:", or of diagnostics that the compiler issued unexpectedly,
+# as in "8 unexpected diagnostics were found:".  The group "unexpected" matches only in
+# a line that starts a list of the latter kind.  Each item of the list is a line that
+# DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than this line.
+DIAGNOSTIC_LIST_RE = re.compile(
+    r"\b(?:(?P<unexpected>unexpected) diagnostics? (?:was|were) found"
+    r"|expected diagnostics? (?:was|were) not found):\s*$"
+)
+# The most source files that a summary of a list of diagnostics names, as
+# diagnostic_list_summaries makes it.
+MAX_DIAGNOSTIC_LIST_FILES = 5
 # Matches an item of a list of diagnostics that the Checker Framework's test harness
 # prints, as in "  MyTest.java:16: error: (assignment)" or "  MyTest.java:20: warning:
 # (cast.unsafe)".
-DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*{_SOURCE_FILE}:\d+: [\w-]+:")
+DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*(?P<file>{_SOURCE_FILE}):\d+: [\w-]+:")
 # Matches the line in which the Checker Framework's test harness reports how many of a
 # test's expected diagnostics it found, as in "java.lang.AssertionError: 65 out of 384
 # expected diagnostics were found.".  The groups "found" and "expected" are the two
@@ -3338,7 +3358,12 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
         "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at
         CheckRepMemberClassTest.java:177"; or an empty list if no test failed.  A text
         omits ": " if the failure message is empty, and this procedure truncates each
-        text to 300 characters.
+        text to 300 characters.  After the truncated text come "; " and each summary
+        that diagnostic_list_summaries returns for the lines that follow the last line
+        that reports the test, separated by "; ", as in "NullnessTest > run[...]:
+        java.lang.AssertionError: ... 8 unexpected diagnostics were found: ...;
+        unexpected diagnostics in ComparisonCallEffects.java (7),
+        SideEffectsOnlyWholeObjectAlias.java (1)".
     """
     # The index in `lines` of each line that is not a comment.
     uncommented = [i for i, line in enumerate(lines) if not line.comment]
@@ -3396,13 +3421,86 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
             if location:
                 message.append(f"at {location}")
         name = f"{test.cls} > {test.rest}"
-        return (f"{name}: {' '.join(message)}" if message else name)[:300]
+        text = (f"{name}: {' '.join(message)}" if message else name)[:300]
+        return "; ".join([text, *diagnostic_list_summaries(following)])
 
     # The first test of each class that failed, in the order of their first failures.
     firsts: dict[str, GradleTest] = {}
     for test in sorted(first_failures, key=first_failures.__getitem__):
         firsts.setdefault(test.cls, test)
     return [failure_text(test) for test in firsts.values()]
+
+
+def diagnostic_list_summaries(lines: list[str]) -> list[str]:
+    """Return a summary of each list of diagnostics in `lines` whose items name several files.
+
+    A list starts with a line that DIAGNOSTIC_LIST_RE matches, and it continues through
+    each following line that is indented more than that line.  Its items are those of
+    its lines that DIAGNOSTIC_LIST_ITEM_RE matches; each other line of the list, such as
+    "    required: String", continues the diagnostic of the item before it.  A failure
+    message of a test of the Checker Framework's test harness holds such lists, as in
+    "8 unexpected diagnostics were found:" followed by one line per diagnostic, such as
+    "  ComparisonCallEffects.java:185: error: [...] ...".
+    first_test_failures truncates the message, so it can omit every diagnostic in a file
+    other than the first file that the list names.  A summary names each file, so that a
+    reader learns about every file whose diagnostics differ from the expected ones.
+
+    Args:
+        lines: the lines of a log that follow the line that reports a failed test.  This
+            procedure examines them up to the first line that STACK_TRACE_LINE_RE
+            matches or whose text after its indentation GRADLE_TEST_RESULT_RE matches,
+            which reports another test.
+
+    Returns:
+        For each list whose items name more than one file, in the order of the lists, a
+        summary such as "unexpected diagnostics in ComparisonCallEffects.java (7),
+        SideEffectsOnlyWholeObjectAlias.java (1)" or "expected diagnostics not found in
+        A.java (2), B.java (1)":  the files, in the order in which the list first names
+        each of them, each followed by the number of items that name it.  A summary names
+        at most MAX_DIAGNOSTIC_LIST_FILES files, and then ", and N more files".  The
+        result is empty if no list names more than one file.
+    """
+    result: list[str] = []
+    # The number of items that name each file, in the list that this loop examines.
+    counts: dict[str, int] = {}
+    # The description of the list that this loop examines, such as "unexpected
+    # diagnostics", or None if this loop examines no list.
+    kind: str | None = None
+    # The indentation of the line that starts the list that this loop examines.
+    list_indentation = 0
+
+    def summarize() -> None:
+        """Append to `result` the summary of the list that this loop examines, if any."""
+        if kind is not None and len(counts) > 1:
+            named = list(counts.items())[:MAX_DIAGNOSTIC_LIST_FILES]
+            summary = f"{kind} in {', '.join(f'{file} ({count})' for file, count in named)}"
+            if len(counts) > len(named):
+                summary += f", and {len(counts) - len(named)} more files"
+            result.append(summary)
+
+    for line in lines:
+        stripped = line.lstrip()
+        if STACK_TRACE_LINE_RE.match(line) or GRADLE_TEST_RESULT_RE.match(stripped):
+            break
+        indentation = len(line) - len(stripped)
+        if kind is not None and indentation > list_indentation:
+            # A line that is not an item, such as "    required: String", continues the
+            # diagnostic of the item before it.
+            if item := DIAGNOSTIC_LIST_ITEM_RE.match(line):
+                counts[item["file"]] = counts.get(item["file"], 0) + 1
+            continue
+        summarize()
+        counts = {}
+        kind = None
+        if match := DIAGNOSTIC_LIST_RE.search(line):
+            kind = (
+                "unexpected diagnostics"
+                if match["unexpected"]
+                else "expected diagnostics not found"
+            )
+            list_indentation = indentation
+    summarize()
+    return result
 
 
 def test_class_frame_location(cls: str, lines: list[str]) -> str | None:
