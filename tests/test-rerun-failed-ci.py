@@ -5246,6 +5246,123 @@ class ExamineLogTest(unittest.TestCase):
                 self.assertEqual(examination.test_failure, expected_first)
                 self.assertEqual(examination.other_class_failures, expected_others)
 
+    def test_diagnostic_list_summary(self) -> None:
+        """examine_log summarizes a list of diagnostics that names several files."""
+        report = (
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        unexpected = "".join(
+            f"      A.java:{i}: error: [dereference.of.nullable] {'x' * 80}\n" for i in range(7)
+        )
+        log = (
+            "NullnessTest > run[tests/nullness] FAILED\n"
+            "    java.lang.AssertionError: 9 out of 9 expected diagnostics were found.\n"
+            "    8 unexpected diagnostics were found:\n"
+            f"{unexpected}"
+            "      B.java:258: error: [array.initializer] incompatible types\n"
+            "        at org.junit.Assert.fail(Assert.java:89)\n"
+            "      C.java:3: error: [assignment] after the stack trace\n" + report
+        )
+        failure = rerun_failed_ci.examine_log(log).test_failure
+        assert failure is not None
+        self.assertTrue(
+            failure.endswith("; unexpected diagnostics in A.java (7), B.java (1)"), failure
+        )
+        # The truncated message omits B.java.
+        self.assertNotIn("B.java:", failure)
+
+    def test_diagnostic_list_summaries(self) -> None:
+        """diagnostic_list_summaries summarizes each list that names several files."""
+        for lines, expected in [
+            # A list that names one file yields no summary.
+            (["1 unexpected diagnostic was found:", "  A.java:1: error: x"], []),
+            (
+                [
+                    "2 unexpected diagnostics were found:",
+                    "  A.java:1: error: x",
+                    "  A.java:2: error: y",
+                ],
+                [],
+            ),
+            # Each list yields its own summary, in the order of the lists.
+            (
+                [
+                    "2 expected diagnostics were not found:",
+                    "  A.java:1: error: (x)",
+                    "  B.java:2: warning: (y)",
+                    "3 unexpected diagnostics were found:",
+                    "  C.java:1: error: x",
+                    "  D.java:1: error: x",
+                    "  C.java:9: error: x",
+                ],
+                [
+                    "expected diagnostics not found in A.java (1), B.java (1)",
+                    "unexpected diagnostics in C.java (2), D.java (1)",
+                ],
+            ),
+            # A list ends at a line that is not indented more than the list's first line.
+            (
+                [
+                    "  2 unexpected diagnostics were found:",
+                    "    A.java:1: error: x",
+                    "  B.java:1: error: x",
+                ],
+                [],
+            ),
+            # A list ends at a stack trace.
+            (
+                [
+                    "2 unexpected diagnostics were found:",
+                    "  A.java:1: error: x",
+                    "        at org.junit.Assert.fail(Assert.java:89)",
+                    "  B.java:1: error: x",
+                ],
+                [],
+            ),
+            # A line of a list that is not an item continues the item before it.
+            (
+                [
+                    "3 unexpected diagnostics were found:",
+                    "  A.java:1: error: (x) found: int",
+                    "    required: String",
+                    "  B.java:1: error: x",
+                    "  C.java:1: error: x",
+                ],
+                ["unexpected diagnostics in A.java (1), B.java (1), C.java (1)"],
+            ),
+            # The lines end at a line that reports another test.
+            (
+                [
+                    "    java.lang.AssertionError at ATest.java:3",
+                    "",
+                    "BTest > run FAILED",
+                    "    2 unexpected diagnostics were found:",
+                    "      A.java:1: error: x",
+                    "      B.java:1: error: x",
+                ],
+                [],
+            ),
+            # A summary names at most MAX_DIAGNOSTIC_LIST_FILES files.
+            (
+                ["9 unexpected diagnostics were found:"]
+                + [
+                    f"  F{i}.java:1: error: x"
+                    for i in range(rerun_failed_ci.MAX_DIAGNOSTIC_LIST_FILES + 2)
+                ],
+                [
+                    "unexpected diagnostics in "
+                    + ", ".join(
+                        f"F{i}.java (1)" for i in range(rerun_failed_ci.MAX_DIAGNOSTIC_LIST_FILES)
+                    )
+                    + ", and 2 more files"
+                ],
+            ),
+        ]:
+            with self.subTest(lines=lines):
+                self.assertEqual(rerun_failed_ci.diagnostic_list_summaries(lines), expected)
+
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
         examination = rerun_failed_ci.examine_log(
