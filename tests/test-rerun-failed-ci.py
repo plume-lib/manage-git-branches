@@ -5641,6 +5641,117 @@ class ExamineLogTest(unittest.TestCase):
         self.assertEqual(examination.error, "src/B.java:3: error: cannot find symbol")
         self.assertIsNone(examination.lint_diff)
 
+    def test_lint_diff_others(self) -> None:
+        """The report counts the other diagnostics that ci-lint-diff printed."""
+        lint_diff = "+ ci-lint-diff /tmp/w.txt\n"
+        error = "/__w/repo/repo/src/A.java:12: error: [nullness:argument] x\n"
+        warning = "/__w/repo/repo/src/A.java:20: warning: [nullness:redundant.anno] y\n"
+        other_error = "/__w/repo/repo/src/A.java:30: error: [nullness:argument] z\n"
+        other_warning = "/__w/repo/repo/src/A.java:40: warning: [nullness:redundant.anno] w\n"
+        resource_error = (
+            "/__w/repo/repo/build/resources/test/T.java:5: error: [nullness:argument] r\n"
+        )
+        for log, expected in [
+            # ci-lint-diff printed only the error.
+            (lint_diff + error, ""),
+            # A warning precedes the error, and another error and an indented detail line
+            # follow it.
+            (
+                lint_diff + warning + error + "  found   : @Nullable Tree\n" + other_error,
+                " and 2 other diagnostics (1 error, 1 warning)",
+            ),
+            # ci-lint-diff printed only warnings, the first of which is the error.
+            (
+                lint_diff + warning + other_warning,
+                " and 1 other diagnostic (0 errors, 1 warning)",
+            ),
+            # ci-lint-diff ran twice, so the log shows each diagnostic twice.
+            (
+                (lint_diff + error + other_error + warning) * 2,
+                " and 2 other diagnostics (1 error, 1 warning)",
+            ),
+            # A diagnostic in a test resource does not count.
+            (lint_diff + error + resource_error, ""),
+            # Another command printed the warning, so ci-lint-diff did not.
+            (warning + lint_diff + error, ""),
+        ]:
+            with self.subTest(log=log):
+                examination = rerun_failed_ci.examine_log(log)
+                self.assertEqual(examination.lint_diff_others_text(), expected)
+                self.assertIn(
+                    f"; ci-lint-diff reported it{expected}, from the diagnostics in /tmp/w.txt",
+                    examination.not_transient_suffix(),
+                )
+        # Without ci-lint-diff, the other diagnostics are not counted.
+        examination = rerun_failed_ci.examine_log(error + other_error)
+        self.assertEqual(examination.lint_diff_others_text(), "")
+
+    def test_javac_error_hiding_diagnostics(self) -> None:
+        """A javac error in a test of diagnostics can hide the test's other failures."""
+        javac_error = "      A.java:38: error: [annotation value not of an allowable type]\n"
+        checker_error = "      A.java:40: error: [creates.mustcall.for.invalid.target] Cannot\n"
+        missing = "    1 expected diagnostic was not found:\n      B.java:48: error: [x]\n"
+        report = (
+            "> Task :checker:test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':checker:test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        hidden = (
+            "javac error A.java:38: error: [annotation value not of an allowable type] is"
+            " not a checker's diagnostic, and only 65 of 384 expected diagnostics were found;"
+            " such an error can keep the checker from checking the test's files, so fixing"
+            " it can reveal more failures"
+        )
+        multiline_hidden = (
+            "javac error A.java:39: error: [cannot find symbol is not a checker's diagnostic,"
+            " and only 65 of 384 expected diagnostics were found; such an error can keep the"
+            " checker from checking the test's files, so fixing it can reveal more failures"
+        )
+        for found, items, expected in [
+            ("65 out of 384", javac_error + checker_error, hidden),
+            # The javac error follows a checker's diagnostic whose message continues on
+            # more-indented lines.
+            (
+                "65 out of 384",
+                checker_error
+                + "        found   : @Nullable String\n        required: String]\n"
+                + javac_error,
+                hidden,
+            ),
+            # javac's message spans several lines.
+            (
+                "65 out of 384",
+                checker_error
+                + "      A.java:39: error: [cannot find symbol\n"
+                + "        symbol:   class Foo\n        location: class A]\n",
+                multiline_hidden,
+            ),
+            # The javac error follows a checker's diagnostic in the list.
+            ("65 out of 384", checker_error + javac_error, hidden),
+            # The test found every expected diagnostic.
+            ("384 out of 384", javac_error, None),
+            # Every unexpected diagnostic is a checker's.
+            ("65 out of 384", checker_error, None),
+        ]:
+            log = (
+                "ResourceLeakTest > run[/r] FAILED\n"
+                f"    java.lang.AssertionError: {found} expected diagnostics were found.\n"
+                "    2 unexpected diagnostics were found:\n"
+                f"{items}{missing}{report}"
+            )
+            with self.subTest(found=found, items=items):
+                self.assertEqual(rerun_failed_ci.examine_log(log).hidden_failures, expected)
+        # A list of missing diagnostics is not a list of unexpected ones.
+        self.assertIsNone(
+            rerun_failed_ci.javac_error_hiding_diagnostics(
+                [
+                    "    java.lang.AssertionError: 65 out of 384 expected diagnostics were found.",
+                    "    1 expected diagnostic was not found:",
+                    javac_error.rstrip("\n"),
+                ]
+            )
+        )
+
     # The start of a report of the Checker Framework's crash, in the form of a GitHub
     # Actions log of a plume_lib_jdk25 job of typetools/checker-framework, without the
     # line prefixes and timestamps.
@@ -6039,6 +6150,106 @@ class TestAddedLineTest(unittest.TestCase):
             rerun_failed_ci.test_added_line(
                 failure, self.head, lambda: self.head, lambda: self.base
             )
+        )
+
+
+class UntestedChangeTextTest(unittest.TestCase):
+    """Tests for untested_change_text."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a succeeded commit and two later commits.
+
+        The job succeeded at the commit "Add A".  The commit "Add a test" follows it, and
+        the commit "Change B", which the failed run tested, follows that.
+        """
+        self.repo = BlameRepository(self)
+        self.success = self.repo.commit_on_root("src/A.java", "a\n", "Add A")
+        self.added = self.repo.commit_on(self.success, "src/T.java", "t\n", "Add a test")
+        self.head = self.repo.commit_on(self.added, "src/B.java", "b\n", "Change B")
+
+    def change(self, commit: str, **kwargs: Any) -> rerun_failed_ci.LineLastChange:
+        """Return a LineLastChange for line 281, which `commit` added.
+
+        Args:
+            commit: a commit's hash.
+            **kwargs: other fields of the result, such as in_base, which is False unless
+                kwargs gives it.
+
+        Returns:
+            The LineLastChange.
+        """
+        kwargs.setdefault("in_base", False)
+        return rerun_failed_ci.LineLastChange(commit, "subject", 281, added=True, **kwargs)
+
+    def test_untested(self) -> None:
+        """The text names a commit after the success that no run tested."""
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.added), {self.head, self.success}, self.success, None
+            ),
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
+        )
+        changed = rerun_failed_ci.LineLastChange(self.added, "subject", 281, in_base=False)
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(changed, {self.head}, self.success, None),
+            f"; commit {self.added[:10]}, which last changed line 281, is not among the"
+            " tested commits",
+        )
+        # The job first failed at a commit that descends from the commit.
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.added), {self.head}, self.success, self.head
+            ),
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
+        )
+
+    def test_no_text(self) -> None:
+        """There is no text for a tested commit, an older one, or one in the base branch."""
+        for change, tested, success in [
+            # A run tested the commit.
+            (self.change(self.added), {self.head, self.added}, self.success),
+            # The job succeeded with the commit's change.
+            (self.change(self.success), {self.head}, self.success),
+            (self.change(self.added), {self.head}, self.head),
+            # The base branch holds the commit.
+            (self.change(self.added, in_base=True), {self.head}, self.success),
+            # It is unknown whether the base branch holds the commit, as when the job
+            # tested no pull request and the commit came in through a merge.
+            (self.change(self.added, in_base=None), {self.head}, self.success),
+            # The repository does not hold the succeeded commit.
+            (self.change(self.added), {self.head}, "1" * 40),
+        ]:
+            with self.subTest(change=change, tested=tested, success=success):
+                self.assertEqual(
+                    rerun_failed_ci.untested_change_text(change, tested, success, None), ""
+                )
+
+    def test_failing_before_change(self) -> None:
+        """There is no text for a commit after the job's first failure since the success."""
+        # The job first failed at a commit that does not descend from the commit "Add a
+        # test", so the job was failing before that commit.
+        failure = self.repo.commit_on(self.success, "src/F.java", "f\n", "Change F")
+        for first_failure in [failure, "1" * 40]:
+            with self.subTest(first_failure=first_failure):
+                self.assertEqual(
+                    rerun_failed_ci.untested_change_text(
+                        self.change(self.added), {self.head}, self.success, first_failure
+                    ),
+                    "",
+                )
+
+    def test_shallow_clone(self) -> None:
+        """There is no text in a shallow clone, whose history might omit an ancestry."""
+        # The commit "Add a test" is the boundary of the shallow clone, so git sees no
+        # parent of it, and the commit "Add A" seems not to be its ancestor.
+        (self.repo.directory / ".git" / "shallow").write_text(f"{self.added}\n")
+        self.assertIsNone(rerun_failed_ci.git_is_ancestor(self.success, self.head))
+        self.assertTrue(rerun_failed_ci.git_is_ancestor(self.added, self.head))
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.head), {self.added}, self.success, None
+            ),
+            "",
         )
 
 
@@ -6469,11 +6680,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             (self.repo.root, False),
             (other, False),
             # The repository does not hold the base.
-            ("1" * 40, False),
+            ("1" * 40, None),
             # The base is not a full hash.
-            (self.repo.later[:10], False),
+            (self.repo.later[:10], None),
             # The base is unknown.
-            (None, False),
+            (None, None),
         ]:
             with self.subTest(base=base):
                 change = rerun_failed_ci.error_line_last_change(
@@ -8339,6 +8550,22 @@ class LastSuccessTest(RerunTestCase):
             rerun_failed_ci.gha_last_success_line("org/repo", run_json, "build"),
             "last succeeded at commit 111111111 (2 tested commits earlier; skipped or"
             " cancelled at the tested commit since)",
+        )
+
+    def test_untested_commits(self) -> None:
+        """A commit counts as tested only if the job succeeded or failed at it."""
+        self.serve([(5, "cancelled"), (4, None), (3, "failure"), (2, "skipped"), (1, "success")])
+        run_json = self.server.gh["repos/org/repo/actions/runs/100"]
+        last_change = rerun_failed_ci.LineLastChange(sha(4), "subject", 281, in_base=False)
+        with mock.patch.object(
+            rerun_failed_ci, "untested_change_text", return_value="; untested"
+        ) as untested:
+            line = rerun_failed_ci.gha_last_success_line("org/repo", run_json, "build", last_change)
+        self.assertIsNotNone(line)
+        assert line
+        self.assertTrue(line.endswith("; untested"), line)
+        untested.assert_called_once_with(
+            last_change, {run_json["head_sha"], sha(3), sha(1)}, sha(1), sha(3)
         )
 
     def test_no_success(self) -> None:

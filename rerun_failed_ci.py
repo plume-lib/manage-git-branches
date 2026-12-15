@@ -384,7 +384,12 @@ last shell trace line before it shows a run of `ci-lint-diff`, or a run of
 `lint-diff.py`, which `ci-lint-diff` runs last, on the same file.  If the log shows no
 compiler's error, then a compiler's warning that `ci-lint-diff` printed, such as
 "src/A.java:12: warning: [nullness:argument] ...", likewise shows that the job did not
-fail transiently, and the warning follows "; error: ".
+fail transiently, and the warning follows "; error: ".  If `ci-lint-diff` printed other
+compiler's errors or warnings from the same file, then " and ", their number, " other
+diagnostics", and the numbers of errors and of warnings among them follow "reported it",
+as in "; ci-lint-diff reported it and 6 other diagnostics (2 errors, 4 warnings), from
+the diagnostics in /tmp/warnings-checkNullness.txt", because a fix of the job must fix
+each of them, including each warning.
 
 If the current directory is in a git repository that holds the commit that the job
 built, then after the "; error: " suffix (and its "; ci-lint-diff reported it, from the
@@ -530,13 +535,25 @@ file, then the line ends with "; " and a summary of the list that names each fil
 to 5 of them) and the number of the list's diagnostics in it, as in "; unexpected
 diagnostics in ComparisonCallEffects.java (7), SideEffectsOnlyWholeObjectAlias.java (1)",
 because the truncated message can omit every diagnostic in a file other than the first.
-A failure of each test class can have its own cause, so for each other class of which
-some test failed, up to 3 of them, a line follows that starts with "    first failure
-of another test class: " and names the first test of that class that failed, in the
-same form, as in "    first failure of another test class: SideEffectsOnlyTest >
-run[...]: java.lang.AssertionError: 146 out of 146 expected diagnostics were found. 1
-unexpected diagnostic was found: UnrepresentableArgument.java:41: error: [assignment]
-...".
+The Checker Framework's
+test harness compiles all the files of a test at once, so an error that javac itself
+reports, rather than a checker, can stop the compilation before the checker checks any
+file, and then fixing the error can reveal other failures of the test.  So, if the log
+shows that the harness found fewer expected diagnostics than the test expects, as in "65
+out of 384 expected diagnostics were found.", and that one of the unexpected diagnostics
+is an error of javac, whose message the harness puts in brackets, as in "A.java:38:
+error: [annotation value not of an allowable type]", rather than a checker's message key,
+which contains no space, as in "[assignment]", then a line follows that starts with "
+javac error ", as in "    javac error A.java:38: error: [annotation value not of an
+allowable type] is not a checker's diagnostic, and only 65 of 384 expected diagnostics
+were found; such an error can keep the checker from checking the test's files, so fixing
+it can reveal more failures".  A failure of each test
+class can have its own cause, so for each other class of which some test failed, up to
+3 of them, a line follows that starts with "    first failure of another test class: "
+and names the first test of that class that failed, in the same form, as in "    first
+failure of another test class: SideEffectsOnlyTest > run[...]: java.lang.AssertionError:
+146 out of 146 expected diagnostics were found. 1 unexpected diagnostic was found:
+UnrepresentableArgument.java:41: error: [assignment] ...".
 
 A job can clone other repositories, such as downstream projects or dependencies, and a
 new commit in one of them, rather than the change under test, can make the job fail.  So,
@@ -628,8 +645,15 @@ name.  A job that succeeded or failed counts even if its run has not completed. 
 job succeeded in none of those runs, the line is "    no success in the N most recent
 earlier runs of the branch", where N is the number of runs searched.  If the workflow
 has no such run, or if the run has no head branch or does not identify its head
-repository, there is no line.  This command does not print such a line for an
-Azure Pipelines or CircleCI job.
+repository, there is no line.  If the pull request's own commit that last changed the
+line of the job's error (see " last changed line " above) is newer than the commit at
+which the job last succeeded, and no run of the workflow for the branch tested that
+commit, then "; commit HASH, which added line N, is not among the tested commits"
+follows, as in "    last succeeded at commit b966192f4 (5 tested commits earlier;
+skipped or cancelled at 2 and not run at 2 of the 4 tested commits since); commit
+52cd104ef8, which added line 281, is not among the tested commits".  The commit that
+changed the line, rather than a later one such as a merge, then might have caused the
+error.  This command does not print such a line for an Azure Pipelines or CircleCI job.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -1004,6 +1028,29 @@ MAX_DIAGNOSTIC_LIST_FILES = 5
 # prints, as in "  MyTest.java:16: error: (assignment)" or "  MyTest.java:20: warning:
 # (cast.unsafe)".
 DIAGNOSTIC_LIST_ITEM_RE = re.compile(rf"\s*(?P<file>{_SOURCE_FILE}):\d+: [\w-]+:")
+# Matches the line in which the Checker Framework's test harness reports how many of a
+# test's expected diagnostics it found, as in "java.lang.AssertionError: 65 out of 384
+# expected diagnostics were found.".  The groups "found" and "expected" are the two
+# numbers, such as "65" and "384".
+FOUND_DIAGNOSTICS_RE = re.compile(
+    r"\b(?P<found>\d+) out of (?P<expected>\d+) expected diagnostics? (?:was|were) found\b"
+)
+# Matches the line with which the Checker Framework's test harness starts a list of
+# diagnostics that the compiler issued and that the test did not expect, as in "2
+# unexpected diagnostics were found:".  Each item of the list is a line that
+# DIAGNOSTIC_LIST_ITEM_RE matches and that is indented more than this line.
+UNEXPECTED_DIAGNOSTICS_RE = re.compile(r"\bunexpected diagnostics? (?:was|were) found:\s*$")
+# Matches an item of a list of diagnostics that the Checker Framework's test harness
+# prints, in which javac itself, rather than a checker, reports an error, as in "
+# A.java:38: error: [annotation value not of an allowable type]".  The harness puts
+# javac's message in the brackets in which it puts a checker's message key, such as
+# "[assignment]", and a message key contains no space.  A javac message can span several
+# lines, as in "  A.java:38: error: [cannot find symbol" followed by "    symbol: ..." and
+# "    location: ...]", so the closing bracket can be on a later line.  The group
+# "diagnostic" starts after the leading whitespace.
+JAVAC_ERROR_ITEM_RE = re.compile(
+    rf"\s*(?P<diagnostic>{_SOURCE_FILE}:\d+: error: \[[^\]\s]*\s[^\]]*\]?)"
+)
 # Matches the start of the name of a file in the working tree of a CI job's repository:
 # a "file://" prefix, if any, and the directory that holds the working tree on the CI
 # service's runner, such as "/home/runner/work/REPO/REPO/" (GitHub Actions on Linux),
@@ -3522,14 +3569,30 @@ def compiler_error_index(lines: list[str]) -> int | None:
             continue
         list_indentation = indentation if MISSING_DIAGNOSTICS_RE.search(line) else None
         match = compiler_error_match(line)
-        if (
-            match
-            and not FORMATTING_RE.search(line)
-            and not AUTOCONF_PROBE_RE.fullmatch(match["file"])
-            and not TEST_RESOURCE_RE.fullmatch(match["file"])
-        ):
+        if match and not is_ignored_diagnostic(line, match):
             return i
     return None
+
+
+def is_ignored_diagnostic(line: str, match: re.Match[str]) -> bool:
+    """Return true if `line`, in which a compiler reports a diagnostic, does not count.
+
+    The diagnostic does not count if FORMATTING_RE matches `line`, or if AUTOCONF_PROBE_RE
+    or TEST_RESOURCE_RE matches the name of the file in which the compiler reports it.
+
+    Args:
+        line: a line of a log of the failed steps of a CI job.
+        match: the match of a regular expression of COMPILER_ERROR_RES, or of
+            COMPILER_WARNING_RE, against the line, with a group "file".
+
+    Returns:
+        True if the diagnostic does not count.
+    """
+    return bool(
+        FORMATTING_RE.search(line)
+        or AUTOCONF_PROBE_RE.fullmatch(match["file"])
+        or TEST_RESOURCE_RE.fullmatch(match["file"])
+    )
 
 
 def compiler_error_match(line: str) -> re.Match[str] | None:
@@ -3644,6 +3707,57 @@ def checker_framework_crash(lines: list[str]) -> str | None:
     return f"{summary}: {'; '.join(detail[:200] for detail in details)}" if details else summary
 
 
+def javac_error_hiding_diagnostics(lines: list[str]) -> str | None:
+    """Return a report of an error of javac that can have kept a checker from checking a test.
+
+    The Checker Framework's test harness compiles all the files of a test at once, so an
+    error that javac itself reports, rather than a checker, such as "[annotation value not
+    of an allowable type]", can stop the compilation before the checker checks any file.
+    Then the test finds few of its expected diagnostics, and its other failures stay
+    hidden until the error is fixed.
+
+    Args:
+        lines: lines of a log of the failed steps of a CI job.
+
+    Returns:
+        A report that names the first item of a list of unexpected diagnostics that
+        JAVAC_ERROR_ITEM_RE matches and the numbers of the line before the list that
+        FOUND_DIAGNOSTICS_RE matches, as in "javac error A.java:38: error: [annotation
+        value not of an allowable type] is not a checker's diagnostic, and only 65 of 384
+        expected diagnostics were found; such an error can keep the checker from checking
+        the test's files, so fixing it can reveal more failures"; or None if the log shows
+        no such item that follows such a line in which the first number is less than the
+        second.
+    """
+    # The match of the last line that FOUND_DIAGNOSTICS_RE matches, if the first number in
+    # it is less than the second; otherwise None.
+    found: re.Match[str] | None = None
+    # The indentation of the line that starts a list of unexpected diagnostics, while this
+    # loop examines the list; otherwise None.  The list continues through each line that
+    # is indented more than that line:  each item, and each continuation line of an
+    # item's message, such as "  found   : @Nullable String" or javac's "  symbol: ...".
+    list_indentation: int | None = None
+    for line in lines:
+        indentation = len(line) - len(line.lstrip())
+        if list_indentation is not None and indentation > list_indentation:
+            if (
+                found
+                and DIAGNOSTIC_LIST_ITEM_RE.match(line)
+                and (item := JAVAC_ERROR_ITEM_RE.match(line))
+            ):
+                return (
+                    f"javac error {item['diagnostic']} is not a checker's diagnostic, and only"
+                    f" {found['found']} of {found['expected']} expected diagnostics were"
+                    " found; such an error can keep the checker from checking the test's"
+                    " files, so fixing it can reveal more failures"
+                )
+            continue
+        list_indentation = indentation if UNEXPECTED_DIAGNOSTICS_RE.search(line) else None
+        if match := FOUND_DIAGNOSTICS_RE.search(line):
+            found = match if int(match["found"]) < int(match["expected"]) else None
+    return None
+
+
 def lint_diff_files(lines: list[str]) -> list[str | None]:
     """Return, for each line of `lines`, the file from which `ci-lint-diff` printed it.
 
@@ -3720,6 +3834,15 @@ class LogExamination(NamedTuple):
         crash: the key lines of the first report of the Checker Framework's crash, as
             checker_framework_crash returns them, or None if the log shows no such
             report.
+        lint_diff_other_errors: the number of compiler's errors other than error that
+            `ci-lint-diff` printed from lint_diff, such as 2; or 0 if lint_diff is None.
+        lint_diff_other_warnings: the number of compiler's warnings other than error
+            that `ci-lint-diff` printed from lint_diff, such as 4; or 0 if lint_diff is
+            None.  `ci-lint-diff` fails because of a warning, too.
+        hidden_failures: a report of an error of javac that can have kept a checker from
+            checking the files of a test, as javac_error_hiding_diagnostics returns it,
+            or None if test_failure is None or if javac_error_hiding_diagnostics returns
+            None.
     """
 
     transient: str | None
@@ -3733,13 +3856,17 @@ class LogExamination(NamedTuple):
     last_change: LineLastChange | None = None
     other_class_failures: tuple[str, ...] = ()
     crash: str | None = None
+    lint_diff_other_errors: int = 0
+    lint_diff_other_warnings: int = 0
+    hidden_failures: str | None = None
 
     def print_test_failures(self, added: str | None = None) -> None:
-        """Print test_failure and other_class_failures, each on its own line.
+        """Print test_failure, hidden_failures, and other_class_failures, each on its own line.
 
-        The line of test_failure starts with "    first test failure: ", and the line of
-        each element of other_class_failures starts with "    first failure of another
-        test class: ".  This prints nothing if test_failure is None.
+        The line of test_failure starts with "    first test failure: ", the line of
+        hidden_failures starts with "    ", and the line of each element of
+        other_class_failures starts with "    first failure of another test class: ".
+        This prints nothing if test_failure is None.
 
         Args:
             added: a line that follows the line of test_failure, after "    ", such as
@@ -3749,8 +3876,33 @@ class LogExamination(NamedTuple):
             print(f"    first test failure: {self.test_failure}")
             if added:
                 print(f"    {added}")
+            if self.hidden_failures:
+                print(f"    {self.hidden_failures}")
         for failure in self.other_class_failures:
             print(f"    first failure of another test class: {failure}")
+
+    def lint_diff_others_text(self) -> str:
+        """Return the text that names the other diagnostics that `ci-lint-diff` printed.
+
+        Returns:
+            " and ", the number of other diagnostics, " other diagnostics (", and the
+            numbers of errors and of warnings among them, and ")", as in " and 6 other
+            diagnostics (2 errors, 4 warnings)" or " and 1 other diagnostic (0 errors, 1
+            warning)"; or "" if lint_diff_other_errors and lint_diff_other_warnings are
+            0.
+        """
+        others = self.lint_diff_other_errors + self.lint_diff_other_warnings
+        if not others:
+            return ""
+
+        def count(number: int, noun: str) -> str:
+            return f"{number} {noun}{'' if number == 1 else 's'}"
+
+        return (
+            f" and {count(others, 'other diagnostic')}"
+            f" ({count(self.lint_diff_other_errors, 'error')},"
+            f" {count(self.lint_diff_other_warnings, 'warning')})"
+        )
 
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
@@ -3759,8 +3911,9 @@ class LogExamination(NamedTuple):
             "; formatting check failed: " and formatting, if formatting is not None
             (without a colon at its end if gradle is not None), followed by "; " and
             hooks, if hooks is not None, followed by "; error: " and error, if error is
-            not None, followed by "; ci-lint-diff reported it, from the diagnostics in "
-            and lint_diff, if lint_diff is not None, followed by "; " and the description
+            not None, followed by "; ci-lint-diff reported it", the text that
+            lint_diff_others_text returns, ", from the diagnostics in ", and lint_diff,
+            if lint_diff is not None, followed by "; " and the description
             of last_change, if last_change is not None (followed by ", and ci-lint-diff
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
@@ -3788,7 +3941,8 @@ class LogExamination(NamedTuple):
         hooks = f"; {self.hooks}" if self.hooks else ""
         error = f"; error: {self.error}" if self.error else ""
         lint_diff = (
-            f"; ci-lint-diff reported it, from the diagnostics in {self.lint_diff}"
+            f"; ci-lint-diff reported it{self.lint_diff_others_text()}, from the diagnostics"
+            f" in {self.lint_diff}"
             if self.lint_diff
             else ""
         )
@@ -3846,11 +4000,28 @@ def examine_log(log: str) -> LogExamination:
             ),
             None,
         )
+    # Each other diagnostic that ci-lint-diff printed, in the form that compiler_error
+    # returns, so that a diagnostic that the log shows more than once counts once, as when
+    # ci-lint-diff runs twice on the same file.
+    lint_diff_other_errors: set[str] = set()
+    lint_diff_other_warnings: set[str] = set()
     if error_index is None:
         error = lint_diff = None
     else:
         error = compiler_error(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
+        if lint_diff:
+            for i, line in enumerate(lines):
+                if lint_diff_files_of_lines[i] != lint_diff:
+                    continue
+                if match := compiler_error_match(line):
+                    others = lint_diff_other_errors
+                elif match := COMPILER_WARNING_RE.match(line):
+                    others = lint_diff_other_warnings
+                else:
+                    continue
+                if not is_ignored_diagnostic(line, match) and compiler_error(line) != error:
+                    others.add(compiler_error(line))
     crash = checker_framework_crash(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
@@ -3887,6 +4058,9 @@ def examine_log(log: str) -> LogExamination:
         test_failures[0] if test_failures else None,
         crash=crash,
         other_class_failures=tuple(test_failures[1 : 1 + MAX_OTHER_CLASS_FAILURES]),
+        lint_diff_other_errors=len(lint_diff_other_errors),
+        lint_diff_other_warnings=len(lint_diff_other_warnings),
+        hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
     )
 
 
@@ -4154,6 +4328,40 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
+    """Return True if commit `ancestor` is an ancestor of commit `descendant`.
+
+    A commit is an ancestor of itself.  git runs in the current directory, as for
+    git_output.
+
+    Args:
+        ancestor: a commit, such as "d3cf9464bf..." or "HEAD".
+        descendant: another commit, such as "95251ff41f...".
+
+    Returns:
+        True or False, as `git merge-base --is-ancestor` exits with status 0 or 1; or None
+        if git cannot be run, exits with another status (as when the repository does not
+        hold a commit), runs longer than GIT_TIMEOUT seconds, or exits with status 1 in a
+        shallow clone, whose history might end before the path from `descendant` back to
+        `ancestor`.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 1 and git_output(["rev-parse", "--is-shallow-repository"]) != (
+        "false\n"
+    ):
+        return None
+    return {0: True, 1: False}.get(result.returncode)
+
+
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
@@ -4294,7 +4502,8 @@ class LineLastChange(NamedTuple):
         subject: the subject of the commit's message, such as "Fix a bug".
         line: the number of the line, such as 12.
         in_base: True if the pull request's base branch holds the commit, so that the
-            pull request's own commits do not change the line.
+            pull request's own commits do not change the line; False if it does not; or
+            None if it is unknown, as when the job tested no pull request.
         other_author: the name of the commit's author, such as "Jane Doe", if the commit
             is one of the pull request's own commits and that author is not the
             pull request's author, as when a reviewer pushed a commit to the pull
@@ -4310,7 +4519,7 @@ class LineLastChange(NamedTuple):
     commit: str
     subject: str
     line: int
-    in_base: bool = False
+    in_base: bool | None = None
     other_author: str | None = None
     added: bool = False
 
@@ -4370,10 +4579,10 @@ def error_line_last_change(
 
     If `get_base` is not None, then the result's in_base is True if the commit that last
     changed the line is an ancestor of the base commit and `commit` is not, in the
-    repository of the current directory.  The base commit is the commit that
-    `get_merged_base` returns, if `get_merged_base` is not None, and otherwise the commit
-    that `get_base` returns.  This calls `get_base` only if `get_merged_base` is None and
-    git names the commit that last changed the line.
+    repository of the current directory, and False if git finds otherwise.  The base
+    commit is the commit that `get_merged_base` returns, if `get_merged_base` is not
+    None, and otherwise the commit that `get_base` returns.  This calls `get_base` only
+    if `get_merged_base` is None and git names the commit that last changed the line.
 
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
@@ -4391,20 +4600,19 @@ def error_line_last_change(
             job tested no pull request.
 
     Returns:
-        The commit that last changed the line.  Its in_base is False if `get_base` is
-        None, if the base commit is None, or if the repository does not hold the base
-        commit.  Its other_author is the name of its author if the base commit is known, the
-        base commit does not hold the commit that last changed the line, and that
-        commit's author differs from the author of the oldest commit that `commit`
-        descends from through first parents and that the base commit does not hold (the
-        pull request's first commit), comparing email addresses as .mailmap maps them,
-        regardless of case.  None if
-        `commit` is not a full commit hash, if `error` names no line, if tree_path
-        returns None, if the file has fewer lines than the line number, if git fails,
-        if the clone is shallow and its history ends before the commit that last
-        changed the line, so that git cannot name that commit, or if `get_merged_base`
-        is not None and the clone is shallow, `get_merged_base` returns None, or
-        merge_keeps_file returns False.
+        The commit that last changed the line.  Its in_base is None if `get_base` is
+        None, if the base commit is None, if the repository does not hold the base
+        commit, or if git fails.  Its other_author is the name of its author if its
+        in_base is False, the base commit does not hold the commit that last changed
+        the line, and that commit's author differs from the author of the oldest commit
+        that `commit` descends from through first parents and that the base commit does
+        not hold (the pull request's first commit), comparing email addresses as
+        .mailmap maps them, regardless of case.  None if `commit` is not a full commit
+        hash, if `error` names no line, if tree_path returns None, if the file has fewer
+        lines than the line number, if git fails, if the clone is shallow and its
+        history ends before the commit that last changed the line, so that git cannot
+        name that commit, or if `get_merged_base` is not None and the clone is shallow,
+        `get_merged_base` returns None, or merge_keeps_file returns False.
     """
     location = SourceLocation.from_diagnostic(error)
     if not COMMIT_HASH_RE.fullmatch(commit) or not location:
@@ -4451,17 +4659,16 @@ def error_line_last_change(
         base = merged_base if merged_base is not None else get_base()
         if base is not None and not COMMIT_HASH_RE.fullmatch(base):
             base = None
-    # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
-    # its first argument is not an ancestor of base, and with status 128 if the
-    # repository does not hold base.  If base holds `commit`, as after the pull request
-    # landed, then base holds the pull request's own commits too.
-    in_base = (
-        base is not None
-        and git_output(["merge-base", "--is-ancestor", hash_, base]) is not None
-        and git_output(["merge-base", "--is-ancestor", commit, base]) is None
-    )
+    # If base holds `commit`, as after the pull request landed, then base holds the pull
+    # request's own commits too.
+    in_base = None
+    if base is not None:
+        in_base = git_is_ancestor(hash_, base)
+        if in_base:
+            holds_commit = git_is_ancestor(commit, base)
+            in_base = None if holds_commit is None else not holds_commit
     other_author = None
-    if base is not None and not in_base:
+    if in_base is False:
         # The pull request's own commits are those that `commit` descends from through
         # first parents and that base does not hold; `--first-parent` omits the commits
         # that a merge of the base branch into the pull request's branch brings in.  The
@@ -5838,7 +6045,7 @@ class Rerunner:
         timed_out: bool = False,
         commit: str | None = None,
         get_merged_base: Callable[[], str | None] | None = None,
-        last_success: Callable[[], str | None] | None = None,
+        last_success: Callable[[LineLastChange | None], str | None] | None = None,
         clone_log: str | Callable[[], str | None] | None = None,
         get_default_branch_result: Callable[[], str | None] | None = None,
     ) -> None:
@@ -5890,10 +6097,11 @@ class Rerunner:
             get_merged_base: a function of no arguments that returns the full hash of the
                 commit into which the job merged `commit`, or None if it cannot tell
                 which commit; or None if the job built `commit` itself.
-            last_success: a function of no arguments that returns the line that says at
-                which earlier commit of the branch a job of the same name last succeeded,
-                as gha_last_success_line returns it, or None for no line; or None if the
-                CI service of the job is not supported.
+            last_success: a function that returns the line that says at which earlier
+                commit of the branch a job of the same name last succeeded, as
+                gha_last_success_line returns it for its argument, the commit that last
+                changed the line of examination.error (or None if it is unknown), or None
+                for no line; or None if the CI service of the job is not supported.
             clone_log: a log of the job that shows the commands that it ran before it
                 failed, such as its whole log or the log of its failed steps; or a
                 function of no arguments that returns such a log, or None if the log
@@ -5930,7 +6138,7 @@ class Rerunner:
         examination.print_test_failures(added)
         if last_success is not None:
             try:
-                line = last_success()
+                line = last_success(examination.last_change)
             except request_util.REQUEST_ERRORS as e:
                 line = f"cannot read the earlier runs of the branch: {request_util.failure(e)}"
             if line is not None:
@@ -8995,7 +9203,12 @@ def gha_earlier_branch_runs(
     return tuple(result[:LAST_SUCCESS_RUNS])
 
 
-def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str | None:
+def gha_last_success_line(
+    repo: str,
+    run_json: dict[str, Any],
+    job: str,
+    last_change: LineLastChange | None = None,
+) -> str | None:
     """Return the line that says at which earlier commit of a branch job `job` last succeeded.
 
     The branch is the head branch of `run_json` in its head repository, as for
@@ -9012,11 +9225,15 @@ def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str 
         repo: a repository's GitHub slug, such as "ORG/REPO".
         run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
         job: the name of a job of the run, such as "build".
+        last_change: the commit that last changed the line of the job's error, as
+            error_line_last_change returns it, or None if it is unknown.
 
     Returns:
-        The line, as last_success_text returns it, or None if the run has no head branch,
-        does not identify its head repository (as for a deleted fork, whose runs could
-        not be told from those of another deleted fork), or has no earlier run.
+        The line, as last_success_text returns it, followed by the text that
+        untested_change_text returns for `last_change`, if any; or None if the run has no
+        head branch, does not identify its head repository (as for a deleted fork, whose
+        runs could not be told from those of another deleted fork), or has no earlier
+        run.
     """
     branch = run_json.get("head_branch")
     head_repo = (run_json.get("head_repository") or {}).get("full_name")
@@ -9067,7 +9284,67 @@ def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str 
     # The earliest failure since the success, other than at the commit that succeeded.
     success = next(reversed(outcomes), None)
     first_failure = next((c for c in reversed(failures) if c != success), None)
-    return last_success_text(list(outcomes.items()), len(runs), first_failure)
+    line = last_success_text(list(outcomes.items()), len(runs), first_failure)
+    if line is not None and last_change is not None and success is not None:
+        if outcomes[success] == "success":
+            # A run whose job was skipped, cancelled, absent, or still running did not
+            # test its commit.
+            tested = {run_json["head_sha"]} | {
+                c for c, outcome in outcomes.items() if outcome in ("success", "failure")
+            }
+            line += untested_change_text(last_change, tested, success, first_failure)
+    return line
+
+
+def untested_change_text(
+    last_change: LineLastChange, tested: set[str], success: str, first_failure: str | None
+) -> str:
+    """Return the text that says that CI did not test the commit of `last_change` by itself.
+
+    A push of several commits starts one run, of its last commit, so CI might never have
+    tested by itself the pull request's commit that changed the line of an error.  Then
+    that commit, rather than a later one such as a merge, might have caused the error.
+
+    Args:
+        last_change: the commit that last changed the line of a job's error, as
+            error_line_last_change returns it.
+        tested: the SHAs of the commits at which the job succeeded or failed in runs of
+            its workflow for the branch, such as "2b7f55687d...", including the failed
+            run's own commit.
+        success: the SHA of the latest commit before the failed run's commit at which
+            the job succeeded, such as "2b7f55687d...".
+        first_failure: the SHA of the commit of the earliest run after `success` in which
+            the job failed, such as "2b7f55687d...", or None if the job failed in no
+            such run.
+
+    Returns:
+        "; commit HASH, which added line N, is not among the tested commits", where HASH
+        is the first 10 hexadecimal digits of the commit's hash and N is the line, as in
+        "; commit 52cd104ef8, which added line 281, is not among the tested commits"; "
+        last changed " replaces " added " if the commit did not add the line.  The result
+        is the empty string if the in_base of `last_change` is True or None (None when
+        no pull request's base branch is known, so that the commit might be one that a
+        merge of another branch brought in), if `tested` holds the commit, or unless
+        git, run in the current directory, finds that the commit is not an ancestor of
+        commit `success` and, if `first_failure` is not None, that the commit is an
+        ancestor of commit `first_failure`.  When the commit is an ancestor of
+        `success`, the job succeeded with the commit's change, and the runs that
+        `tested` comes from need not reach back to the commit.  When the commit is not
+        an ancestor of `first_failure`, the job was failing before the commit, so the
+        commit did not start the failure.
+    """
+    commit = last_change.commit
+    if last_change.in_base is not False or commit in tested:
+        return ""
+    if git_is_ancestor(commit, success) is not False:
+        return ""
+    if first_failure is not None and git_is_ancestor(commit, first_failure) is not True:
+        return ""
+    verb = "added" if last_change.added else "last changed"
+    return (
+        f"; commit {commit[:10]}, which {verb} line {last_change.line}, is not among the"
+        " tested commits"
+    )
 
 
 ###########################################################################
