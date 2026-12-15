@@ -621,8 +621,15 @@ name.  A job that succeeded or failed counts even if its run has not completed. 
 job succeeded in none of those runs, the line is "    no success in the N most recent
 earlier runs of the branch", where N is the number of runs searched.  If the workflow
 has no such run, or if the run has no head branch or does not identify its head
-repository, there is no line.  This command does not print such a line for an
-Azure Pipelines or CircleCI job.
+repository, there is no line.  If the pull request's own commit that last changed the
+line of the job's error (see " last changed line " above) is newer than the commit at
+which the job last succeeded, and no run of the workflow for the branch tested that
+commit, then "; commit HASH, which added line N, is not among the tested commits"
+follows, as in "    last succeeded at commit b966192f4 (5 tested commits earlier;
+skipped or cancelled at 2 and not run at 2 of the 4 tested commits since); commit
+52cd104ef8, which added line 281, is not among the tested commits".  The commit that
+changed the line, rather than a later one such as a merge, then might have caused the
+error.  This command does not print such a line for an Azure Pipelines or CircleCI job.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -5740,7 +5747,7 @@ class Rerunner:
         timed_out: bool = False,
         commit: str | None = None,
         get_merged_base: Callable[[], str | None] | None = None,
-        last_success: Callable[[], str | None] | None = None,
+        last_success: Callable[[LineLastChange | None], str | None] | None = None,
         clone_log: str | Callable[[], str | None] | None = None,
         get_default_branch_result: Callable[[], str | None] | None = None,
     ) -> None:
@@ -5792,10 +5799,11 @@ class Rerunner:
             get_merged_base: a function of no arguments that returns the full hash of the
                 commit into which the job merged `commit`, or None if it cannot tell
                 which commit; or None if the job built `commit` itself.
-            last_success: a function of no arguments that returns the line that says at
-                which earlier commit of the branch a job of the same name last succeeded,
-                as gha_last_success_line returns it, or None for no line; or None if the
-                CI service of the job is not supported.
+            last_success: a function that returns the line that says at which earlier
+                commit of the branch a job of the same name last succeeded, as
+                gha_last_success_line returns it for its argument, the commit that last
+                changed the line of examination.error (or None if it is unknown), or None
+                for no line; or None if the CI service of the job is not supported.
             clone_log: a log of the job that shows the commands that it ran before it
                 failed, such as its whole log or the log of its failed steps; or a
                 function of no arguments that returns such a log, or None if the log
@@ -5832,7 +5840,7 @@ class Rerunner:
         examination.print_test_failures(added)
         if last_success is not None:
             try:
-                line = last_success()
+                line = last_success(examination.last_change)
             except request_util.REQUEST_ERRORS as e:
                 line = f"cannot read the earlier runs of the branch: {request_util.failure(e)}"
             if line is not None:
@@ -8897,7 +8905,12 @@ def gha_earlier_branch_runs(
     return tuple(result[:LAST_SUCCESS_RUNS])
 
 
-def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str | None:
+def gha_last_success_line(
+    repo: str,
+    run_json: dict[str, Any],
+    job: str,
+    last_change: LineLastChange | None = None,
+) -> str | None:
     """Return the line that says at which earlier commit of a branch job `job` last succeeded.
 
     The branch is the head branch of `run_json` in its head repository, as for
@@ -8914,11 +8927,15 @@ def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str 
         repo: a repository's GitHub slug, such as "ORG/REPO".
         run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
         job: the name of a job of the run, such as "build".
+        last_change: the commit that last changed the line of the job's error, as
+            error_line_last_change returns it, or None if it is unknown.
 
     Returns:
-        The line, as last_success_text returns it, or None if the run has no head branch,
-        does not identify its head repository (as for a deleted fork, whose runs could
-        not be told from those of another deleted fork), or has no earlier run.
+        The line, as last_success_text returns it, followed by the text that
+        untested_change_text returns for `last_change`, if any; or None if the run has no
+        head branch, does not identify its head repository (as for a deleted fork, whose
+        runs could not be told from those of another deleted fork), or has no earlier
+        run.
     """
     branch = run_json.get("head_branch")
     head_repo = (run_json.get("head_repository") or {}).get("full_name")
@@ -8969,7 +8986,55 @@ def gha_last_success_line(repo: str, run_json: dict[str, Any], job: str) -> str 
     # The earliest failure since the success, other than at the commit that succeeded.
     success = next(reversed(outcomes), None)
     first_failure = next((c for c in reversed(failures) if c != success), None)
-    return last_success_text(list(outcomes.items()), len(runs), first_failure)
+    line = last_success_text(list(outcomes.items()), len(runs), first_failure)
+    if line is not None and last_change is not None and success is not None:
+        if outcomes[success] == "success":
+            tested = {run_json["head_sha"]} | {r["head_sha"] for r in runs}
+            line += untested_change_text(last_change, tested, success)
+    return line
+
+
+def untested_change_text(last_change: LineLastChange, tested: set[str], success: str) -> str:
+    """Return the text that says that CI did not test the commit of `last_change` by itself.
+
+    A push of several commits starts one run, of its last commit, so CI might never have
+    tested by itself the pull request's commit that changed the line of an error.  Then
+    that commit, rather than a later one such as a merge, might have caused the error.
+
+    Args:
+        last_change: the commit that last changed the line of a job's error, as
+            error_line_last_change returns it.
+        tested: the SHAs of the commits that runs of the job's workflow for the branch
+            tested, such as "2b7f55687d...", including the failed run's own commit.
+        success: the SHA of the latest commit before the failed run's commit at which
+            the job succeeded, such as "2b7f55687d...".
+
+    Returns:
+        "; commit HASH, which added line N, is not among the tested commits", where HASH
+        is the first 10 hexadecimal digits of the commit's hash and N is the line, as in
+        "; commit 52cd104ef8, which added line 281, is not among the tested commits"; "
+        last changed " replaces " added " if the commit did not add the line.  The result
+        is the empty string if the pull request's base branch holds the commit, if
+        `tested` holds the commit, or unless the repository of the current directory
+        holds commit `success` and the commit is not an ancestor of it.  When the commit
+        is an ancestor of `success`, the job succeeded with the commit's change, and the
+        runs that `tested` comes from need not reach back to the commit.
+    """
+    commit = last_change.commit
+    if last_change.in_base or commit in tested:
+        return ""
+    # `git merge-base --is-ancestor` exits with status 1, so git_output returns None, if
+    # its first argument is not an ancestor of its second, and with status 128 if the
+    # repository does not hold a commit.
+    if git_output(["cat-file", "-e", f"{success}^{{commit}}"]) is None:
+        return ""
+    if git_output(["merge-base", "--is-ancestor", commit, success]) is not None:
+        return ""
+    verb = "added" if last_change.added else "last changed"
+    return (
+        f"; commit {commit[:10]}, which {verb} line {last_change.line}, is not among the"
+        " tested commits"
+    )
 
 
 ###########################################################################

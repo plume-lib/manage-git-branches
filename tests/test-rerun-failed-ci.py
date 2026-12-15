@@ -5925,6 +5925,64 @@ class TestAddedLineTest(unittest.TestCase):
         )
 
 
+class UntestedChangeTextTest(unittest.TestCase):
+    """Tests for untested_change_text."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a succeeded commit and two later commits.
+
+        The job succeeded at the commit "Add A".  The commit "Add a test" follows it, and
+        the commit "Change B", which the failed run tested, follows that.
+        """
+        self.repo = BlameRepository(self)
+        self.success = self.repo.commit_on_root("src/A.java", "a\n", "Add A")
+        self.added = self.repo.commit_on(self.success, "src/T.java", "t\n", "Add a test")
+        self.head = self.repo.commit_on(self.added, "src/B.java", "b\n", "Change B")
+
+    def change(self, commit: str, **kwargs: Any) -> rerun_failed_ci.LineLastChange:
+        """Return a LineLastChange for line 281, which `commit` added.
+
+        Args:
+            commit: a commit's hash.
+            **kwargs: other fields of the result, such as in_base.
+
+        Returns:
+            The LineLastChange.
+        """
+        return rerun_failed_ci.LineLastChange(commit, "subject", 281, added=True, **kwargs)
+
+    def test_untested(self) -> None:
+        """The text names a commit after the success that no run tested."""
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.added), {self.head, self.success}, self.success
+            ),
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
+        )
+        changed = rerun_failed_ci.LineLastChange(self.added, "subject", 281)
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(changed, {self.head}, self.success),
+            f"; commit {self.added[:10]}, which last changed line 281, is not among the"
+            " tested commits",
+        )
+
+    def test_no_text(self) -> None:
+        """There is no text for a tested commit, an older one, or one in the base branch."""
+        for change, tested, success in [
+            # A run tested the commit.
+            (self.change(self.added), {self.head, self.added}, self.success),
+            # The job succeeded with the commit's change.
+            (self.change(self.success), {self.head}, self.success),
+            (self.change(self.added), {self.head}, self.head),
+            # The base branch holds the commit.
+            (self.change(self.added, in_base=True), {self.head}, self.success),
+            # The repository does not hold the succeeded commit.
+            (self.change(self.added), {self.head}, "1" * 40),
+        ]:
+            with self.subTest(change=change, tested=tested, success=success):
+                self.assertEqual(rerun_failed_ci.untested_change_text(change, tested, success), "")
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 
