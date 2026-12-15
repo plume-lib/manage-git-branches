@@ -5957,15 +5957,22 @@ class UntestedChangeTextTest(unittest.TestCase):
         """The text names a commit after the success that no run tested."""
         self.assertEqual(
             rerun_failed_ci.untested_change_text(
-                self.change(self.added), {self.head, self.success}, self.success
+                self.change(self.added), {self.head, self.success}, self.success, None
             ),
             f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
         )
         changed = rerun_failed_ci.LineLastChange(self.added, "subject", 281, in_base=False)
         self.assertEqual(
-            rerun_failed_ci.untested_change_text(changed, {self.head}, self.success),
+            rerun_failed_ci.untested_change_text(changed, {self.head}, self.success, None),
             f"; commit {self.added[:10]}, which last changed line 281, is not among the"
             " tested commits",
+        )
+        # The job first failed at a commit that descends from the commit.
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.added), {self.head}, self.success, self.head
+            ),
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
         )
 
     def test_no_text(self) -> None:
@@ -5985,7 +5992,37 @@ class UntestedChangeTextTest(unittest.TestCase):
             (self.change(self.added), {self.head}, "1" * 40),
         ]:
             with self.subTest(change=change, tested=tested, success=success):
-                self.assertEqual(rerun_failed_ci.untested_change_text(change, tested, success), "")
+                self.assertEqual(
+                    rerun_failed_ci.untested_change_text(change, tested, success, None), ""
+                )
+
+    def test_failing_before_change(self) -> None:
+        """There is no text for a commit after the job's first failure since the success."""
+        # The job first failed at a commit that does not descend from the commit "Add a
+        # test", so the job was failing before that commit.
+        failure = self.repo.commit_on(self.success, "src/F.java", "f\n", "Change F")
+        for first_failure in [failure, "1" * 40]:
+            with self.subTest(first_failure=first_failure):
+                self.assertEqual(
+                    rerun_failed_ci.untested_change_text(
+                        self.change(self.added), {self.head}, self.success, first_failure
+                    ),
+                    "",
+                )
+
+    def test_shallow_clone(self) -> None:
+        """There is no text in a shallow clone, whose history might omit an ancestry."""
+        # The commit "Add a test" is the boundary of the shallow clone, so git sees no
+        # parent of it, and the commit "Add A" seems not to be its ancestor.
+        (self.repo.directory / ".git" / "shallow").write_text(f"{self.added}\n")
+        self.assertIsNone(rerun_failed_ci.git_is_ancestor(self.success, self.head))
+        self.assertTrue(rerun_failed_ci.git_is_ancestor(self.added, self.head))
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.head), {self.added}, self.success, None
+            ),
+            "",
+        )
 
 
 class ErrorLineLastChangeTest(unittest.TestCase):
@@ -8300,7 +8337,7 @@ class LastSuccessTest(RerunTestCase):
         assert line
         self.assertTrue(line.endswith("; untested"), line)
         untested.assert_called_once_with(
-            last_change, {run_json["head_sha"], sha(3), sha(1)}, sha(1)
+            last_change, {run_json["head_sha"], sha(3), sha(1)}, sha(1), sha(3)
         )
 
     def test_no_success(self) -> None:

@@ -4076,7 +4076,9 @@ def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
     Returns:
         True or False, as `git merge-base --is-ancestor` exits with status 0 or 1; or None
         if git cannot be run, exits with another status (as when the repository does not
-        hold a commit), or runs longer than GIT_TIMEOUT seconds.
+        hold a commit), runs longer than GIT_TIMEOUT seconds, or exits with status 1 in a
+        shallow clone, whose history might end before the path from `descendant` back to
+        `ancestor`.
     """
     try:
         result = subprocess.run(
@@ -4087,6 +4089,10 @@ def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 1 and git_output(["rev-parse", "--is-shallow-repository"]) != (
+        "false\n"
+    ):
         return None
     return {0: True, 1: False}.get(result.returncode)
 
@@ -9021,11 +9027,13 @@ def gha_last_success_line(
             tested = {run_json["head_sha"]} | {
                 c for c, outcome in outcomes.items() if outcome in ("success", "failure")
             }
-            line += untested_change_text(last_change, tested, success)
+            line += untested_change_text(last_change, tested, success, first_failure)
     return line
 
 
-def untested_change_text(last_change: LineLastChange, tested: set[str], success: str) -> str:
+def untested_change_text(
+    last_change: LineLastChange, tested: set[str], success: str, first_failure: str | None
+) -> str:
     """Return the text that says that CI did not test the commit of `last_change` by itself.
 
     A push of several commits starts one run, of its last commit, so CI might never have
@@ -9040,6 +9048,9 @@ def untested_change_text(last_change: LineLastChange, tested: set[str], success:
             run's own commit.
         success: the SHA of the latest commit before the failed run's commit at which
             the job succeeded, such as "2b7f55687d...".
+        first_failure: the SHA of the commit of the earliest run after `success` in which
+            the job failed, such as "2b7f55687d...", or None if the job failed in no
+            such run.
 
     Returns:
         "; commit HASH, which added line N, is not among the tested commits", where HASH
@@ -9050,14 +9061,19 @@ def untested_change_text(last_change: LineLastChange, tested: set[str], success:
         no pull request's base branch is known, so that the commit might be one that a
         merge of another branch brought in), if `tested` holds the commit, or unless
         git, run in the current directory, finds that the commit is not an ancestor of
-        commit `success`.  When the commit
-        is an ancestor of `success`, the job succeeded with the commit's change, and the
-        runs that `tested` comes from need not reach back to the commit.
+        commit `success` and, if `first_failure` is not None, that the commit is an
+        ancestor of commit `first_failure`.  When the commit is an ancestor of
+        `success`, the job succeeded with the commit's change, and the runs that
+        `tested` comes from need not reach back to the commit.  When the commit is not
+        an ancestor of `first_failure`, the job was failing before the commit, so the
+        commit did not start the failure.
     """
     commit = last_change.commit
     if last_change.in_base is not False or commit in tested:
         return ""
     if git_is_ancestor(commit, success) is not False:
+        return ""
+    if first_failure is not None and git_is_ancestor(commit, first_failure) is not True:
         return ""
     verb = "added" if last_change.added else "last changed"
     return (
