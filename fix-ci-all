@@ -29,13 +29,21 @@
 # as it does when it cannot load one of the repositories or cannot update a
 # pull request's description, this command continues.
 #
-# A pull request is skipped if someone else opened it, if `gh pr view`
-# shows it in none of its working copy directories, or if an AI agent, such
-# as a Claude Code session, is working in any of its working copy
-# directories, as `is-agent-working` determines without starting an agent.
-# Fixing another person's pull request is that person's job, and the push
-# would usually be refused, after the Claude Code session had run.  A
-# directory where `gh pr view` shows a different pull request, such as a
+# This command runs no `fix-ci` for a blocked pull request, which is one that
+# depends on another open pull request.  For each blocked pull request that you
+# opened and whose CI failed, this command prints a line that names the pull
+# requests that block it.
+#
+# This command ignores each pull request that someone else opened, and prints
+# nothing about it.  Fixing another person's pull request is that person's
+# job, and the push would usually be refused, after the Claude Code session
+# had run.
+#
+# A pull request is skipped if `gh pr view` shows it in none of its working
+# copy directories, or if an AI agent, such as a Claude Code session, is
+# working in any of its working copy directories, as `is-agent-working`
+# determines without starting an agent.
+# A directory where `gh pr view` shows a different pull request, such as a
 # clone of the upstream repository with a branch of the same name, would make
 # `fix-ci` work on that pull request.  An agent that is working in any
 # directory of the pull request could be fixing the same failure and pushing
@@ -196,31 +204,43 @@ if ! unblocked="$("${pr_status}" -C "${base}" --print-unblocked-prs < /dev/null)
   exit 1
 fi
 
+# The GitHub login of the user, such as "octocat".
+if ! me="$(gh_query "cannot determine your GitHub login" gh api user --jq .login)" \
+  || [ -z "${me}" ]; then
+  exit 1
+fi
+
+if ! blocked="$("${pr_status}" -C "${base}" --print-blocked-prs < /dev/null)"; then
+  echo "${SCRIPT_NAME}: pr-status --print-blocked-prs failed in ${base}" >&2
+  exit 1
+fi
+if ! printf '%s\n' "${blocked}" | jq -r --arg script "${SCRIPT_NAME}" --arg me "${me}" '
+  .[] | select(.ci == "failed" and .author == $me)
+  | "\($script): skipping \(.url), which is blocked by \(.prerequisites | join(", "))"'; then
+  echo "${SCRIPT_NAME}: cannot read the output of pr-status --print-blocked-prs" >&2
+  exit 1
+fi
+
 make_temp_dir
-# One line per unblocked pull request whose CI failed:  its URL, the GitHub
-# login of its author, its head commit, and its working copy directories,
+# One line per unblocked pull request that the user opened and whose CI
+# failed:  its URL, its head commit, and its working copy directories,
 # separated by tabs.  A directory whose name contains a tab or a newline is
 # omitted, because it would be read as several directories.
 failing="${temp_dir}/failing"
-if ! printf '%s\n' "${unblocked}" | jq -r '
+if ! printf '%s\n' "${unblocked}" | jq -r --arg me "${me}" '
   map(select(.ci == "failed"))
   | if all(has("author") and has("head")) then .
     else error("pr-status recorded no author or head commit; run pr-status to rewrite its snapshot")
     end
-  | .[] | [.url, .author, .head] + (.directories | map(select(test("[\t\n]") | not)))
+  | .[] | select(.author == $me)
+  | [.url, .head] + (.directories | map(select(test("[\t\n]") | not)))
   | join("\t")' > "${failing}"; then
   echo "${SCRIPT_NAME}: cannot read the output of pr-status --print-unblocked-prs" >&2
   exit 1
 fi
 if [ ! -s "${failing}" ]; then
-  echo "${SCRIPT_NAME}: no unblocked pull request has failing CI"
+  echo "${SCRIPT_NAME}: you have no unblocked pull request whose CI failed"
   exit "${status}"
-fi
-
-# The GitHub login of the user, such as "octocat".
-if ! me="$(gh_query "cannot determine your GitHub login" gh api user --jq .login)" \
-  || [ -z "${me}" ]; then
-  exit 1
 fi
 
 tab="$(printf '\t')"
@@ -233,13 +253,9 @@ failed=""
 agent_skipped=""
 # The loop reads the pull requests from file descriptor 3, so that `fix-ci`
 # and Claude Code can use the standard input.
-while IFS="${tab}" read -r url author head dirs <&3; do
+while IFS="${tab}" read -r url head dirs <&3; do
   if [ -z "${dirs}" ]; then
     echo "${SCRIPT_NAME}: skipping ${url}, which has no working copy directory"
-    continue
-  fi
-  if [ "${author}" != "${me}" ]; then
-    echo "${SCRIPT_NAME}: skipping ${url}, which is by ${author}"
     continue
   fi
   # The directories, one per line, those whose HEAD is the head commit first.

@@ -131,18 +131,28 @@ unblocked_pr() {
 # In no directory of PR 9 does `gh pr view` show PR 9, so it is skipped.
 # PR 10's only directory has a tab in its name, so it is skipped; it is not
 # mistaken for proj-branch-tab.
+# PRs 11, 12, and 13 are blocked.  PR 12's CI passed, and someone else opened
+# PR 13, so only PR 11 is reported.  Someone else also opened PRs 4 and 14, so
+# nothing is printed about them, even though PR 14 has no directory.
 {
   unblocked_pr 1 me "${a2_head}" failed proj-branch-a proj-branch-a2
   unblocked_pr 2 me "${other_head}" failed proj-branch-b proj-branch-a
   unblocked_pr 3 me "${other_head}" failed proj-branch-c-fails
   unblocked_pr 4 someone "${other_head}" failed proj-branch-theirs
   unblocked_pr 5 me "${other_head}" failed
+  unblocked_pr 14 someone "${other_head}" failed
   unblocked_pr 6 me "${other_head}" passed proj-branch-passed
   unblocked_pr 7 me "${other_head}" pending proj-branch-passed
   unblocked_pr 8 me "${other_head}" failed proj-branch-upstream proj-fork-me-branch-upstream
   unblocked_pr 9 me "${other_head}" failed proj-branch-no-pr
   unblocked_pr 10 me "${other_head}" failed "proj-branch-tab${tab}x"
-} | jq -s '{time: "now", facts: {}, unblocked_prs: .}' > "${scan}/.pr-status-snapshot.json"
+} | jq -s '
+  def url: "https://github.com/someone/proj/pull/\(.)";
+  {time: "now", facts: {}, unblocked_prs: ., blocked_prs: [
+    {url: (11 | url), author: "me", ci: "failed", prerequisites: [(1 | url), (2 | url)]},
+    {url: (12 | url), author: "me", ci: "passed", prerequisites: [(1 | url)]},
+    {url: (13 | url), author: "someone", ci: "failed", prerequisites: [(1 | url)]}]}' \
+  > "${scan}/.pr-status-snapshot.json"
 
 # Usage: run_fix_ci_all ARGUMENT...
 # Runs fix-ci-all with the ARGUMENTs, in ${scan}, after clearing
@@ -176,11 +186,15 @@ if [ "${run_status}" -ne 1 ]; then
   fail "exit status ${run_status}, not 1, when fix-ci failed in one directory"
 fi
 expect_output "===== proj-branch-a2: https://github.com/someone/proj/pull/1"
-expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/4, which is by someone"
 expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/5, which has no working copy directory"
 expect_output "https://github.com/someone/proj/pull/3 (in proj-branch-c-fails)"
 expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/9, which gh pr view shows in none of its working copy directories"
 expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/10, which has no working copy directory"
+expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/11, which is blocked by https://github.com/someone/proj/pull/1, https://github.com/someone/proj/pull/2"
+if printf '%s\n' "${output}" | grep -q -E 'someone/proj/pull/(4|12|13|14)([^0-9]|$)'; then
+  fail "output names a pull request by someone else, or a blocked one whose CI passed:
+${output}"
+fi
 
 # An AI agent that is working in the directory of PR 2 keeps fix-ci from
 # running there, with or without --dry-run, and makes the exit status 1.
@@ -285,10 +299,13 @@ if [ "${run_status}" -ne 0 ] || [ -s "${work}/runs.log" ]; then
   fail "with no failing pull request, status ${run_status}:
 ${output}"
 fi
+# The blocked pull request is reported even if no unblocked one is failing.
+expect_output "fix-ci-all: skipping https://github.com/someone/proj/pull/11, which is blocked by https://github.com/someone/proj/pull/1, https://github.com/someone/proj/pull/2"
+expect_output "fix-ci-all: you have no unblocked pull request whose CI failed"
 
 # A copy of this package whose `pr-status` is a fake.  With
-# --print-unblocked-prs, the fake prints the unblocked pull requests that the
-# snapshot records.  Otherwise, it writes its other arguments to
+# --print-unblocked-prs or --print-blocked-prs, the fake prints the unblocked
+# or blocked pull requests that the snapshot records.  Otherwise, it writes its other arguments to
 # ${work}/pr-status-args, copies ${work}/new-snapshot.json, if it exists, to
 # the snapshot, and fails, as `pr-status` does when it cannot update a pull
 # request's description.
@@ -303,6 +320,10 @@ if [ "\$1" = --print-unblocked-prs ]; then
   jq .unblocked_prs "\${dir}/.pr-status-snapshot.json"
   exit
 fi
+if [ "\$1" = --print-blocked-prs ]; then
+  jq .blocked_prs "\${dir}/.pr-status-snapshot.json"
+  exit
+fi
 echo "\$@" > "${work}/pr-status-args"
 if [ -f "${work}/new-snapshot.json" ]; then
   cp "${work}/new-snapshot.json" "\${dir}/.pr-status-snapshot.json"
@@ -312,7 +333,7 @@ EOF
 chmod +x "${pkg}/pr-status"
 FIX_CI_ALL="${pkg}/fix-ci-all"
 unblocked_pr 1 me "${a2_head}" failed proj-branch-a2 \
-  | jq -s '{time: "later", facts: {}, unblocked_prs: .}' > "${work}/new-snapshot.json"
+  | jq -s '{time: "later", facts: {}, unblocked_prs: ., blocked_prs: []}' > "${work}/new-snapshot.json"
 
 # pr-status fails without writing the snapshot:  fix-ci-all fails, and runs
 # no fix-ci.
@@ -349,13 +370,13 @@ fi
 # request:  fix-ci-all runs no fix-ci, and still fails.
 cp "${work}/snapshot.json" "${scan}/.pr-status-snapshot.json"
 unblocked_pr 1 me "${a2_head}" passed proj-branch-a2 \
-  | jq -s '{time: "later", facts: {}, unblocked_prs: .}' > "${work}/new-snapshot.json"
+  | jq -s '{time: "later", facts: {}, unblocked_prs: ., blocked_prs: []}' > "${work}/new-snapshot.json"
 run_fix_ci_all
 if [ "${run_status}" -ne 1 ] || [ -s "${work}/runs.log" ]; then
   fail "when pr-status failed after writing a snapshot with no failing pull request, status ${run_status}:
 ${output}
 $(cat "${work}/runs.log")"
 fi
-expect_output "fix-ci-all: no unblocked pull request has failing CI"
+expect_output "fix-ci-all: you have no unblocked pull request whose CI failed"
 
 exit "${status}"
