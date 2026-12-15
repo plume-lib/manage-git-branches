@@ -3384,11 +3384,13 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
 def diagnostic_list_summaries(lines: list[str]) -> list[str]:
     """Return a summary of each list of diagnostics in `lines` whose items name several files.
 
-    A list starts with a line that DIAGNOSTIC_LIST_RE matches, and its items are the
-    lines that follow it, that DIAGNOSTIC_LIST_ITEM_RE matches, and that are indented
-    more than it.  A failure message of a test of the Checker Framework's test harness
-    holds such lists, as in "8 unexpected diagnostics were found:" followed by one line
-    per diagnostic, such as "  ComparisonCallEffects.java:185: error: [...] ...".
+    A list starts with a line that DIAGNOSTIC_LIST_RE matches, and it continues through
+    each following line that is indented more than that line.  Its items are those of
+    its lines that DIAGNOSTIC_LIST_ITEM_RE matches; each other line of the list, such as
+    "    required: String", continues the diagnostic of the item before it.  A failure
+    message of a test of the Checker Framework's test harness holds such lists, as in
+    "8 unexpected diagnostics were found:" followed by one line per diagnostic, such as
+    "  ComparisonCallEffects.java:185: error: [...] ...".
     first_test_failures truncates the message, so it can omit every diagnostic in a file
     other than the first file that the list names.  A summary names each file, so that a
     reader learns about every file whose diagnostics differ from the expected ones.
@@ -3396,7 +3398,8 @@ def diagnostic_list_summaries(lines: list[str]) -> list[str]:
     Args:
         lines: the lines of a log that follow the line that reports a failed test.  This
             procedure examines them up to the first line that STACK_TRACE_LINE_RE
-            matches.
+            matches or whose text after its indentation GRADLE_TEST_RESULT_RE matches,
+            which reports another test.
 
     Returns:
         For each list whose items name more than one file, in the order of the lists, a
@@ -3426,13 +3429,16 @@ def diagnostic_list_summaries(lines: list[str]) -> list[str]:
             result.append(summary)
 
     for line in lines:
-        if STACK_TRACE_LINE_RE.match(line):
+        stripped = line.lstrip()
+        if STACK_TRACE_LINE_RE.match(line) or GRADLE_TEST_RESULT_RE.match(stripped):
             break
-        indentation = len(line) - len(line.lstrip())
+        indentation = len(line) - len(stripped)
         if kind is not None and indentation > list_indentation:
+            # A line that is not an item, such as "    required: String", continues the
+            # diagnostic of the item before it.
             if item := DIAGNOSTIC_LIST_ITEM_RE.match(line):
                 counts[item["file"]] = counts.get(item["file"], 0) + 1
-                continue
+            continue
         summarize()
         counts = {}
         kind = None

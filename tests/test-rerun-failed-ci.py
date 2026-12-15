@@ -5302,6 +5302,29 @@ class ExamineLogTest(unittest.TestCase):
                 ],
                 [],
             ),
+            # A line of a list that is not an item continues the item before it.
+            (
+                [
+                    "3 unexpected diagnostics were found:",
+                    "  A.java:1: error: (x) found: int",
+                    "    required: String",
+                    "  B.java:1: error: x",
+                    "  C.java:1: error: x",
+                ],
+                ["unexpected diagnostics in A.java (1), B.java (1), C.java (1)"],
+            ),
+            # The lines end at a line that reports another test.
+            (
+                [
+                    "    java.lang.AssertionError at ATest.java:3",
+                    "",
+                    "BTest > run FAILED",
+                    "    2 unexpected diagnostics were found:",
+                    "      A.java:1: error: x",
+                    "      B.java:1: error: x",
+                ],
+                [],
+            ),
             # A summary names at most MAX_DIAGNOSTIC_LIST_FILES files.
             (
                 ["9 unexpected diagnostics were found:"]
