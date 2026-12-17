@@ -749,8 +749,9 @@ The commands are:
   already reported, of another build for the same commit (as when a
   repository runs the same jobs on GitHub Actions and on CircleCI), then
   the job's line ends with "; same failure as JOB in BUILD" if the two
-  jobs' lines show the same error, so that a reader needs to read only one
-  of the logs.  If neither line shows an error, the job's line ends with
+  jobs' lines show the same error (ignoring the hash codes of Java objects,
+  such as "@3c918156"), so that a reader needs to read only one of the
+  logs.  If neither line shows an error, the job's line ends with
   "; JOB in BUILD also failed, possibly in the same way".
   For a GitHub Actions job that did not fail transiently, it also names the
   latest earlier commit of the branch at which a job of the same name

@@ -5030,6 +5030,14 @@ class ExamineLogTest(unittest.TestCase):
             " in src/JDKTest.covgoals): java7.util7.TreeMap.valEquals(java.lang.Object,"
             " java.lang.Object) exclude25"
         )
+        illegal_access = (
+            "java.lang.IllegalAccessError: failed to access class"
+            " randoop.types.GenericClassTypeTest$NumberOuter from class"
+            " randoop.types.ClassOrInterfaceTypeTest"
+            " (randoop.types.GenericClassTypeTest$NumberOuter is in unnamed module of loader"
+            " 'app'; randoop.types.ClassOrInterfaceTypeTest is in unnamed module of loader"
+            " randoop.types.ClassOrInterfaceTypeTest$MissingArgLoader @3c918156)"
+        )
         for log, expected in [
             # examine_log reports the message up to the stack trace.
             (
@@ -5054,6 +5062,17 @@ class ExamineLogTest(unittest.TestCase):
             (
                 "ATest > t() FAILED\n" + "".join(f"    {i}\n" for i in range(9)) + report,
                 "ATest > t(): 0 1 2 3 4",
+            ),
+            # examine_log reports the end of a long line, such as one that ends by naming
+            # the class loaders of two classes.
+            (
+                f"ATest > t() FAILED\n    {illegal_access}\n{report}",
+                f"ATest > t(): {illegal_access}",
+            ),
+            # examine_log truncates the name and the message to 1000 characters in all.
+            (
+                f"ATest > t() FAILED\n    {'x' * 2000}\n{report}",
+                f"ATest > t(): {'x' * 2000}"[:1000],
             ),
             ("ATest > t() FAILED\nnot indented\n" + report, "ATest > t()"),
             # examine_log reports a line of the message that starts with "at" or "#", and
@@ -8306,6 +8325,22 @@ class PullRequestTest(RerunTestCase):
         self.assertIn('no pull requests found for branch "feature"', output)
 
 
+class TruncateTest(unittest.TestCase):
+    """Tests for truncate."""
+
+    def test_truncate(self) -> None:
+        """Truncate counts each identity hash code at its greatest length."""
+        truncate = rerun_failed_ci.truncate
+        self.assertEqual(truncate("abcdef", 4), "abcd")
+        self.assertEqual(truncate("abc", 4), "abc")
+        self.assertEqual(truncate("a@5e9199f bcd", 12), "a@5e9199f b")
+        self.assertEqual(truncate("a@3c918156 bcd", 12), "a@3c918156 b")
+        # The prefix omits a hash code that it cannot hold whole.
+        self.assertEqual(truncate("ab@5e9199f", 9), "ab")
+        # "@4" is not a hash code.
+        self.assertEqual(truncate("ab@4 cdef", 6), "ab@4 c")
+
+
 class SameFailureTest(RerunTestCase):
     """Tests for the note about a job of the same name, of another build, that failed too."""
 
@@ -8347,6 +8382,68 @@ class SameFailureTest(RerunTestCase):
             " workflow run CI\n",
             output,
         )
+
+    def test_same_test_failure_except_hash_code(self) -> None:
+        """Test failures that differ only in the hash codes of objects are the same failure."""
+
+        def log(hash_code: str, loader: str = "ALoader") -> str:
+            """Return the log of a job in which a test of each of two classes failed.
+
+            Args:
+                hash_code: the hash code of a class loader, such as "3c918156".
+                loader: the name of the class of the class loader.
+
+            Returns:
+                The log.
+            """
+            return (
+                f"ATest > t() FAILED\n    java.lang.Error: in loader {loader} @{hash_code})\n\n"
+                f"BTest > u() FAILED\n    java.lang.Error: {loader}@{hash_code}\n\n"
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':test'.\n> There were failing tests.\n\n* Try:\n"
+            )
+
+        note = "; same failure as job21 in GitHub Actions workflow run CI\n"
+        self.serve(log("3c918156"), log("5e9199f"))
+        output = self.assert_reruns([], "5")
+        self.assertIn(note, output)
+        # The report shows each hash code as it is in the log.
+        self.assertIn("in loader ALoader @3c918156)", output)
+        self.assertIn("in loader ALoader @5e9199f)", output)
+        self.serve(log("3c918156"), log("3c918156", "BLoader"))
+        self.assertNotIn("same failure", self.assert_reruns([], "5"))
+
+    def test_same_long_test_failure_except_hash_code(self) -> None:
+        """Long test failures that differ only in hash codes of different lengths are the same."""
+
+        def log(hash_code: str) -> str:
+            """Return the log of a job in which a test failed with a long message.
+
+            Args:
+                hash_code: the hash code of a class loader, such as "3c918156".
+
+            Returns:
+                The log.
+            """
+            return (
+                f"ATest > t() FAILED\n    java.lang.Error: loader @{hash_code} {'x' * 2000}\n\n"
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':test'.\n> There were failing tests.\n\n* Try:\n"
+            )
+
+        self.serve(log("3c918156"), log("5e9199f"))
+        self.assertIn(
+            "; same failure as job21 in GitHub Actions workflow run CI\n",
+            self.assert_reruns([], "5"),
+        )
+
+    def test_different_version_numbers(self) -> None:
+        """Failures that differ in a version number, as in "foo@4", are different failures."""
+        error = "src/A.java:12: error: cannot find symbol foo@{}"
+        self.serve(error.format(4), error.format(5))
+        output = self.assert_reruns([], "5")
+        self.assertIn(f"error: {error.format(5)}", output)
+        self.assertNotIn("same failure", output)
 
     def test_no_error(self) -> None:
         """A job whose line, like the earlier job's, shows no error says that both failed."""

@@ -947,6 +947,19 @@ STACK_TRACE_FRAME_RE = re.compile(r"\s+at (?P<method>[^()]+)\((?P<location>[^()]
 EXCEPTION_CLASS_RE = re.compile(r"[\w$]+(?:\.[\w$]+)*")
 # The most lines of a failure message that first_test_failures reports.
 MAX_TEST_FAILURE_LINES = 5
+# The most characters of the description of a failed test, which is its name and its
+# failure message, that first_test_failures reports.  A single line of a message can be
+# long and can end with its most useful part:  the message of an IllegalAccessError names
+# two classes, each twice, and then the class loader of each, in about 400 characters.
+MAX_TEST_FAILURE_CHARACTERS = 1000
+# Matches the identity hash code of a Java object, as in "@3c918156" of
+# "ATest$MissingArgLoader @3c918156" or "java.lang.Object@3c918156".  The hash code of
+# an object usually differs on each run of a program.  The regex requires at least 5
+# hexadecimal digits, so that it does not match a version number, as in "lodash@4", or a
+# word, as in "x@cafe.com".  It misses the 1 in 4096 hash codes that have fewer digits.
+IDENTITY_HASH_CODE_RE = re.compile(r"@[0-9a-f]{5,8}\b")
+# The greatest length of an identity hash code, as in "@3c918156".
+MAX_IDENTITY_HASH_CODE_LENGTH = 9
 # The most test classes other than the class of the first test that failed, of which
 # examine_log reports the first test that failed.
 MAX_OTHER_CLASS_FAILURES = 3
@@ -3065,6 +3078,38 @@ def last_gradle_build(lines: list[str]) -> GradleBuild:
     )
 
 
+def truncate(text: str, limit: int) -> str:
+    """Return the longest prefix of `text` that fits in `limit` characters.
+
+    The length of the prefix counts each identity hash code, which IDENTITY_HASH_CODE_RE
+    matches, as MAX_IDENTITY_HASH_CODE_LENGTH characters, whatever its actual length.
+    Two texts that differ only in their identity hash codes, such as "@3c918156" and
+    "@5e9199f", therefore yield prefixes that differ only in their identity hash codes.
+    The prefix omits an identity hash code that it cannot hold whole.
+
+    Args:
+        text: a text that describes a failure.
+        limit: the most characters of the result.
+
+    Returns:
+        the longest prefix of `text` whose length, counted as described above, is at
+        most `limit`.
+    """
+    # The index in `text` after the last identity hash code that the prefix holds.
+    end = 0
+    remaining = limit
+    for match in IDENTITY_HASH_CODE_RE.finditer(text):
+        gap = match.start() - end
+        if gap >= remaining:
+            break
+        remaining -= gap
+        if remaining < MAX_IDENTITY_HASH_CODE_LENGTH:
+            return text[: match.start()]
+        remaining -= MAX_IDENTITY_HASH_CODE_LENGTH
+        end = match.end()
+    return text[: end + remaining]
+
+
 def gradle_failure(lines: list[str]) -> str | None:
     """Return why Gradle reports that the build in `lines` failed.
 
@@ -3091,7 +3136,7 @@ def gradle_failure(lines: list[str]) -> str | None:
         not, which reports a warning that -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
         as in "Gradle task :checker:test failed: There were failing tests."; truncated
-        to 300 characters.  If the detail is a compiler error or warning, and the
+        to 300 characters by truncate.  If the detail is a compiler error or warning, and the
         block's lines in which the compiler reports how many errors and warnings it
         issued, such as "2 errors" and "1 warning", count more diagnostics than the
         detail accounts for (one error, or under -Werror, one warning and the error that
@@ -3135,7 +3180,7 @@ def gradle_failure(lines: list[str]) -> str | None:
         or next((line.removeprefix(">").strip() for line in details if line.startswith(">")), None)
     )
     if not detail:
-        return summary[:300]
+        return truncate(summary, 300)
     # The number of errors and of warnings that the compiler reports, if the report
     # gives them.
     counts = {
@@ -3157,7 +3202,7 @@ def gradle_failure(lines: list[str]) -> str | None:
             f"{number} {kind}{'' if number == 1 else 's'}" for kind, number in counts.items()
         )
     text = f"{summary.rstrip('.:')}: {detail}"
-    return text[: 300 - len(suffix)] + suffix
+    return truncate(text, 300 - len(suffix)) + suffix
 
 
 class GradleTest(NamedTuple):
@@ -3355,9 +3400,11 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
         "CheckRepMemberClassTest > testTypesMatch: java.lang.AssertionError at
         CheckRepMemberClassTest.java:177"; or an empty list if no test failed.  A text
         omits ": " if the failure message is empty, and this procedure truncates each
-        text to 300 characters.  After the truncated text come "; " and each summary
-        that diagnostic_list_summaries returns for the lines that follow the last line
-        that reports the test, separated by "; ", as in "NullnessTest > run[...]:
+        text to MAX_TEST_FAILURE_CHARACTERS characters by calling truncate.  After the
+        truncated text come "; " and each summary that diagnostic_list_summaries returns
+        for the lines that follow the last line that reports the test, separated by
+        "; ", as in
+        "NullnessTest > run[...]:
         java.lang.AssertionError: ... 8 unexpected diagnostics were found: ...;
         unexpected diagnostics in ComparisonCallEffects.java (7),
         SideEffectsOnlyWholeObjectAlias.java (1)".
@@ -3418,7 +3465,8 @@ def first_test_failures(lines: list[ExaminedLine]) -> list[str]:
             if location:
                 message.append(f"at {location}")
         name = f"{test.cls} > {test.rest}"
-        text = (f"{name}: {' '.join(message)}" if message else name)[:300]
+        text = f"{name}: {' '.join(message)}" if message else name
+        text = truncate(text, MAX_TEST_FAILURE_CHARACTERS)
         return "; ".join([text, *diagnostic_list_summaries(following)])
 
     # The first test of each class that failed, in the order of their first failures.
@@ -5652,7 +5700,8 @@ class DeferredRerun(NamedTuple):
 class ReportedFailure(NamedTuple):
     """A job that report_real_failure reported as not transient, and how its line read.
 
-    Two jobs failed the same way if their attributes other than header are equal.
+    Two jobs failed the same way if their attributes other than header are equal,
+    ignoring the identity hash codes of Java objects.
 
     Attributes:
         header: the line that names the job's build, workflow, or workflow run, as
@@ -5695,9 +5744,37 @@ class ReportedFailure(NamedTuple):
             other: a ReportedFailure.
 
         Returns:
-            True if the attributes of this and `other` other than header are equal.
+            True if the attributes of this and `other` other than header are equal, when
+            each identity hash code of a Java object, such as "@3c918156", is replaced by
+            the same text.
         """
-        return self._replace(header="") == other._replace(header="")
+        return self.comparison_key() == other.comparison_key()
+
+    def comparison_key(self) -> ReportedFailure:
+        """Return this without the parts that differ between jobs that failed the same way.
+
+        Returns:
+            a copy of this whose header is "" and in whose other attributes "@N" replaces
+            each match of IDENTITY_HASH_CODE_RE.
+        """
+
+        def normalize(text: str) -> str:
+            """Return `text` with "@N" in place of each identity hash code.
+
+            Args:
+                text: a text that describes a failure.
+
+            Returns:
+                `text`, with each match of IDENTITY_HASH_CODE_RE replaced by "@N".
+            """
+            return IDENTITY_HASH_CODE_RE.sub("@N", text)
+
+        return self._replace(
+            header="",
+            suffix=normalize(self.suffix),
+            test_failure=None if self.test_failure is None else normalize(self.test_failure),
+            other_class_failures=tuple(normalize(f) for f in self.other_class_failures),
+        )
 
     def has_excerpt(self) -> bool:
         """Return True if the job's line shows more than that the job did not fail transiently.
