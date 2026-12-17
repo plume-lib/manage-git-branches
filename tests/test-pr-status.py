@@ -2002,10 +2002,17 @@ class NewSnapshotTest(unittest.TestCase):
             ),
         ]
         unblocked = [dict.fromkeys(pr_status.UNBLOCKED_PR_KEYS)]
+        blocked = [{"url": "u", "author": "a", "ci": "failed", "prerequisites": ["v"]}]
         snapshot = json.loads(
             json.dumps(
                 pr_status.new_snapshot(
-                    "now", "then", {"repo": {}}, conflicting, unblocked, ["bottleneck", "a#1"]
+                    "now",
+                    "then",
+                    {"repo": {}},
+                    conflicting,
+                    unblocked,
+                    blocked,
+                    ["bottleneck", "a#1"],
                 )
             )
         )
@@ -2015,6 +2022,7 @@ class NewSnapshotTest(unittest.TestCase):
         )
         self.assertEqual(pr_status.baseline(snapshot), ("then", {"repo": {}}))
         self.assertEqual(json.loads("\n".join(pr_status.format_unblocked_prs(snapshot))), unblocked)
+        self.assertEqual(json.loads("\n".join(pr_status.format_blocked_prs(snapshot))), blocked)
         self.assertEqual(
             pr_status.format_push_chains(snapshot),
             ["a\ta-branch-x", "b\tb-branch y", "b\tb-branch-z"],
@@ -2576,6 +2584,45 @@ class FormatUnblockedPrsTest(unittest.TestCase):
             pr_status.format_unblocked_prs({"unblocked_prs": [pr]})
 
 
+class BlockedPrsTest(unittest.TestCase):
+    """Tests for blocked_prs and format_blocked_prs."""
+
+    def test_prs(self):
+        """Each blocked PR is described, with its direct prerequisites or else all of them."""
+        repo = types.SimpleNamespace(
+            url=lambda n: f"https://github.com/org/a/pull/{n}",
+            prs={n: {"author": {"login": f"user{n}"}} for n in (3, 4, 5)},
+            reviews_and_ci=pr_status.ReviewsAndCi({}, {3: [None]}, {4}, set()),
+        )
+        model = types.SimpleNamespace(
+            repo=repo,
+            blocked=lambda: [3, 4, 5],
+            direct={3: {2, 1}, 4: set(), 5: set()},
+            external={3: ["org/b#7"], 4: ["org/b#8"], 5: []},
+            all_deps={3: {1, 2}, 4: set(), 5: {6}},
+        )
+        a = "https://github.com/org/a/pull/"
+        b = "https://github.com/org/b/pull/"
+        self.assertEqual(
+            pr_status.blocked_prs([model]),
+            [
+                {
+                    "url": f"{a}3",
+                    "author": "user3",
+                    "ci": "failed",
+                    "prerequisites": [f"{a}1", f"{a}2", f"{b}7"],
+                },
+                {"url": f"{a}4", "author": "user4", "ci": "passed", "prerequisites": [f"{b}8"]},
+                {"url": f"{a}5", "author": "user5", "ci": "pending", "prerequisites": [f"{a}6"]},
+            ],
+        )
+
+    def test_missing_key(self):
+        """A snapshot that does not record the blocked PRs is an error."""
+        with self.assertRaisesRegex(ValueError, "does not record the blocked PRs"):
+            pr_status.format_blocked_prs({"time": "now", "facts": {}})
+
+
 class PreviousHighlightTest(unittest.TestCase):
     """Tests for previous_highlight."""
 
@@ -2701,6 +2748,7 @@ class PrintConflictingPushChainsTest(unittest.TestCase):
             ],
             [],
             [],
+            [],
         )
         result = self.run_option(json.dumps(snapshot))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2720,6 +2768,7 @@ class PrintConflictingPushChainsTest(unittest.TestCase):
             "now",
             {},
             [pr_status.PushChains([], [], False, [pr_status.MissingBranch("a", "o:m")], [])],
+            [],
             [],
             [],
         )
@@ -2749,7 +2798,7 @@ class PrintConflictingPushChainsTest(unittest.TestCase):
                 "ci": "passed",
             }
         ]
-        snapshot = pr_status.new_snapshot("now", "now", {}, [], unblocked, [])
+        snapshot = pr_status.new_snapshot("now", "now", {}, [], unblocked, [], [])
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / pr_status_config.SNAPSHOT).write_text(json.dumps(snapshot))
             result = subprocess.run(

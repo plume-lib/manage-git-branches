@@ -10,6 +10,7 @@ must not itself be in a git working copy, or pass that directory with -C):
   pr-status --print-conflicting-push-chains  # print the chains with conflicts, and exit
   pr-status --print-missing-branches  # print the branches that conflicts need, and exit
   pr-status --print-unblocked-prs  # print the unblocked PRs as JSON, and exit
+  pr-status --print-blocked-prs  # print the blocked PRs as JSON, and exit
   pr-status -C DIR     # work in DIR instead of the current directory
   pr-status --highlight avocado-agent#100  # highlight a PR and the PRs it needs to land
   pr-status --highlight bottleneck  # highlight the next PR to work on in each repository
@@ -27,7 +28,8 @@ Inputs:
                            --print-conflicting-push-chains prints, and the branches
                            that resolving the conflicts needs but that have no working
                            copy, which --print-missing-branches prints, the unblocked
-                           PRs, which --print-unblocked-prs prints, and the --highlight
+                           PRs, which --print-unblocked-prs prints, the blocked PRs,
+                           which --print-blocked-prs prints, and the --highlight
                            arguments, which --previous-arguments reuses
 Each run:
   * reads the open PRs with gh,
@@ -129,6 +131,8 @@ UNBLOCKED_PRS = "unblocked_prs"
 UNBLOCKED_PR_KEYS = frozenset(
     ("repo", "gh", "number", "url", "author", "assignees", "head", "directories", "ci")
 )
+# The key of the snapshot's list of the PRs that depend on another open PR.
+BLOCKED_PRS = "blocked_prs"
 # The key of the snapshot's list of the arguments of --highlight.
 HIGHLIGHT = "highlight"
 # The key of the snapshot's time of the facts that the next report of changes compares with.
@@ -4045,6 +4049,7 @@ def new_snapshot(
     recorded_facts: dict[str, Any],
     conflicting: list[PushChains],
     unblocked: list[dict[str, Any]],
+    blocked: list[dict[str, Any]],
     highlight: list[str],
 ) -> dict[str, Any]:
     """Return the snapshot that records the given facts, chains, PRs, and highlight arguments.
@@ -4059,6 +4064,7 @@ def new_snapshot(
         conflicting: the chains with conflicts of each repository, as push_chains computes
             them with conflicts_only
         unblocked: the unblocked PRs, as unblocked_prs computes them
+        blocked: the blocked PRs, as blocked_prs computes them
         highlight: the arguments of --highlight that chose the documents' highlights, such
             as ["bottleneck", "repo#100"], whether the command line gives them or
             --previous-arguments reuses them; or [] if there are none
@@ -4066,9 +4072,10 @@ def new_snapshot(
     Returns:
         The snapshot, as a dict that .pr-status-snapshot.json holds as JSON, with the keys
         "time", "facts_time", "facts", "conflicting_push_chains", "missing_branches",
-        "unblocked_prs", and "highlight".  The values of "time", "facts_time", "facts", and
-        "highlight" are time, facts_time, recorded_facts, and highlight.  The value of
-        "unblocked_prs" is unblocked, which --print-unblocked-prs prints.
+        "unblocked_prs", "blocked_prs", and "highlight".  The values of "time", "facts_time",
+        "facts", and "highlight" are time, facts_time, recorded_facts, and highlight.  The
+        value of "unblocked_prs" is unblocked, which --print-unblocked-prs prints.  The value
+        of "blocked_prs" is blocked, which --print-blocked-prs prints.
         The value of "conflicting_push_chains" is a list of chains, in the order of the
         "Dependency chains with conflicts" section of the dependency document; each chain is
         a list of directories, such as ["daikon", "daikon-branch-a"], each of which
@@ -4083,6 +4090,7 @@ def new_snapshot(
         CONFLICTING_PUSH_CHAINS: [chain for pc in conflicting for chain in pc.chains],
         MISSING_BRANCHES: [list(b) for pc in conflicting for b in pc.missing_branches],
         UNBLOCKED_PRS: unblocked,
+        BLOCKED_PRS: blocked,
         HIGHLIGHT: highlight,
     }
 
@@ -4126,6 +4134,39 @@ def unblocked_prs(models: list[Model], base: str) -> list[dict[str, Any]]:
         }
         for m in models
         for n in m.unblocked()
+    ]
+
+
+def blocked_prs(models: list[Model]) -> list[dict[str, Any]]:
+    """Return a description of each PR of the given models that depends on another open PR.
+
+    Args:
+        models: a list of models, one per repository.
+
+    Returns:
+        One dict per PR, in the config's order of the repositories and then in the order of
+        the PRs' numbers, with these keys:
+          "url":  the PR's URL, such as "https://github.com/typetools/checker-framework/pull/6008";
+          "author":  the GitHub login of the PR's author, such as "octocat";
+          "ci":  the state of the PR's CI, as ReviewsAndCi.ci_state returns it, such as
+            "passed";
+          "prerequisites":  the URLs of the open PRs that the PR depends on directly, those
+            in the PR's own repository first.  If there are none, as for some PRs in a cycle
+            of dependencies, they are the URLs of the PRs that the PR depends on transitively.
+    """
+    return [
+        {
+            "url": m.repo.url(n),
+            "author": m.repo.prs[n]["author"]["login"],
+            "ci": m.repo.reviews_and_ci.ci_state(n),
+            "prerequisites": (
+                [m.repo.url(d) for d in sorted(m.direct[n])]
+                + [f"https://github.com/{e.replace('#', '/pull/')}" for e in m.external[n]]
+            )
+            or [m.repo.url(d) for d in sorted(m.all_deps[n])],
+        }
+        for m in models
+        for n in m.blocked()
     ]
 
 
@@ -4224,6 +4265,29 @@ def format_unblocked_prs(snapshot: dict[str, Any]) -> list[str]:
         )
         raise ValueError(msg)
     return json.dumps(snapshot[UNBLOCKED_PRS], indent=1).splitlines()
+
+
+def format_blocked_prs(snapshot: dict[str, Any]) -> list[str]:
+    """Return the blocked PRs of the given snapshot, as JSON.
+
+    Args:
+        snapshot: a snapshot, as a dict parsed from the JSON of .pr-status-snapshot.json, with
+            keys such as "time", "facts", and "blocked_prs"
+
+    Returns:
+        The lines of a JSON array whose elements describe the blocked PRs that snapshot
+        records, as blocked_prs describes them.
+
+    Raises:
+        ValueError: if snapshot does not record the blocked PRs (even an empty list of them).
+    """
+    if BLOCKED_PRS not in snapshot:
+        msg = (
+            f"{pr_status_config.SNAPSHOT} does not record the blocked PRs, because an older"
+            " version of pr-status wrote it; run pr-status to rewrite it"
+        )
+        raise ValueError(msg)
+    return json.dumps(snapshot[BLOCKED_PRS], indent=1).splitlines()
 
 
 def baseline(snapshot: dict[str, Any] | None) -> tuple[str | None, dict[str, Any]]:
@@ -5001,6 +5065,15 @@ def main() -> None:
             ' "assignees", "head", "directories", and "ci", and do nothing else'
         ),
     )
+    mode.add_argument(
+        "--print-blocked-prs",
+        action="store_true",
+        help=(
+            "print the PRs that depend on another open PR, as the snapshot records them, as a"
+            ' JSON array of objects with the keys "url", "author", "ci", and "prerequisites"'
+            " (the URLs of the open PRs that the PR depends on), and do nothing else"
+        ),
+    )
     parser.add_argument(
         "-C",
         "--directory",
@@ -5048,6 +5121,7 @@ def main() -> None:
         "--print-conflicting-push-chains": format_push_chains,
         "--print-missing-branches": format_missing_branches,
         "--print-unblocked-prs": format_unblocked_prs,
+        "--print-blocked-prs": format_blocked_prs,
     }
 
     def given(option: str) -> bool:
@@ -5235,6 +5309,7 @@ def main() -> None:
         recorded_facts,
         conflicting,
         unblocked_prs(models, base),
+        blocked_prs(models),
         highlight,
     )
     write_json_atomically(pathlib.Path(pr_status_config.SNAPSHOT), snapshot)

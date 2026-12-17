@@ -262,7 +262,7 @@ The commands are:
   `[--check | --no-documents | --print-document | --print-config |`
   `--print-land-after ORG/REPO |`
   `--print-conflicting-push-chains | --print-missing-branches |`
-  `--print-unblocked-prs] [-C DIR]`
+  `--print-unblocked-prs | --print-blocked-prs] [-C DIR]`
   `[--highlight PR|bottleneck... | --previous-arguments] [--no-change-report]`:
   Computes the dependencies among the open pull requests, updates the "Land
   after" and "Land before" lines of their descriptions, and regenerates
@@ -330,6 +330,12 @@ The commands are:
   directories, such as "checker-framework-fork-me-branch-foo"), and "ci"
   ("failed", "none" if the pull request's head commit has no CI checks,
   "passed", "pending", or "unknown").
+  With `--print-blocked-prs`, it prints the pull requests that depend on
+  another open pull request (as of its last run that wrote the snapshot),
+  and does nothing else.  It prints them as a JSON array with one object per
+  pull request, whose keys are "url", "author", "ci" (each as for
+  `--print-unblocked-prs`), and "prerequisites" (a list of the URLs of the
+  open pull requests that the pull request depends on).
   `--highlight PR...` highlights, wherever the documents that it regenerates
   name it, each given PR (such as `REPO#100` or `ORG/REPO#100`) and every
   PR that must land for it to land.
@@ -469,7 +475,9 @@ The commands are:
   Code to fix the failure, commit, and push; each CLAUDE-OPTION is passed to
   `claude`.  It skips a pull request, and lists it at the end, if an AI
   agent is working in any of its working copy directories (see
-  `is-agent-working`).
+  `is-agent-working`).  For each blocked pull request that you opened and
+  whose CI failed, it prints the pull requests that block it, and runs no
+  `fix-ci`.  It prints nothing about a pull request that someone else opened.
 
   With `--dry-run`, it prints the directories and pull requests but runs no
   `fix-ci`.  It still runs `pr-status`, with `--no-documents`, which updates
