@@ -8325,6 +8325,22 @@ class PullRequestTest(RerunTestCase):
         self.assertIn('no pull requests found for branch "feature"', output)
 
 
+class TruncateTest(unittest.TestCase):
+    """Tests for truncate."""
+
+    def test_truncate(self) -> None:
+        """Truncate counts each identity hash code at its greatest length."""
+        truncate = rerun_failed_ci.truncate
+        self.assertEqual(truncate("abcdef", 4), "abcd")
+        self.assertEqual(truncate("abc", 4), "abc")
+        self.assertEqual(truncate("a@5e9199f bcd", 12), "a@5e9199f b")
+        self.assertEqual(truncate("a@3c918156 bcd", 12), "a@3c918156 b")
+        # The prefix omits a hash code that it cannot hold whole.
+        self.assertEqual(truncate("ab@5e9199f", 9), "ab")
+        # "@4" is not a hash code.
+        self.assertEqual(truncate("ab@4 cdef", 6), "ab@4 c")
+
+
 class SameFailureTest(RerunTestCase):
     """Tests for the note about a job of the same name, of another build, that failed too."""
 
@@ -8396,6 +8412,38 @@ class SameFailureTest(RerunTestCase):
         self.assertIn("in loader ALoader @5e9199f)", output)
         self.serve(log("3c918156"), log("3c918156", "BLoader"))
         self.assertNotIn("same failure", self.assert_reruns([], "5"))
+
+    def test_same_long_test_failure_except_hash_code(self) -> None:
+        """Long test failures that differ only in hash codes of different lengths are the same."""
+
+        def log(hash_code: str) -> str:
+            """Return the log of a job in which a test failed with a long message.
+
+            Args:
+                hash_code: the hash code of a class loader, such as "3c918156".
+
+            Returns:
+                The log.
+            """
+            return (
+                f"ATest > t() FAILED\n    java.lang.Error: loader @{hash_code} {'x' * 2000}\n\n"
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':test'.\n> There were failing tests.\n\n* Try:\n"
+            )
+
+        self.serve(log("3c918156"), log("5e9199f"))
+        self.assertIn(
+            "; same failure as job21 in GitHub Actions workflow run CI\n",
+            self.assert_reruns([], "5"),
+        )
+
+    def test_different_version_numbers(self) -> None:
+        """Failures that differ in a version number, as in "foo@4", are different failures."""
+        error = "src/A.java:12: error: cannot find symbol foo@{}"
+        self.serve(error.format(4), error.format(5))
+        output = self.assert_reruns([], "5")
+        self.assertIn(f"error: {error.format(5)}", output)
+        self.assertNotIn("same failure", output)
 
     def test_no_error(self) -> None:
         """A job whose line, like the earlier job's, shows no error says that both failed."""
