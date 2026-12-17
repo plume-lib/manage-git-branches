@@ -1308,6 +1308,38 @@ class ClassifyTest(unittest.TestCase):
                 ),
             ),
         )
+        # A script that runs Gradle again after a formatting task fails, and fails at its
+        # end, still yields the formatting task, even though its last build succeeded.
+        self.assertEqual(
+            self.classify(
+                "* What went wrong:\nExecution failed for task ':spotlessKotlinGradleCheck'.\n"
+                "> The following files had format violations:\n      build.gradle.kts\n"
+                "* Try:\nBUILD FAILED in 21s\nBUILD SUCCESSFUL in 3m\n"
+                "Here are the test failures: spotlessCheck"
+            ),
+            (
+                1,
+                (
+                    "not transient; formatting check failed: > The following files had format"
+                    " violations; Gradle task :spotlessKotlinGradleCheck failed"
+                ),
+            ),
+        )
+        # A task that does not check formatting is not named if a later build succeeded.
+        self.assertEqual(
+            self.classify(
+                "The following files had format violations:\n* What went wrong:\n"
+                "Execution failed for task ':compileJava'.\n* Try:\nBUILD FAILED in 21s\n"
+                "BUILD SUCCESSFUL in 3m"
+            ),
+            (
+                1,
+                (
+                    "not transient; formatting check failed: The following files had format"
+                    " violations:"
+                ),
+            ),
+        )
 
     def test_transient(self) -> None:
         """A log that shows a transient failure yields the line that shows it."""

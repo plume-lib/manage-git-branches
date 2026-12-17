@@ -898,6 +898,11 @@ CARET_COLOR_RE = re.compile(r"\^\[\[[0-9;]*m")
 # for task ':framework:checkInterning' (registered in build file 'build.gradle').".
 # Group 1 is the task's path, as in ":framework:checkInterning".
 GRADLE_FAILED_TASK_RE = re.compile(r"Execution failed for task '([^']+)'")
+
+# Matches the path of a Gradle task that checks formatting:  one whose name, the last
+# component of the path, contains "spotless" or "format" (with its first letter in either
+# case), as in ":framework:spotlessJavaCheck" or ":checkFormat".
+GRADLE_FORMATTING_TASK_RE = re.compile(r"(?:.*:)?[^:]*(?:[Ss]potless|[Ff]ormat)[^:]*")
 # Matches the line in which Gradle reports that a test failed or passed, as in "FooTest >
 # testBar() FAILED" or "ValueTest > [/src/tests/value] > run[/src/tests/value] PASSED", but
 # not "> Task :framework:test FAILED".  Group 1 is the test's class, by its simple name, as
@@ -3113,6 +3118,31 @@ def truncate(text: str, limit: int) -> str:
     return text[: end + remaining]
 
 
+def gradle_formatting_task_failure(lines: list[str]) -> str | None:
+    """Return the last Gradle formatting task that `lines` show failed.
+
+    A task failed if GRADLE_FAILED_TASK_RE matches a line that names the task, and the
+    task checks formatting if GRADLE_FORMATTING_TASK_RE matches its path.  Unlike
+    gradle_failure, this examines every build in `lines`, not only the last, because a
+    script, such as one that collects the names of the checks that fail and fails at its
+    end, can run Gradle again after a formatting task fails, and the later build can
+    succeed.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Gradle task TASK failed", as in "Gradle task :spotlessKotlinGradleCheck failed",
+        or None if no line shows that a Gradle formatting task failed.
+    """
+    for line in reversed(lines):
+        match = GRADLE_FAILED_TASK_RE.search(line)
+        if match and GRADLE_FORMATTING_TASK_RE.fullmatch(match[1]):
+            return f"Gradle task {match[1]} failed"
+    return None
+
+
 def gradle_failure(lines: list[str]) -> str | None:
     """Return why Gradle reports that the build in `lines` failed.
 
@@ -3858,7 +3888,9 @@ class LogExamination(NamedTuple):
             the first compiler's warning that `ci-lint-diff` printed, as compiler_error
             returns it, or None if the log shows neither.
         gradle: why Gradle reports that the job's build failed, as gradle_failure returns
-            it, or None if the log shows no such report.
+            it; or if that is None and formatting is not None, the Gradle formatting task
+            that failed, as gradle_formatting_task_failure returns it; or None if the log
+            shows neither.
         lint_diff: the file of diagnostics, as lint_diff_files returns it, from which
             `ci-lint-diff` printed error, or None if error is None or if the log does
             not show that `ci-lint-diff` printed error.
@@ -4084,6 +4116,8 @@ def examine_log(log: str) -> LogExamination:
     crash = checker_framework_crash(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
+    if gradle is None and formatting:
+        gradle = gradle_formatting_task_failure(lines)
     if (
         formatting
         or error
