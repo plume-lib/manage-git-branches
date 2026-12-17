@@ -5246,6 +5246,34 @@ class ExamineLogTest(unittest.TestCase):
                 self.assertEqual(examination.test_failure, expected_first)
                 self.assertEqual(examination.other_class_failures, expected_others)
 
+    def test_print_test_failures_added(self) -> None:
+        """A line that names the commit that added a test follows the line of each failure."""
+        examination = rerun_failed_ci.LogExamination(
+            None,
+            None,
+            None,
+            None,
+            test_failure="ATest > testA: java.lang.AssertionError",
+            other_class_failures=(
+                "BTest > testB: java.lang.AssertionError",
+                "CTest > testC: java.lang.AssertionError",
+            ),
+        )
+        added = {
+            "ATest > testA: java.lang.AssertionError": "ATest.testA was added",
+            "CTest > testC: java.lang.AssertionError": "CTest.testC was added",
+        }
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            examination.print_test_failures(added.get)
+        self.assertEqual(
+            output.getvalue(),
+            "    first test failure: ATest > testA: java.lang.AssertionError\n"
+            "    ATest.testA was added\n"
+            "    first failure of another test class: BTest > testB: java.lang.AssertionError\n"
+            "    first failure of another test class: CTest > testC: java.lang.AssertionError\n"
+            "    CTest.testC was added\n",
+        )
+
     def test_diagnostic_list_summary(self) -> None:
         """examine_log summarizes a list of diagnostics that names several files."""
         report = (
@@ -6076,6 +6104,20 @@ class TestAddedLineTest(unittest.TestCase):
         ]:
             with self.subTest(test_failure=test_failure):
                 self.assertEqual(self.added_line(test_failure), expected)
+
+    def test_added_by_tested_commit(self) -> None:
+        """The line says so when the commit that the job tested added the failed test."""
+        self.assertEqual(
+            rerun_failed_ci.test_added_line(
+                "ValueTest > testNew: java.lang.AssertionError",
+                self.added,
+                None,
+                lambda: self.base,
+            ),
+            f"ValueTest.testNew was added by commit {self.added[:9]} (Add testNew), which"
+            " the base branch does not hold; the job tested that commit, so no CI run of"
+            " an earlier commit ran the test",
+        )
 
     def test_in_base(self) -> None:
         """There is no line for a failed test that the base commit declares."""
