@@ -210,15 +210,18 @@ if ! me="$(gh_query "cannot determine your GitHub login" gh api user --jq .login
   exit 1
 fi
 
+# The report of blocked pull requests only informs the user, so a failure to
+# produce it does not keep fix-ci from running for the unblocked ones.
 if ! blocked="$("${pr_status}" -C "${base}" --print-blocked-prs < /dev/null)"; then
-  echo "${SCRIPT_NAME}: pr-status --print-blocked-prs failed in ${base}" >&2
-  exit 1
-fi
-if ! printf '%s\n' "${blocked}" | jq -r --arg script "${SCRIPT_NAME}" --arg me "${me}" '
+  echo "${SCRIPT_NAME}: warning: pr-status --print-blocked-prs failed in ${base};" \
+    "not reporting blocked pull requests" >&2
+  status=1
+elif ! printf '%s\n' "${blocked}" | jq -r --arg script "${SCRIPT_NAME}" --arg me "${me}" '
   .[] | select(.ci == "failed" and .author == $me)
   | "\($script): skipping \(.url), which is blocked by \(.prerequisites | join(", "))"'; then
-  echo "${SCRIPT_NAME}: cannot read the output of pr-status --print-blocked-prs" >&2
-  exit 1
+  echo "${SCRIPT_NAME}: warning: cannot read the output of pr-status --print-blocked-prs;" \
+    "not reporting blocked pull requests" >&2
+  status=1
 fi
 
 make_temp_dir

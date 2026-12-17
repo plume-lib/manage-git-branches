@@ -291,6 +291,25 @@ if [ "${run_status}" -ne 1 ] || [ -s "${work}/runs.log" ]; then
 ${output}"
 fi
 
+# A snapshot written by a pr-status that did not record the blocked pull
+# requests produces a warning, but fix-ci still runs for the unblocked ones,
+# and the exit status is 1.
+jq 'del(.blocked_prs)' "${work}/snapshot.json" > "${scan}/.pr-status-snapshot.json"
+run_fix_ci_all --no-pr-status
+expected_runs="proj-branch-a2
+proj-branch-b
+proj-branch-c-fails
+proj-fork-me-branch-upstream"
+if [ "$(cat "${work}/runs.log")" != "${expected_runs}" ]; then
+  fail "with a snapshot without blocked pull requests, fix-ci ran in the wrong directories:
+$(cat "${work}/runs.log")
+${output}"
+fi
+if [ "${run_status}" -ne 1 ]; then
+  fail "with a snapshot without blocked pull requests, exit status ${run_status}, not 1"
+fi
+expect_output "fix-ci-all: warning: pr-status --print-blocked-prs failed in ${scan}; not reporting blocked pull requests"
+
 # No failing pull request:  nothing runs, and the exit status is 0.
 jq '.unblocked_prs |= map(select(.ci != "failed"))' "${work}/snapshot.json" \
   > "${scan}/.pr-status-snapshot.json"
