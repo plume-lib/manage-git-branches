@@ -1341,6 +1341,39 @@ class ClassifyTest(unittest.TestCase):
             ),
         )
 
+        # A task whose name contains "format" only inside a longer word, such as
+        # "Information", does not check formatting.
+        self.assertEqual(
+            self.classify(
+                "The following files had format violations:\n* What went wrong:\n"
+                "Execution failed for task ':compileInformationJava'.\n* Try:\n"
+                "BUILD FAILED in 21s\nBUILD SUCCESSFUL in 3m"
+            ),
+            (
+                1,
+                (
+                    "not transient; formatting check failed: The following files had format"
+                    " violations:"
+                ),
+            ),
+        )
+        # A line that is not the start of Gradle's description of a failure, such as
+        # the output of a test that expects a build to fail, does not name a task.
+        self.assertEqual(
+            self.classify(
+                "The following files had format violations:\n"
+                "    expected: Execution failed for task ':spotlessCheck'.\n"
+                "BUILD SUCCESSFUL in 3m"
+            ),
+            (
+                1,
+                (
+                    "not transient; formatting check failed: The following files had format"
+                    " violations:"
+                ),
+            ),
+        )
+
     def test_transient(self) -> None:
         """A log that shows a transient failure yields the line that shows it."""
         for log, reason in [
