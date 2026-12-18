@@ -389,7 +389,12 @@ compiler's errors or warnings from the same file, then " and ", their number, " 
 diagnostics", and the numbers of errors and of warnings among them follow "reported it",
 as in "; ci-lint-diff reported it and 6 other diagnostics (2 errors, 4 warnings), from
 the diagnostics in /tmp/warnings-checkNullness.txt", because a fix of the job must fix
-each of them, including each warning.
+each of them, including each warning.  For each of those other diagnostics, up to 10 of
+them, in the order of the log, a line follows that starts with "    other diagnostic
+that ci-lint-diff reported: " and names the diagnostic in the same form, as in "    other
+diagnostic that ci-lint-diff reported: src/A.java:20: warning: [nullness:argument] ...".
+A log can be too long to read whole, as when CircleCI serves only the end of a long
+step's output, so these lines save the work of finding the diagnostics in the log.
 
 If the current directory is in a git repository that holds the commit that the job
 built, then after the "; error: " suffix (and its "; ci-lint-diff reported it, from the
@@ -963,6 +968,9 @@ MAX_TEST_FAILURE_LINES = 5
 # long and can end with its most useful part:  the message of an IllegalAccessError names
 # two classes, each twice, and then the class loader of each, in about 400 characters.
 MAX_TEST_FAILURE_CHARACTERS = 1000
+# The most diagnostics, other than LogExamination.error, that `ci-lint-diff` printed and
+# that a report names, each on its own line.
+MAX_LINT_DIFF_OTHERS = 10
 # Matches the identity hash code of a Java object, as in "@3c918156" of
 # "ATest$MissingArgLoader @3c918156" or "java.lang.Object@3c918156".  The hash code of
 # an object usually differs on each run of a program.  The regex requires at least 5
@@ -3928,6 +3936,11 @@ class LogExamination(NamedTuple):
         lint_diff_other_warnings: the number of compiler's warnings other than error
             that `ci-lint-diff` printed from lint_diff, such as 4; or 0 if lint_diff is
             None.  `ci-lint-diff` fails because of a warning, too.
+        lint_diff_others: the compiler's errors and warnings other than error that
+            `ci-lint-diff` printed from lint_diff, as compiler_error returns them, in the
+            order of the log, but at most MAX_LINT_DIFF_OTHERS of them, such as
+            ("src/A.java:20: warning: [nullness:argument] ...",); or () if lint_diff is
+            None.
         hidden_failures: a report of an error of javac that can have kept a checker from
             checking the files of a test, as javac_error_hiding_diagnostics returns it,
             or None if test_failure is None or if javac_error_hiding_diagnostics returns
@@ -3948,6 +3961,15 @@ class LogExamination(NamedTuple):
     lint_diff_other_errors: int = 0
     lint_diff_other_warnings: int = 0
     hidden_failures: str | None = None
+    lint_diff_others: tuple[str, ...] = ()
+
+    def print_lint_diff_others(self) -> None:
+        """Print each element of lint_diff_others on its own line.
+
+        Each line starts with "    other diagnostic that ci-lint-diff reported: ".
+        """
+        for diagnostic in self.lint_diff_others:
+            print(f"    other diagnostic that ci-lint-diff reported: {diagnostic}")
 
     def print_test_failures(
         self, added: Callable[[str], str | None] = lambda _failure: None
@@ -4099,9 +4121,11 @@ def examine_log(log: str) -> LogExamination:
         )
     # Each other diagnostic that ci-lint-diff printed, in the form that compiler_error
     # returns, so that a diagnostic that the log shows more than once counts once, as when
-    # ci-lint-diff runs twice on the same file.
-    lint_diff_other_errors: set[str] = set()
-    lint_diff_other_warnings: set[str] = set()
+    # ci-lint-diff runs twice on the same file.  Each is a dict whose values are None,
+    # which keeps the diagnostics in the order of the log.
+    lint_diff_other_errors: dict[str, None] = {}
+    lint_diff_other_warnings: dict[str, None] = {}
+    lint_diff_others: dict[str, None] = {}
     if error_index is None:
         error = lint_diff = None
     else:
@@ -4118,7 +4142,8 @@ def examine_log(log: str) -> LogExamination:
                 else:
                     continue
                 if not is_ignored_diagnostic(line, match) and compiler_error(line) != error:
-                    others.add(compiler_error(line))
+                    others[compiler_error(line)] = None
+                    lint_diff_others[compiler_error(line)] = None
     crash = checker_framework_crash(lines)
     gradle = gradle_failure(lines)
     tests = failed_tests(lines) if gradle else None
@@ -4159,6 +4184,7 @@ def examine_log(log: str) -> LogExamination:
         other_class_failures=tuple(test_failures[1 : 1 + MAX_OTHER_CLASS_FAILURES]),
         lint_diff_other_errors=len(lint_diff_other_errors),
         lint_diff_other_warnings=len(lint_diff_other_warnings),
+        lint_diff_others=tuple(lint_diff_others)[:MAX_LINT_DIFF_OTHERS],
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
     )
 
@@ -5703,7 +5729,8 @@ def classify(files: list[str]) -> int:
     transient" followed by the suffix that LogExamination.not_transient_suffix returns,
     as in "FILE: not transient; formatting check failed: The following files had format
     violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  Then this prints the lines of LogExamination.print_test_failures, if any.
+    symbol".  Then this prints the lines of LogExamination.print_lint_diff_others and of
+    LogExamination.print_test_failures, if any.
     For any other log, this prints nothing.
 
     Args:
@@ -5731,6 +5758,7 @@ def classify(files: list[str]) -> int:
         suffix = examination.not_transient_suffix()
         if suffix:
             print(f"{name}: not transient{suffix}")
+        examination.print_lint_diff_others()
         examination.print_test_failures()
     return status
 
@@ -6196,7 +6224,8 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  The lines of
-        LogExamination.print_test_failures follow, if any; if `commit` is not None and
+        LogExamination.print_lint_diff_others and of LogExamination.print_test_failures
+        follow, if any; if `commit` is not None and
         test_added_line returns a line for examination.test_failure, `commit`,
         `get_merged_base`, and pr_base, that line follows the line of
         examination.test_failure, after "    ".  If `last_success`
@@ -6267,6 +6296,7 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
+        examination.print_lint_diff_others()
         examination.print_test_failures(
             lambda failure: (
                 test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None

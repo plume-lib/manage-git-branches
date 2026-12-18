@@ -5754,7 +5754,7 @@ class ExamineLogTest(unittest.TestCase):
         self.assertIsNone(examination.lint_diff)
 
     def test_lint_diff_others(self) -> None:
-        """The report counts the other diagnostics that ci-lint-diff printed."""
+        """The report counts and names the other diagnostics that ci-lint-diff printed."""
         lint_diff = "+ ci-lint-diff /tmp/w.txt\n"
         error = "/__w/repo/repo/src/A.java:12: error: [nullness:argument] x\n"
         warning = "/__w/repo/repo/src/A.java:20: warning: [nullness:redundant.anno] y\n"
@@ -5763,29 +5763,35 @@ class ExamineLogTest(unittest.TestCase):
         resource_error = (
             "/__w/repo/repo/build/resources/test/T.java:5: error: [nullness:argument] r\n"
         )
-        for log, expected in [
+        short_warning = "src/A.java:20: warning: [nullness:redundant.anno] y"
+        short_other_error = "src/A.java:30: error: [nullness:argument] z"
+        short_other_warning = "src/A.java:40: warning: [nullness:redundant.anno] w"
+        for log, expected, expected_others in [
             # ci-lint-diff printed only the error.
-            (lint_diff + error, ""),
+            (lint_diff + error, "", ()),
             # A warning precedes the error, and another error and an indented detail line
             # follow it.
             (
                 lint_diff + warning + error + "  found   : @Nullable Tree\n" + other_error,
                 " and 2 other diagnostics (1 error, 1 warning)",
+                (short_warning, short_other_error),
             ),
             # ci-lint-diff printed only warnings, the first of which is the error.
             (
                 lint_diff + warning + other_warning,
                 " and 1 other diagnostic (0 errors, 1 warning)",
+                (short_other_warning,),
             ),
             # ci-lint-diff ran twice, so the log shows each diagnostic twice.
             (
                 (lint_diff + error + other_error + warning) * 2,
                 " and 2 other diagnostics (1 error, 1 warning)",
+                (short_other_error, short_warning),
             ),
             # A diagnostic in a test resource does not count.
-            (lint_diff + error + resource_error, ""),
+            (lint_diff + error + resource_error, "", ()),
             # Another command printed the warning, so ci-lint-diff did not.
-            (warning + lint_diff + error, ""),
+            (warning + lint_diff + error, "", ()),
         ]:
             with self.subTest(log=log):
                 examination = rerun_failed_ci.examine_log(log)
@@ -5794,9 +5800,42 @@ class ExamineLogTest(unittest.TestCase):
                     f"; ci-lint-diff reported it{expected}, from the diagnostics in /tmp/w.txt",
                     examination.not_transient_suffix(),
                 )
+                self.assertEqual(examination.lint_diff_others, expected_others)
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    examination.print_lint_diff_others()
+                self.assertEqual(
+                    output.getvalue(),
+                    "".join(
+                        f"    other diagnostic that ci-lint-diff reported: {d}\n"
+                        for d in expected_others
+                    ),
+                )
         # Without ci-lint-diff, the other diagnostics are not counted.
         examination = rerun_failed_ci.examine_log(error + other_error)
         self.assertEqual(examination.lint_diff_others_text(), "")
+        self.assertEqual(examination.lint_diff_others, ())
+        # The report counts every other diagnostic but names at most MAX_LINT_DIFF_OTHERS.
+        many = rerun_failed_ci.MAX_LINT_DIFF_OTHERS + 2
+        examination = rerun_failed_ci.examine_log(
+            lint_diff
+            + error
+            + "".join(
+                f"/__w/repo/repo/src/A.java:{100 + n}: warning: [nullness:argument] v\n"
+                for n in range(many)
+            )
+        )
+        self.assertEqual(
+            examination.lint_diff_others_text(),
+            f" and {many} other diagnostics (0 errors, {many} warnings)",
+        )
+        self.assertEqual(
+            examination.lint_diff_others,
+            tuple(
+                f"src/A.java:{100 + n}: warning: [nullness:argument] v"
+                for n in range(rerun_failed_ci.MAX_LINT_DIFF_OTHERS)
+            ),
+        )
 
     def test_javac_error_hiding_diagnostics(self) -> None:
         """A javac error in a test of diagnostics can hide the test's other failures."""
