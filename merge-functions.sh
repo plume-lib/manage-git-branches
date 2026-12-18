@@ -961,8 +961,12 @@ fix_rejected_merge() {
   case "${fix_merge_status}" in
     0) return 0 ;;
     2)
-      # The agent changed git's configuration, so no git command runs.
+      # The agent changed git's configuration, so no git command runs, and
+      # the note names the commit that MERGE_HEAD named before the agent ran.
       echo "${fix_merge_failed}" >&2
+      # shellcheck disable=SC2154 # set by `fix_rejected_commit`, in agent-functions.sh
+      report_agent_session "Fix what the ${commit_resolved_hook} hook rejected in the merge of $3" \
+        "$(merge_note "${hook_fix_merge_head}" "\`${SCRIPT_NAME}\` could not commit it, because $1, an AI agent, changed git's configuration, attributes, or hooks while it fixed what the ${commit_resolved_hook} hook rejected.")"
       return 1
       ;;
     3)
@@ -970,7 +974,12 @@ fix_rejected_merge() {
       return 1
       ;;
   esac
-  fix_merge_reason="\`${SCRIPT_NAME}\` could not commit it, because the ${commit_resolved_hook} hook rejected the commit, and $1, an AI agent, did not fix what the hooks reported.  Its accepted changes, if any, are staged."
+  # shellcheck disable=SC2154 # set by `fix_rejected_commit`, in agent-functions.sh
+  if [ "${hook_fix_unnamed}" -eq 1 ]; then
+    fix_merge_reason="\`${SCRIPT_NAME}\` could not commit it, and $1, an AI agent, could not fix it, because the output of the failed commit names no file that git tracks.  The accepted changes of $1, if any, are staged."
+  else
+    fix_merge_reason="\`${SCRIPT_NAME}\` could not commit it, because the ${commit_resolved_hook} hook rejected the commit, and $1, an AI agent, did not fix what the hooks reported.  Its accepted changes, if any, are staged."
+  fi
   # The output is indented, so that no line of it starts an entry, and it
   # has no blank line, which would end the paragraph of the note (see
   # prune-agent-todo.awk).

@@ -152,6 +152,31 @@ push_to STUB_HOOK=config good --llm
 check_hook_not_fixed "agent that changes the configuration of the hooks" \
   "claude changed prek.toml, which configures the hooks"
 
+## An output that names no tracked file, as when `git commit` cannot sign the
+## commit, leaves the merge in progress without asking the agent, which
+## could not fix it.
+setup_hook_case clean-unnamed clean
+unnamed_hook='echo "the commit is rejected"
+exit 1'
+install_git_hook "${feature_dir}" pre-commit "${unnamed_hook}"
+install_git_hook "${feature_dir}" pre-merge-commit "${unnamed_hook}"
+push_to STUB_HOOK=fix good --llm
+check_not_pushed "output that names no file"
+if ! git -C "${feature_dir}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+  fail "output that names no file: the merge is not in progress"
+fi
+if [ -s "${STUB_LOG}" ]; then
+  fail "output that names no file: an agent ran: $(cat "${STUB_LOG}")"
+fi
+case "${push_output}" in
+  *"names no file that git tracks, so claude is not asked to fix it"*) ;;
+  *) fail "output that names no file: wrong diagnostic: ${push_output}" ;;
+esac
+if ! grep -q -F 'because the output of the failed commit names no file that git tracks' "${feature_dir}/AGENT-TODO.md" 2> /dev/null \
+  || ! grep -q -x -F '    the commit is rejected' "${feature_dir}/AGENT-TODO.md"; then
+  fail "output that names no file: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+fi
+
 ## Without an agent, git-push-to stops as before, without running the hook
 ## again.
 setup_hook_case clean-no-llm clean

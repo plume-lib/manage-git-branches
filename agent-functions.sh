@@ -1076,7 +1076,18 @@ merge_in_progress_note() {
   if ! note_merge_head="$(git rev-parse --verify --quiet MERGE_HEAD)"; then
     return 0
   fi
-  printf 'The merge of commit %s is in progress in %s.\n' "${note_merge_head}" "$(pwd)"
+  merge_note "${note_merge_head}" "$@"
+}
+
+## Usage: merge_note COMMIT [REASON [UPSTREAM]]
+## Prints the paragraph that `merge_in_progress_note` describes, for the
+## merge of COMMIT, a full commit hash such as
+## "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", which the caller has found
+## in MERGE_HEAD.  Runs no git command, so a caller can use it after an AI
+## agent changed git's configuration (see `run_agent`).
+merge_note() {
+  printf 'The merge of commit %s is in progress in %s.\n' "$1" "$(pwd)"
+  shift
   if [ -n "${1:-}" ]; then
     printf '%s\n' "$1"
   fi
@@ -1740,7 +1751,11 @@ $(tail -n 100 "${fix_log}")"
 ## hook's output names, such as "docs/CHANGELOG.md" in
 ## "docs/CHANGELOG.md:41:81 error MD013/line-length" (see
 ## `hook_output_names`).  A hook that names no file, or names a file by
-## another pathname, so leaves the agent's changes rejected.  The output that
+## another pathname, so leaves the agent's changes rejected.  If the output
+## of a failed try names no file that git tracks, as when `git commit`
+## failed because it could not sign the commit rather than because a hook
+## rejected it, this function does not ask the agent, which could not fix
+## it.  The output that
 ## is checked is a copy that the script made before the agent ran, because
 ## the agent can write the file of the output that it reads.  The agent
 ## cannot change the configuration of the hooks, prek.toml and
@@ -1760,7 +1775,9 @@ $(tail -n 100 "${fix_log}")"
 ## Once a commit succeeds, prints a notice that names it, for review (see
 ## `review_notice`), and returns 0.  Returns 1, after printing a diagnostic,
 ## if no commit succeeded; the changes of each hook and of each accepted
-## attempt of the agent then remain staged.  Sets ${hook_fix_output} to the
+## attempt of the agent then remain staged.  Sets ${hook_fix_unnamed} to 1
+## if it returned 1 because the output of the last try names no file that
+## git tracks, and to 0 otherwise.  Sets ${hook_fix_output} to the
 ## pathname of a file that holds the output of the last try, which the
 ## caller can read until it calls this function again, or to the empty
 ## string if no try ran.  Returns 2 if the agent changed git's
@@ -1773,6 +1790,7 @@ fix_rejected_commit() {
   # No session is reported if this function fails before the agent runs.
   agent_session_ids=''
   hook_fix_output=''
+  hook_fix_unnamed=0
   if ! hook_fix_saved="$(git rev-parse --path-format=absolute --git-path manage-git-branches-hook-output)"; then
     echo "${SCRIPT_NAME}: cannot find the git directory of $(pwd)" >&2
     return 1
@@ -1871,8 +1889,8 @@ fix_rejected_commit_attempts() {
       break
     fi
     cp -- "${hook_fix_log}" "${hook_fix_saved}" 2> /dev/null || true
-    # The agent can write ${hook_fix_log}, so `hook_fix_refusals` reads this
-    # copy, which the agent cannot change.
+    # The agent can write ${hook_fix_log}, so `hook_fix_refusals` reads
+    # ${hook_fix_output_text}, the output as it was before the agent ran.
     hook_fix_output_text="$(cat -- "${hook_fix_log}")" || hook_fix_output_text=''
     if ! hook_fix_now_index="$(git write-tree)"; then
       echo "${SCRIPT_NAME}: cannot read the index of $(pwd)" >&2
@@ -1912,6 +1930,14 @@ fix_rejected_commit_attempts() {
     hook_fix_attempt=$((hook_fix_attempt + 1))
     if [ "${hook_fix_attempt}" -gt "${hook_fix_attempts}" ]; then
       echo "${SCRIPT_NAME}: ${hook_fix_with} did not fix what the ${hook_fix_hook} hook rejected in $(pwd) in ${hook_fix_attempts} attempts; its changes are staged" >&2
+      return 1
+    fi
+    # `hook_fix_refusals` accepts a change only to a file that the output
+    # names, so the agent cannot fix output that names no tracked file.
+    if ! printf '%s\n' "${hook_fix_output_text}" | hook_output_names_tracked; then
+      # shellcheck disable=SC2034 # set for the caller
+      hook_fix_unnamed=1
+      echo "${SCRIPT_NAME}: the output of the failed commit in $(pwd) names no file that git tracks, so ${hook_fix_with} is not asked to fix it" >&2
       return 1
     fi
     hook_fix_earlier=''
@@ -1966,6 +1992,9 @@ $(tail -n 100 "${hook_fix_log}")"
     run_agent "${hook_fix_with}" "${hook_fix_prompt}"
     hook_fix_agent_status=$?
     if [ "${hook_fix_agent_status}" -eq 2 ]; then
+      if [ -n "${hook_fix_todo_snapshot}" ]; then
+        rm -f -- "${hook_fix_todo_snapshot}"
+      fi
       return 2
     fi
     hook_fix_todo_ok=1
@@ -2171,6 +2200,63 @@ hook_output_names() {
       }
     }
     END { exit !named }'
+}
+
+## Usage: hook_output_names_tracked
+## Returns 0 if standard input, the output of the hooks, names a file that
+## git tracks, as `hook_output_names` decides, and 1 otherwise, or if it
+## cannot list the tracked files.  It considers only a pathname that
+## contains no delimiter of `hook_output_names`, such as
+## "docs/CHANGELOG.md" in "docs/CHANGELOG.md:41:81 error
+## MD013/line-length".  The current directory must be the top level of the
+## working tree.
+hook_output_names_tracked() {
+  hont_output="$(cat)"
+  hont_tracked="$(print_nul_lines git ls-files -z)" || return 1
+  # Each word of the output, without a prefix that `hook_output_names`
+  # allows, that is a tracked pathname.  A line that is a control-A
+  # character ends the tracked files, as in `hook_fix_untracked_changes`.
+  hont_named="$(printf '%s\n' "${hont_tracked}" "$(printf '\001')" "${hont_output}" \
+    | HOOK_OUTPUT_TOP="$(pwd)" HOOK_OUTPUT_TOP_P="$(pwd -P)" awk '
+      BEGIN {
+        delimiters = "[][ \t\r\"\047`(){}<>:;,=|]+"
+        top = ENVIRON["HOOK_OUTPUT_TOP"] "/"
+        top_p = ENVIRON["HOOK_OUTPUT_TOP_P"] "/"
+      }
+      $0 == "\001" { found = 1; next }
+      !found { tracked[$0] = 1; next }
+      {
+        n = split($0, words, delimiters)
+        for (i = 1; i <= n; i++) {
+          w = words[i]
+          if (index(w, top) == 1) {
+            w = substr(w, length(top) + 1)
+          } else if (index(w, top_p) == 1) {
+            w = substr(w, length(top_p) + 1)
+          } else if (index(w, "./") == 1) {
+            w = substr(w, 3)
+          }
+          if (!(w in tracked)) {
+            sub(/\.$/, "", w)
+          }
+          if (w in tracked) {
+            print w
+          }
+        }
+      }' | sort -u)"
+  if [ -z "${hont_named}" ]; then
+    return 1
+  fi
+  # `hook_output_names` decides, as for `hook_fix_refusals`, as when a
+  # period follows a pathname.
+  while IFS= read -r hont_name; do
+    if printf '%s\n' "${hont_output}" | hook_output_names "${hont_name}"; then
+      return 0
+    fi
+  done << EOF_NAMED
+${hont_named}
+EOF_NAMED
+  return 1
 }
 
 ## Usage: hook_fix_refusals CHANGES HOOKS
