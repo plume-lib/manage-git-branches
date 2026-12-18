@@ -969,32 +969,40 @@ git -C "${scan}/proj-branch-wt" reset -q --hard "${pushed_wt}"
 # The real sandbox, if bubblewrap can make one here.  The build can neither
 # read a file of the home directory nor reach a variable of the
 # environment, and the file that it writes in the working copy directory
-# does not last.  It fails, which would make the session continue, if it
-# can read the secret.
+# does not last.  The Gradle user home is ${HOME}/.gradle, whatever
+# GRADLE_USER_HOME is outside the test, and the build can read only the
+# `org.gradle.*` properties of its `gradle.properties`.  The build fails,
+# which would make the session continue, if it can read a secret or cannot
+# read the `org.gradle.*` property.
 mkdir -p "${HOME}/.gradle"
 echo "secret" > "${HOME}/secret.txt"
-echo "password=secret" > "${HOME}/.gradle/gradle.properties"
+printf '%s\n' "password=secret" "org.gradle.jvmargs=-Xmx1g" > "${HOME}/.gradle/gradle.properties"
 # shellcheck disable=SC2016 # The shell that make runs expands the variables.
 printf '%s\n' 'all:' \
   '	@echo planted > planted.txt' \
-  '	@if [ -e "$$HOME/secret.txt" ] || [ -e "$$HOME/.gradle/gradle.properties" ] || [ -n "$${FAKE_TOKEN:-}" ]; then echo "secret visible" >&2; exit 1; fi' \
+  '	@if [ -e "$$HOME/secret.txt" ] || grep -q secret "$$HOME/.gradle/gradle.properties" || [ -n "$${FAKE_TOKEN:-}" ]; then echo "secret visible" >&2; exit 1; fi' \
+  '	@grep -q -x org.gradle.jvmargs=-Xmx1g "$$HOME/.gradle/gradle.properties" || { echo "org.gradle property not visible" >&2; exit 1; }' \
   > "${scan}/proj-branch-wt/Makefile"
 if PATH="${path_with_real_bwrap}" command -v bwrap > /dev/null 2>&1 \
   && bwrap --unshare-all --ro-bind / / --tmpfs /tmp -- /bin/sh -c : > /dev/null 2>&1; then
   : > "${work}/claude-sessions.log"
-  output="$(PATH="${path_with_real_bwrap}" FAKE_TOKEN=token FAKE_CLAUDE_COMMIT=proj-branch-wt \
+  output="$(PATH="${path_with_real_bwrap}" GRADLE_USER_HOME="${HOME}/.gradle" FAKE_TOKEN=token \
+    FAKE_CLAUDE_COMMIT=proj-branch-wt \
     FAKE_CLAUDE_FIX="Fix in a sandbox" "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
   run_status="$?"
   if [ "${run_status}" -ne 0 ]; then
     fail "the exit status is ${run_status}, not 0, for a build in the sandbox: ${output}"
   fi
   if grep -q '^resume ' "${work}/claude-sessions.log"; then
-    fail "the build in the sandbox failed: ${output}"
+    fail "the build in the sandbox failed: ${output}
+The output of the build:
+$(cat "$(git -C "${scan}/proj-branch-dependent-refuses" rev-parse --absolute-git-dir)/crreview-resolve-all-build.log" 2>&1)"
   fi
   if [ -e "${scan}/proj-branch-wt/planted.txt" ]; then
     fail "a file that the build wrote in the sandbox lasts"
   fi
-  if [ "$(cat "${HOME}/.gradle/gradle.properties")" != "password=secret" ]; then
+  if [ "$(cat "${HOME}/.gradle/gradle.properties")" != "password=secret
+org.gradle.jvmargs=-Xmx1g" ]; then
     fail "the sandbox changed a file of the home directory"
   fi
   git -C "${scan}/proj-branch-wt" reset -q --hard "$(git -C "${work}/remote/someone/proj" rev-parse wt)"

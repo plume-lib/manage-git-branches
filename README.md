@@ -956,6 +956,11 @@ takes effect when it is set to a non-empty value.
   `git-new-branch`, `git-checkout-branch`, and `git-push-to` use this standard
   Git variable to determine whether the selected SSH command accepts OpenSSH
   options.
+* `GRADLE_USER_HOME`: the Gradle user home, which holds Gradle's caches and
+  its `gradle.properties`.  The sandbox in which `crreview-resolve-all`
+  builds exposes this directory through an overlay whose writes vanish, with
+  only the `org.gradle.*` properties of its `gradle.properties`.  The
+  default is `~/.gradle`, as for Gradle itself.
 * `JAVA_HOME`: `crreview-resolve-all` lets the sandbox in which it builds
   read this directory, if it is in the home directory.
 * `XDG_CACHE_HOME`: `rerun-failed-ci` uses this standard variable, as `gh`
