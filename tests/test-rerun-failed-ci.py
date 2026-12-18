@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 
 # The name by which rerun-failed-ci calls itself in its output.
 PROGRAM = rerun_failed_ci.PROGRAM
+# The git_output that the tests replace by FakeServer.git_output.
+REAL_GIT_OUTPUT = rerun_failed_ci.git_output
 
 
 GRADLE_429 = (
@@ -240,6 +242,8 @@ class FakeServer:
             checks.  The key "" is the pull request that `gh` finds for the current
             branch; if it is absent, `gh` finds none.
         branch: the current branch.
+        push_remote: the remote that the current branch is pushed to, such as "origin",
+            or "" if git reports none.
         push: the remote-tracking branch that the current branch is pushed to, such as
             "refs/remotes/origin/fix-timeout", or "" if it is unknown.
         remote_heads: the refs, such as "refs/heads/feature", of the branches of every
@@ -274,6 +278,7 @@ class FakeServer:
         self.gh_logs: dict[int, str] = {}
         self.pr_checks: dict[str, list[dict[str, str]] | None] = {}
         self.branch = "feature"
+        self.push_remote = ""
         self.push = ""
         self.remote_heads: set[str] = set()
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
@@ -331,6 +336,19 @@ class FakeServer:
         """Serve the given HTTP HEAD request, as request_util.head does."""
         self.http("HEAD", url)
 
+    def git_output(self, args: list[str], stdin: str = "") -> str | None:
+        """Run git with arguments `args`, as rerun_failed_ci.git_output does.
+
+        This serves `git ls-remote --heads` from remote_heads, and runs every other git
+        command for real.
+
+        Returns:
+            The standard output of git, or None if git fails.
+        """
+        if args[:2] == ["ls-remote", "--heads"]:
+            return f"0123456789abcdef\t{args[-1]}\n" if args[-1] in self.remote_heads else ""
+        return REAL_GIT_OUTPUT(args, stdin)
+
     def run(self, cmd: list[str]) -> str:
         """Run the given `gh` command, as request_util.run does.
 
@@ -380,9 +398,7 @@ class FakeServer:
         if cmd == ["git", "branch", "--show-current"]:
             return self.branch + "\n"
         if cmd[:2] == ["git", "for-each-ref"] and cmd[-1] == f"refs/heads/{self.branch}":
-            return f"{'origin' if self.push else ''}\t{self.push}\n"
-        if cmd[:3] == ["git", "ls-remote", "--heads"]:
-            return f"0123456789abcdef\t{cmd[-1]}\n" if cmd[-1] in self.remote_heads else ""
+            return f"{self.push_remote}\t{self.push}\n"
         if cmd[:3] == ["gh", "repo", "view"]:
             return json.dumps(self.repo)
         msg = f"unsupported command: {cmd}"
@@ -667,6 +683,7 @@ class RerunTestCase(unittest.TestCase):
             mock.patch.object(request_util, "http", self.server.http),
             mock.patch.object(request_util, "head", self.server.head),
             mock.patch.object(request_util, "run", self.server.run),
+            mock.patch.object(rerun_failed_ci, "git_output", self.server.git_output),
             mock.patch.object(ci_build, "circleci_token", return_value="token"),
             mock.patch.object(
                 ci_build, "azure_headers", return_value={"Authorization": "Basic token"}
@@ -8435,6 +8452,7 @@ class PullRequestTest(RerunTestCase):
         s.gha_run("completed", "failure", [(101, "a", "failure")])
         s.gha_job(101, "Read timed out")
         s.repo = {"owner": {"login": "me"}, "parent": {"owner": {"login": "org"}, "name": "repo"}}
+        s.push_remote = "origin"
         s.push = "refs/remotes/origin/fix-timeout"
         url = "https://github.com/org/repo/pull/7"
         s.gh["repos/org/repo/pulls?head=me%3Afix-timeout&state=open"] = [{"html_url": url}]
@@ -8481,11 +8499,25 @@ class PullRequestTest(RerunTestCase):
     def test_no_pr_pushed_branch(self) -> None:
         """The current branch is on the remote it is pushed to, but has no pull request."""
         s = self.server
+        s.push_remote = "origin"
         s.push = "refs/remotes/origin/fix-timeout"
         s.remote_heads.add("refs/heads/fix-timeout")
         output = self.assert_reruns([], status=1)
         self.assertIn(
             'no pull requests found for branch "feature"; branch fix-timeout is on remote origin',
+            output,
+        )
+
+    def test_no_pr_push_remote_without_tracking_branch(self) -> None:
+        """The current branch has a push remote but no remote-tracking branch.
+
+        That happens when the fetch refspec of the remote does not map the branch.
+        """
+        s = self.server
+        s.push_remote = "fork"
+        output = self.assert_reruns([], status=1)
+        self.assertIn(
+            'no pull requests found for branch "feature"; branch feature is not on remote fork',
             output,
         )
 

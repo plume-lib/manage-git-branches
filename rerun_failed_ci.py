@@ -8200,8 +8200,8 @@ class PushDestination(NamedTuple):
     """The remote branch that `git push` updates from the current branch.
 
     Attributes:
-        remote: the name of the remote, such as "origin", or "" if git does not know
-            where the current branch is pushed.
+        remote: the name of the remote, such as "origin", or "" if git reports no remote
+            that the current branch is pushed to.
         branch: the name of the branch in the remote, such as "fix-timeout".
     """
 
@@ -8218,9 +8218,11 @@ def push_destination() -> PushDestination | None:
     If a command fails, this raises one of request_util.REQUEST_ERRORS.
 
     Returns:
-        The remote branch, whose remote is "" and whose branch is the name of the current
-        branch if git does not know where the current branch is pushed; or None if no
-        branch is checked out.
+        The remote branch; or None if no branch is checked out.  If git does not know
+        which remote-tracking branch the current branch is pushed to, then the remote is
+        the one that git reports, or "" if git reports none, and the branch is the name of
+        the current branch.  That happens, for example, when the remote's fetch refspec
+        does not map the branch to a remote-tracking branch.
     """
     branch = request_util.run(["git", "branch", "--show-current"]).strip()
     if not branch:
@@ -8236,7 +8238,7 @@ def push_destination() -> PushDestination | None:
     prefix = f"refs/remotes/{remote}/"
     if remote and push.startswith(prefix):
         return PushDestination(remote, push[len(prefix) :])
-    return PushDestination("", branch)
+    return PushDestination(remote, branch)
 
 
 def pushed_branch() -> str:
@@ -8263,20 +8265,22 @@ def current_branch_remote_clause() -> str:
     The remote is the one that `git push` pushes the current branch to, or "origin" if git
     does not record one, because `git push` pushes a new branch there by default.
 
+    This runs `git ls-remote` with git_output, so git does not prompt for credentials.
+
     Returns:
         A clause that begins with a semicolon, such as "; branch fix-timeout is not on
         remote origin" or "; branch fix-timeout is on remote origin", or "" if no branch is
-        checked out or the remote cannot be read.
+        checked out or git cannot read the remote within GIT_TIMEOUT seconds.
     """
     try:
         destination = push_destination()
-        if destination is None:
-            return ""
-        remote = destination.remote or "origin"
-        heads = request_util.run(
-            ["git", "ls-remote", "--heads", remote, f"refs/heads/{destination.branch}"]
-        )
     except request_util.REQUEST_ERRORS:
+        return ""
+    if destination is None:
+        return ""
+    remote = destination.remote or "origin"
+    heads = git_output(["ls-remote", "--heads", remote, f"refs/heads/{destination.branch}"])
+    if heads is None:
         return ""
     negation = "" if heads.strip() else " not"
     return f"; branch {destination.branch} is{negation} on remote {remote}"
