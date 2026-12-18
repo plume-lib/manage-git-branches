@@ -446,13 +446,18 @@ skill_fix_attempts=2
 #  * The sandbox's home directory is empty, except for the directories that
 #    sandbox_dirs lists:  each directory of PATH, JAVA_HOME, and the
 #    directory of this command, read-only, and the caches of Gradle, Maven,
-#    and other programs, writable.  So the sandbox's code cannot read
-#    credentials such as `~/.ssh`, `~/.config/gh`, or a file of tokens, and
-#    cannot pass them on through its output, which the session reads, or
-#    through the session's commits, which this command pushes.  Files that
-#    hold credentials in the caches' directories, such as
-#    `~/.gradle/gradle.properties`, are hidden too.  Outside the home
-#    directory, the sandbox sees the file system as this command does.
+#    and the programs that the hooks use, writable.  So the sandbox's code
+#    cannot read credentials such as `~/.ssh`, `~/.config/gh`, or a file of
+#    tokens, nor private data that other programs cache in `~/.cache`, such
+#    as mail, and cannot pass them on through its output, which the session
+#    reads, or through the session's commits, which this command pushes.
+#    The caches' files that can hold credentials are hidden too:  Maven's
+#    `settings.xml` files, and every property of the Gradle user home's
+#    `gradle.properties` except the `org.gradle.*` properties, such as
+#    `org.gradle.jvmargs`, which the build needs.  Outside the home
+#    directory, the sandbox sees the file system as this command does,
+#    except that the Gradle user home is writable even when it is outside
+#    the home directory.
 #  * Every directory that the sandbox can write is an overlay whose writes
 #    vanish when the sandbox exits, so its code cannot plant a file, such as
 #    a git hook, a `.git/config` setting, or a build output, that a program
@@ -469,7 +474,15 @@ skill_fix_attempts=2
 # Without a network, a build that must download a dependency that is not in
 # its cache fails; so does a build that reads a file in the home directory
 # that sandbox_dirs does not list.  The session then reads the failure and
-# reports that it cannot fix it.
+# reports that it cannot fix it.  So that Gradle and Maven use the cached
+# version of a changing dependency, such as a SNAPSHOT version, instead of
+# trying to download a newer one, the sandbox passes `--offline` to Gradle
+# and `-o` to Maven, through the variables GRADLE_ASSEMBLE_FLAGS and
+# MVN_COMPILE_FLAGS that `compile-project` reads.
+
+# The Gradle user home, which holds Gradle's caches and its
+# `gradle.properties`.
+gradle_user_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
 
 # Print, one per line, the directories that the sandbox of sandboxed_run
 # exposes, each preceded by "ro" (read-only) or "overlay" (writable through
@@ -497,9 +510,11 @@ sandbox_dirs() {
     fi
     printf 'ro\t%s\n' "${SCRIPT_DIR}" "${HOME}/.local/bin" "${HOME}/.local/lib" \
       "${HOME}/.local/share/uv"
-    # The caches of Gradle, of Maven, and of other programs, such as prek,
-    # which installs the hooks' tools there.
-    printf 'overlay\t%s\n' "${HOME}/.gradle" "${HOME}/.m2" "${HOME}/.cache"
+    # The caches of Gradle, of Maven, and of the programs that the hooks
+    # use, such as prek, which installs the hooks' tools in its cache.  The
+    # other directories of `~/.cache` can hold private data, such as mail.
+    printf 'overlay\t%s\n' "${gradle_user_home}" "${HOME}/.m2" "${HOME}/.cache/prek" \
+      "${HOME}/.cache/pre-commit" "${HOME}/.cache/uv" "${HOME}/.cache/pip"
     while IFS="${tab}" read -r _ sandbox_wc; do
       printf 'overlay\t%s\n' "${sandbox_wc}"
       # The git directory of a linked worktree is outside the working tree.
@@ -516,8 +531,8 @@ sandbox_dirs() {
       fi
     done < "$1"
   } | awk -F "${tab}" -v home="${HOME}" '
-    # Keep a directory only if it is in the home directory or is a working
-    # copy directory or git directory, and only once.  A writable entry
+    # Keep a directory only if it is in the home directory or is writable,
+    # such as a working copy directory, and only once.  A writable entry
     # comes after the read-only entry of the same directory, so it wins.
     ($1 == "overlay" || index($2, home "/") == 1) && !seen[$1, $2]++' \
     | LC_ALL=C sort -t "${tab}" -k 2,2 -k 1,1r
@@ -551,14 +566,30 @@ sandbox_usable() {
 sandboxed_run() {
   # Files in the caches' directories that can hold credentials.  Each
   # directory is an overlay, so removing a file there hides it from the
-  # command, without changing the file outside the sandbox.
+  # command, without changing the file outside the sandbox.  The command
+  # then puts in place of `gradle.properties` a copy that holds only its
+  # `org.gradle.*` properties, if the file exists.  The file can be a
+  # symbolic link to a file that the sandbox does not expose, so this
+  # function reads it outside the sandbox.
+  sandbox_properties="${gradle_user_home}/gradle.properties"
+  if [ -f "${sandbox_properties}" ]; then
+    gradle_org_properties < "${sandbox_properties}" > "${work}/sandbox-gradle.properties" \
+      || return 1
+  else
+    rm -f -- "${work}/sandbox-gradle.properties" || return 1
+  fi
   {
     printf 'rm -f --'
-    for sandbox_secret in "${HOME}/.gradle/gradle.properties" "${HOME}/.m2/settings.xml" \
+    for sandbox_secret in "${sandbox_properties}" "${HOME}/.m2/settings.xml" \
       "${HOME}/.m2/settings-security.xml"; do
       printf ' %s' "$(shell_word "${sandbox_secret}")"
     done
-    printf ' || exit 1\n%s\n' "$1"
+    printf ' || exit 1\n'
+    if [ -f "${work}/sandbox-gradle.properties" ]; then
+      printf 'cp -- /tmp/sandbox-gradle.properties %s || exit 1\n' \
+        "$(shell_word "${sandbox_properties}")"
+    fi
+    printf '%s\n' "$1"
   } > "${work}/sandbox-command" || return 1
   remove_sandbox_overlays || return 1
   sandbox_dirs "$2" > "${work}/sandbox-dirs" || return 1
@@ -569,13 +600,16 @@ sandboxed_run() {
   # that holds a credential, such as GH_TOKEN, is not passed.  The names
   # need no quoting.
   for sandbox_var in PATH USER LOGNAME LANG LC_ALL LC_CTYPE TERM JAVA_HOME \
-    GRADLE_ASSEMBLE_FLAGS MVN_COMPILE_FLAGS MAKE_FLAGS GIT_CONFIG_PARAMETERS; do
+    MAKE_FLAGS GIT_CONFIG_PARAMETERS; do
     if eval "[ -n \"\${${sandbox_var}+set}\" ]"; then
       sandbox_value=''
       eval "sandbox_value=\"\${${sandbox_var}}\""
       set -- "$@" --setenv "${sandbox_var}" "${sandbox_value}"
     fi
   done
+  set -- "$@" --setenv GRADLE_USER_HOME "${gradle_user_home}" \
+    --setenv GRADLE_ASSEMBLE_FLAGS "${GRADLE_ASSEMBLE_FLAGS:+${GRADLE_ASSEMBLE_FLAGS} }--offline" \
+    --setenv MVN_COMPILE_FLAGS "${MVN_COMPILE_FLAGS:+${MVN_COMPILE_FLAGS} }-o"
   sandbox_n=0
   while IFS="${tab}" read -r sandbox_mode sandbox_dir; do
     if [ ! -d "${sandbox_dir}" ]; then
@@ -591,6 +625,9 @@ sandboxed_run() {
         --overlay "${sandbox_overlay}/upper" "${sandbox_overlay}/work" "${sandbox_dir}"
     fi
   done < "${work}/sandbox-dirs"
+  if [ -f "${work}/sandbox-gradle.properties" ]; then
+    set -- "$@" --ro-bind "${work}/sandbox-gradle.properties" /tmp/sandbox-gradle.properties
+  fi
   set -- "$@" --ro-bind "${work}/sandbox-command" /tmp/sandbox-command -- /bin/sh /tmp/sandbox-command
   if command -v build-slot > /dev/null 2>&1; then
     build-slot bwrap "$@" < /dev/null
@@ -600,6 +637,21 @@ sandboxed_run() {
   sandbox_status=$?
   remove_sandbox_overlays
   return "${sandbox_status}"
+}
+
+# Copy the standard input, a Java properties file such as
+# `gradle.properties`, to the standard output, but only the properties whose
+# key starts with "org.gradle.", such as `org.gradle.jvmargs`, each with its
+# continuation lines (the lines after a line that ends with an odd number of
+# backslashes).
+gradle_org_properties() {
+  awk '
+    !continued { keep = ($0 ~ /^[ \t\f]*org\.gradle\./) }
+    keep { print }
+    {
+      if (!continued && $0 ~ /^[ \t\f]*[#!]/) continued = 0
+      else continued = ($0 ~ /(^|[^\\])(\\\\)*\\$/)
+    }'
 }
 
 # Remove the directories of the overlays of sandboxed_run.  The kernel
@@ -615,7 +667,7 @@ remove_sandbox_overlays() {
 # In the sandbox of sandboxed_run, build each working copy directory where a
 # session of the crreview-resolve skill made commits, with `compile-project`,
 # and run its pre-commit hooks with `prek` on the files that the session's
-# commits changed, if prek is on the PATH and the directory has a
+# commits and any earlier unpushed commits changed, if prek is on the PATH and the directory has a
 # configuration file for it.  The file $1 lists the session's working copy
 # directories, as run_skill writes ${skill_wcs}.  The commit of the Nth
 # directory before the commits to check, such as the commit before the
@@ -651,9 +703,17 @@ build_skill_commits() {
     if command -v prek > /dev/null 2>&1 \
       && { [ -f "${build_wc}/prek.toml" ] || [ -f "${build_wc}/.pre-commit-config.yaml" ] \
         || [ -f "${build_wc}/.pre-commit-config.yml" ]; }; then
-      echo "${SCRIPT_NAME}: running the pre-commit hooks on the session's commits in ${build_wc}"
+      # The hooks check every commit that this command would push:  also
+      # the commits that an earlier session made but that this command did
+      # not push, because the build or the hooks failed for them.  Those
+      # commits follow the merge base of the session's start and the branch
+      # that `git push` pushes to.  If there is no such branch, the hooks
+      # check the session's commits only.
+      build_from="$(git -C "${build_wc}" merge-base "${build_start}" '@{push}' 2> /dev/null)" \
+        || build_from="${build_start}"
+      echo "${SCRIPT_NAME}: running the pre-commit hooks on the unpushed commits in ${build_wc}"
       if ! sandboxed_run "cd $(shell_word "${build_wc}") && exec prek run --hook-stage pre-commit \
---show-diff-on-failure --from-ref ${build_start} --to-ref HEAD" \
+--show-diff-on-failure --from-ref ${build_from} --to-ref HEAD" \
         "$1" > "${work}/build-output" 2>&1; then
         {
           echo "The pre-commit hooks failed in ${build_wc}:"

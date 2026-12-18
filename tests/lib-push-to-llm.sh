@@ -174,6 +174,13 @@ fail() {
 ##           of manage-git-branches writes
 ##   fail:   exits with status 3, changing nothing, as "fail" above does
 ##   none:   changes nothing (the default)
+## If its instructions say that a git hook rejected files, it is fixing what
+## the hook rejected, and it acts according to ${STUB_HOOK}:
+##   fix:    removes the lines of lint.txt that contain "BAD"
+##   fix-other: as "fix", but also changes other.txt, which the output of the
+##           hooks does not name
+##   config: as "fix", but also changes prek.toml, which configures the hooks
+##   none:   changes nothing (the default)
 mkdir "${WORK_DIR}/test-bin"
 cat > "${WORK_DIR}/test-bin/claude" << 'EOF'
 #!/bin/sh
@@ -219,6 +226,19 @@ fi
 cat > "${STUB_PROMPT}"
 # The heading of an entry that another script appends to AGENT-TODO.md.
 stub_todo_heading='## Resolve the conflicts in the merge of main (git-pull-upstream, 2026-12-06 10:00:00)'
+if grep -q 'fixing files that a git hook rejected' "${STUB_PROMPT}"; then
+  case "${STUB_HOOK:-none}" in
+    fix | fix-other | config)
+      sed -e '/BAD/d' lint.txt > lint.txt.new
+      mv lint.txt.new lint.txt
+      ;;
+  esac
+  case "${STUB_HOOK:-none}" in
+    fix-other) echo "agent" >> other.txt ;;
+    config) echo "# agent" >> prek.toml ;;
+  esac
+  exit 0
+fi
 if ! grep -q '^<<<<<<< ' file.txt; then
   stub_build_log="$(sed -n -e 's/.*; the full output is in \(.*\)\.$/\1/p' "${STUB_PROMPT}")"
   # A failure to copy shows in the tests that read the copy.

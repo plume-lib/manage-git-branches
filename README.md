@@ -160,7 +160,12 @@ The commands are:
   resolve yourself.  If the build fails, and TO_DIR's branch has a merge
   that neither its remote branches nor those of FROM_DIR's branch contain,
   such as the one that it just made, it asks the agent to fix the build, up
-  to 3 times, and commits the fix.  `--no-llm` turns off the agent;
+  to 3 times, and commits the fix.  If a hook, such as a prek hook that
+  runs a linter, rejects the commit of a merge, and no formatter in the hook
+  fixes what it rejected, it gives the hooks' output to the agent, which can
+  change only the files that the output names, other than the hooks'
+  configuration; it asks the agent up to 3 times, and then commits the
+  merge.  `--no-llm` turns off the agent;
   `--llm`, `--claude` (the default), and `--codex` turn it on.
 
   If the agent fails without changing anything, as when its service is
@@ -698,11 +703,14 @@ The commands are:
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
-  [--exit-5-if-blocked] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
+  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--failed-steps-file FILE]
+  [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
-  be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
+  be one in the fork's parent.  If it finds no pull request for the current
+  branch, it says whether the branch is on the remote that `git push` pushes
+  the branch to.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
   It names the commit that each build tested.  When it works on the pull
   request for the current branch, and the current directory's HEAD has moved
@@ -785,8 +793,8 @@ The commands are:
   the workflow for the branch.  If no run tested the pull request's commit
   that changed the line of the job's error, the line says so, as in "...;
   commit 52cd104ef8, which added line 281, is not among the tested
-  commits", because that commit, not a later one such as a merge, might
-  have caused the error.
+  commits, and the job last succeeded without it, so that commit of the
+  pull request, rather than a merged commit, likely caused the error".
   If the log of a job that did not fail transiently shows that the job
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
@@ -833,6 +841,8 @@ The commands are:
   a check from an unsupported CI service or a job whose log it cannot read.
   With `--only-if-all-transient`, any reason to rerun no job, such as a job
   that did not fail transiently, prevents status 5.
+  With `--exit-6-if-no-pr`, the exit status is 6 (unless it is 3, 4, or 5)
+  if it found no pull request for some branch.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
@@ -952,6 +962,11 @@ takes effect when it is set to a non-empty value.
   `git-new-branch`, `git-checkout-branch`, and `git-push-to` use this standard
   Git variable to determine whether the selected SSH command accepts OpenSSH
   options.
+* `GRADLE_USER_HOME`: the Gradle user home, which holds Gradle's caches and
+  its `gradle.properties`.  The sandbox in which `crreview-resolve-all`
+  builds exposes this directory through an overlay whose writes vanish, with
+  only the `org.gradle.*` properties of its `gradle.properties`.  The
+  default is `~/.gradle`, as for Gradle itself.
 * `JAVA_HOME`: `crreview-resolve-all` lets the sandbox in which it builds
   read this directory, if it is in the home directory.
 * `XDG_CACHE_HOME`: `rerun-failed-ci` uses this standard variable, as `gh`
