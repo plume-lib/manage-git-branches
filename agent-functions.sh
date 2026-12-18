@@ -1728,24 +1728,33 @@ $(tail -n 100 "${fix_log}")"
 ## agent can read (see `with_fix_log_dir`).  A hook can change files when it
 ## rejects a commit, as a formatter does; if a hook only modified tracked
 ## files, without staging a change, this function stages its changes and
-## tries again, so that the hook checks the files as it left them.  Then the
+## tries again, so that the hook checks the files as it left them.  A hook
+## that changes the index, as by staging a change, when it rejects a commit,
+## or when it is the pre-merge-commit hook and accepts one, ends this
+## function, because it might stage a change that nothing checks.  Then the
 ## agent gets the end of the output, and this function stages the agent's
 ## changes and tries again.  It asks the agent up to ${hook_fix_attempts}
 ## times.
 ##
 ## The agent can only modify files that git tracks, and only those that the
 ## hook's output names, such as "docs/CHANGELOG.md" in
-## "docs/CHANGELOG.md:41:81 error MD013/line-length".  A hook that names no
-## file, or names a file by another pathname, so leaves the agent's changes
-## rejected.  The agent cannot change the configuration of the hooks,
-## prek.toml and .pre-commit-config.yaml in any directory, nor a hook in the
-## working tree, as with `core.hooksPath` ".githooks", because git runs the
-## hooks outside the agent's sandbox.  But the agent can change a file that a
-## hook reads, such as the configuration of a linter, if the hook's output
-## names that file.  Any other change rejects the agent's work:  to HEAD,
-## MERGE_HEAD, or the index; to git's configuration or hooks (see
-## `run_agent`); or the creation or deletion of a file, even one that git
-## ignores.  The exception is AGENT-TODO.md, to which the agent or another
+## "docs/CHANGELOG.md:41:81 error MD013/line-length" (see
+## `hook_output_names`).  A hook that names no file, or names a file by
+## another pathname, so leaves the agent's changes rejected.  The output that
+## is checked is a copy that the script made before the agent ran, because
+## the agent can write the file of the output that it reads.  The agent
+## cannot change the configuration of the hooks, prek.toml and
+## .pre-commit-config.yaml in any directory, nor a hook in the working tree,
+## as with `core.hooksPath` ".githooks", nor a file in the working tree to
+## which a hook is a symbolic link, because git runs the hooks outside the
+## agent's sandbox.  But the agent can change a file that a hook reads, such
+## as the configuration of a linter, if the hook's output names that file.
+## Any other change rejects the agent's work:  to HEAD, MERGE_HEAD, or the
+## index; to git's configuration or hooks (see `run_agent`); the creation or
+## deletion of a file, even one in a directory that git ignores; or a change
+## to a file that git does not track or ignores (see
+## `hook_fix_untracked_changes`), even by another program while the agent
+## runs.  The exception is AGENT-TODO.md, to which the agent or another
 ## program can append entries, as for `fix_failed_build`.
 ##
 ## Once a commit succeeds, prints a notice that names it, for review (see
@@ -1791,6 +1800,7 @@ fix_rejected_commit() {
 hook_fix_try() {
   : > "$3" || return 1
   if [ "$1" = pre-merge-commit ]; then
+    hook_try_index="$(git write-tree)" || return 1
     # `git merge` runs the hook with `GIT_EDITOR=:`, as `commit_staged_again`
     # explains.
     GIT_EDITOR=: git hook run --ignore-missing pre-merge-commit > "$3" 2>&1
@@ -1799,9 +1809,14 @@ hook_fix_try() {
     if [ "${hook_try_status}" -ne 0 ]; then
       return "${hook_try_status}"
     fi
-    # The pre-merge-commit hook must not change what the commit holds.
+    # The pre-merge-commit hook must not change what the commit holds, in
+    # the working tree or in the index.
     if ! git diff --quiet; then
       echo "the pre-merge-commit hook changed a file" >> "$3"
+      return 1
+    fi
+    if [ "$(git write-tree 2> /dev/null)" != "${hook_try_index}" ]; then
+      echo "the pre-merge-commit hook changed the index" >> "$3"
       return 1
     fi
   fi
@@ -1847,13 +1862,24 @@ fix_rejected_commit_attempts() {
   hook_fix_attempt=0
   # The number of times that a hook changed files when it rejected a try.
   hook_fix_hook_changes=0
+  # The index that each try commits.  A hook that rejects the commit must
+  # not change it, because a change that a hook stages, unlike one that it
+  # leaves in the working tree, is not checked below.
+  hook_fix_index="${hook_fix_start_tree}"
   while :; do
     if hook_fix_try "${hook_fix_hook}" "$3" "${hook_fix_log}"; then
       break
     fi
     cp -- "${hook_fix_log}" "${hook_fix_saved}" 2> /dev/null || true
-    if ! hook_fix_index="$(git write-tree)"; then
+    # The agent can write ${hook_fix_log}, so `hook_fix_refusals` reads this
+    # copy, which the agent cannot change.
+    hook_fix_output_text="$(cat -- "${hook_fix_log}")" || hook_fix_output_text=''
+    if ! hook_fix_now_index="$(git write-tree)"; then
       echo "${SCRIPT_NAME}: cannot read the index of $(pwd)" >&2
+      return 1
+    fi
+    if [ "${hook_fix_now_index}" != "${hook_fix_index}" ]; then
+      echo "${SCRIPT_NAME}: a hook changed the index of $(pwd) when it rejected the commit" >&2
       return 1
     fi
     if [ "$(git rev-parse --verify HEAD)" != "${hook_fix_head}" ]; then
@@ -1870,17 +1896,17 @@ fix_rejected_commit_attempts() {
         echo "${SCRIPT_NAME}: a hook did more than modify files in $(pwd)" >&2
         return 1
       fi
-      hook_fix_hook_changes=$((hook_fix_hook_changes + 1))
-      if [ "${hook_fix_hook_changes}" -gt "${hook_fix_attempts}" ]; then
-        echo "${SCRIPT_NAME}: the hooks changed files each of ${hook_fix_attempts} times that they rejected the commit in $(pwd); the changes are staged" >&2
-        return 1
-      fi
-      if ! git add -u; then
+      if ! git add -u || ! hook_fix_index="$(git write-tree)"; then
         echo "${SCRIPT_NAME}: cannot stage the hook's changes in $(pwd)" >&2
         return 1
       fi
       echo "${SCRIPT_NAME}: a hook changed files when it rejected the commit; staged its changes:" \
         "$(printf '%s\n' "${hook_fix_changed}" | cut -c 3- | paste -s -d ' ' -)" >&2
+      hook_fix_hook_changes=$((hook_fix_hook_changes + 1))
+      if [ "${hook_fix_hook_changes}" -gt "${hook_fix_attempts}" ]; then
+        echo "${SCRIPT_NAME}: the hooks changed files each of ${hook_fix_attempts} times that they rejected the commit in $(pwd); all of their changes are staged" >&2
+        return 1
+      fi
       continue
     fi
     hook_fix_attempt=$((hook_fix_attempt + 1))
@@ -1921,8 +1947,21 @@ $(tail -n 100 "${hook_fix_log}")"
       agent_todo_snapshot "${hook_fix_todo_snapshot}"
     fi
     # A hook can create files that git ignores, such as build output, so the
-    # files that git ignores are compared only across the agent's run.
-    hook_fix_ignored="$(hook_fix_files ignored_files)"
+    # files that git ignores are compared only across the agent's run.  Each
+    # one is listed, even in a directory that git ignores entirely, so that
+    # a file that the agent creates there is found.
+    if ! hook_fix_ignored="$(hook_fix_files ignored_each_file)"; then
+      echo "${SCRIPT_NAME}: cannot list the ignored files of $(pwd)" >&2
+      return 1
+    fi
+    # A file that is not tracked, and that the agent changes, is found by its
+    # status-change time, which is later than the time of this marker.  The
+    # marker is in the git directory, which the agent cannot write.
+    if ! hook_fix_marker="$(git rev-parse --path-format=absolute --git-path manage-git-branches-hook-fix-marker)" \
+      || ! : > "${hook_fix_marker}"; then
+      echo "${SCRIPT_NAME}: cannot create a file in the git directory of $(pwd)" >&2
+      return 1
+    fi
     echo "${SCRIPT_NAME}: asking ${hook_fix_with} to fix what the ${hook_fix_hook} hook rejected in $(pwd) (attempt ${hook_fix_attempt} of ${hook_fix_attempts})" >&2
     run_agent "${hook_fix_with}" "${hook_fix_prompt}"
     hook_fix_agent_status=$?
@@ -1961,8 +2000,21 @@ $(tail -n 100 "${hook_fix_log}")"
     fi
     if ! hook_fix_now_untracked="$(hook_fix_files untracked_files)" \
       || [ "${hook_fix_now_untracked}" != "${hook_fix_untracked}" ] \
-      || [ "$(hook_fix_files ignored_files)" != "${hook_fix_ignored}" ]; then
+      || ! hook_fix_now_ignored="$(hook_fix_files ignored_each_file)" \
+      || [ "${hook_fix_now_ignored}" != "${hook_fix_ignored}" ]; then
+      rm -f -- "${hook_fix_marker}"
       echo "${SCRIPT_NAME}: ${hook_fix_with} created or deleted a file in $(pwd)" >&2
+      return 1
+    fi
+    if ! hook_fix_touched="$(hook_fix_untracked_changes "${hook_fix_marker}")"; then
+      rm -f -- "${hook_fix_marker}"
+      echo "${SCRIPT_NAME}: cannot find the files that ${hook_fix_with} changed in $(pwd)" >&2
+      return 1
+    fi
+    rm -f -- "${hook_fix_marker}"
+    if [ -n "${hook_fix_touched}" ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with} changed files that git does not track in $(pwd):" \
+        "$(printf '%s\n' "${hook_fix_touched}" | paste -s -d ' ' -)" >&2
       return 1
     fi
     hook_fix_changed="$(hook_fix_changes)"
@@ -1970,11 +2022,12 @@ $(tail -n 100 "${hook_fix_log}")"
       echo "${SCRIPT_NAME}: ${hook_fix_with} did not fix what the ${hook_fix_hook} hook rejected in $(pwd); it changed nothing" >&2
       return 1
     fi
-    if ! hook_fix_refusal="$(hook_fix_refusals "${hook_fix_changed}" "${hook_fix_log}" "${hook_fix_hooks_dir}")"; then
+    if ! hook_fix_refusal="$(printf '%s\n' "${hook_fix_output_text}" \
+      | hook_fix_refusals "${hook_fix_changed}" "${hook_fix_hooks_dir}")"; then
       printf '%s\n' "${hook_fix_refusal}" | sed -e "s/^/${SCRIPT_NAME}: ${hook_fix_with} /" >&2
       return 1
     fi
-    if ! git add -u; then
+    if ! git add -u || ! hook_fix_index="$(git write-tree)"; then
       echo "${SCRIPT_NAME}: cannot stage the changes of ${hook_fix_with} in $(pwd)" >&2
       return 1
     fi
@@ -1986,7 +2039,7 @@ $(tail -n 100 "${hook_fix_log}")"
 }
 
 ## Usage: hook_fix_files COMMAND
-## Prints the output of COMMAND, `untracked_files` or `ignored_files`,
+## Prints the output of COMMAND, `untracked_files` or `ignored_each_file`,
 ## without the lines that name AGENT-TODO.md, to which the agent or another
 ## program can append entries, or a file in ${fix_log_dir}, which is not part
 ## of a fix (see `without_fix_log_dir`).  Returns the exit status of COMMAND.
@@ -1996,15 +2049,143 @@ hook_fix_files() {
   return 0
 }
 
-## Usage: hook_fix_refusals CHANGES LOG HOOKS
+## Usage: ignored_each_file
+## Prints, one per line, each file of the working tree that git ignores,
+## including each file in a directory that git ignores entirely, which
+## `ignored_files` prints as a single line.  `print_nul_lines` turns each
+## newline within a pathname into the byte 001.  Returns the exit status of
+## `git ls-files`.
+ignored_each_file() {
+  print_nul_lines git ls-files -z --others --ignored --exclude-standard
+}
+
+## Usage: hook_fix_untracked_changes MARKER
+## Prints, one per line, each file of the working tree, other than a
+## directory, that git does not track and whose status changed -- by a
+## write, a rename, or a change of its permissions -- after the file MARKER
+## was last modified, without AGENT-TODO.md and the files in ${fix_log_dir}
+## (see `hook_fix_files`).  So it finds a change that an AI agent made to an
+## existing file that git ignores or does not track, which a hook might read
+## or run; it also finds a change that another program made meanwhile.  The
+## status-change time, unlike the modification time, cannot be set back.  It
+## does not look in `.git`.  Returns 1 if it cannot search the working tree.
+hook_fix_untracked_changes() {
+  hfuc_found="$(print_nul_lines find . -path ./.git -prune -o ! -type d -cnewer "$1" -print0)" || return 1
+  if [ -z "${hfuc_found}" ]; then
+    return 0
+  fi
+  hfuc_tracked="$(print_nul_lines git ls-files -z)" || return 1
+  # A line that is a control-A character ends the tracked files; no
+  # pathname is such a line, as `print_nul_lines` prints it.
+  printf '%s\n' "${hfuc_tracked}" "$(printf '\001')" "${hfuc_found}" \
+    | awk '
+      $0 == "\001" { found = 1; next }
+      !found { tracked[$0] = 1; next }
+      { sub(/^\.\//, "") }
+      !($0 in tracked)' \
+    | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir
+}
+
+## Usage: hook_link_targets
+## Prints, one per line, the pathname relative to the top level of the
+## working tree of each file in the working tree to which a hook is a
+## symbolic link, and of each link in the working tree that leads to it.  Git
+## runs the file that a link leads to, so an agent's change to that file is a
+## change to the hook.  The current directory must be the top level of the
+## working tree.
+hook_link_targets() {
+  hlt_hooks="$(git rev-parse --path-format=absolute --git-path hooks)" || return 0
+  if [ ! -d "${hlt_hooks}" ]; then
+    return 0
+  fi
+  hlt_top="$(pwd -P)"
+  for hlt_hook in "${hlt_hooks}"/*; do
+    hlt_path="${hlt_hook}"
+    # A loop of links ends after 40 links, as the kernel's resolution does.
+    hlt_count=0
+    while [ -L "${hlt_path}" ] && [ "${hlt_count}" -lt 40 ]; do
+      hlt_count=$((hlt_count + 1))
+      hlt_target="$(readlink -- "${hlt_path}")" || break
+      case "${hlt_target}" in
+        /*) hlt_path="${hlt_target}" ;;
+        *) hlt_path="$(dirname -- "${hlt_path}")/${hlt_target}" ;;
+      esac
+      # The directory of the link's target can itself be reached through a
+      # link.
+      hlt_dir="$(physical_path "$(dirname -- "${hlt_path}")" 2> /dev/null)" || break
+      hlt_path="${hlt_dir%/}/$(basename -- "${hlt_path}")"
+      case "${hlt_path}" in
+        "${hlt_top}/"*) printf '%s\n' "${hlt_path#"${hlt_top}"/}" ;;
+      esac
+    done
+  done
+}
+
+## Usage: hook_output_names PATHNAME
+## Returns 0 if standard input, the output of the hooks, names PATHNAME, a
+## pathname relative to the top level of the working tree, and 1 otherwise.
+## The output names it if it contains PATHNAME as a complete pathname, not
+## part of a longer one, so that "docs/lint.txt" does not name "lint.txt".
+## PATHNAME can be preceded by "./" or by the absolute pathname of the top
+## level and "/", and followed by a suffix such as ":41:81", as in
+## "docs/lint.txt:41:81", or by a period that ends a sentence.  The
+## characters that delimit a pathname are white space, quotation marks,
+## brackets, and the characters of ":;,=|".
+hook_output_names() {
+  HOOK_OUTPUT_NAME="$1" HOOK_OUTPUT_TOP="$(pwd)" HOOK_OUTPUT_TOP_P="$(pwd -P)" awk '
+    function delimiter(c) {
+      return c == "" || index(" \t\r\"\047`(){}[]<>:;,=|", c) > 0
+    }
+    BEGIN {
+      name = ENVIRON["HOOK_OUTPUT_NAME"]
+      if (name == "") {
+        exit
+      }
+      prefix[1] = ""
+      prefix[2] = "./"
+      prefix[3] = ENVIRON["HOOK_OUTPUT_TOP"] "/"
+      prefix[4] = ENVIRON["HOOK_OUTPUT_TOP_P"] "/"
+    }
+    {
+      # Each occurrence of name, at position p of the line.
+      p = 0
+      while ((i = index(substr($0, p + 1), name)) > 0) {
+        p += i
+        after = substr($0, p + length(name), 1)
+        if (after == ".") {
+          after = substr($0, p + length(name) + 1, 1)
+          if (after != "" && after != " " && after != "\t") {
+            continue
+          }
+        } else if (!delimiter(after)) {
+          continue
+        }
+        for (k = 1; k <= 4; k++) {
+          start = p - length(prefix[k])
+          if (start >= 1 && substr($0, start, length(prefix[k])) == prefix[k] \
+            && (start == 1 || delimiter(substr($0, start - 1, 1)))) {
+            named = 1
+            exit
+          }
+        }
+      }
+    }
+    END { exit !named }'
+}
+
+## Usage: hook_fix_refusals CHANGES HOOKS
 ## Prints, one per line, the reasons to reject the changes CHANGES, as
 ## `hook_fix_changes` prints them, that an AI agent made to fix what a hook
 ## rejected, such as "changed sub/x.txt, which the output of the hooks does
-## not name".  LOG is the file of the output of the hooks that the agent
-## read, and HOOKS is the directory of hooks in the working tree, as
-## `working_tree_hooks` prints it, or empty.  Returns 1 if it prints a reason,
-## and 0 otherwise.
+## not name".  Standard input is the output of the hooks that the agent
+## read, as the script saved it before the agent ran, so that the agent
+## cannot change it.  HOOKS is the directory of hooks in the working tree, as
+## `working_tree_hooks` prints it, or empty.  A change to a file to which a
+## hook links (see `hook_link_targets`) is rejected too.  Returns 1 if it
+## prints a reason, and 0 otherwise.
 hook_fix_refusals() {
+  hook_refusals_output="$(cat)"
+  hook_refusals_targets="$(hook_link_targets)"
   printf '%s\n' "$1" | {
     hook_refusals_status=0
     while IFS= read -r hook_refusals_line; do
@@ -2019,14 +2200,19 @@ hook_fix_refusals() {
           hook_refusals_reason="changed ${hook_refusals_file}, which configures the hooks"
           ;;
       esac
-      if [ "$3" = . ]; then
+      if [ "$2" = . ]; then
         hook_refusals_reason="changed ${hook_refusals_file}, in the directory of hooks"
-      elif [ -n "$3" ]; then
+      elif [ -n "$2" ]; then
         case "${hook_refusals_file}" in
-          "$3"/*) hook_refusals_reason="changed ${hook_refusals_file}, a hook" ;;
+          "$2"/*) hook_refusals_reason="changed ${hook_refusals_file}, a hook" ;;
         esac
       fi
-      if [ -z "${hook_refusals_reason}" ] && ! grep -F -q -e "${hook_refusals_file}" -- "$2"; then
+      if [ -n "${hook_refusals_targets}" ] \
+        && printf '%s\n' "${hook_refusals_targets}" | grep -F -x -q -e "${hook_refusals_file}"; then
+        hook_refusals_reason="changed ${hook_refusals_file}, to which a hook links"
+      fi
+      if [ -z "${hook_refusals_reason}" ] \
+        && ! printf '%s\n' "${hook_refusals_output}" | hook_output_names "${hook_refusals_file}"; then
         hook_refusals_reason="changed ${hook_refusals_file}, which the output of the hooks does not name"
       fi
       if [ -n "${hook_refusals_reason}" ]; then
