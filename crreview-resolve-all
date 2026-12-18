@@ -93,6 +93,16 @@
 # changes to tracked files, because the session's commits could include
 # them.
 #
+# `crreview-resolve --print-comments`, which the skill runs, refuses to run
+# if an earlier run of `crreview-resolve` left commits in the directory that
+# it did not push, as when its checks rejected them or it stopped first.
+# Before such a session, this command checks those commits as
+# `crreview-resolve` checks commits before it pushes them, and builds them
+# and runs the pre-commit hooks on them as it does for the session's commits
+# (see below).  If they pass, it pushes them, and the session runs.
+# Otherwise, it pushes nothing, runs no session, and appends an entry that
+# says why to the file AGENT-TODO.md of the directory.
+#
 # The session can also edit the directories of the related pull requests.
 # Before the session, this command pulls each related directory's branch
 # from the branch that `git push` there pushes to, merging rather than
@@ -659,11 +669,13 @@ remove_sandbox_overlays() {
 # and run its pre-commit hooks with `prek` on the files that the session's
 # commits and any earlier unpushed commits changed, if prek is on the PATH and the directory has a
 # configuration file for it.  The file $1 lists the session's working copy
-# directories, as run_skill writes ${skill_wcs}, and run_skill has recorded
-# each one's commit before the session.  Write, to the file $2, the output
-# of each build and each run of the hooks that failed, after a line that
-# says what failed and where.  Return 0 if every build and every run of the
-# hooks succeeded, and 1 otherwise.
+# directories, as run_skill writes ${skill_wcs}.  The commit of the Nth
+# directory before the commits to check, such as the commit before the
+# session, is in the file whose name is $3 followed by N, or, if $3 is not
+# given, in the file ${work}/skill-start-N, where run_skill records it.
+# Write, to the file $2, the output of each build and each run of the hooks
+# that failed, after a line that says what failed and where.  Return 0 if
+# every build and every run of the hooks succeeded, and 1 otherwise.
 build_skill_commits() {
   : > "$2" || return 1
   build_status=0
@@ -673,7 +685,7 @@ build_skill_commits() {
   # shellcheck disable=SC2094 # The loop reads $1 and writes other files.
   while IFS="${tab}" read -r _ build_wc <&3; do
     build_n=$((build_n + 1))
-    build_start="$(cat "${work}/skill-start-${build_n}")"
+    build_start="$(cat "${3:-${work}/skill-start-}${build_n}")"
     if [ "$(git -C "${build_wc}" rev-parse HEAD)" = "${build_start}" ]; then
       continue
     fi
@@ -759,6 +771,115 @@ cd $(shell_word "$1") && claude --resume $2
     && append_agent_note "$(agent_todo_path)" "Fix the build or hooks after addressing CodeRabbit comments" \
       "${note_text}" \
     && echo "${SCRIPT_NAME}: noted the failure in $(agent_todo_path)")
+}
+
+# Return 0 if an earlier run of `crreview-resolve` left commits in the
+# working copy directory $1 that it did not push, as when its checks
+# rejected them or it stopped before the push:  if the file
+# crreview-resolve-unchecked in the git directory, which that run records
+# and removes after it pushes, exists, and the branch that `git push`
+# pushes to does not contain HEAD.  `crreview-resolve --print-comments`
+# refuses to run then.  Return 1 otherwise.
+leftover_commits_pending() {
+  leftover_git="$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null)" || return 1
+  [ -e "${leftover_git}/crreview-resolve-unchecked" ] \
+    && ! git -C "$1" merge-base --is-ancestor HEAD '@{push}' > /dev/null 2>&1
+}
+
+# Check the commits that an earlier run of `crreview-resolve` left in the
+# working copy directory $1 without pushing them (see
+# leftover_commits_pending), and push them if the checks pass.  The
+# commits are those that the branch that `git push` pushes to lacks, which
+# can also include the user's own commits.  The checks are those that
+# `crreview-resolve` makes before it pushes:  that the commits change no
+# configuration file of git, of CI, of hooks, or of AI agents, add or change
+# no submodule, and add no ignored file.  Then, if bubblewrap can make the
+# sandbox of sandboxed_run, the commits must build and pass the pre-commit
+# hooks, as build_skill_commits checks them.  If the commits were pushed,
+# remove the file crreview-resolve-unchecked and return 0.  Otherwise, print
+# a diagnostic, append an entry that says why to the file AGENT-TODO.md in
+# $1, and return 1.  The caller must have called disable_git_hooks, because
+# a hook, such as the pre-push hook, could run code that the earlier session
+# wrote.
+push_leftover_commits() {
+  echo "${SCRIPT_NAME}: an earlier run of crreview-resolve left commits in $1" \
+    "that it did not push; checking them"
+  if ! leftover_base="$(git -C "$1" merge-base '@{push}' HEAD 2> /dev/null)"; then
+    note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot find the commit that they start after, because the branch that \`git push\` pushes to is unknown or shares no history with HEAD."
+    return 1
+  fi
+  # Pushing CI or hook configuration runs it, pushing agent configuration or
+  # instructions steers later agent sessions, .lfsconfig directs where the
+  # push sends large files, and editing a .gitignore file could un-ignore a
+  # file that the check below would otherwise catch.  The list is that of
+  # `crreview-resolve`.  Each git command writes to a file, rather than to a
+  # pipe, so that a failure of the command, whose output would otherwise look
+  # like a pass of the check, rejects the commits.
+  if ! git -C "$1" diff -z --name-only --no-renames "${leftover_base}" HEAD \
+    > "${work}/leftover-changed" \
+    || ! git -C "$1" diff --raw --no-renames "${leftover_base}" HEAD \
+      > "${work}/leftover-raw" \
+    || ! git -C "$1" diff -z --name-only --no-renames --diff-filter=A "${leftover_base}" HEAD \
+      > "${work}/leftover-added"; then
+    note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot list the files that they change."
+    return 1
+  fi
+  if leftover_files="$(tr '\0' '\n' < "${work}/leftover-changed" \
+    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$')"; then
+    note_leftover_failure "$1" "They change these configuration files, which a person must check:  $(printf '%s' "${leftover_files}" | tr '\n' ' ')"
+    return 1
+  fi
+  if grep -q -E '^:(160000 [0-7]+|[0-7]+ 160000) ' "${work}/leftover-raw"; then
+    note_leftover_failure "$1" "They add or change a submodule, which a person must check."
+    return 1
+  fi
+  # `git check-ignore` exits with status 1 if it reports no file.
+  git -C "$1" check-ignore -z --no-index --stdin < "${work}/leftover-added" \
+    > "${work}/leftover-ignored"
+  case $? in
+    0)
+      note_leftover_failure "$1" "They add these files, which git ignores:  $(tr '\0' ' ' < "${work}/leftover-ignored")"
+      return 1
+      ;;
+    1) ;;
+    *)
+      note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot check whether they add files that git ignores."
+      return 1
+      ;;
+  esac
+  if sandbox_usable; then
+    printf 'self\t%s\n' "$1" > "${work}/leftover-wcs" \
+      && printf '%s\n' "${leftover_base}" > "${work}/leftover-start-1" || return 1
+    if ! build_skill_commits "${work}/leftover-wcs" "${work}/leftover-build-log" "${work}/leftover-start-"; then
+      leftover_log="$(git -C "$1" rev-parse --absolute-git-dir)/crreview-resolve-all-build.log" \
+        && cp -- "${work}/leftover-build-log" "${leftover_log}" \
+        || leftover_log="(not saved)"
+      note_leftover_failure "$1" "The build or the pre-commit hooks fail for them; the output is in ${leftover_log}."
+      return 1
+    fi
+  fi
+  if ! push_working_copy "$1"; then
+    note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot push them, and its output says why.  For example, the branch that \`git push\` pushes to can have commits that the local branch lacks; then pull them first."
+    return 1
+  fi
+  # Remove the record, as `crreview-resolve` does after it pushes.  If the
+  # record stayed, a later run of this command would take the user's own
+  # unpushed commits for leftovers and push them.
+  rm -f -- "$(git -C "$1" rev-parse --absolute-git-dir)/crreview-resolve-unchecked"
+  echo "${SCRIPT_NAME}: pushed the commits that an earlier run of crreview-resolve left in $1"
+}
+
+# Print a diagnostic that says that the commits that an earlier run of
+# `crreview-resolve` left in the working copy directory $1 are not pushed,
+# for the reason $2, a sentence such as "They add or change a submodule.",
+# and append an entry that says the same to the file AGENT-TODO.md in $1.
+note_leftover_failure() {
+  echo "${SCRIPT_NAME}: not pushing the commits that an earlier run of" \
+    "crreview-resolve left in $1, nor running the session there:  $2"
+  (CDPATH='' cd -- "$1" \
+    && append_agent_note "$(agent_todo_path)" "Check the commits that crreview-resolve did not push" \
+      "An earlier run of \`crreview-resolve\` left commits in $1 that it did not push, and \`${SCRIPT_NAME}\` did not push them either.  $2  Check them, and push them or remove them; until then, \`crreview-resolve --print-comments\` refuses to run." \
+    && echo "${SCRIPT_NAME}: noted the commits in $(agent_todo_path)")
 }
 
 # Run the crreview-resolve skill in a non-interactive Claude Code session in
@@ -863,6 +984,12 @@ run_skill() {
       return 1
     fi
   done < "${work}/skill-git-dirs"
+  # `crreview-resolve --print-comments`, which the session runs, refuses to
+  # run after an earlier run left commits that it did not push.
+  if leftover_commits_pending "${skill_dir}" \
+    && ! (disable_git_hooks && push_leftover_commits "${skill_dir}"); then
+    return 1
+  fi
   if ! printf '#!/bin/sh\nexec %s %s "$@"\n' \
     "$(shell_word "${SCRIPT_DIR}/crreview-resolve-all-git")" \
     "$(shell_word "${work}/skill-git-dirs")" > "${skill_git}" \
@@ -1185,18 +1312,59 @@ finish_skill() {
 
 # Push the branch of the working copy directory $1 to the branch that
 # `git push` there pushes to, unless that branch already contains it.
-# Return 1, after printing a diagnostic, if the push fails.
+# Before the push, upload the branch's Git LFS objects, as push_lfs_objects
+# does.  Return 1, after printing a diagnostic, if the upload or the push
+# fails.
 push_working_copy() {
   if git -C "$1" merge-base --is-ancestor HEAD '@{push}' > /dev/null 2>&1; then
     return 0
   fi
   if ! push_branch="$(git -C "$1" symbolic-ref --quiet --short HEAD)" \
     || ! push_destination "$1" "${push_branch}" \
+    || ! push_lfs_objects "$1" "${push_destination_remote}" "${push_branch}" \
     || ! git -C "$1" push --quiet "${push_destination_remote}" \
       "${push_branch}:refs/heads/${push_destination_branch}" < /dev/null; then
     echo "${SCRIPT_NAME}: cannot push the branch of $1"
     return 1
   fi
+}
+
+# Upload to the remote $2 the Git LFS objects of the branch $3 of the working
+# copy directory $1, with `git lfs push`, if Git LFS stores a file that the
+# commits change that the branch that `git push` pushes to lacks (or any
+# file of HEAD, if that branch is unknown).  Git LFS's pre-push hook would
+# upload them, but the caller of push_working_copy disables hooks, as
+# `crreview-resolve` does, which uploads them in the same way.  Return 1,
+# after printing a diagnostic, if Git LFS stores such a file but is not
+# installed, or if a git command fails.
+push_lfs_objects() {
+  if lfs_base="$(git -C "$1" merge-base '@{push}' HEAD 2> /dev/null)"; then
+    git -C "$1" diff -z --name-only --no-renames --diff-filter=d "${lfs_base}" HEAD \
+      > "${work}/lfs-files"
+  else
+    git -C "$1" ls-tree -r -z --name-only HEAD > "${work}/lfs-files"
+  fi
+  lfs_status="$?"
+  # `git check-attr` consults every source of attributes, not only the
+  # .gitattributes files.  Its output is each file name, "filter", and the
+  # value, each followed by a NUL.  Each git command writes to a file, rather
+  # than to a pipe, so that its failure is not taken for the absence of Git
+  # LFS files.
+  if [ "${lfs_status}" -ne 0 ] \
+    || ! git -C "$1" check-attr -z --stdin filter < "${work}/lfs-files" \
+      > "${work}/lfs-attributes"; then
+    echo "${SCRIPT_NAME}: cannot determine whether Git LFS stores a file of $1"
+    return 1
+  fi
+  if ! tr '\0' '\n' < "${work}/lfs-attributes" | grep -q -x lfs; then
+    return 0
+  fi
+  if ! command -v git-lfs > /dev/null; then
+    echo "${SCRIPT_NAME}: the repository in $1 uses Git LFS, which is not" \
+      "installed; push manually after installing it"
+    return 1
+  fi
+  git -C "$1" lfs push "$2" "$3" < /dev/null
 }
 
 # Merge the branch of the working copy directory $2 into that of the
