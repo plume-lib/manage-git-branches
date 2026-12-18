@@ -160,7 +160,12 @@ The commands are:
   resolve yourself.  If the build fails, and TO_DIR's branch has a merge
   that neither its remote branches nor those of FROM_DIR's branch contain,
   such as the one that it just made, it asks the agent to fix the build, up
-  to 3 times, and commits the fix.  `--no-llm` turns off the agent;
+  to 3 times, and commits the fix.  If a hook, such as a prek hook that
+  runs a linter, rejects the commit of a merge, and no formatter in the hook
+  fixes what it rejected, it gives the hooks' output to the agent, which can
+  change only the files that the output names, other than the hooks'
+  configuration; it asks the agent up to 3 times, and then commits the
+  merge.  `--no-llm` turns off the agent;
   `--llm`, `--claude` (the default), and `--codex` turn it on.
 
   If the agent fails without changing anything, as when its service is
