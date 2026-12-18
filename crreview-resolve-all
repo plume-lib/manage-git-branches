@@ -735,11 +735,12 @@ leftover_commits_pending() {
 # configuration file of git, of CI, of hooks, or of AI agents, add or change
 # no submodule, and add no ignored file.  Then, if bubblewrap can make the
 # sandbox of sandboxed_run, the commits must build and pass the pre-commit
-# hooks, as build_skill_commits checks them.  Return 0 if the commits were
-# pushed.  Otherwise, print a diagnostic, append an entry that says why to
-# the file AGENT-TODO.md in $1, and return 1.  The caller must have called
-# disable_git_hooks, because a hook, such as the pre-push hook, could run
-# code that the earlier session wrote.
+# hooks, as build_skill_commits checks them.  If the commits were pushed,
+# remove the file crreview-resolve-unchecked and return 0.  Otherwise, print
+# a diagnostic, append an entry that says why to the file AGENT-TODO.md in
+# $1, and return 1.  The caller must have called disable_git_hooks, because
+# a hook, such as the pre-push hook, could run code that the earlier session
+# wrote.
 push_leftover_commits() {
   echo "${SCRIPT_NAME}: an earlier run of crreview-resolve left commits in $1" \
     "that it did not push; checking them"
@@ -751,24 +752,41 @@ push_leftover_commits() {
   # instructions steers later agent sessions, .lfsconfig directs where the
   # push sends large files, and editing a .gitignore file could un-ignore a
   # file that the check below would otherwise catch.  The list is that of
-  # `crreview-resolve`.
-  if leftover_files="$(git -C "$1" diff -z --name-only --no-renames "${leftover_base}" HEAD \
-    | tr '\0' '\n' \
+  # `crreview-resolve`.  Each git command writes to a file, rather than to a
+  # pipe, so that a failure of the command, whose output would otherwise look
+  # like a pass of the check, rejects the commits.
+  if ! git -C "$1" diff -z --name-only --no-renames "${leftover_base}" HEAD \
+    > "${work}/leftover-changed" \
+    || ! git -C "$1" diff --raw --no-renames "${leftover_base}" HEAD \
+      > "${work}/leftover-raw" \
+    || ! git -C "$1" diff -z --name-only --no-renames --diff-filter=A "${leftover_base}" HEAD \
+      > "${work}/leftover-added"; then
+    note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot list the files that they change."
+    return 1
+  fi
+  if leftover_files="$(tr '\0' '\n' < "${work}/leftover-changed" \
     | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$')"; then
     note_leftover_failure "$1" "They change these configuration files, which a person must check:  $(printf '%s' "${leftover_files}" | tr '\n' ' ')"
     return 1
   fi
-  if git -C "$1" diff --raw --no-renames "${leftover_base}" HEAD \
-    | grep -q -E '^:(160000 [0-7]+|[0-7]+ 160000) '; then
+  if grep -q -E '^:(160000 [0-7]+|[0-7]+ 160000) ' "${work}/leftover-raw"; then
     note_leftover_failure "$1" "They add or change a submodule, which a person must check."
     return 1
   fi
-  if leftover_ignored="$(git -C "$1" diff -z --name-only --no-renames --diff-filter=A "${leftover_base}" HEAD \
-    | git -C "$1" check-ignore -z --no-index --stdin | tr '\0' ' ')" \
-    && [ -n "${leftover_ignored}" ]; then
-    note_leftover_failure "$1" "They add these files, which git ignores:  ${leftover_ignored}"
-    return 1
-  fi
+  # `git check-ignore` exits with status 1 if it reports no file.
+  git -C "$1" check-ignore -z --no-index --stdin < "${work}/leftover-added" \
+    > "${work}/leftover-ignored"
+  case $? in
+    0)
+      note_leftover_failure "$1" "They add these files, which git ignores:  $(tr '\0' ' ' < "${work}/leftover-ignored")"
+      return 1
+      ;;
+    1) ;;
+    *)
+      note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot check whether they add files that git ignores."
+      return 1
+      ;;
+  esac
   if sandbox_usable; then
     printf 'self\t%s\n' "$1" > "${work}/leftover-wcs" \
       && printf '%s\n' "${leftover_base}" > "${work}/leftover-start-1" || return 1
@@ -781,6 +799,10 @@ push_leftover_commits() {
     fi
   fi
   push_working_copy "$1" || return 1
+  # Remove the record, as `crreview-resolve` does after it pushes.  If the
+  # record stayed, a later run of this command would take the user's own
+  # unpushed commits for leftovers and push them.
+  rm -f -- "$(git -C "$1" rev-parse --absolute-git-dir)/crreview-resolve-unchecked"
   echo "${SCRIPT_NAME}: pushed the commits that an earlier run of crreview-resolve left in $1"
 }
 

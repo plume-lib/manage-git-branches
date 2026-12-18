@@ -1042,6 +1042,9 @@ esac
 if [ "$(git -C "${work}/remote/someone/proj" show dependent:leftover.txt 2> /dev/null)" != "A leftover fix" ]; then
   fail "the leftover commits that pass the checks are not pushed: ${output}"
 fi
+if [ -e "${dependent_git}/crreview-resolve-unchecked" ]; then
+  fail "the record of the earlier run's leftover commits remains after their push"
+fi
 if ! grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
   fail "the session did not run after the leftover commits were pushed: $(cat "${work}/claude.log")"
 fi
