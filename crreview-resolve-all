@@ -93,6 +93,16 @@
 # changes to tracked files, because the session's commits could include
 # them.
 #
+# `crreview-resolve --print-comments`, which the skill runs, refuses to run
+# if an earlier run of `crreview-resolve` left commits in the directory that
+# it did not push, as when its checks rejected them or it stopped first.
+# Before such a session, this command checks those commits as
+# `crreview-resolve` checks commits before it pushes them, and builds them
+# and runs the pre-commit hooks on them as it does for the session's commits
+# (see below).  If they pass, it pushes them, and the session runs.
+# Otherwise, it pushes nothing, runs no session, and appends an entry that
+# says why to the file AGENT-TODO.md of the directory.
+#
 # The session can also edit the directories of the related pull requests.
 # Before the session, this command pulls each related directory's branch
 # from the branch that `git push` there pushes to, merging rather than
@@ -607,11 +617,13 @@ remove_sandbox_overlays() {
 # and run its pre-commit hooks with `prek` on the files that the session's
 # commits changed, if prek is on the PATH and the directory has a
 # configuration file for it.  The file $1 lists the session's working copy
-# directories, as run_skill writes ${skill_wcs}, and run_skill has recorded
-# each one's commit before the session.  Write, to the file $2, the output
-# of each build and each run of the hooks that failed, after a line that
-# says what failed and where.  Return 0 if every build and every run of the
-# hooks succeeded, and 1 otherwise.
+# directories, as run_skill writes ${skill_wcs}.  The commit of the Nth
+# directory before the commits to check, such as the commit before the
+# session, is in the file whose name is $3 followed by N, or, if $3 is not
+# given, in the file ${work}/skill-start-N, where run_skill records it.
+# Write, to the file $2, the output of each build and each run of the hooks
+# that failed, after a line that says what failed and where.  Return 0 if
+# every build and every run of the hooks succeeded, and 1 otherwise.
 build_skill_commits() {
   : > "$2" || return 1
   build_status=0
@@ -621,7 +633,7 @@ build_skill_commits() {
   # shellcheck disable=SC2094 # The loop reads $1 and writes other files.
   while IFS="${tab}" read -r _ build_wc <&3; do
     build_n=$((build_n + 1))
-    build_start="$(cat "${work}/skill-start-${build_n}")"
+    build_start="$(cat "${3:-${work}/skill-start-}${build_n}")"
     if [ "$(git -C "${build_wc}" rev-parse HEAD)" = "${build_start}" ]; then
       continue
     fi
@@ -699,6 +711,90 @@ cd $(shell_word "$1") && claude --resume $2
     && append_agent_note "$(agent_todo_path)" "Fix the build or hooks after addressing CodeRabbit comments" \
       "${note_text}" \
     && echo "${SCRIPT_NAME}: noted the failure in $(agent_todo_path)")
+}
+
+# Return 0 if an earlier run of `crreview-resolve` left commits in the
+# working copy directory $1 that it did not push, as when its checks
+# rejected them or it stopped before the push:  if the file
+# crreview-resolve-unchecked in the git directory, which that run records
+# and removes after it pushes, exists, and the branch that `git push`
+# pushes to does not contain HEAD.  `crreview-resolve --print-comments`
+# refuses to run then.  Return 1 otherwise.
+leftover_commits_pending() {
+  leftover_git="$(git -C "$1" rev-parse --absolute-git-dir 2> /dev/null)" || return 1
+  [ -e "${leftover_git}/crreview-resolve-unchecked" ] \
+    && ! git -C "$1" merge-base --is-ancestor HEAD '@{push}' > /dev/null 2>&1
+}
+
+# Check the commits that an earlier run of `crreview-resolve` left in the
+# working copy directory $1 without pushing them (see
+# leftover_commits_pending), and push them if the checks pass.  The
+# commits are those that the branch that `git push` pushes to lacks, which
+# can also include the user's own commits.  The checks are those that
+# `crreview-resolve` makes before it pushes:  that the commits change no
+# configuration file of git, of CI, of hooks, or of AI agents, add or change
+# no submodule, and add no ignored file.  Then, if bubblewrap can make the
+# sandbox of sandboxed_run, the commits must build and pass the pre-commit
+# hooks, as build_skill_commits checks them.  Return 0 if the commits were
+# pushed.  Otherwise, print a diagnostic, append an entry that says why to
+# the file AGENT-TODO.md in $1, and return 1.  The caller must have called
+# disable_git_hooks, because a hook, such as the pre-push hook, could run
+# code that the earlier session wrote.
+push_leftover_commits() {
+  echo "${SCRIPT_NAME}: an earlier run of crreview-resolve left commits in $1" \
+    "that it did not push; checking them"
+  if ! leftover_base="$(git -C "$1" merge-base '@{push}' HEAD 2> /dev/null)"; then
+    note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot find the commit that they start after, because the branch that \`git push\` pushes to is unknown or shares no history with HEAD."
+    return 1
+  fi
+  # Pushing CI or hook configuration runs it, pushing agent configuration or
+  # instructions steers later agent sessions, .lfsconfig directs where the
+  # push sends large files, and editing a .gitignore file could un-ignore a
+  # file that the check below would otherwise catch.  The list is that of
+  # `crreview-resolve`.
+  if leftover_files="$(git -C "$1" diff -z --name-only --no-renames "${leftover_base}" HEAD \
+    | tr '\0' '\n' \
+    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$')"; then
+    note_leftover_failure "$1" "They change these configuration files, which a person must check:  $(printf '%s' "${leftover_files}" | tr '\n' ' ')"
+    return 1
+  fi
+  if git -C "$1" diff --raw --no-renames "${leftover_base}" HEAD \
+    | grep -q -E '^:(160000 [0-7]+|[0-7]+ 160000) '; then
+    note_leftover_failure "$1" "They add or change a submodule, which a person must check."
+    return 1
+  fi
+  if leftover_ignored="$(git -C "$1" diff -z --name-only --no-renames --diff-filter=A "${leftover_base}" HEAD \
+    | git -C "$1" check-ignore -z --no-index --stdin | tr '\0' ' ')" \
+    && [ -n "${leftover_ignored}" ]; then
+    note_leftover_failure "$1" "They add these files, which git ignores:  ${leftover_ignored}"
+    return 1
+  fi
+  if sandbox_usable; then
+    printf 'self\t%s\n' "$1" > "${work}/leftover-wcs" \
+      && printf '%s\n' "${leftover_base}" > "${work}/leftover-start-1" || return 1
+    if ! build_skill_commits "${work}/leftover-wcs" "${work}/leftover-build-log" "${work}/leftover-start-"; then
+      leftover_log="$(git -C "$1" rev-parse --absolute-git-dir)/crreview-resolve-all-build.log" \
+        && cp -- "${work}/leftover-build-log" "${leftover_log}" \
+        || leftover_log="(not saved)"
+      note_leftover_failure "$1" "The build or the pre-commit hooks fail for them; the output is in ${leftover_log}."
+      return 1
+    fi
+  fi
+  push_working_copy "$1" || return 1
+  echo "${SCRIPT_NAME}: pushed the commits that an earlier run of crreview-resolve left in $1"
+}
+
+# Print a diagnostic that says that the commits that an earlier run of
+# `crreview-resolve` left in the working copy directory $1 are not pushed,
+# for the reason $2, a sentence such as "They add or change a submodule.",
+# and append an entry that says the same to the file AGENT-TODO.md in $1.
+note_leftover_failure() {
+  echo "${SCRIPT_NAME}: not pushing the commits that an earlier run of" \
+    "crreview-resolve left in $1, nor running the session there:  $2"
+  (CDPATH='' cd -- "$1" \
+    && append_agent_note "$(agent_todo_path)" "Check the commits that crreview-resolve did not push" \
+      "An earlier run of \`crreview-resolve\` left commits in $1 that it did not push, and \`${SCRIPT_NAME}\` did not push them either.  $2  Check them, and push them or remove them; until then, \`crreview-resolve --print-comments\` refuses to run." \
+    && echo "${SCRIPT_NAME}: noted the commits in $(agent_todo_path)")
 }
 
 # Run the crreview-resolve skill in a non-interactive Claude Code session in
@@ -803,6 +899,12 @@ run_skill() {
       return 1
     fi
   done < "${work}/skill-git-dirs"
+  # `crreview-resolve --print-comments`, which the session runs, refuses to
+  # run after an earlier run left commits that it did not push.
+  if leftover_commits_pending "${skill_dir}" \
+    && ! (disable_git_hooks && push_leftover_commits "${skill_dir}"); then
+    return 1
+  fi
   if ! printf '#!/bin/sh\nexec %s %s "$@"\n' \
     "$(shell_word "${SCRIPT_DIR}/crreview-resolve-all-git")" \
     "$(shell_word "${work}/skill-git-dirs")" > "${skill_git}" \

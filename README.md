@@ -437,6 +437,12 @@ The commands are:
   the pull request's CI checks the commits.  Then this command pushes the
   commits, merges each fix into the branch of the pull request and into
   the branches of its dependents, and resolves the review threads.
+  If an earlier run of `crreview-resolve` left commits in the directory
+  that it did not push, which makes `crreview-resolve --print-comments`
+  refuse to run, this command first checks those commits as
+  `crreview-resolve` would, builds them and runs the hooks on them in the
+  sandbox, and pushes them; if they fail, it runs no session and says why
+  in `AGENT-TODO.md`.
   A session that writes a question or an error to a file `AGENT-todo.md`
   counts as failed.  Where the session or the steps after it
   fail, this command prints a command that runs the skill in an interactive

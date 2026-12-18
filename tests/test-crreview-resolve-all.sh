@@ -1003,6 +1003,79 @@ else
 fi
 rm -rf "${scan}/proj-branch-wt/Makefile" "${HOME}/secret.txt" "${HOME}/.gradle"
 
+# Commits that an earlier run of crreview-resolve left without pushing them,
+# which make `crreview-resolve --print-comments` refuse to run, are checked,
+# built, and pushed before the session, or else reported in AGENT-TODO.md,
+# with no session.  The Makefile of the directory of the session fails if
+# leftover.txt says "broken".
+dependent_dir="${scan}/proj-branch-dependent-refuses"
+dependent_git="$(git -C "${dependent_dir}" rev-parse --absolute-git-dir)"
+printf 'all:\n\t@if grep -q broken leftover.txt 2> /dev/null; then echo "leftover.txt is broken" >&2; exit 1; fi\n' \
+  > "${dependent_dir}/Makefile"
+pushed_dependent="$(git -C "${work}/remote/someone/proj" rev-parse dependent)"
+# `crreview-resolve` and this command find the unpushed commits through
+# the branch that `git push` pushes to, which is the upstream branch here.
+git -C "${dependent_dir}" fetch -q origin
+git -C "${dependent_dir}" branch -q --set-upstream-to=origin/dependent
+# Usage: leave_commit FILE CONTENTS
+# Commits FILE, whose contents are CONTENTS, in ${dependent_dir}, as an
+# earlier run of crreview-resolve that did not push would leave it.
+leave_commit() {
+  printf '%s\n' "$2" > "${dependent_dir}/$1"
+  git -C "${dependent_dir}" add "$1"
+  git -C "${dependent_dir}" commit -q -m "Leftover commit of $1"
+  git -C "${dependent_dir}" rev-parse HEAD~ > "${dependent_git}/crreview-resolve-unchecked"
+}
+
+# Leftover commits that pass the checks are pushed, and the session runs.
+leave_commit leftover.txt "A leftover fix"
+: > "${work}/claude.log"
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+if [ "${run_status}" -ne 0 ]; then
+  fail "the exit status is ${run_status}, not 0, although the leftover commits pass the checks: ${output}"
+fi
+case "${output}" in
+  *"pushed the commits that an earlier run of crreview-resolve left in ${dependent_dir}"*) ;;
+  *) fail "the output does not report the pushed leftover commits: ${output}" ;;
+esac
+if [ "$(git -C "${work}/remote/someone/proj" show dependent:leftover.txt 2> /dev/null)" != "A leftover fix" ]; then
+  fail "the leftover commits that pass the checks are not pushed: ${output}"
+fi
+if ! grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
+  fail "the session did not run after the leftover commits were pushed: $(cat "${work}/claude.log")"
+fi
+pushed_dependent="$(git -C "${work}/remote/someone/proj" rev-parse dependent)"
+
+# Leftover commits that change a hook's configuration, or that do not build,
+# are not pushed, no session runs, and AGENT-TODO.md says why.
+for leftover in "prek.toml:# A hook:change these configuration files" \
+  "leftover.txt:A broken fix:The build or the pre-commit hooks fail"; do
+  leftover_file="${leftover%%:*}"
+  leftover_rest="${leftover#*:}"
+  leave_commit "${leftover_file}" "${leftover_rest%%:*}"
+  : > "${work}/claude.log"
+  output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+  run_status="$?"
+  if [ "${run_status}" -ne 1 ]; then
+    fail "the exit status is ${run_status}, not 1, although the leftover commit of ${leftover_file} fails a check: ${output}"
+  fi
+  if [ "$(git -C "${work}/remote/someone/proj" rev-parse dependent)" != "${pushed_dependent}" ]; then
+    fail "the leftover commit of ${leftover_file}, which fails a check, was pushed"
+  fi
+  if grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
+    fail "the session ran although the leftover commit of ${leftover_file} fails a check"
+  fi
+  case "$(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" in
+    *"## Check the commits that crreview-resolve did not push (crreview-resolve-all, "*"${leftover_rest#*:}"*) ;;
+    *) fail "AGENT-TODO.md does not report the leftover commit of ${leftover_file}: $(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" ;;
+  esac
+  rm -f "${dependent_dir}/AGENT-TODO.md"
+  git -C "${dependent_dir}" reset -q --hard "${pushed_dependent}"
+done
+git -C "${dependent_dir}" branch -q --unset-upstream
+rm -f "${dependent_dir}/Makefile" "${dependent_git}/crreview-resolve-unchecked"
+
 # A missing skill is reported as a failure, and claude does not run.
 : > "${work}/claude.log"
 mkdir "${work}/empty-home"
