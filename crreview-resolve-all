@@ -798,7 +798,10 @@ push_leftover_commits() {
       return 1
     fi
   fi
-  push_working_copy "$1" || return 1
+  if ! push_working_copy "$1"; then
+    note_leftover_failure "$1" "\`${SCRIPT_NAME}\` cannot push them, and its output says why.  For example, the branch that \`git push\` pushes to can have commits that the local branch lacks; then pull them first."
+    return 1
+  fi
   # Remove the record, as `crreview-resolve` does after it pushes.  If the
   # record stayed, a later run of this command would take the user's own
   # unpushed commits for leftovers and push them.
@@ -1249,18 +1252,59 @@ finish_skill() {
 
 # Push the branch of the working copy directory $1 to the branch that
 # `git push` there pushes to, unless that branch already contains it.
-# Return 1, after printing a diagnostic, if the push fails.
+# Before the push, upload the branch's Git LFS objects, as push_lfs_objects
+# does.  Return 1, after printing a diagnostic, if the upload or the push
+# fails.
 push_working_copy() {
   if git -C "$1" merge-base --is-ancestor HEAD '@{push}' > /dev/null 2>&1; then
     return 0
   fi
   if ! push_branch="$(git -C "$1" symbolic-ref --quiet --short HEAD)" \
     || ! push_destination "$1" "${push_branch}" \
+    || ! push_lfs_objects "$1" "${push_destination_remote}" "${push_branch}" \
     || ! git -C "$1" push --quiet "${push_destination_remote}" \
       "${push_branch}:refs/heads/${push_destination_branch}" < /dev/null; then
     echo "${SCRIPT_NAME}: cannot push the branch of $1"
     return 1
   fi
+}
+
+# Upload to the remote $2 the Git LFS objects of the branch $3 of the working
+# copy directory $1, with `git lfs push`, if Git LFS stores a file that the
+# commits change that the branch that `git push` pushes to lacks (or any
+# file of HEAD, if that branch is unknown).  Git LFS's pre-push hook would
+# upload them, but the caller of push_working_copy disables hooks, as
+# `crreview-resolve` does, which uploads them in the same way.  Return 1,
+# after printing a diagnostic, if Git LFS stores such a file but is not
+# installed, or if a git command fails.
+push_lfs_objects() {
+  if lfs_base="$(git -C "$1" merge-base '@{push}' HEAD 2> /dev/null)"; then
+    git -C "$1" diff -z --name-only --no-renames --diff-filter=d "${lfs_base}" HEAD \
+      > "${work}/lfs-files"
+  else
+    git -C "$1" ls-tree -r -z --name-only HEAD > "${work}/lfs-files"
+  fi
+  lfs_status="$?"
+  # `git check-attr` consults every source of attributes, not only the
+  # .gitattributes files.  Its output is each file name, "filter", and the
+  # value, each followed by a NUL.  Each git command writes to a file, rather
+  # than to a pipe, so that its failure is not taken for the absence of Git
+  # LFS files.
+  if [ "${lfs_status}" -ne 0 ] \
+    || ! git -C "$1" check-attr -z --stdin filter < "${work}/lfs-files" \
+      > "${work}/lfs-attributes"; then
+    echo "${SCRIPT_NAME}: cannot determine whether Git LFS stores a file of $1"
+    return 1
+  fi
+  if ! tr '\0' '\n' < "${work}/lfs-attributes" | grep -q -x lfs; then
+    return 0
+  fi
+  if ! command -v git-lfs > /dev/null; then
+    echo "${SCRIPT_NAME}: the repository in $1 uses Git LFS, which is not" \
+      "installed; push manually after installing it"
+    return 1
+  fi
+  git -C "$1" lfs push "$2" "$3" < /dev/null
 }
 
 # Merge the branch of the working copy directory $2 into that of the

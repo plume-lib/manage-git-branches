@@ -1076,6 +1076,61 @@ for leftover in "prek.toml:# A hook:change these configuration files" \
   rm -f "${dependent_dir}/AGENT-TODO.md"
   git -C "${dependent_dir}" reset -q --hard "${pushed_dependent}"
 done
+
+# Leftover commits that the push fails for, because the remote branch has a
+# commit that the local branch lacks, are not pushed, no session runs, and
+# AGENT-TODO.md says why.
+remote_dependent="$(git -C "${work}/remote/someone/proj" commit-tree -p "${pushed_dependent}" \
+  -m "Someone else's commit" "${pushed_dependent}^{tree}")"
+git -C "${work}/remote/someone/proj" update-ref refs/heads/dependent "${remote_dependent}"
+leave_commit leftover.txt "A fix that the push fails for"
+: > "${work}/claude.log"
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+if [ "${run_status}" -ne 1 ]; then
+  fail "the exit status is ${run_status}, not 1, although the push of the leftover commits fails: ${output}"
+fi
+if [ "$(git -C "${work}/remote/someone/proj" rev-parse dependent)" != "${remote_dependent}" ]; then
+  fail "the push of the leftover commits changed the remote branch: ${output}"
+fi
+if grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
+  fail "the session ran although the push of the leftover commits fails"
+fi
+case "$(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" in
+  *"## Check the commits that crreview-resolve did not push (crreview-resolve-all, "*"cannot push them"*) ;;
+  *) fail "AGENT-TODO.md does not report the failed push of the leftover commits: $(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" ;;
+esac
+rm -f "${dependent_dir}/AGENT-TODO.md"
+git -C "${work}/remote/someone/proj" update-ref refs/heads/dependent "${pushed_dependent}"
+git -C "${dependent_dir}" reset -q --hard "${pushed_dependent}"
+
+# Hooks are disabled for the push, so the push of leftover commits that
+# change a file that Git LFS stores first uploads the Git LFS objects.  The
+# attributes come from .git/info/attributes, because leftover commits that
+# change .gitattributes are not pushed.  The fake `git-lfs` records its
+# arguments.
+cat > "${work}/bin/git-lfs" << EOF
+#!/bin/sh
+printf '%s\\n' "\$*" >> "${work}/git-lfs.log"
+EOF
+chmod +x "${work}/bin/git-lfs"
+mkdir -p "${dependent_git}/info"
+printf 'large.bin filter=lfs\n' > "${dependent_git}/info/attributes"
+leave_commit large.bin "A large file"
+: > "${work}/git-lfs.log"
+output="$("${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
+run_status="$?"
+if [ "${run_status}" -ne 0 ]; then
+  fail "the exit status is ${run_status}, not 0, although the leftover commit of a Git LFS file passes the checks: ${output}"
+fi
+if ! grep -q -x "push origin dependent" "${work}/git-lfs.log"; then
+  fail "the push of the leftover commit of a Git LFS file did not upload the Git LFS objects: $(cat "${work}/git-lfs.log")"
+fi
+if [ "$(git -C "${work}/remote/someone/proj" show dependent:large.bin 2> /dev/null)" != "A large file" ]; then
+  fail "the leftover commit of a Git LFS file is not pushed: ${output}"
+fi
+pushed_dependent="$(git -C "${work}/remote/someone/proj" rev-parse dependent)"
+rm -f "${dependent_git}/info/attributes" "${work}/bin/git-lfs"
 git -C "${dependent_dir}" branch -q --unset-upstream
 rm -f "${dependent_dir}/Makefile" "${dependent_git}/crreview-resolve-unchecked"
 
