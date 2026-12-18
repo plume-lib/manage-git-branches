@@ -6318,6 +6318,13 @@ class TestAddedLineTest(unittest.TestCase):
         )
 
 
+UNTESTED_SUFFIX = (
+    ", and the job last succeeded without it, so that commit of the pull request, rather"
+    " than a merged commit, likely caused the error"
+)
+"""The end of each nonempty result of untested_change_text."""
+
+
 class UntestedChangeTextTest(unittest.TestCase):
     """Tests for untested_change_text."""
 
@@ -6352,20 +6359,22 @@ class UntestedChangeTextTest(unittest.TestCase):
             rerun_failed_ci.untested_change_text(
                 self.change(self.added), {self.head, self.success}, self.success, None
             ),
-            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits"
+            + UNTESTED_SUFFIX,
         )
         changed = rerun_failed_ci.LineLastChange(self.added, "subject", 281, in_base=False)
         self.assertEqual(
             rerun_failed_ci.untested_change_text(changed, {self.head}, self.success, None),
             f"; commit {self.added[:10]}, which last changed line 281, is not among the"
-            " tested commits",
+            " tested commits" + UNTESTED_SUFFIX,
         )
         # The job first failed at a commit that descends from the commit.
         self.assertEqual(
             rerun_failed_ci.untested_change_text(
                 self.change(self.added), {self.head}, self.success, self.head
             ),
-            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits",
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits"
+            + UNTESTED_SUFFIX,
         )
 
     def test_no_text(self) -> None:

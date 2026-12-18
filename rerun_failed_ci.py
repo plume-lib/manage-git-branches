@@ -656,12 +656,14 @@ has no such run, or if the run has no head branch or does not identify its head
 repository, there is no line.  If the pull request's own commit that last changed the
 line of the job's error (see " last changed line " above) is newer than the commit at
 which the job last succeeded, and no run of the workflow for the branch tested that
-commit, then "; commit HASH, which added line N, is not among the tested commits"
-follows, as in "    last succeeded at commit b966192f4 (5 tested commits earlier;
-skipped or cancelled at 2 and not run at 2 of the 4 tested commits since); commit
-52cd104ef8, which added line 281, is not among the tested commits".  The commit that
-changed the line, rather than a later one such as a merge, then might have caused the
-error.  This command does not print such a line for an Azure Pipelines or CircleCI job.
+commit, then "; commit HASH, which added line N, is not among the tested commits, and
+the job last succeeded without it, so that commit of the pull request, rather than a
+merged commit, likely caused the error" follows, as in "    last succeeded at commit
+b966192f4 (5 tested commits earlier; skipped or cancelled at 2 and not run at 2 of the 4
+tested commits since); commit 52cd104ef8, which added line 281, is not among the tested
+commits, and the job last succeeded without it, so that commit of the pull request,
+rather than a merged commit, likely caused the error".  This command does not print such
+a line for an Azure Pipelines or CircleCI job.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -9469,7 +9471,7 @@ def untested_change_text(
 
     A push of several commits starts one run, of its last commit, so CI might never have
     tested by itself the pull request's commit that changed the line of an error.  Then
-    that commit, rather than a later one such as a merge, might have caused the error.
+    that commit, rather than a later one such as a merge, likely caused the error.
 
     Args:
         last_change: the commit that last changed the line of a job's error, as
@@ -9484,20 +9486,23 @@ def untested_change_text(
             such run.
 
     Returns:
-        "; commit HASH, which added line N, is not among the tested commits", where HASH
-        is the first 10 hexadecimal digits of the commit's hash and N is the line, as in
-        "; commit 52cd104ef8, which added line 281, is not among the tested commits"; "
-        last changed " replaces " added " if the commit did not add the line.  The result
-        is the empty string if the in_base of `last_change` is True or None (None when
-        no pull request's base branch is known, so that the commit might be one that a
-        merge of another branch brought in), if `tested` holds the commit, or unless
-        git, run in the current directory, finds that the commit is not an ancestor of
-        commit `success` and, if `first_failure` is not None, that the commit is an
-        ancestor of commit `first_failure`.  When the commit is an ancestor of
-        `success`, the job succeeded with the commit's change, and the runs that
-        `tested` comes from need not reach back to the commit.  When the commit is not
-        an ancestor of `first_failure`, the job was failing before the commit, so the
-        commit did not start the failure.
+        "; commit HASH, which added line N, is not among the tested commits, and the job
+        last succeeded without it, so that commit of the pull request, rather than a
+        merged commit, likely caused the error", where HASH is the first 10 hexadecimal
+        digits of the commit's hash and N is the line, as in "; commit 52cd104ef8, which
+        added line 281, is not among the tested commits, and the job last succeeded
+        without it, so that commit of the pull request, rather than a merged commit,
+        likely caused the error"; " last changed " replaces " added " if the commit did
+        not add the line.  The result is the empty string if the in_base of
+        `last_change` is True or None (None when no pull request's base branch is known,
+        so that the commit might be one that a merge of another branch brought in), if
+        `tested` holds the commit, or unless git, run in the current directory, finds
+        that the commit is not an ancestor of commit `success` and, if `first_failure`
+        is not None, that the commit is an ancestor of commit `first_failure`.  When the
+        commit is an ancestor of `success`, the job succeeded with the commit's change,
+        and the runs that `tested` comes from need not reach back to the commit.  When
+        the commit is not an ancestor of `first_failure`, the job was failing before the
+        commit, so the commit did not start the failure.
     """
     commit = last_change.commit
     if last_change.in_base is not False or commit in tested:
@@ -9509,7 +9514,8 @@ def untested_change_text(
     verb = "added" if last_change.added else "last changed"
     return (
         f"; commit {commit[:10]}, which {verb} line {last_change.line}, is not among the"
-        " tested commits"
+        " tested commits, and the job last succeeded without it, so that commit of the"
+        " pull request, rather than a merged commit, likely caused the error"
     )
 
 
