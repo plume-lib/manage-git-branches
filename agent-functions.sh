@@ -1465,10 +1465,8 @@ build_logged() {
 ## current directory, the top level of a working tree, which failed with the
 ## output in the file LOG, without building; then builds again with
 ## `compile-project`, writing the output to LOG.  The agent reads a copy of
-## LOG, in a temporary directory that it can read (see ${agent_read_dir}),
-## which this function creates in ${temp_dir} if the script set it (see
-## `make_temp_dir`), so that the script's traps remove it if a signal ends
-## the script, and otherwise in ${TMPDIR}.  The agent reads the copy
+## LOG, in a temporary directory that it can read (see `with_fix_log_dir`).
+## The agent reads the copy
 ## because its sandbox can keep it from reading LOG itself:  LOG is in the
 ## git directory, which is outside the working tree of a linked worktree,
 ## such as one that `git worktree add` made.  It makes up to
@@ -1499,7 +1497,24 @@ fix_failed_build() {
   fix_built=''
   # No session is reported if this function fails before the agent runs.
   agent_session_ids=''
-  if ! fix_log_dir="$(mktemp -d "${temp_dir:-${TMPDIR:-/tmp}}/${SCRIPT_NAME}-build-log.XXXXXX")" \
+  with_fix_log_dir build-log fix_failed_build_attempts "$@"
+}
+
+## Usage: with_fix_log_dir NAME FUNCTION [ARGUMENT...]
+## Creates a temporary directory, whose name contains NAME, such as
+## "build-log", in ${temp_dir} if the script set it (see `make_temp_dir`), so
+## that the script's traps remove it if a signal ends the script, and
+## otherwise in ${TMPDIR}.  Sets ${fix_log_dir} to its pathname and
+## ${agent_read_dir} to the same, so that an AI agent can read the files that
+## FUNCTION writes there, and sets ${fix_log_prefix} to the directory's path
+## in the working tree (see below).  Then calls FUNCTION with the ARGUMENTs,
+## and afterward removes the directory and sets ${agent_read_dir} to the
+## empty string.  Returns the exit status of FUNCTION, or 1, after printing a
+## diagnostic, if the directory cannot be created.
+with_fix_log_dir() {
+  with_fix_name="$1"
+  shift
+  if ! fix_log_dir="$(mktemp -d "${temp_dir:-${TMPDIR:-/tmp}}/${SCRIPT_NAME}-${with_fix_name}.XXXXXX")" \
     || [ -z "${fix_log_dir}" ]; then
     echo "${SCRIPT_NAME}: cannot create a temporary directory" >&2
     return 1
@@ -1510,8 +1525,8 @@ fix_failed_build() {
     *) fix_log_dir="$(pwd)/${fix_log_dir}" ;;
   esac
   # If ${TMPDIR} is relative or is inside the working tree, so is
-  # ${fix_log_dir}, and git lists the files in it:  the copy of LOG, and any
-  # file that the agent writes there.  ${fix_log_prefix} is the directory's
+  # ${fix_log_dir}, and git lists the files in it:  those that FUNCTION
+  # writes, and any file that the agent writes there.  ${fix_log_prefix} is the directory's
   # path relative to the top level of the working tree, followed by "/",
   # such as "tmp/git-push-to.Xy34Zw/git-push-to-build-log.Ab12Cd/", or the
   # empty string if the directory is outside the working tree.  Neither
@@ -1523,7 +1538,7 @@ fix_failed_build() {
     *) fix_log_prefix='' ;;
   esac
   agent_read_dir="${fix_log_dir}"
-  fix_failed_build_attempts "$@"
+  "$@"
   fix_status=$?
   agent_read_dir=''
   rm -rf -- "${fix_log_dir}"
@@ -1690,6 +1705,337 @@ $(tail -n 100 "${fix_log}")"
   fi
   review_notice "${fix_with} fixed the build in commit $(git rev-parse --short HEAD); review it"
   return 0
+}
+
+## Usage: fix_rejected_commit AGENT HOOK MESSAGE ACCOUNT
+## Asks the AI agent AGENT ("claude" or "codex") to fix the files that the
+## hook HOOK, "pre-commit" or "pre-merge-commit", rejected when the script
+## tried to commit, with the message MESSAGE, the changes that are staged in
+## the current directory, the top level of a working tree.  Call it only
+## after `commit_staged_again` set ${commit_again_fixable} to 1, so that the
+## working tree matches the index and no hook staged a change or created or
+## deleted a file.  The agent's instructions begin with ACCOUNT, which says
+## what the staged changes are, such as "The script merged branch 'main'
+## into the current branch, feature.".
+##
+## First, this function tries the commit again, to capture the output of the
+## hook, which `git merge` or `git commit` printed without saving it; that
+## costs another run of the hooks.  It tries the commit as
+## `commit_staged_again` does:  for "pre-merge-commit", which `git commit`
+## does not run, it runs that hook with `git hook run`, and then it runs
+## `git commit`, which runs the pre-commit hook.  The output of the try that
+## failed is in the file hook-output, in a temporary directory that the
+## agent can read (see `with_fix_log_dir`).  A hook can change files when it
+## rejects a commit, as a formatter does; if a hook only modified tracked
+## files, without staging a change, this function stages its changes and
+## tries again, so that the hook checks the files as it left them.  Then the
+## agent gets the end of the output, and this function stages the agent's
+## changes and tries again.  It asks the agent up to ${hook_fix_attempts}
+## times.
+##
+## The agent can only modify files that git tracks, and only those that the
+## hook's output names, such as "docs/CHANGELOG.md" in
+## "docs/CHANGELOG.md:41:81 error MD013/line-length".  A hook that names no
+## file, or names a file by another pathname, so leaves the agent's changes
+## rejected.  The agent cannot change the configuration of the hooks,
+## prek.toml and .pre-commit-config.yaml in any directory, nor a hook in the
+## working tree, as with `core.hooksPath` ".githooks", because git runs the
+## hooks outside the agent's sandbox.  But the agent can change a file that a
+## hook reads, such as the configuration of a linter, if the hook's output
+## names that file.  Any other change rejects the agent's work:  to HEAD,
+## MERGE_HEAD, or the index; to git's configuration or hooks (see
+## `run_agent`); or the creation or deletion of a file, even one that git
+## ignores.  The exception is AGENT-TODO.md, to which the agent or another
+## program can append entries, as for `fix_failed_build`.
+##
+## Once a commit succeeds, prints a notice that names it, for review (see
+## `review_notice`), and returns 0.  Returns 1, after printing a diagnostic,
+## if no commit succeeded; the changes of each hook and of each accepted
+## attempt of the agent then remain staged.  Sets ${hook_fix_output} to the
+## pathname of a file that holds the output of the last try, which the
+## caller can read until it calls this function again, or to the empty
+## string if no try ran.  Returns 2 if the agent changed git's
+## configuration, attributes, or hooks, after which no git command should run
+## (see `run_agent`).  Returns 3 if `run_agent` returned 3 for the first
+## attempt:  the agent failed without changing anything and is not ready to
+## run (see `run_agent`).
+hook_fix_attempts=3
+fix_rejected_commit() {
+  # No session is reported if this function fails before the agent runs.
+  agent_session_ids=''
+  hook_fix_output=''
+  if ! hook_fix_saved="$(git rev-parse --path-format=absolute --git-path manage-git-branches-hook-output)"; then
+    echo "${SCRIPT_NAME}: cannot find the git directory of $(pwd)" >&2
+    return 1
+  fi
+  # The output that an earlier call saved is not this call's.
+  rm -f -- "${hook_fix_saved}"
+  with_fix_log_dir hook-output fix_rejected_commit_attempts "$@"
+  hook_fix_status=$?
+  # The copy in the temporary directory is gone, so the caller reads the
+  # saved one, which is in the git directory.  After status 2, no git
+  # command ran, and the saved copy can be out of date.
+  if [ "${hook_fix_status}" -ne 2 ] && [ -f "${hook_fix_saved}" ]; then
+    # shellcheck disable=SC2034 # set for the caller
+    hook_fix_output="${hook_fix_saved}"
+  fi
+  return "${hook_fix_status}"
+}
+
+## Usage: hook_fix_try HOOK MESSAGE LOG
+## Tries to commit the changes that are staged in the current directory, the
+## top level of a working tree, with the message MESSAGE, as
+## `fix_rejected_commit` describes for HOOK, writing the output of the hooks
+## and of `git commit` to the file LOG and to standard error.  Returns 0 if
+## the commit succeeded, and a nonzero status otherwise.
+hook_fix_try() {
+  : > "$3" || return 1
+  if [ "$1" = pre-merge-commit ]; then
+    # `git merge` runs the hook with `GIT_EDITOR=:`, as `commit_staged_again`
+    # explains.
+    GIT_EDITOR=: git hook run --ignore-missing pre-merge-commit > "$3" 2>&1
+    hook_try_status=$?
+    cat -- "$3" >&2
+    if [ "${hook_try_status}" -ne 0 ]; then
+      return "${hook_try_status}"
+    fi
+    # The pre-merge-commit hook must not change what the commit holds.
+    if ! git diff --quiet; then
+      echo "the pre-merge-commit hook changed a file" >> "$3"
+      return 1
+    fi
+  fi
+  printf '%s\n' "$2" | git commit -q --cleanup=whitespace -F - > "$3" 2>&1
+  hook_try_status=$?
+  cat -- "$3" >&2
+  return "${hook_try_status}"
+}
+
+## Usage: hook_fix_changes
+## Prints the files that differ between the index and the working tree of
+## the current directory, the top level of a working tree, one per line,
+## each preceded by its status and a blank, as in "M docs/CHANGELOG.md".
+## `print_nul_lines` turns each newline within a pathname into the byte 001.
+hook_fix_changes() {
+  print_nul_lines git diff --name-status --no-renames -z | sed -e 'N;s/\n/ /'
+}
+
+## Usage: fix_rejected_commit_attempts AGENT HOOK MESSAGE ACCOUNT
+## Does the work of `fix_rejected_commit`, with the same arguments, after
+## `with_fix_log_dir` has set ${fix_log_dir} to a directory that the agent
+## can read and ${fix_log_prefix} to that directory's path in the working
+## tree.
+fix_rejected_commit_attempts() {
+  hook_fix_with="$1"
+  hook_fix_hook="$2"
+  hook_fix_log="${fix_log_dir}/hook-output"
+  if [ -n "$(git ls-files --unmerged)" ] || ! git diff --quiet; then
+    echo "${SCRIPT_NAME}: the working tree $(pwd) does not match its index, so ${hook_fix_with} is not asked to fix what the ${hook_fix_hook} hook rejected" >&2
+    return 1
+  fi
+  hook_fix_head="$(git rev-parse --verify HEAD)" || return 1
+  hook_fix_merge_head="$(git rev-parse --verify --quiet MERGE_HEAD)" || hook_fix_merge_head=''
+  # The tree before the agent's first attempt, against which `git diff
+  # --cached` shows every attempt's changes.
+  hook_fix_start_tree="$(git write-tree)" || return 1
+  if ! hook_fix_untracked="$(hook_fix_files untracked_files)"; then
+    echo "${SCRIPT_NAME}: cannot list the untracked files of $(pwd)" >&2
+    return 1
+  fi
+  # Git runs the hooks when the script commits, outside the agent's sandbox.
+  hook_fix_hooks_dir="$(working_tree_hooks)"
+  hook_fix_attempt=0
+  # The number of times that a hook changed files when it rejected a try.
+  hook_fix_hook_changes=0
+  while :; do
+    if hook_fix_try "${hook_fix_hook}" "$3" "${hook_fix_log}"; then
+      break
+    fi
+    cp -- "${hook_fix_log}" "${hook_fix_saved}" 2> /dev/null || true
+    if ! hook_fix_index="$(git write-tree)"; then
+      echo "${SCRIPT_NAME}: cannot read the index of $(pwd)" >&2
+      return 1
+    fi
+    if [ "$(git rev-parse --verify HEAD)" != "${hook_fix_head}" ]; then
+      echo "${SCRIPT_NAME}: HEAD changed in $(pwd), although the commit failed" >&2
+      return 1
+    fi
+    # A hook that changed files when it rejected the commit gets to check
+    # the files as it left them, as in `commit_staged_again`.
+    hook_fix_changed="$(hook_fix_changes)"
+    if [ -n "${hook_fix_changed}" ]; then
+      if ! hook_fix_now_untracked="$(hook_fix_files untracked_files)" \
+        || [ "${hook_fix_now_untracked}" != "${hook_fix_untracked}" ] \
+        || printf '%s\n' "${hook_fix_changed}" | grep -v -q '^M '; then
+        echo "${SCRIPT_NAME}: a hook did more than modify files in $(pwd)" >&2
+        return 1
+      fi
+      hook_fix_hook_changes=$((hook_fix_hook_changes + 1))
+      if [ "${hook_fix_hook_changes}" -gt "${hook_fix_attempts}" ]; then
+        echo "${SCRIPT_NAME}: the hooks changed files each of ${hook_fix_attempts} times that they rejected the commit in $(pwd); the changes are staged" >&2
+        return 1
+      fi
+      if ! git add -u; then
+        echo "${SCRIPT_NAME}: cannot stage the hook's changes in $(pwd)" >&2
+        return 1
+      fi
+      echo "${SCRIPT_NAME}: a hook changed files when it rejected the commit; staged its changes:" \
+        "$(printf '%s\n' "${hook_fix_changed}" | cut -c 3- | paste -s -d ' ' -)" >&2
+      continue
+    fi
+    hook_fix_attempt=$((hook_fix_attempt + 1))
+    if [ "${hook_fix_attempt}" -gt "${hook_fix_attempts}" ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with} did not fix what the ${hook_fix_hook} hook rejected in $(pwd) in ${hook_fix_attempts} attempts; its changes are staged" >&2
+      return 1
+    fi
+    hook_fix_earlier=''
+    if [ "${hook_fix_attempt}" -gt 1 ]; then
+      hook_fix_earlier="
+
+Earlier attempts to fix what the hooks rejected changed files, but the hooks still rejected the commit.  Their changes are staged; \`git diff --cached ${hook_fix_start_tree}\` shows them."
+    fi
+    hook_fix_prompt="You are fixing files that a git hook rejected, in the git working tree $(pwd).
+$4  The script then tried to commit the staged changes, and the ${hook_fix_hook} hook rejected the commit.  The end of the output of the hooks is below; the full output is in ${hook_fix_log}.${hook_fix_earlier}
+
+Rules:
+
+* Fix only the problems that the output reports, with the smallest change that fixes each one and that keeps the meaning of the text or code, such as rewrapping a line that is too long.
+* Change only files that the output names, by the pathname that it gives them.  The script rejects a change to any other file.
+* Do not disable, suppress, or weaken a check, such as by adding a comment that turns a check off, or by changing the configuration of the hooks or of a tool that a hook runs.
+* Do not create, delete, or rename a file.
+* Do not run any git command that changes the index, HEAD, or any other ref, such as \`git add\`, \`git commit\`, \`git checkout\`, \`git restore\`, \`git reset\`, \`git merge\`, \`git stash\`, or \`git rebase\`.  The script commits your changes.
+* Run commands in the current directory, which is the working tree, without \`cd\` or \`git -C\`.  A command in another form needs approval, which nobody is present to give.
+* Do not run the hooks, build the project, or run its tests; the script runs the hooks after you finish.
+* If you cannot fix the problems with confidence, change nothing, and say why.
+
+Finish with a brief summary of the problems and of your fix.
+
+The end of the output of the hooks:
+
+$(tail -n 100 "${hook_fix_log}")"
+    # AGENT-TODO.md, unless git tracks it, is compared with its copy after
+    # the agent runs, as in `fix_failed_build_attempts`.
+    hook_fix_todo_snapshot=''
+    if agent_todo_path > /dev/null \
+      && hook_fix_todo_snapshot="$(git rev-parse --path-format=absolute --git-path manage-git-branches-hook-fix-agent-todo)"; then
+      agent_todo_snapshot "${hook_fix_todo_snapshot}"
+    fi
+    # A hook can create files that git ignores, such as build output, so the
+    # files that git ignores are compared only across the agent's run.
+    hook_fix_ignored="$(hook_fix_files ignored_files)"
+    echo "${SCRIPT_NAME}: asking ${hook_fix_with} to fix what the ${hook_fix_hook} hook rejected in $(pwd) (attempt ${hook_fix_attempt} of ${hook_fix_attempts})" >&2
+    run_agent "${hook_fix_with}" "${hook_fix_prompt}"
+    hook_fix_agent_status=$?
+    if [ "${hook_fix_agent_status}" -eq 2 ]; then
+      return 2
+    fi
+    hook_fix_todo_ok=1
+    agent_todo_grew=0
+    if [ -n "${hook_fix_todo_snapshot}" ]; then
+      if ! agent_todo_appended "${hook_fix_todo_snapshot}"; then
+        hook_fix_todo_ok=0
+      fi
+      rm -f -- "${hook_fix_todo_snapshot}"
+    fi
+    if [ "${agent_todo_grew}" -eq 1 ]; then
+      review_notice "entries were appended to ${agent_todo_file} while ${hook_fix_with} ran, by another program or by ${hook_fix_with}; review them"
+    fi
+    if [ "${hook_fix_agent_status}" -ne 0 ]; then
+      if [ "${hook_fix_agent_status}" -eq 3 ] && [ "${hook_fix_attempt}" -eq 1 ]; then
+        return 3
+      fi
+      return 1
+    fi
+    if [ "$(git rev-parse --verify HEAD)" != "${hook_fix_head}" ] \
+      || [ "$(git rev-parse --verify --quiet MERGE_HEAD)" != "${hook_fix_merge_head}" ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with} changed HEAD or MERGE_HEAD in $(pwd)" >&2
+      return 1
+    fi
+    if [ "$(git write-tree 2> /dev/null)" != "${hook_fix_index}" ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with} changed the index in $(pwd)" >&2
+      return 1
+    fi
+    if [ "${hook_fix_todo_ok}" -eq 0 ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with}, or another program, changed ${agent_todo_file} in $(pwd) other than by appending entries" >&2
+      return 1
+    fi
+    if ! hook_fix_now_untracked="$(hook_fix_files untracked_files)" \
+      || [ "${hook_fix_now_untracked}" != "${hook_fix_untracked}" ] \
+      || [ "$(hook_fix_files ignored_files)" != "${hook_fix_ignored}" ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with} created or deleted a file in $(pwd)" >&2
+      return 1
+    fi
+    hook_fix_changed="$(hook_fix_changes)"
+    if [ -z "${hook_fix_changed}" ]; then
+      echo "${SCRIPT_NAME}: ${hook_fix_with} did not fix what the ${hook_fix_hook} hook rejected in $(pwd); it changed nothing" >&2
+      return 1
+    fi
+    if ! hook_fix_refusal="$(hook_fix_refusals "${hook_fix_changed}" "${hook_fix_log}" "${hook_fix_hooks_dir}")"; then
+      printf '%s\n' "${hook_fix_refusal}" | sed -e "s/^/${SCRIPT_NAME}: ${hook_fix_with} /" >&2
+      return 1
+    fi
+    if ! git add -u; then
+      echo "${SCRIPT_NAME}: cannot stage the changes of ${hook_fix_with} in $(pwd)" >&2
+      return 1
+    fi
+  done
+  if [ "${hook_fix_attempt}" -gt 0 ]; then
+    review_notice "${hook_fix_with} fixed what the ${hook_fix_hook} hook rejected, in commit $(git rev-parse --short HEAD); review it"
+  fi
+  return 0
+}
+
+## Usage: hook_fix_files COMMAND
+## Prints the output of COMMAND, `untracked_files` or `ignored_files`,
+## without the lines that name AGENT-TODO.md, to which the agent or another
+## program can append entries, or a file in ${fix_log_dir}, which is not part
+## of a fix (see `without_fix_log_dir`).  Returns the exit status of COMMAND.
+hook_fix_files() {
+  hook_fix_listed="$("$1")" || return
+  printf '%s\n' "${hook_fix_listed}" | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir
+  return 0
+}
+
+## Usage: hook_fix_refusals CHANGES LOG HOOKS
+## Prints, one per line, the reasons to reject the changes CHANGES, as
+## `hook_fix_changes` prints them, that an AI agent made to fix what a hook
+## rejected, such as "changed sub/x.txt, which the output of the hooks does
+## not name".  LOG is the file of the output of the hooks that the agent
+## read, and HOOKS is the directory of hooks in the working tree, as
+## `working_tree_hooks` prints it, or empty.  Returns 1 if it prints a reason,
+## and 0 otherwise.
+hook_fix_refusals() {
+  printf '%s\n' "$1" | {
+    hook_refusals_status=0
+    while IFS= read -r hook_refusals_line; do
+      hook_refusals_file="${hook_refusals_line#? }"
+      hook_refusals_reason=''
+      case "${hook_refusals_line}" in
+        "M "*) ;;
+        *) hook_refusals_reason="did more than modify ${hook_refusals_file}" ;;
+      esac
+      case "/${hook_refusals_file}" in
+        */prek.toml | */.pre-commit-config.yaml | */.pre-commit-config.yml)
+          hook_refusals_reason="changed ${hook_refusals_file}, which configures the hooks"
+          ;;
+      esac
+      if [ "$3" = . ]; then
+        hook_refusals_reason="changed ${hook_refusals_file}, in the directory of hooks"
+      elif [ -n "$3" ]; then
+        case "${hook_refusals_file}" in
+          "$3"/*) hook_refusals_reason="changed ${hook_refusals_file}, a hook" ;;
+        esac
+      fi
+      if [ -z "${hook_refusals_reason}" ] && ! grep -F -q -e "${hook_refusals_file}" -- "$2"; then
+        hook_refusals_reason="changed ${hook_refusals_file}, which the output of the hooks does not name"
+      fi
+      if [ -n "${hook_refusals_reason}" ]; then
+        printf '%s\n' "${hook_refusals_reason}"
+        hook_refusals_status=1
+      fi
+    done
+    exit "${hook_refusals_status}"
+  }
 }
 
 ## The AI agent that the commands ask to resolve merge conflicts and to fix a

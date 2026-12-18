@@ -772,12 +772,21 @@ hook_changes_state() {
 ## changed a file again when it ran again, it also prints a notice and
 ## appends it to the summary (see `review_unstaged_changes`).
 ##
+## Sets ${commit_again_fixable} to 1 if the commit failed only because a hook
+## rejected files that the index holds and that the working tree matches:
+## the hook changed nothing, or this function staged the hook's changes and
+## then the hook rejected the files as it left them, and no hook staged a
+## change or created or deleted an untracked file.  A fix of the files that
+## the hook rejected can then be committed (see `fix_rejected_commit`).  Sets
+## it to 0 otherwise.
+##
 ## Returns 0 if the commit succeeded, and a nonzero status otherwise.
 commit_staged_again() {
   commit_again_hook="$1"
   commit_again_message="$2"
   commit_again_tree="$3"
   shift 3
+  commit_again_fixable=0
   # The record is of the state before one commit, so it is not used again.
   commit_again_clean="${commit_staged_clean:-0}"
   commit_staged_clean=0
@@ -798,6 +807,8 @@ commit_staged_again() {
     # tracked file.
     if untracked_files_changed; then
       review_notice "the ${commit_again_hook} hook rejected the commit; not committing again, because the ${commit_again_hook} hook created or deleted an untracked file"
+    elif [ "$(git write-tree 2> /dev/null)" = "${commit_again_tree}" ]; then
+      commit_again_fixable=1
     fi
     return 1
   fi
@@ -835,13 +846,20 @@ commit_staged_again() {
       commit_again_failure="the pre-merge-commit hook, run again, created or deleted an untracked file"
     fi
   fi
-  if [ -z "${commit_again_failure}" ] && [ $# -gt 0 ] && ! "$@"; then
+  # 1 if a hook rejected the files as the hook left them, rather than
+  # COMMAND or the commit itself failing for another reason.
+  commit_again_rejected=0
+  if [ -n "${commit_again_failure}" ]; then
+    case "${commit_again_failure}" in
+      *"run again, failed") commit_again_rejected=1 ;;
+    esac
+  elif [ $# -gt 0 ] && ! "$@"; then
     commit_again_failure="\`$*\` failed"
-  fi
-  if [ -z "${commit_again_failure}" ]; then
+  else
     echo "${SCRIPT_NAME}: committing again in $(pwd)" >&2
     if ! printf '%s\n' "${commit_again_message}" | git commit -q --cleanup=whitespace -F -; then
       commit_again_failure="the commit failed"
+      commit_again_rejected=1
     fi
   fi
   if [ -n "${commit_again_failure}" ]; then
@@ -851,6 +869,9 @@ commit_staged_again() {
     fi
     if ! git diff --quiet || untracked_files_changed; then
       commit_again_later="${commit_again_later}; the working tree has later changes, which are not staged"
+    fi
+    if [ "${commit_again_rejected}" -eq 1 ] && [ -z "${commit_again_later}" ]; then
+      commit_again_fixable=1
     fi
     review_notice "the ${commit_again_hook} hook rejected the commit; not committed again, because ${commit_again_failure}; the changes that the ${commit_again_hook} hook made when it rejected the commit are staged${commit_again_later}"
     review_unstaged_changes "${commit_again_hook}" "are not staged"
@@ -883,26 +904,87 @@ commit_rejected_merge() {
 ## `resolve_merge_conflicts`, given RESOLVER, COMMIT, and SOURCE, and commits
 ## the merge with the message MESSAGE.  A merge without conflicts, whose
 ## commit a pre-merge-commit hook rejected, is committed with
-## `commit_rejected_merge` instead.  Returns 1, after printing a diagnostic,
-## on failure, and leaves the merge in progress, which it notes in
-## AGENT-TODO.md, as `resolve_merge_conflicts` does.
+## `commit_rejected_merge` instead.  If a hook rejects the commit of the
+## files that the index holds, and RESOLVER, an AI agent such as "claude", is
+## not empty, the agent fixes what the hook rejected (see
+## `fix_rejected_commit`).  Returns 1, after printing a diagnostic, on
+## failure, and leaves the merge in progress, which it notes in
+## AGENT-TODO.md, as `resolve_merge_conflicts` does.  The note gives the end
+## of the hooks' output, if the agent ran.
 commit_resolved_merge() {
   if [ -z "$(git ls-files --unmerged)" ]; then
     commit_resolved_with=commit_rejected_merge
+    commit_resolved_hook=pre-merge-commit
   elif ! resolve_merge_conflicts "$1" "$2" "$3"; then
     return 1
   else
     commit_resolved_with=commit_staged
+    commit_resolved_hook=pre-commit
   fi
   # The message is MESSAGE, rather than MERGE_MSG, to which `git merge`
   # appended a list of the conflicts.
-  if ! "${commit_resolved_with}" "$4"; then
-    stop_at_merge "${SCRIPT_NAME}: cannot commit the merge of $3 in $(pwd); the merge is in progress; finish it with \`git commit\`, or abort it with \`git merge --abort\`" \
-      "\`${SCRIPT_NAME}\` could not commit it."
+  if ! "${commit_resolved_with}" "$4" && ! fix_rejected_merge "$@"; then
     return 1
   fi
   forget_conflicted_files
   # The entries of AGENT-TODO.md about the merge are out of date.
   prune_agent_todo 0
   return 0
+}
+
+## Usage: fix_rejected_merge RESOLVER COMMIT SOURCE MESSAGE
+## For `commit_resolved_merge`, with the same arguments, after its commit of
+## the merge failed:  asks RESOLVER, an AI agent such as "claude", to fix
+## what a hook rejected, if it is not empty and if ${commit_again_fixable}
+## is 1 (see `commit_staged_again`), and then commits the merge (see
+## `fix_rejected_commit`).  Returns 0 if the commit succeeded.  Otherwise
+## prints a diagnostic, notes the merge in progress in AGENT-TODO.md, with
+## the end of the hooks' output if the agent ran, and returns 1.
+fix_rejected_merge() {
+  fix_merge_failed="${SCRIPT_NAME}: cannot commit the merge of $3 in $(pwd); the merge is in progress; finish it with \`git commit\`, or abort it with \`git merge --abort\`"
+  fix_merge_reason="\`${SCRIPT_NAME}\` could not commit it."
+  if [ -z "$1" ] || [ "${commit_again_fixable:-0}" -ne 1 ]; then
+    stop_at_merge "${fix_merge_failed}" "${fix_merge_reason}"
+    return 1
+  fi
+  if ! agent_available "$1"; then
+    stop_at_merge "${fix_merge_failed}" "${fix_merge_reason}${agent_unavailable_reason:+  ${agent_unavailable_reason}}"
+    return 1
+  fi
+  # An earlier entry that says that running the script again suffices is
+  # out of date once the agent runs.
+  prune_agent_todo 0 merge
+  fix_merge_branch="$(current_branch)" || fix_merge_branch=HEAD
+  fix_rejected_commit "$1" "${commit_resolved_hook}" "$4" \
+    "The script merged $3 into branch ${fix_merge_branch}, and the merge is in progress, with every change staged."
+  fix_merge_status=$?
+  case "${fix_merge_status}" in
+    0) return 0 ;;
+    2)
+      # The agent changed git's configuration, so no git command runs.
+      echo "${fix_merge_failed}" >&2
+      return 1
+      ;;
+    3)
+      stop_at_merge "${fix_merge_failed}" "${fix_merge_reason}  $(agent_unchanged_reason "$1")"
+      return 1
+      ;;
+  esac
+  fix_merge_reason="\`${SCRIPT_NAME}\` could not commit it, because the ${commit_resolved_hook} hook rejected the commit, and $1, an AI agent, did not fix what the hooks reported.  Its accepted changes, if any, are staged."
+  # The output is indented, so that no line of it starts an entry, and it
+  # has no blank line, which would end the paragraph of the note (see
+  # prune-agent-todo.awk).
+  # shellcheck disable=SC2154 # set by `fix_rejected_commit`, in agent-functions.sh
+  if [ -n "${hook_fix_output}" ]; then
+    fix_merge_reason="${fix_merge_reason}  The end of the output of the hooks:
+$(tail -n 20 -- "${hook_fix_output}" | grep -v '^[[:space:]]*$' | sed -e 's/^/    /')"
+  fi
+  if [ -n "${agent_session_ids:-}" ]; then
+    echo "${fix_merge_failed}" >&2
+    report_agent_session "Fix what the ${commit_resolved_hook} hook rejected in the merge of $3" \
+      "$(merge_in_progress_note "${fix_merge_reason}")"
+  else
+    stop_at_merge "${fix_merge_failed}" "${fix_merge_reason}"
+  fi
+  return 1
 }
