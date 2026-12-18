@@ -416,17 +416,32 @@ The commands are:
   directories.  Git runs no hooks for the session, nor for this command's
   git commands after the first session, including those for other pull
   requests, because a hook, such as one of prek, can run a program that the
-  session wrote in the working tree.  So your hooks, such as a pre-commit
-  hook that checks formatting, do not check the session's commits; the pull
-  request's CI does.  The setting that turns off hooks, `core.hooksPath`,
+  session wrote in the working tree.  So git does not run your hooks, such
+  as a pre-commit hook that checks formatting, for the session's commits.
+  The setting that turns off hooks, `core.hooksPath`,
   does not turn off a hook that your git configuration defines through
   `hook.<name>.command`, so no session runs where your configuration
   defines one, and after a session, this command pushes nothing and runs
   `crreview-resolve` for no pull request where your configuration defines
   one.
-  After the session, this command checks the session's
-  commits, pushes them, merges each fix into the branch of the pull request
-  and into the branches of its dependents, and resolves the review threads.
+  After the session, this command checks the session's commits.  The
+  session cannot build the project or run its tests or hooks, and its
+  prompt tells it not to report that as an error.  Instead, this command
+  builds each directory where the session made commits, with
+  `compile-project`, and runs prek's pre-commit hooks on the files that the
+  commits changed.  It runs both through `build-slot`, if that command is
+  on the PATH, and in a sandbox that [bubblewrap](https://github.com/containers/bubblewrap)
+  (`bwrap`) makes, because they run code that the session could have
+  written:  the sandbox has no network, hides your home directory except
+  the directories of the `PATH`, `JAVA_HOME`, and the caches of Gradle,
+  Maven, and other tools, and discards every file that it writes.  If the
+  build or the hooks fail, this command continues the session with their
+  output, up to 2 times, and if they still fail, it pushes nothing and
+  appends to the directory's `AGENT-TODO.md` a command that continues the
+  session.  Without bubblewrap, it neither builds nor runs the hooks, and
+  the pull request's CI checks the commits.  Then this command pushes the
+  commits, merges each fix into the branch of the pull request and into
+  the branches of its dependents, and resolves the review threads.
   A session that writes a question or an error to a file `AGENT-todo.md`
   counts as failed.  Where the session or the steps after it
   fail, this command prints a command that runs the skill in an interactive
@@ -941,6 +956,13 @@ takes effect when it is set to a non-empty value.
   `git-new-branch`, `git-checkout-branch`, and `git-push-to` use this standard
   Git variable to determine whether the selected SSH command accepts OpenSSH
   options.
+* `GRADLE_USER_HOME`: the Gradle user home, which holds Gradle's caches and
+  its `gradle.properties`.  The sandbox in which `crreview-resolve-all`
+  builds exposes this directory through an overlay whose writes vanish, with
+  only the `org.gradle.*` properties of its `gradle.properties`.  The
+  default is `~/.gradle`, as for Gradle itself.
+* `JAVA_HOME`: `crreview-resolve-all` lets the sandbox in which it builds
+  read this directory, if it is in the home directory.
 * `XDG_CACHE_HOME`: `rerun-failed-ci` uses this standard variable, as `gh`
   does, to find the directory in which `gh` caches the logs of GitHub Actions
   runs:  `$XDG_CACHE_HOME/gh`, or `~/.cache/gh` if the variable is not set.
