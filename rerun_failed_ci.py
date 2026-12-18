@@ -7,7 +7,7 @@ Usage:
   rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
-                  [--failed-steps-file FILE] [PR | BRANCH | URL]...
+                  [--exit-6-if-no-pr] [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -18,7 +18,11 @@ this command examines the open pull request of the fork's parent whose head is t
 branch of the fork.  For the current branch, that branch of the fork is the one that
 `git push` updates, whose name can differ.  For example, in a clone whose only remote
 is ME/REPO, a fork of ORG/REPO, it examines the pull request in ORG/REPO whose head is
-ME:BRANCH.  For each failed check of that pull request, this command examines every
+ME:BRANCH.  If this command finds no pull request for the current branch, then its
+warning says whether the branch is on the remote that `git push` pushes the branch to
+("origin" if git does not record one), as in 'cannot read the checks of pull request
+for the current branch: no pull requests found for branch "feature"; branch feature is
+not on remote origin'.  For each failed check of that pull request, this command examines every
 failed job of the check's build, workflow, or workflow run, so that the jobs of
 one workflow are rerun together.  A URL of an Azure Pipelines build or of one of its
 jobs names every failed job of the build.  A URL of a CircleCI job or workflow, or of a
@@ -656,12 +660,14 @@ has no such run, or if the run has no head branch or does not identify its head
 repository, there is no line.  If the pull request's own commit that last changed the
 line of the job's error (see " last changed line " above) is newer than the commit at
 which the job last succeeded, and no run of the workflow for the branch tested that
-commit, then "; commit HASH, which added line N, is not among the tested commits"
-follows, as in "    last succeeded at commit b966192f4 (5 tested commits earlier;
-skipped or cancelled at 2 and not run at 2 of the 4 tested commits since); commit
-52cd104ef8, which added line 281, is not among the tested commits".  The commit that
-changed the line, rather than a later one such as a merge, then might have caused the
-error.  This command does not print such a line for an Azure Pipelines or CircleCI job.
+commit, then "; commit HASH, which added line N, is not among the tested commits, and
+the job last succeeded without it, so that commit of the pull request, rather than a
+merged commit, likely caused the error" follows, as in "    last succeeded at commit
+b966192f4 (5 tested commits earlier; skipped or cancelled at 2 and not run at 2 of the 4
+tested commits since); commit 52cd104ef8, which added line 281, is not among the tested
+commits, and the job last succeeded without it, so that commit of the pull request,
+rather than a merged commit, likely caused the error".  This command does not print such
+a line for an Azure Pipelines or CircleCI job.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -674,6 +680,12 @@ that option lists for rerunning no job, such as a job that did not fail transien
 prevents status 5, even without `--exit-4-if-not-transient`.  A caller can use it to
 tell that the pull request's failed and cancelled jobs are not to be fixed or rerun
 until its prerequisites land.
+
+With `--exit-6-if-no-pr`, the exit status is instead 6 if this command found no pull
+request for some BRANCH, or for the current branch when no PR, BRANCH, or URL is given,
+not even one in the parent of a fork, unless the exit status is 3, 4, or 5 because of
+the options above.  A caller can use it to tell that there is no CI to examine, as for a
+branch that has not been pushed.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps of
 each job that did not fail transiently (each job that `--exit-4-if-not-transient`
@@ -6069,6 +6081,7 @@ class Rerunner:
         self.omitted_started_after = 0
         self.withheld = False
         self.unexamined = False
+        self.no_pr = False
         self.stopped = False
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
@@ -7805,6 +7818,13 @@ class Rerunner:
                     print(f"Pull request for {branch_description}: {parent_pr}")
                     self.pr_checks_rerun_failed(parent_pr)
                     return
+                self.no_pr = True
+                if pr is None:
+                    self.warn(
+                        f"cannot read the checks of pull request {description}:"
+                        f" {request_util.failure(e)}{current_branch_remote_clause()}"
+                    )
+                    return
             self.warn(
                 f"cannot read the checks of pull request {description}: {request_util.failure(e)}"
             )
@@ -8178,6 +8198,51 @@ def is_no_pr_error(error: BaseException) -> bool:
     )
 
 
+class PushDestination(NamedTuple):
+    """The remote branch that `git push` updates from the current branch.
+
+    Attributes:
+        remote: the name of the remote, such as "origin", or "" if git reports no remote
+            that the current branch is pushed to.
+        branch: the name of the branch in the remote, such as "fix-timeout".
+    """
+
+    remote: str
+    branch: str
+
+
+def push_destination() -> PushDestination | None:
+    """Return the remote branch that `git push` updates from the current branch.
+
+    For example, for a local branch "wip" whose push destination is the remote-tracking
+    branch "origin/fix-timeout", this is the branch "fix-timeout" of the remote "origin".
+
+    If a command fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Returns:
+        The remote branch; or None if no branch is checked out.  If git does not know
+        which remote-tracking branch the current branch is pushed to, then the remote is
+        the one that git reports, or "" if git reports none, and the branch is the name of
+        the current branch.  That happens, for example, when the remote's fetch refspec
+        does not map the branch to a remote-tracking branch.
+    """
+    branch = request_util.run(["git", "branch", "--show-current"]).strip()
+    if not branch:
+        return None
+    # A remote's name cannot contain a tab.
+    remote, _, push = (
+        request_util.run(
+            ["git", "for-each-ref", "--format=%(push:remotename)%09%(push)", f"refs/heads/{branch}"]
+        )
+        .rstrip("\n")
+        .partition("\t")
+    )
+    prefix = f"refs/remotes/{remote}/"
+    if remote and push.startswith(prefix):
+        return PushDestination(remote, push[len(prefix) :])
+    return PushDestination(remote, branch)
+
+
 def pushed_branch() -> str:
     """Return the name of the remote branch that `git push` updates from the current branch.
 
@@ -8192,19 +8257,35 @@ def pushed_branch() -> str:
         branch if git does not know where the current branch is pushed; or "" if no branch
         is checked out.
     """
-    branch = request_util.run(["git", "branch", "--show-current"]).strip()
-    if not branch:
+    destination = push_destination()
+    return destination.branch if destination else ""
+
+
+def current_branch_remote_clause() -> str:
+    """Return a clause that says whether the current branch is on the remote it is pushed to.
+
+    The remote is the one that `git push` pushes the current branch to, or "origin" if git
+    does not record one, because `git push` pushes a new branch there by default.
+
+    This runs `git ls-remote` with git_output, so git does not prompt for credentials.
+
+    Returns:
+        A clause that begins with a semicolon, such as "; branch fix-timeout is not on
+        remote origin" or "; branch fix-timeout is on remote origin", or "" if no branch is
+        checked out or git cannot read the remote within GIT_TIMEOUT seconds.
+    """
+    try:
+        destination = push_destination()
+    except request_util.REQUEST_ERRORS:
         return ""
-    # A remote's name cannot contain a tab.
-    remote, _, push = (
-        request_util.run(
-            ["git", "for-each-ref", "--format=%(push:remotename)%09%(push)", f"refs/heads/{branch}"]
-        )
-        .rstrip("\n")
-        .partition("\t")
-    )
-    prefix = f"refs/remotes/{remote}/"
-    return push[len(prefix) :] if remote and push.startswith(prefix) else branch
+    if destination is None:
+        return ""
+    remote = destination.remote or "origin"
+    heads = git_output(["ls-remote", "--heads", remote, f"refs/heads/{destination.branch}"])
+    if heads is None:
+        return ""
+    negation = "" if heads.strip() else " not"
+    return f"; branch {destination.branch} is{negation} on remote {remote}"
 
 
 def fork_parent_pr(branch: str | None = None) -> str | None:
@@ -9469,7 +9550,7 @@ def untested_change_text(
 
     A push of several commits starts one run, of its last commit, so CI might never have
     tested by itself the pull request's commit that changed the line of an error.  Then
-    that commit, rather than a later one such as a merge, might have caused the error.
+    that commit, rather than a later one such as a merge, likely caused the error.
 
     Args:
         last_change: the commit that last changed the line of a job's error, as
@@ -9484,20 +9565,23 @@ def untested_change_text(
             such run.
 
     Returns:
-        "; commit HASH, which added line N, is not among the tested commits", where HASH
-        is the first 10 hexadecimal digits of the commit's hash and N is the line, as in
-        "; commit 52cd104ef8, which added line 281, is not among the tested commits"; "
-        last changed " replaces " added " if the commit did not add the line.  The result
-        is the empty string if the in_base of `last_change` is True or None (None when
-        no pull request's base branch is known, so that the commit might be one that a
-        merge of another branch brought in), if `tested` holds the commit, or unless
-        git, run in the current directory, finds that the commit is not an ancestor of
-        commit `success` and, if `first_failure` is not None, that the commit is an
-        ancestor of commit `first_failure`.  When the commit is an ancestor of
-        `success`, the job succeeded with the commit's change, and the runs that
-        `tested` comes from need not reach back to the commit.  When the commit is not
-        an ancestor of `first_failure`, the job was failing before the commit, so the
-        commit did not start the failure.
+        "; commit HASH, which added line N, is not among the tested commits, and the job
+        last succeeded without it, so that commit of the pull request, rather than a
+        merged commit, likely caused the error", where HASH is the first 10 hexadecimal
+        digits of the commit's hash and N is the line, as in "; commit 52cd104ef8, which
+        added line 281, is not among the tested commits, and the job last succeeded
+        without it, so that commit of the pull request, rather than a merged commit,
+        likely caused the error"; " last changed " replaces " added " if the commit did
+        not add the line.  The result is the empty string if the in_base of
+        `last_change` is True or None (None when no pull request's base branch is known,
+        so that the commit might be one that a merge of another branch brought in), if
+        `tested` holds the commit, or unless git, run in the current directory, finds
+        that the commit is not an ancestor of commit `success` and, if `first_failure`
+        is not None, that the commit is an ancestor of commit `first_failure`.  When the
+        commit is an ancestor of `success`, the job succeeded with the commit's change,
+        and the runs that `tested` comes from need not reach back to the commit.  When
+        the commit is not an ancestor of `first_failure`, the job was failing before the
+        commit, so the commit did not start the failure.
     """
     commit = last_change.commit
     if last_change.in_base is not False or commit in tested:
@@ -9509,7 +9593,8 @@ def untested_change_text(
     verb = "added" if last_change.added else "last changed"
     return (
         f"; commit {commit[:10]}, which {verb} line {last_change.line}, is not among the"
-        " tested commits"
+        " tested commits, and the job last succeeded without it, so that commit of the"
+        " pull request, rather than a merged commit, likely caused the error"
     )
 
 
@@ -9618,6 +9703,11 @@ def main() -> int:
         help="exit with status 5 if a job was not rerun because its pull request is blocked",
     )
     parser.add_argument(
+        "--exit-6-if-no-pr",
+        action="store_true",
+        help="exit with status 6 if a branch has no pull request",
+    )
+    parser.add_argument(
         "--failed-steps-file",
         metavar="FILE",
         help="write to FILE, as JSON, the failed steps of each job that did not fail"
@@ -9671,6 +9761,8 @@ def main() -> int:
         return 4
     if args.exit_5_if_blocked and rerunner.withheld and not rerunner.unexamined:
         return 5
+    if args.exit_6_if_no_pr and rerunner.no_pr:
+        return 6
     return rerunner.status
 
 
