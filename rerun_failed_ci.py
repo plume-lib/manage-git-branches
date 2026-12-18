@@ -9471,7 +9471,7 @@ def untested_change_text(
 
     A push of several commits starts one run, of its last commit, so CI might never have
     tested by itself the pull request's commit that changed the line of an error.  Then
-    that commit, rather than a later one such as a merge, might have caused the error.
+    that commit, rather than a later one such as a merge, likely caused the error.
 
     Args:
         last_change: the commit that last changed the line of a job's error, as
@@ -9493,17 +9493,16 @@ def untested_change_text(
         added line 281, is not among the tested commits, and the job last succeeded
         without it, so that commit of the pull request, rather than a merged commit,
         likely caused the error"; " last changed " replaces " added " if the commit did
-        not add the line.  The result
-        is the empty string if the in_base of `last_change` is True or None (None when
-        no pull request's base branch is known, so that the commit might be one that a
-        merge of another branch brought in), if `tested` holds the commit, or unless
-        git, run in the current directory, finds that the commit is not an ancestor of
-        commit `success` and, if `first_failure` is not None, that the commit is an
-        ancestor of commit `first_failure`.  When the commit is an ancestor of
-        `success`, the job succeeded with the commit's change, and the runs that
-        `tested` comes from need not reach back to the commit.  When the commit is not
-        an ancestor of `first_failure`, the job was failing before the commit, so the
-        commit did not start the failure.
+        not add the line.  The result is the empty string if the in_base of
+        `last_change` is True or None (None when no pull request's base branch is known,
+        so that the commit might be one that a merge of another branch brought in), if
+        `tested` holds the commit, or unless git, run in the current directory, finds
+        that the commit is not an ancestor of commit `success` and, if `first_failure`
+        is not None, that the commit is an ancestor of commit `first_failure`.  When the
+        commit is an ancestor of `success`, the job succeeded with the commit's change,
+        and the runs that `tested` comes from need not reach back to the commit.  When
+        the commit is not an ancestor of `first_failure`, the job was failing before the
+        commit, so the commit did not start the failure.
     """
     commit = last_change.commit
     if last_change.in_base is not False or commit in tested:
