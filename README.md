@@ -677,11 +677,14 @@ The commands are:
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
-  [--exit-5-if-blocked] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
+  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--failed-steps-file FILE]
+  [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
-  be one in the fork's parent.  A URL names an Azure Pipelines, CircleCI, or
+  be one in the fork's parent.  If it finds no pull request for the current
+  branch, it says whether the branch is on the remote that `git push` pushes
+  the branch to.  A URL names an Azure Pipelines, CircleCI, or
   GitHub Actions job or workflow.
   It names the commit that each build tested.  When it works on the pull
   request for the current branch, and the current directory's HEAD has moved
@@ -812,6 +815,8 @@ The commands are:
   a check from an unsupported CI service or a job whose log it cannot read.
   With `--only-if-all-transient`, any reason to rerun no job, such as a job
   that did not fail transiently, prevents status 5.
+  With `--exit-6-if-no-pr`, the exit status is 6 (unless it is 3, 4, or 5)
+  if it found no pull request for some branch.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service

@@ -242,6 +242,8 @@ class FakeServer:
         branch: the current branch.
         push: the remote-tracking branch that the current branch is pushed to, such as
             "refs/remotes/origin/fix-timeout", or "" if it is unknown.
+        remote_heads: the refs, such as "refs/heads/feature", of the branches of every
+            remote, as `git ls-remote --heads` reports them.
         repo: the GitHub repository of the current clone, as a dict parsed from the JSON
             of `gh repo view`, with keys "owner" and "parent".
         pr_urls: a map from a pull request, as for pr_checks, to its URL, which
@@ -273,6 +275,7 @@ class FakeServer:
         self.pr_checks: dict[str, list[dict[str, str]] | None] = {}
         self.branch = "feature"
         self.push = ""
+        self.remote_heads: set[str] = set()
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
         self.pr_urls: dict[str, str | None] = {}
         self.pr_bases: dict[str, str] = {}
@@ -378,6 +381,8 @@ class FakeServer:
             return self.branch + "\n"
         if cmd[:2] == ["git", "for-each-ref"] and cmd[-1] == f"refs/heads/{self.branch}":
             return f"{'origin' if self.push else ''}\t{self.push}\n"
+        if cmd[:3] == ["git", "ls-remote", "--heads"]:
+            return f"0123456789abcdef\t{cmd[-1]}\n" if cmd[-1] in self.remote_heads else ""
         if cmd[:3] == ["gh", "repo", "view"]:
             return json.dumps(self.repo)
         msg = f"unsupported command: {cmd}"
@@ -8468,7 +8473,33 @@ class PullRequestTest(RerunTestCase):
     def test_no_pr(self) -> None:
         """A clone that is not of a fork, and whose current branch has no pull request."""
         output = self.assert_reruns([], status=1)
-        self.assertIn('no pull requests found for branch "feature"', output)
+        self.assertIn(
+            'no pull requests found for branch "feature"; branch feature is not on remote origin',
+            output,
+        )
+
+    def test_no_pr_pushed_branch(self) -> None:
+        """The current branch is on the remote it is pushed to, but has no pull request."""
+        s = self.server
+        s.push = "refs/remotes/origin/fix-timeout"
+        s.remote_heads.add("refs/heads/fix-timeout")
+        output = self.assert_reruns([], status=1)
+        self.assertIn(
+            'no pull requests found for branch "feature"; branch fix-timeout is on remote origin',
+            output,
+        )
+
+    def test_no_pr_exit_6(self) -> None:
+        """With --exit-6-if-no-pr, a branch that has no pull request makes the status 6."""
+        self.assert_reruns([], "--exit-6-if-no-pr", status=6)
+        output = self.assert_reruns([], "--exit-6-if-no-pr", "other", status=6)
+        self.assertIn('no pull requests found for branch "other"', output)
+        self.assertNotIn("on remote", output)
+
+    def test_no_checks_exit_6(self) -> None:
+        """With --exit-6-if-no-pr, a pull request that has no checks does not make status 6."""
+        self.server.pr_checks[""] = None
+        self.assert_reruns([], "--exit-6-if-no-pr")
 
 
 class TruncateTest(unittest.TestCase):
