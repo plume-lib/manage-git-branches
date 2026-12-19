@@ -1066,17 +1066,60 @@ prune_agent_todo() {
 ## Its first line identifies the merge, as in "The merge of commit
 ## 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b is in progress in
 ## /home/me/myrepo-branch-feature."; then come REASON, such as "No conflicted
-## file remains.", if it is given and not empty; then, if UPSTREAM is given
-## and not empty, a line that says that the merge is probably redundant,
-## because UPSTREAM, the name of the branch's upstream branch, such as
-## "origin/feature", already contains both of its sides; and last, a line
-## that says what to do, which is to abort the merge if it is redundant.
-## Prints nothing if no merge is in progress.
+## file remains.", if it is given and not empty; then a line that says which
+## branch has the merged commit, as `merge_head_source` prints it; then, if
+## UPSTREAM is given and not empty, a line that says that the merge is
+## probably redundant, because UPSTREAM, the name of the branch's upstream
+## branch, such as "origin/feature", already contains both of its sides; and
+## last, a line that says what to do, which is to abort the merge if it is
+## redundant.  Prints nothing if no merge is in progress.
 merge_in_progress_note() {
   if ! note_merge_head="$(git rev-parse --verify --quiet MERGE_HEAD)"; then
     return 0
   fi
-  merge_note "${note_merge_head}" "$@"
+  note_reason="${1:-}"
+  note_source="$(merge_head_source "${note_merge_head}")"
+  if [ -n "${note_source}" ]; then
+    note_reason="${note_reason:+${note_reason}
+}${note_source}"
+  fi
+  merge_note "${note_merge_head}" "${note_reason}" "${2:-}"
+}
+
+## Usage: merge_head_source COMMIT
+## Prints a sentence that says which branch has COMMIT, a full commit hash
+## such as "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b", whose merge is in
+## progress in the current directory, the top level of a working tree, so
+## that a person can tell what the merge brings into the current branch, such
+## as "feature".  If the upstream branch of the current branch has COMMIT in
+## its history, the sentence says so, as in "The merged commit is in the
+## history of origin/feature, the upstream branch of branch feature.", as
+## after a `git pull` that stopped at conflicts.  Otherwise, if the default
+## branch of the upstream repository (see `upstream_remote`) has COMMIT in
+## its history, the sentence names that branch, as in "The merged commit is
+## in the history of upstream/master, the default branch of the upstream
+## repository."  Otherwise, the sentence says that neither branch has it.
+## Examines the remote-tracking branches as they are, without fetching.
+## Prints nothing if HEAD is detached.
+merge_head_source() {
+  if ! source_branch="$(current_branch)"; then
+    return 0
+  fi
+  if source_upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2> /dev/null)" \
+    && git merge-base --is-ancestor "$1" '@{upstream}' 2> /dev/null; then
+    printf 'The merged commit is in the history of %s, the upstream branch of branch %s.\n' \
+      "${source_upstream}" "${source_branch}"
+    return 0
+  fi
+  if source_remote="$(upstream_remote 2> /dev/null)" \
+    && source_default="$(git symbolic-ref --quiet --short "refs/remotes/${source_remote}/HEAD" 2> /dev/null)" \
+    && git merge-base --is-ancestor "$1" "${source_default}" 2> /dev/null; then
+    printf 'The merged commit is in the history of %s, the default branch of the upstream repository.\n' \
+      "${source_default}"
+    return 0
+  fi
+  printf 'The merged commit is in the history of neither the upstream branch of branch %s nor the default branch of the upstream repository.\n' \
+    "${source_branch}"
 }
 
 ## Usage: merge_note COMMIT [REASON [UPSTREAM]]
