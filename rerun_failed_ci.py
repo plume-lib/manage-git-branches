@@ -687,26 +687,30 @@ not even one in the parent of a fork, unless the exit status is 3, 4, or 5 becau
 the options above.  A caller can use it to tell that there is no CI to examine, as for a
 branch that has not been pushed.
 
-With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps of
-each job that did not fail transiently (each job that `--exit-4-if-not-transient`
+With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
+of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
 counts), and the script that each step ran, so that a caller can run the scripts on
 another commit to learn whether the failures recur.  FILE holds a list with one object
 for each failed step, such as {"job": "build", "url":
 "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew build",
-"shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "timed_out": false}.
-"url" is the URL of the job's web page, which distinguishes jobs of the same name in
-different builds.  "shell" is the command that runs the script, in which "{0}" stands
-for a file that holds the script.  "shell" and "script" are null if the step ran no
-script, as a GitHub Actions step that runs an action does; if the log does not show the
-script, as for an Azure Pipelines task that is not a script or a script on Windows; or
-if "timed_out" is true.  "timed_out" is true if the step, or its job, ran longer than
-its time limit, because the script would probably hang again; then "step" is null
-unless the CI service says which step ran too long, as CircleCI does.  A job whose log
-shows no failed step has one object, whose "step", "shell", and "script" are null and
-whose "timed_out" is false.  This command finds the scripts that GitHub Actions and
-Azure Pipelines echo in the job's log before running a step, and it asks CircleCI for
-the scripts of the failed steps.  A script can depend on the CI service's environment,
-such as an environment variable or a file that an earlier step made, so it can fail on
+"shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "timed_out": false,
+"last_lines": null}.  "url" is the URL of the job's web page, which distinguishes jobs
+of the same name in different builds.  "shell" is the command that runs the script, in
+which "{0}" stands for a file that holds the script.  "shell" and "script" are null if
+the step ran no script, as a GitHub Actions step that runs an action does; if the log
+does not show the script, as for an Azure Pipelines task that is not a script or a
+script on Windows; or if "timed_out" is true.  "timed_out" is true if the step, or its
+job, ran longer than its time limit, because the script would probably hang again; then
+"step" is null unless the CI service says which step ran too long, as CircleCI does.  A
+job whose log shows no failed step has one object, whose "step", "shell", and "script"
+are null and whose "timed_out" is false.  "last_lines" is null unless "timed_out" is
+true and some output is known; then it is a list of the last nonblank lines of the
+output, at most 5 of them, before the CI service stopped the step or job, such as
+["SIGHUP received.", "Redirecting output to 'wget-log'."], which show what the step was
+doing when it hung.  This command finds the scripts that GitHub Actions and Azure
+Pipelines echo in the job's log before running a step, and it asks CircleCI for the
+scripts of the failed steps.  A script can depend on the CI service's environment, such
+as an environment variable or a file that an earlier step made, so it can fail on
 another machine even where the job's failure does not recur.  This command removes FILE
 when it starts, and it writes FILE only after it examines every PR, BRANCH, or URL, so
 FILE does not exist if this command stops early because of an error.
@@ -1849,6 +1853,34 @@ JOB_TIMEOUT_RE = re.compile(
 STEP_TIMEOUT_RE = re.compile(
     r"##\[error\](?:The action '.*' has timed out after \d+ minutes|The task has timed out)"
 )
+# Matches a line with which GitHub Actions or Azure Pipelines reports that it stopped a
+# step or a job, as when the step or job ran longer than its time limit:  a line that
+# JOB_TIMEOUT_RE or STEP_TIMEOUT_RE matches, or "##[error]The operation was canceled.".
+STOPPED_RE = re.compile(
+    rf"{JOB_TIMEOUT_RE.pattern}|{STEP_TIMEOUT_RE.pattern}|##\[error\]The operation was canceled\."
+)
+# The most lines of a timed-out step's output that FailedStep.last_lines holds.
+LAST_LINES_COUNT = 5
+
+
+def last_lines(log: str) -> tuple[str, ...]:
+    """Return the last nonblank lines of `log` before the CI service stopped the step or job.
+
+    The result holds at most LAST_LINES_COUNT lines, as normalize_log returns them,
+    without leading or trailing whitespace.  The lines precede the first line that
+    STOPPED_RE matches, if one does.
+
+    Args:
+        log: a log of a CI job, or the output of its failed steps, that ran longer than
+            its time limit.
+
+    Returns:
+        The lines, in order.
+    """
+    lines = normalize_log(log).splitlines()
+    stop = next((i for i, line in enumerate(lines) if STOPPED_RE.search(line)), len(lines))
+    nonblank = [line.strip() for line in lines[:stop] if line.strip()]
+    return tuple(nonblank[-LAST_LINES_COUNT:])
 
 
 ###########################################################################
@@ -5087,12 +5119,18 @@ class FailedStep(NamedTuple):
         script: the script, such as "./gradlew build", or None if shell is None.
         timed_out: True if the step, or its job, ran longer than its time limit.  Then
             shell and script are None, because the script would probably hang again.
+        last_lines: if timed_out is True, the last nonblank lines of output, at most
+            LAST_LINES_COUNT of them, before the CI service stopped the step or job, such
+            as ("SIGHUP received.", "Redirecting output to 'wget-log'."); they show what
+            the step was doing when it hung.  None if timed_out is False or if no output
+            of the step or job is known.
     """
 
     step: str | None
     shell: str | None
     script: str | None
     timed_out: bool = False
+    last_lines: tuple[str, ...] | None = None
 
 
 # The FailedStep of a job whose failed step, or whose script, is unknown.
@@ -6392,12 +6430,14 @@ class Rerunner:
         return f"; {job} in {build} also failed, possibly in the same way"
 
     def record_failed_steps(
-        self, job: str, url: str, steps: Callable[[], list[FailedStep]]
+        self, job: str, url: str, steps: Callable[[], list[FailedStep]], log: str | None
     ) -> None:
         """Record the failed steps of job `job`, which did not fail transiently.
 
         This does nothing if failed_steps is None.  If `steps` returns no step, or if it
-        raises one of request_util.REQUEST_ERRORS, this records UNKNOWN_STEP.
+        raises one of request_util.REQUEST_ERRORS, this records UNKNOWN_STEP.  If `log`
+        is not None, this records each step that timed out with the last lines of `log`,
+        as last_lines returns them, if there are any.
 
         Args:
             job: the name of a job, such as "build".
@@ -6405,6 +6445,7 @@ class Rerunner:
             steps: a function of no arguments that returns the job's failed steps.  This
                 calls it only if failed_steps is not None, because it can read a log or
                 ask the CI service.
+            log: the job's log, or the output of its failed steps, or None if it is unknown.
         """
         if self.failed_steps is None:
             return
@@ -6412,7 +6453,16 @@ class Rerunner:
             found = steps()
         except request_util.REQUEST_ERRORS:
             found = []
-        self.failed_steps.extend(JobStep(job, url, step) for step in found or [UNKNOWN_STEP])
+        self.failed_steps.extend(
+            JobStep(
+                job,
+                url,
+                step._replace(last_lines=last_lines(log) or None)
+                if step.timed_out and log is not None
+                else step,
+            )
+            for step in found or [UNKNOWN_STEP]
+        )
 
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
@@ -6722,6 +6772,7 @@ class Rerunner:
                     job["name"],
                     f"{build_url}&view=logs&j={job['id']}",
                     functools.partial(azure_failed_steps, log.text),
+                    log.text,
                 )
                 if self.stopped:
                     return
@@ -6745,6 +6796,7 @@ class Rerunner:
                     job["name"],
                     f"{build_url}&view=logs&j={job['id']}",
                     functools.partial(azure_failed_steps, log.text),
+                    log.text,
                 )
                 if self.stopped:
                     return
@@ -7036,6 +7088,8 @@ class Rerunner:
         for job in failed_jobs:
             # The job's details, or None if this has not read them.
             details: dict[str, Any] | None = None
+            # The output of the job's failed steps, or None if this has not read it.
+            log: str | None = None
             if job["status"] == CIRCLECI_CANCELLED:
                 cancelled_ids.add(job["id"])
                 reason = CANCELLED
@@ -7067,6 +7121,7 @@ class Rerunner:
                         job["name"],
                         f"{pipeline}/workflows/{workflow}/jobs/{job['job_number']}",
                         functools.partial(circleci_failed_steps, details),
+                        log,
                     )
                     if self.stopped:
                         return
@@ -7089,6 +7144,7 @@ class Rerunner:
                     functools.partial(
                         circleci_job_failed_steps, wf["project_slug"], job["job_number"], details
                     ),
+                    log,
                 )
                 if self.stopped:
                     return
@@ -7415,6 +7471,7 @@ class Rerunner:
                 (lambda: [TIMED_OUT_STEP])
                 if timed_out
                 else functools.partial(gha_failed_steps, log_failed),
+                log.text,
             )
             if job["conclusion"] == GITHUB_CANCELLED and job_annotations(job["id"]) is None:
                 # Its annotations would show whether it ran longer than its time limit, even
@@ -9628,9 +9685,10 @@ def write_failed_steps(file: str, failed_steps: list[JobStep]) -> None:
     """Write `failed_steps` to `file`, as JSON.
 
     The JSON is a list with one object for each failed step, with keys "job", "url",
-    "step", "shell", "script", and "timed_out", as in {"job": "build", "url":
+    "step", "shell", "script", "timed_out", and "last_lines", as in {"job": "build", "url":
     "https://github.com/ORG/REPO/actions/runs/123/job/456", "step": "Run ./gradlew build",
-    "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "timed_out": false}.
+    "shell": "/usr/bin/bash -e {0}", "script": "./gradlew build", "timed_out": false,
+    "last_lines": null}.
     The value of each key is as for the attribute of JobStep or of FailedStep, with null
     for None.  If the file cannot be written, this exits the program.
 
