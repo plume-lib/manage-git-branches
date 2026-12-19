@@ -14,16 +14,21 @@
 #    is the commit that the remote branch names.  The remote branch is never
 #    deleted.
 #  * If the user wrote each of them, and the branch landed -- one of the pull
-#    requests was merged, or was closed and superseded by a pull request that
-#    was merged, directly or through pull requests that were closed too, or
-#    the branch's changes have landed in some remote's default branch anyway,
-#    as `git-outgoing --omitted` decides -- then a warning on standard error
+#    requests was merged with the commit that the remote branch names as its
+#    last commit, or was closed and superseded by a pull request that was
+#    merged, directly or through pull requests that were closed too, or the
+#    branch's changes have landed in some remote's default branch anyway, as
+#    `git-outgoing --omitted` decides -- then a warning on standard error
 #    gives the commands that delete the remote branch and then remove the
 #    directory, if the directory has no uncommitted change to a tracked file
 #    and its HEAD is the commit that the remote branch names.  With
 #    --remove, this command runs them instead.
 #  * If the user wrote each of them, and the branch did not land, the
-#    directory is named, in one line, in a warning on standard error.
+#    directory is named, in one line, in a warning on standard error.  But if
+#    one of the pull requests was merged with some other last commit than
+#    the one that the remote branch names, as when a commit was pushed to the
+#    branch after the pull request landed, a warning on standard error
+#    describes the directory instead.
 #  * Otherwise, as when the user wrote some of them, a warning on standard
 #    error describes the directory and, if the branch landed, gives the
 #    commands, but --remove does not run them.
@@ -423,8 +428,9 @@ pr_candidates=''
 # top of this file describes.  Such a directory is very likely obsolete.
 # Someone else's branch stays in its remote, so the directory is reported if
 # it holds nothing else.  The user's branch that landed -- one of its pull
-# requests was merged, or was closed and a merged pull request supersedes
-# it, as `superseded_pulls` decides, or its changes landed anyway, as
+# requests was merged with the commit that the remote branch names as its
+# last commit, or was closed and a merged pull request supersedes it, as
+# `superseded_pulls` decides, or its changes landed anyway, as
 # `changes_landed` decides -- gets a warning with the commands that delete
 # the remote branch and remove the directory, when `removal_commands` prints
 # them; with --remove, the directory is reported instead, and the removal
@@ -434,7 +440,11 @@ pr_candidates=''
 # landing, and that no merged pull request supersedes, usually leaves its
 # work in no other ref, so `git-remove-branch-directory` would refuse to
 # remove the directory then; the directory is named in a one-line entry of a
-# warning instead.
+# warning instead.  A branch that has a merged pull request, but that names
+# a commit other than the last commit of each merged pull request, as when a
+# commit was pushed to the branch after its pull request landed, gets a
+# warning that says so and gives no commands, unless its changes landed
+# anyway.
 #
 # One GraphQL query asks about up to 50 branches of one base repository, so
 # that a scan of many branch directories costs a few round trips rather than
@@ -488,29 +498,30 @@ warn_about_closed_prs_in() {
   while [ -n "${wacpi_rest}" ]; do
     next_pr_candidate
     wacpi_decl="${wacpi_decl}, \$b${wacpi_index}: String!"
-    wacpi_fields="${wacpi_fields} b${wacpi_index}: pullRequests(headRefName: \$b${wacpi_index}, first: 100) { pageInfo { hasNextPage } nodes { number state author { login } headRepository { nameWithOwner } } }"
+    wacpi_fields="${wacpi_fields} b${wacpi_index}: pullRequests(headRefName: \$b${wacpi_index}, first: 100) { pageInfo { hasNextPage } nodes { number state author { login } headRefOid headRepository { nameWithOwner } } }"
     set -- "$@" -f "b${wacpi_index}=${wacpi_branch}"
     wacpi_index=$((wacpi_index + 1))
   done
   # The first line is "viewer LOGIN", where LOGIN is the GitHub login of the
   # user whom `gh` authenticates, such as "octocat".  Each other line is
-  # "ALIAS MORE STATE NUMBER AUTHOR HEAD" for one pull request, or
+  # "ALIAS MORE STATE NUMBER AUTHOR LAST HEAD" for one pull request, or
   # "ALIAS MORE END" after an alias's last one, so that every alias says
-  # whether it has more.  AUTHOR is the pull request's author's login, and
-  # HEAD is the head repository; each is "-" for a pull request whose author's
-  # account or head repository was deleted.
+  # whether it has more.  AUTHOR is the pull request's author's login, LAST
+  # is the pull request's last commit, such as "3f2a9c...", and HEAD is the
+  # head repository; AUTHOR and HEAD are "-" for a pull request whose
+  # author's account or head repository was deleted.
   # shellcheck disable=SC2016 # jq variables, not shell ones.
   wacpi_results="$(gh api graphql \
     -f query="query(${wacpi_decl}) { viewer { login } repository(owner: \$owner, name: \$name) {${wacpi_fields} } }" \
     "$@" --hostname github.com --jq '"viewer \(.data.viewer.login // "-")",
       (.data.repository | to_entries[] | .key as $k | .value.pageInfo.hasNextPage as $more
-      | ((.value.nodes[] | "\($k) \($more) \(.state) \(.number) \(.author.login // "-") \(.headRepository.nameWithOwner // "-")"),
+      | ((.value.nodes[] | "\($k) \($more) \(.state) \(.number) \(.author.login // "-") \(.headRefOid) \(.headRepository.nameWithOwner // "-")"),
          "\($k) \($more) END"))' \
     < /dev/null 2> /dev/null)" || return 0
   wacpi_viewer="$(printf '%s\n' "${wacpi_results}" | awk '$1 == "viewer" { print $2; exit }')"
-  # Each line is "INDEX STATE NUMBER AUTHOR" for one pull request from the
-  # branch of the entry at INDEX, such as "3 CLOSED 7 octocat", for each entry
-  # whose pull requests are all closed or merged.
+  # Each line is "INDEX STATE NUMBER AUTHOR LAST" for one pull request from
+  # the branch of the entry at INDEX, such as "3 CLOSED 7 octocat 3f2a9c...",
+  # for each entry whose pull requests are all closed or merged.
   wacpi_closed=''
   # The numbers of the pull requests of the entries none of whose pull
   # requests was merged.
@@ -529,11 +540,11 @@ warn_about_closed_prs_in() {
         fi
         ;;
     esac
-    # Each line is "STATE NUMBER AUTHOR" for one pull request from this
+    # Each line is "STATE NUMBER AUTHOR LAST" for one pull request from this
     # branch.  GitHub ignores the case of a repository's name, so a remote URL
     # can spell it differently than GitHub's answer does.
     wacpi_states="$(printf '%s\n' "${wacpi_lines}" \
-      | awk -v head="${wacpi_head_repo}" '$3 != "END" && tolower($6) == tolower(head) { print $3 " " $4 " " $5 }')"
+      | awk -v head="${wacpi_head_repo}" '$3 != "END" && tolower($7) == tolower(head) { print $3 " " $4 " " $5 " " $6 }')"
     [ -n "${wacpi_states}" ] || continue
     if printf '%s\n' "${wacpi_states}" | grep -q '^OPEN '; then
       continue
@@ -554,7 +565,7 @@ warn_about_closed_prs_in() {
 "
   while [ -n "${wacpi_rest}" ]; do
     next_pr_candidate
-    wacpi_states="$(printf '%s' "${wacpi_closed}" | awk -v index_="${wacpi_index}" '$1 == index_ { print $2 " " $3 " " $4 }')"
+    wacpi_states="$(printf '%s' "${wacpi_closed}" | awk -v index_="${wacpi_index}" '$1 == index_ { print $2 " " $3 " " $4 " " $5 }')"
     wacpi_index=$((wacpi_index + 1))
     [ -n "${wacpi_states}" ] || continue
     wacpi_authors="$(pr_authors "${wacpi_states}")"
@@ -579,28 +590,42 @@ warn_about_closed_prs_in() {
       wacpi_warning="${wacpi_warning}; the directory holds untracked files, which \`git-remove-branch-directory\` would delete"
     fi
     wacpi_landed=''
-    if printf '%s\n' "${wacpi_states}" | grep -q '^MERGED '; then
-      wacpi_landed=1
-    else
+    # The merged pull requests, such as "#9 #11".
+    wacpi_merged="$(printf '%s\n' "${wacpi_states}" \
+      | awk '$1 == "MERGED" { printf "%s#%s", sep, $2; sep = " " }')"
+    # A merged pull request counts only if its last commit is the commit that
+    # the remote branch names.  Otherwise, the branch holds commits that no
+    # merged pull request has, such as one pushed after the pull request
+    # landed, and deleting the branch would lose them.  When the remote's
+    # answer did not say what commit the branch names, `removal_commands`
+    # prints nothing, so any merged pull request counts.
+    wacpi_superseding=''
+    if [ -z "${wacpi_merged}" ]; then
       wacpi_superseding="$(printf '%s\n' "${wacpi_superseded}" \
         | awk -v numbers=" $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')" \
           'index(numbers, " " $1 " ") { print; exit }')"
-      if [ -n "${wacpi_superseding}" ]; then
-        wacpi_landed=1
-        # Such as "#9, which supersedes #7, was merged" for "7 9", and "#8
-        # supersedes #7, and #9, which supersedes #8, was merged" for "7 8 9".
-        wacpi_warning="${wacpi_warning}; $(printf '%s\n' "${wacpi_superseding}" | awk '{
-            for (i = 2; i < NF; i++) { printf "#%s supersedes #%s, ", $i, $(i - 1) }
-            if (NF > 2) { printf "and " }
-            printf "#%s, which supersedes #%s, was merged", $(NF), $(NF - 1)
-          }')"
-      elif [ "${wacpi_authors}" = viewer ] \
-        && changes_landed "${wacpi_dir}" "${wacpi_remote}" "${wacpi_branch}"; then
-        wacpi_landed=1
-        wacpi_warning="${wacpi_warning}; the branch's changes have landed"
-      fi
     fi
-    if [ -z "${wacpi_landed}" ] && [ "${wacpi_authors}" = viewer ]; then
+    if [ -n "${wacpi_merged}" ] && { [ -z "${wacpi_commit}" ] \
+      || printf '%s\n' "${wacpi_states}" | awk -v commit="${wacpi_commit}" \
+        '$1 == "MERGED" && $4 == commit { found = 1 } END { exit !found }'; }; then
+      wacpi_landed=1
+    elif [ -n "${wacpi_superseding}" ]; then
+      wacpi_landed=1
+      # Such as "#9, which supersedes #7, was merged" for "7 9", and "#8
+      # supersedes #7, and #9, which supersedes #8, was merged" for "7 8 9".
+      wacpi_warning="${wacpi_warning}; $(printf '%s\n' "${wacpi_superseding}" | awk '{
+          for (i = 2; i < NF; i++) { printf "#%s supersedes #%s, ", $i, $(i - 1) }
+          if (NF > 2) { printf "and " }
+          printf "#%s, which supersedes #%s, was merged", $(NF), $(NF - 1)
+        }')"
+    elif [ "${wacpi_authors}" = viewer ] \
+      && changes_landed "${wacpi_dir}" "${wacpi_remote}" "${wacpi_branch}"; then
+      wacpi_landed=1
+      wacpi_warning="${wacpi_warning}; the branch's changes have landed"
+    elif [ -n "${wacpi_merged}" ]; then
+      wacpi_warning="${wacpi_warning}; the branch does not end with the last commit of a merged pull request (${wacpi_merged}), and its changes have not landed"
+    fi
+    if [ -z "${wacpi_landed}" ] && [ -z "${wacpi_merged}" ] && [ "${wacpi_authors}" = viewer ]; then
       # The user's own work, which no merged pull request holds.
       closed_unlanded="${closed_unlanded}  ${wacpi_dir}  (${wacpi_base} $(printf '%s\n' "${wacpi_states}" \
         | cut -d ' ' -f 2 | sed -e 's/^/#/' | tr '\n' ' ' | sed -e 's/ $//'))
@@ -930,8 +955,8 @@ dependent_pulls() {
 # Prints "viewer" if the user whom `gh` authenticates, whose login is
 # ${wacpi_viewer}, wrote every pull request that STATES describes; "others"
 # if the user wrote none of them; and "mixed" otherwise, or if
-# ${wacpi_viewer} is unknown.  Each line of STATES is "STATE NUMBER AUTHOR",
-# such as "CLOSED 7 octocat", for one pull request.
+# ${wacpi_viewer} is unknown.  Each line of STATES is "STATE NUMBER AUTHOR
+# LAST", such as "CLOSED 7 octocat 3f2a9c...", for one pull request.
 pr_authors() {
   case "${wacpi_viewer}" in
     '' | -)
@@ -973,17 +998,18 @@ shell_quote() {
 }
 
 # Usage: rest_pr_states BASE HEAD BRANCH
-# Prints "- - STATE NUMBER AUTHOR REPOSITORY", one per line, for each pull
-# request to the GitHub repository BASE whose head is the branch BRANCH of the
-# GitHub repository HEAD, as `branch_pulls` finds them.  AUTHOR is the login
-# of the pull request's author, or "-" if the author's account was deleted,
-# and REPOSITORY is the head repository.  The first two fields stand for the ALIAS and MORE of a line of
+# Prints "- - STATE NUMBER AUTHOR LAST REPOSITORY", one per line, for each
+# pull request to the GitHub repository BASE whose head is the branch BRANCH
+# of the GitHub repository HEAD, as `branch_pulls` finds them.  AUTHOR is the
+# login of the pull request's author, or "-" if the author's account was
+# deleted, LAST is the pull request's last commit, such as "3f2a9c...", and
+# REPOSITORY is the head repository.  The first two fields stand for the ALIAS and MORE of a line of
 # the GraphQL answer in `warn_about_closed_prs_in`, so that one filter reads
 # both.  Fails if the query does.
 rest_pr_states() {
   # shellcheck disable=SC2016 # The expansions are for jq.
   branch_pulls "$1" "$2" "$3" all \
-    '"- - \(if .state == "open" then "OPEN" elif .merged_at then "MERGED" else "CLOSED" end) \(.number) \(.user.login // "-")"' \
+    '"- - \(if .state == "open" then "OPEN" elif .merged_at then "MERGED" else "CLOSED" end) \(.number) \(.user.login // "-") \(.head.sha)"' \
     2> /dev/null
 }
 
