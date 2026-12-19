@@ -847,6 +847,14 @@ TRANSIENT_PATTERNS = [
     # so that it does not match the script's own text, which a shell echoes under `set -o
     # verbose`, as in `echo "${SCRIPT_NAME}: the request may succeed ..." >&2`.
     r"^\s*[\w.-]+: the request may succeed if it is made again later\.$",
+    # The line in which `wget` reports that it received SIGHUP and writes the rest of its
+    # output to a file, as in "Redirecting output to 'wget-log'." (whose quotes are curly in
+    # a UTF-8 locale) or, if that file exists, "Redirecting output to 'wget-log.1'.".  A CI
+    # service sends SIGHUP to a step that it stops, as when the step ran longer than its
+    # time limit, so the line shows that the step was waiting on a network request.  The
+    # pattern is anchored, so that it does not match a command that a shell echoes under
+    # `set -o verbose`.
+    r"^\s*Redirecting output to ['\u2018`]wget-log(\.\d+)?['\u2019]\.$",
 ]
 # Matches a line of a log that shows a transient failure.
 TRANSIENT_RE = re.compile("|".join(f"(?:{p})" for p in TRANSIENT_PATTERNS), re.IGNORECASE)
