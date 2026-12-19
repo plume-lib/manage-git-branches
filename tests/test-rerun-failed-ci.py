@@ -1835,6 +1835,13 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
+            # A PostgreSQL client could not connect, because the job never started its
+            # database server.
+            (
+                "psql: could not connect to server: No such file or directory\n"
+                '\tIs the server running locally and accepting connections on Unix domain'
+                ' socket "/var/run/postgresql/.s.PGSQL.5432"?'
+            ),
             # A repository other than Maven Central refused to serve an artifact.
             (
                 "Could not transfer artifact com.example:x:pom:1.0 from/to private"
