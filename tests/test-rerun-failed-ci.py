@@ -1478,13 +1478,18 @@ class ClassifyTest(unittest.TestCase):
                 (
                     "CI_INFO=/root/project/checker/bin-devel/.git-scripts/.plume-scripts/"
                     "set-ci-org-and-branch\n\nSIGHUP received.\n"
-                    "Redirecting output to \u2018wget-log\u2019."
+                    "Redirecting output to \u2018wget-log\u2019.\n\n"
+                    "Too long with no output (exceeded 10m0s): context deadline exceeded"
                 ),
                 "Redirecting output to \u2018wget-log\u2019.",
             ),
-            # Likewise, in the ASCII quotes of the C locale, to a file that is not the first.
+            # Likewise, in the ASCII quotes of the C locale, to a file that is not the first,
+            # in a GitHub Actions step that ran longer than its time limit.
             (
-                "SIGHUP received.\nRedirecting output to 'wget-log.1'.",
+                (
+                    "SIGHUP received.\nRedirecting output to 'wget-log.1'.\n"
+                    "##[error]The action 'Run tests' has timed out after 30 minutes."
+                ),
                 "Redirecting output to 'wget-log.1'.",
             ),
             # A JVM crash, in a test's output that Gradle indents.
@@ -2009,6 +2014,13 @@ class ClassifyTest(unittest.TestCase):
             # A command that mentions wget's redirection, which a shell echoes under `set -o
             # verbose`.
             "echo \"Redirecting output to 'wget-log'.\" >&2\nerror: cannot find symbol",
+            # A `wget` in the background that received SIGHUP when a step failed for another
+            # reason and CircleCI ended the step's session.
+            (
+                "error: cannot find symbol\n"
+                "SIGHUP received.\nRedirecting output to \u2018wget-log\u2019.\n"
+                "Exited with code exit status 1"
+            ),
             # A shell comment that mentions a JVM crash, outside a fatal error report.
             "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00\nerror: cannot find symbol",
             # A JVM crash that is not transient, followed by a shell comment.
