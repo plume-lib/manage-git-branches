@@ -43,6 +43,12 @@
 #  * delete the entries of the file AGENT-TODO.md at the top level of the
 #    working tree that are about a merge that is no longer in progress (see
 #    `git-push-to`, under "Asking an AI agent"),
+#  * stop, noting the problem in AGENT-TODO.md, if the current branch and its
+#    upstream branch each have commits of their own that the other lacks,
+#    other than merges and commits of the upstream repository's default
+#    branch, and merging them would have conflicts:  two people or sessions
+#    probably changed the branch in parallel, and combining their work takes
+#    a person's judgment rather than an AI agent's resolution of conflicts,
 #  * pull the current branch from its upstream branch,
 #  * merge the upstream repository's default branch into the current branch,
 #    first merging the final version of each pull request that landed in it
@@ -453,6 +459,13 @@ fi
 # a merge that a person finished or aborted (see `prune_agent_todo`), even if
 # this run stops below because there is nothing to merge and nothing to push.
 prune_agent_todo 0
+
+# A pull that has conflicts between parallel work on the branch needs a
+# person's judgment, not an AI agent's (see
+# `refuse_conflicting_parallel_work`).
+if ! refuse_conflicting_parallel_work "${upstream_ref}"; then
+  exit 1
+fi
 
 # `--no-rebase` because a rebase would drop a merge from `upstream` that an
 # earlier run of this command made but did not push, as when its build

@@ -125,6 +125,44 @@ else
   fi
 fi
 
+# If the fork's branch and its upstream branch each have a commit of their
+# own that the other lacks, and the two conflict, as when two sessions changed
+# the branch in parallel, this command stops without pulling, and notes the
+# problem in AGENT-TODO.md.  After a person combines the two, it merges and
+# pushes.
+parallel="${testdir}/parallel"
+git clone -q -b feature "${fork_remote}" "${parallel}"
+commit_file "${parallel}" c.txt 'remote'
+git -C "${parallel}" push -q origin feature
+commit_file "${fork}" c.txt 'local'
+commit_file "${canonical_work}" a.txt 'a-parallel'
+git -C "${canonical_work}" push -q origin trunk
+before="$(git -C "${fork}" rev-parse HEAD)"
+if pull_upstream_nocompile "${fork}"; then
+  fail "parallel work: succeeded"
+elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
+  fail "parallel work: changed HEAD"
+elif git -C "${fork}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+  fail "parallel work: left a merge in progress"
+elif ! grep -q 'each have commits that the other lacks, and merging them has conflicts in c.txt' "${testdir}/errors"; then
+  fail "parallel work: wrong diagnostic: $(cat "${testdir}/errors")"
+elif ! grep -q '^## Combine parallel work on the branch (git-pull-upstream, ' "${fork}/AGENT-TODO.md" \
+  || ! grep -q '^Branch feature in .* has 1 commits of its own' "${fork}/AGENT-TODO.md"; then
+  fail "parallel work: no entry in AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md" 2> /dev/null)"
+fi
+rm -f "${fork}/AGENT-TODO.md"
+git -C "${fork}" pull -q --no-rebase > /dev/null 2>&1 || true
+printf 'combined\n' > "${fork}/c.txt"
+git -C "${fork}" add c.txt
+git -C "${fork}" commit -q --no-edit
+if ! pull_upstream_nocompile "${fork}"; then
+  fail "parallel work, combined: failed: $(cat "${testdir}/errors")"
+elif [ "$(cat "${fork}/a.txt")" != 'a-parallel' ]; then
+  fail "parallel work, combined: did not merge a.txt"
+elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
+  fail "parallel work, combined: did not push"
+fi
+
 # With `merge.log` set, the merge message has the commit summaries that
 # `git merge` writes, but not the comment lines, such as "# By AUTHOR", that
 # `git fmt-merge-msg` adds when someone other than the user wrote a commit.

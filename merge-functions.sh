@@ -553,6 +553,52 @@ settle_merge_in_progress() {
   return 0
 }
 
+## Usage: refuse_conflicting_parallel_work [DEFAULT]
+## Returns 1, after printing a diagnostic and appending an entry to the file
+## AGENT-TODO.md (see `append_agent_note`), if the current branch, such as
+## "feature", and its upstream branch, such as "origin/feature", each have a
+## commit that is not a merge and that the other lacks, other than a commit
+## of DEFAULT, the upstream repository's default branch, such as
+## "refs/remotes/upstream/master", if it is given, and if merging the
+## upstream branch into the current branch would have conflicts.  That
+## usually means that two people or AI agent sessions changed the branch in
+## parallel, perhaps in different ways for the same purpose, as when each
+## addressed the same review comments.  Combining such work takes a person's
+## judgment, so the caller should not pull, which would ask an AI agent to
+## resolve the conflicts.  Fetches the upstream branch first, into
+## FETCH_HEAD.  Returns 0 otherwise, as when the current branch has no
+## upstream branch, when the fetch fails (the pull then reports the failure),
+## or when git is older than 2.42, which `merge_conflicts` needs.
+refuse_conflicting_parallel_work() {
+  git_at_least 42 2> /dev/null || return 0
+  if ! rcpw_branch="$(current_branch)" \
+    || ! rcpw_remote="$(git config --get "branch.${rcpw_branch}.remote")" \
+    || ! rcpw_merge="$(git config --get "branch.${rcpw_branch}.merge")" \
+    || ! git fetch -q "${rcpw_remote}" "${rcpw_merge}" 2> /dev/null \
+    || ! rcpw_fetched="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')"; then
+    return 0
+  fi
+  # A commit of the default branch, which either side might have merged, is
+  # not work on the branch.
+  rcpw_local="$(git rev-list --count --no-merges HEAD "^${rcpw_fetched}" ${1:+"^$1"})" || return 0
+  rcpw_remote_only="$(git rev-list --count --no-merges "${rcpw_fetched}" ^HEAD ${1:+"^$1"})" || return 0
+  if [ "${rcpw_local}" -eq 0 ] || [ "${rcpw_remote_only}" -eq 0 ] \
+    || ! merge_conflicts HEAD "${rcpw_fetched}" \
+    || [ "${merge_conflicts_regions}" -eq 0 ]; then
+    return 0
+  fi
+  rcpw_upstream="$(upstream_description)"
+  rcpw_files="$(printf '%s\n' "${merge_conflicts_files}" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
+  rcpw_note="Branch ${rcpw_branch} in $(pwd) has ${rcpw_local} commits of its own, other than merges, that ${rcpw_upstream} lacks, and ${rcpw_upstream} has ${rcpw_remote_only} that branch ${rcpw_branch} lacks.  Merging them has ${merge_conflicts_regions} conflict regions, in ${rcpw_files}.
+Two people or sessions probably changed the branch in parallel.  Decide how to combine their work (perhaps one side's commits are obsolete), pull and commit the result, and run \`${SCRIPT_NAME}\` again; then delete this entry."
+  echo "${SCRIPT_NAME}: branch ${rcpw_branch} and ${rcpw_upstream} each have commits that the other lacks, and merging them has conflicts in ${rcpw_files}; this command does not pull, merge, or push; combine the two by hand, and run \`${SCRIPT_NAME}\` again" >&2
+  if rcpw_todo="$(agent_todo_path)" \
+    && append_agent_note "${rcpw_todo}" 'Combine parallel work on the branch' "${rcpw_note}"; then
+    echo "${SCRIPT_NAME}: noted the parallel work in ${rcpw_todo}" >&2
+  fi
+  return 1
+}
+
 ## Usage: refuse_merge_in_progress DIRECTORY REASON
 ## Runs `settle_merge_in_progress` at the top level of the working tree that
 ## contains DIRECTORY, so that a merge in progress there that is redundant
