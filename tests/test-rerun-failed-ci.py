@@ -1839,7 +1839,7 @@ class ClassifyTest(unittest.TestCase):
             # database server.
             (
                 "psql: could not connect to server: No such file or directory\n"
-                '\tIs the server running locally and accepting connections on Unix domain'
+                "\tIs the server running locally and accepting connections on Unix domain"
                 ' socket "/var/run/postgresql/.s.PGSQL.5432"?'
             ),
             # A repository other than Maven Central refused to serve an artifact.
