@@ -1410,6 +1410,19 @@ class ClassifyTest(unittest.TestCase):
                     " github.com"
                 ),
             ),
+            # curl could not connect to GitHub, as in a GitHub Actions job of
+            # typetools/checker-framework.
+            (
+                (
+                    "2026-12-18T19:58:03.6522777Z fatal: unable to access"
+                    " 'https://github.com/a/b.git/': Failed to connect to github.com port 443"
+                    " after 56 ms: Could not connect to server"
+                ),
+                (
+                    "fatal: unable to access 'https://github.com/a/b.git/': Failed to connect"
+                    " to github.com port 443 after 56 ms: Could not connect to server"
+                ),
+            ),
             # GitHub closed git's SSH connection, as in a CircleCI job of
             # typetools/checker-framework.
             (

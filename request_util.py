@@ -100,6 +100,9 @@ TRANSIENT_NETWORK_PATTERNS = [
     r"Read timed out",
     r"SocketTimeoutException",
     r"Network is unreachable",
+    # curl's report that it could not connect, as in "Failed to connect to github.com port
+    # 443 after 56 ms: Could not connect to server".
+    r"Could not connect to server",
     r"UnknownHostException",
     r"Temporary failure in name resolution",
     r"Could not resolve host",
