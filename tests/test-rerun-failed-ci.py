@@ -1410,6 +1410,19 @@ class ClassifyTest(unittest.TestCase):
                     " github.com"
                 ),
             ),
+            # curl could not connect to GitHub, as in a GitHub Actions job of
+            # typetools/checker-framework.
+            (
+                (
+                    "2026-12-18T19:58:03.6522777Z fatal: unable to access"
+                    " 'https://github.com/a/b.git/': Failed to connect to github.com port 443"
+                    " after 56 ms: Could not connect to server"
+                ),
+                (
+                    "fatal: unable to access 'https://github.com/a/b.git/': Failed to connect"
+                    " to github.com port 443 after 56 ms: Could not connect to server"
+                ),
+            ),
             # GitHub closed git's SSH connection, as in a CircleCI job of
             # typetools/checker-framework.
             (
@@ -1842,6 +1855,13 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
+            # A PostgreSQL client could not connect, because the job never started its
+            # database server.
+            (
+                "psql: could not connect to server: No such file or directory\n"
+                "\tIs the server running locally and accepting connections on Unix domain"
+                ' socket "/var/run/postgresql/.s.PGSQL.5432"?'
+            ),
             # A repository other than Maven Central refused to serve an artifact.
             (
                 "Could not transfer artifact com.example:x:pom:1.0 from/to private"
