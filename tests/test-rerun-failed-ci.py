@@ -3391,6 +3391,7 @@ class AzureTest(RerunTestCase):
                     "shell": "/usr/bin/bash {0}",
                     "script": "./gradlew test",
                     "timed_out": False,
+                    "last_lines": None,
                 }
             ],
         )
@@ -3804,6 +3805,7 @@ class CircleciTest(RerunTestCase):
                     "shell": "/bin/bash -eo pipefail {0}",
                     "script": "make test",
                     "timed_out": False,
+                    "last_lines": None,
                 }
             ],
         )
@@ -4586,6 +4588,37 @@ class FailedStepsTest(unittest.TestCase):
                 {"steps": [{"actions": [{"status": "failed", "bash_command": "make"}]}]}
             ),
             [rerun_failed_ci.FailedStep(None, rerun_failed_ci.CIRCLECI_DEFAULT_SHELL, "make")],
+        )
+
+
+class LastLinesTest(unittest.TestCase):
+    """Tests of last_lines."""
+
+    def test_last_lines(self) -> None:
+        """The last 5 nonblank lines of a step's output are its last lines."""
+        self.assertEqual(
+            rerun_failed_ci.last_lines(
+                "a\nb\nc\nCI_INFO=/x/set-ci-org-and-branch\n\nSIGHUP received.\n"
+                "Redirecting output to 'wget-log'.\n\n"
+            ),
+            (
+                "b",
+                "c",
+                "CI_INFO=/x/set-ci-org-and-branch",
+                "SIGHUP received.",
+                "Redirecting output to 'wget-log'.",
+            ),
+        )
+
+    def test_stopped(self) -> None:
+        """The lines after the CI service stopped the job are not among the last lines."""
+        self.assertEqual(
+            rerun_failed_ci.last_lines(
+                "Running test 7\n##[error]The operation was canceled.\nPost job cleanup.\n"
+                "##[error]The job running on runner X has exceeded the maximum execution"
+                " time of 360 minutes."
+            ),
+            ("Running test 7",),
         )
 
 
@@ -7147,12 +7180,20 @@ class GithubActionsTest(RerunTestCase):
                     "shell": "/usr/bin/bash -e {0}",
                     "script": "./gradlew build",
                     "timed_out": False,
+                    "last_lines": None,
                 }
             ],
         )
         # A job whose log shows no failed step has one whose step and script are unknown.
         s.gh_logs[103] = "c\tUNKNOWN STEP\t2026-10-31T13:39:57.3265176Z Test failed\n"
-        unknown = {**job, "step": None, "shell": None, "script": None, "timed_out": False}
+        unknown = {
+            **job,
+            "step": None,
+            "shell": None,
+            "script": None,
+            "timed_out": False,
+            "last_lines": None,
+        }
         self.assertEqual(
             failed_steps(self, ["gh run rerun --repo org/repo --job 101"], self.RUN), [unknown]
         )
@@ -8158,6 +8199,8 @@ Cleaning up orphan processes
                     "shell": None,
                     "script": None,
                     "timed_out": True,
+                    # Only the annotation, not the log, shows the timeout.
+                    "last_lines": None,
                 }
             ],
         )
