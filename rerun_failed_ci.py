@@ -9683,15 +9683,19 @@ def gha_commit_job_outcome(repo: str, workflow: int, commit: str, job: str) -> s
         A key of LAST_SUCCESS_OUTCOMES:  "success" if such a job succeeded in the latest
         attempt of some run; otherwise "failure" if one failed; otherwise "running" if one
         has not finished; otherwise "skipped" if one was skipped or cancelled; otherwise
-        "absent", as when no run of the workflow tested `commit`.
+        "absent", as when no run of the workflow tested `commit`.  Only a run for an event
+        that GITHUB_EVENTS_BUILDING_HEAD lists counts, because a run for another event, such
+        as "pull_request", can build some commit other than `commit`.
     """
     query = urllib.parse.urlencode({"head_sha": commit, "per_page": 100})
-    runs = request_util.gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?{query}")[
-        "workflow_runs"
-    ]
+    pages = request_util.gh_api(
+        f"repos/{repo}/actions/workflows/{workflow}/runs?{query}", paginate=True
+    )
     conclusions: set[str] = set()
     running = False
-    for r in runs:
+    for r in [run for page in pages for run in page["workflow_runs"]]:
+        if r.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
+            continue
         for j in gha_jobs(repo, r["id"], "latest"):
             if j["name"] == job:
                 if j.get("conclusion"):
@@ -9743,16 +9747,26 @@ def gha_merge_parents_line(repo: str, run_json: dict[str, Any], job: str) -> str
         not run at its first parent 5045bb8e4 and succeeded at its merged parent
         4a27e3efb".  If the job succeeded at every parent, then ", so the merge, rather
         than either parent's changes alone, likely caused the failure" follows.  None if
-        the run names no commit, if git cannot find the commit's parents, if the commit is
-        not a merge, or if the job succeeded at no parent.
+        the run is for an event that GITHUB_EVENTS_BUILDING_HEAD does not list (so the
+        run's head might not be the commit that it tested, as for "pull_request"), if the
+        run names no commit, if git cannot find the commit, if the commit is not a merge,
+        or if the job succeeded at no parent.
     """
+    if run_json.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
+        return None
     commit = run_json.get("head_sha")
     if not commit or not COMMIT_HASH_RE.fullmatch(commit):
         return None
-    output = git_output(["rev-list", "--no-walk", "--parents", commit])
-    if not output:
+    # Read the commit's parent headers, rather than run `git rev-list --parents`, which
+    # omits the parents of a commit at the boundary of a shallow clone.
+    output = git_output(["cat-file", "commit", commit])
+    if output is None:
         return None
-    parents = output.split()[1:]
+    parents = [
+        fields[1]
+        for fields in (line.split() for line in output.split("\n\n", 1)[0].splitlines())
+        if len(fields) == 2 and fields[0] == "parent"
+    ]
     if len(parents) < 2:
         return None
     outcomes = [
@@ -9763,7 +9777,7 @@ def gha_merge_parents_line(repo: str, run_json: dict[str, Any], job: str) -> str
     parts = [
         f"{MERGE_PARENT_OUTCOMES[outcome]} at its {'first' if i == 0 else 'merged'} parent"
         f" {parent[:SHORT_SHA_LENGTH]}"
-        for i, (parent, outcome) in enumerate(zip(parents, outcomes, strict=True))
+        for i, (parent, outcome) in enumerate(zip(parents, outcomes))
     ]
     line = (
         f"the tested commit {commit[:SHORT_SHA_LENGTH]} is a merge; the job {' and '.join(parts)}"

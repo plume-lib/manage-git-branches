@@ -6509,18 +6509,19 @@ class GhaMergeParentsLineTest(unittest.TestCase):
         self.repo.git("-C", str(self.repo.directory), "merge", "-q", "--no-edit", self.other)
         self.merge = self.repo.git("-C", str(self.repo.directory), "rev-parse", "HEAD").strip()
 
-    def line(self, commit: str, outcomes: dict[str, str]) -> str | None:
+    def line(self, commit: str, outcomes: dict[str, str], event: str = "push") -> str | None:
         """Return what gha_merge_parents_line returns for job build of a run of `commit`.
 
         Args:
             commit: the commit that the run tested.
             outcomes: for each commit, the outcome of job build there; "absent" for a commit
                 that this does not map.
+            event: the event of the run.
 
         Returns:
             The line, or None.
         """
-        run_json = {"head_sha": commit, "workflow_id": 7}
+        run_json = {"head_sha": commit, "workflow_id": 7, "event": event}
         with mock.patch.object(
             rerun_failed_ci,
             "gha_commit_job_outcome",
@@ -6549,6 +6550,18 @@ class GhaMergeParentsLineTest(unittest.TestCase):
         self.assertIsNone(self.line(self.merge, {self.repo.later: "failure"}))
         # A commit that the clone does not hold.
         self.assertIsNone(self.line(sha(1), {}))
+        # A run for "pull_request" tested a merge of its head, not its head.
+        self.assertIsNone(self.line(self.merge, {self.other: "success"}, "pull_request"))
+
+    def test_shallow_boundary(self) -> None:
+        """The line names the parents of a merge at the boundary of a shallow clone."""
+        (self.repo.directory / ".git" / "shallow").write_text(f"{self.merge}\n")
+        self.assertEqual(
+            self.line(self.merge, {self.other: "success"}),
+            f"the tested commit {self.merge[:9]} is a merge; the job did not run at its first"
+            f" parent {self.repo.later[:9]} and succeeded at its merged parent"
+            f" {self.other[:9]}",
+        )
 
     def test_outcome(self) -> None:
         """The outcome at a commit is the most informative among the runs that tested it."""
@@ -6559,6 +6572,8 @@ class GhaMergeParentsLineTest(unittest.TestCase):
             3: [{"name": "build", "conclusion": None}],
             4: [{"name": "build", "conclusion": "skipped"}],
             5: [{"name": "lint", "conclusion": "success"}],
+            # A run for "pull_request", which built a merge rather than the commit.
+            6: [{"name": "build", "conclusion": "success"}],
         }
         for runs, expected in [
             ([1, 2], "success"),
@@ -6567,14 +6582,21 @@ class GhaMergeParentsLineTest(unittest.TestCase):
             ([4, 5], "skipped"),
             ([5], "absent"),
             ([], "absent"),
+            ([1, 6], "failure"),
+            ([6], "absent"),
         ]:
+            # Each run is on a page of its own, so that the outcome depends on every page.
+            pages = [
+                {"workflow_runs": [{"id": r, "event": "pull_request" if r == 6 else "push"}]}
+                for r in runs
+            ]
             with (
                 self.subTest(runs=runs),
                 mock.patch.object(
                     request_util,
                     "gh_api",
-                    side_effect=lambda p, runs=runs: (
-                        {"workflow_runs": [{"id": r} for r in runs]} if p == path else None
+                    side_effect=lambda p, *, paginate, pages=pages: (
+                        pages if p == path and paginate else None
                     ),
                 ),
                 mock.patch.object(
