@@ -672,7 +672,7 @@ class FakeServer:
             ],
         }
         self.gh[f"repos/org/repo/actions/jobs/{job}/logs"] = "\ufeff" + "".join(
-            f"2026-12-03T13:36:{i:02}.4940402Z {line}\n"
+            f"2026-12-03T13:36:{i:02}.4940402Z {line}\r\n"
             for i, (_, _, lines) in enumerate(steps)
             for line in lines
         )
@@ -8264,6 +8264,8 @@ Cleaning up orphan processes
         for lines, status, classification in [
             (("Test failed",), 4, "d: not transient"),
             (("Connection reset",), 0, "d: transient: Connection reset"),
+            # The text after a carriage return belongs to the line that holds it.
+            (("\x1b[31mDownloading\rConnection reset\x1b[0m",), 0, "d: transient: "),
         ]:
             with self.subTest(lines=lines):
                 s.gha_api_log(

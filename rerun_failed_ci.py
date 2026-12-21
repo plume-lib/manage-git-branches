@@ -9008,7 +9008,11 @@ def gha_api_log_failed(repo: str, job: int) -> str:
         if step["conclusion"] in GITHUB_FAILED
     ]
     result = []
-    for line in log.splitlines():
+    # Only "\n" ends a line of the log, which the GitHub API ends with "\r\n"; a step's
+    # output can hold "\r", and the text after it belongs to the line, whose time precedes
+    # the "\r".  Like `gh`, this omits the "\r" that ends a line.
+    for line in log.split("\n"):
+        line = line.removesuffix("\r")
         # The first line of the log starts with a byte order mark.
         second = line.lstrip("﻿")[:19]
         name = next((name for name, start, end in failed if start <= second <= end), None)
