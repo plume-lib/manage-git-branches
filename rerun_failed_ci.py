@@ -6308,9 +6308,9 @@ class Rerunner:
         the line is instead "    cannot read the earlier runs of the branch: " and the
         failure.
 
-        If `clone_log` shows that the job cloned other repositories, as
-        cloned_repositories returns them, then a line follows that starts with
-        "    cloned: " and gives each repository's description, as
+        If `clone_log`, as normalize_log normalizes it, shows that the job cloned other
+        repositories, as cloned_repositories returns them, then a line follows that
+        starts with "    cloned: " and gives each repository's description, as
         ClonedRepository.description returns it, separated by ", ", as in "    cloned:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
@@ -6383,6 +6383,9 @@ class Rerunner:
             if line is not None:
                 print(f"    {line}")
         log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        # Normalizing the log removes its terminal escape sequences, which could otherwise
+        # reach the terminal through a clone's description.
+        log = normalize_log(log) if log else log
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")

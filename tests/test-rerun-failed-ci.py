@@ -9313,6 +9313,21 @@ class ClonedRerunTest(RerunTestCase):
             "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
         )
 
+    def test_cloned_escape_sequences(self) -> None:
+        """A clone's description omits the terminal escape sequences in the job's log."""
+        self.serve(
+            [
+                (
+                    "\x1b[1mgit-clone-related: About to run: git clone -q -b master"
+                    " 'https://github.com/plume-lib/\x1b[2Jplume-util.git' /tmp/plume-util\x1b[0m"
+                ),
+                "git-clone-related: /tmp/plume-util is at 31627429c774f4c0e13c20c10a5535f8635096d1",
+            ]
+        )
+        output = self.assert_reruns([], self.URL)
+        self.assertIn("    cloned: plume-lib/plume-util at 31627429c\n", output)
+        self.assertNotIn("\x1b", output)
+
     def test_error_in_clone(self) -> None:
         """A job whose error is in a file of a cloned repository says so."""
         self.serve(CLONE_LINES)
