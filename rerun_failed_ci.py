@@ -733,10 +733,10 @@ GitHub about newer runs.  It omits the "; commit " suffix, because a log file do
 show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
 transient failure, and 1 otherwise.
 
-This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an Azure Pipelines
-build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
-DevOps token needs the "Build (Read & execute)" scope.  Reading the logs of a public
-project's jobs does not require credentials.
+This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an
+Azure Pipelines build or a CircleCI job requires credentials, as described in
+`ci_build.py`.  The Azure DevOps token needs the "Build (Read & execute)" scope.
+Reading the logs of a public project's jobs does not require credentials.
 """
 
 from __future__ import annotations
