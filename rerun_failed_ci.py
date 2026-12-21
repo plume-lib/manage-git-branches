@@ -5039,6 +5039,28 @@ def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
     return unchanged is not None
 
 
+def gha_api_job_log(repo: str, job: int) -> str:
+    """Return the whole log of GitHub Actions job `job`, from the GitHub API.
+
+    A log can contain terminal escape sequences, such as the color codes that Gradle
+    writes.  `gh api` refuses to print such a log unless it is passed
+    --allow-escape-sequences, so this passes that option.  If `gh` fails, this raises
+    one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of a run of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+
+    Returns:
+        The log, each of whose lines starts with a time, such as
+        "2026-12-06T06:31:06.2239290Z".
+    """
+    return request_util.run(
+        ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job}/logs"]
+    )
+
+
 @functools.cache
 def gha_whole_job_log(repo: str, job: int) -> str | None:
     """Return the whole log of GitHub Actions job `job`, from the GitHub API.
@@ -5053,7 +5075,7 @@ def gha_whole_job_log(repo: str, job: int) -> str | None:
         "2026-12-06T06:31:06.2239290Z", or None if the GitHub API does not serve it.
     """
     try:
-        return request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+        return gha_api_job_log(repo, job)
     except request_util.REQUEST_ERRORS:
         return None
 
@@ -8973,7 +8995,7 @@ def gha_api_log_failed(repo: str, job: int) -> str:
         The lines of the log that the job's failed steps wrote.
     """
     steps = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")["steps"]
-    log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    log = gha_api_job_log(repo, job)
     # Each failed step's name, and the seconds in which it started and completed, such as
     # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings.
     failed = [
@@ -9300,10 +9322,8 @@ def gha_slow_runner_reason(repo: str, run_json: dict[str, Any], job: dict[str, A
     if reference is None:
         return None
     reference_run, reference_job = reference
-    log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job['id']}/logs"])
-    reference_log = request_util.run(
-        ["gh", "api", f"repos/{repo}/actions/jobs/{reference_job['id']}/logs"]
-    )
+    log = gha_api_job_log(repo, job["id"])
+    reference_log = gha_api_job_log(repo, reference_job["id"])
     reference_url = (
         f"https://github.com/{repo}/actions/runs/{reference_run}/job/{reference_job['id']}"
     )

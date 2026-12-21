@@ -361,6 +361,17 @@ class FakeServer:
             if path not in self.gh:
                 raise subprocess.CalledProcessError(1, cmd, "", "gh: Not Found (HTTP 404)")
             response = self.gh[path]
+            if (
+                isinstance(response, str)
+                and "\x1b" in response
+                and "--allow-escape-sequences" not in cmd
+            ):
+                # Like `gh`, this refuses to print terminal escape sequences.
+                stderr = (
+                    "the response contains terminal escape sequences; pass"
+                    " --allow-escape-sequences to output it anyway"
+                )
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
             return response if isinstance(response, str) else json.dumps(response)
         if cmd[:3] == ["gh", "run", "view"]:
             self.gh_log_requests.append(" ".join(cmd))
@@ -1138,7 +1149,7 @@ class GhaLogFailedTest(unittest.TestCase):
                 subprocess.CalledProcessError: if the cache file is partial.
             """
             if cmd[:2] == ["gh", "api"]:
-                self.assertEqual(cmd[2], "repos/org/repo/actions/jobs/1/logs")
+                self.assertEqual(cmd[-1], "repos/org/repo/actions/jobs/1/logs")
                 return "".join(f"{line}\n" for line in log_lines)
             if not cache_file.exists():
                 downloads.append(cmd)
@@ -7033,16 +7044,27 @@ class LastChangeRerunTest(RerunTestCase):
         output = self.assert_reruns([], url)
         self.assertIn(unknown, output)
 
-        def checkout_log(head: str, base: str) -> None:
-            """Serve a whole log of job 101 that shows a checkout of a merge of `head`."""
+        def checkout_log(head: str, base: str, last: str = "Done") -> None:
+            """Serve a whole log of job 101 that shows a checkout of a merge of `head`.
+
+            Args:
+                head: the full hash of the merged head commit.
+                base: the full hash of the commit into which the job merged `head`.
+                last: the text of the log's last line.
+            """
             s.gh["repos/org/repo/actions/jobs/101/logs"] = (
                 "\ufeff2026-12-03T13:36:00.4940402Z HEAD is now at 1234567"
-                f" Merge {head} into {base}\r\n2026-12-03T13:36:01.4940402Z Done\r\n"
+                f" Merge {head} into {base}\r\n2026-12-03T13:36:01.4940402Z {last}\r\n"
             )
 
         # The base did not change src/A.java, so the merge's line 2 is the head's.
         kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
         checkout_log(self.repo.built, kept)
+        output = self.assert_reruns([], url)
+        self.assertIn(f"  a: {self.expected}", output)
+        # The log holds a color code, as Gradle writes, which `gh api` prints only with
+        # --allow-escape-sequences.
+        checkout_log(self.repo.built, kept, "\x1b[31mFAILURE\x1b[0m")
         output = self.assert_reruns([], url)
         self.assertIn(f"  a: {self.expected}", output)
         # The base changed src/A.java.
