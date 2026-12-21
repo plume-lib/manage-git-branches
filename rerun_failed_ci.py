@@ -733,7 +733,7 @@ GitHub about newer runs.  It omits the "; commit " suffix, because a log file do
 show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
 transient failure, and 1 otherwise.
 
-This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
+This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an Azure Pipelines
 build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
 DevOps token needs the "Build (Read & execute)" scope.  Reading the logs of a public
 project's jobs does not require credentials.
@@ -5044,8 +5044,9 @@ def gha_api_job_log(repo: str, job: int) -> str:
 
     A log can contain terminal escape sequences, such as the color codes that Gradle
     writes.  `gh api` refuses to print such a log unless it is passed
-    --allow-escape-sequences, so this passes that option.  If `gh` fails, this raises
-    one of request_util.REQUEST_ERRORS.
+    --allow-escape-sequences, so this passes that option.  `gh` 2.97.0 introduced that
+    option; an older `gh` rejects it.  If `gh` fails, this raises one of
+    request_util.REQUEST_ERRORS.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
