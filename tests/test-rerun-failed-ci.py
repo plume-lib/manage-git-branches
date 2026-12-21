@@ -6499,6 +6499,66 @@ class UntestedChangeTextTest(unittest.TestCase):
         )
 
 
+class UndoneChangeLineTest(unittest.TestCase):
+    """Tests for undone_change_line."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository, and a commit "Revert" that undoes "Change a2 again"."""
+        self.repo = BlameRepository(self)
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed\na3\n")
+        self.revert = self.repo.commit("Revert")
+
+    def undone(self, commit: str, base: str | None) -> str | None:
+        """Return what undone_change_line returns for an error in src/A.java.
+
+        Args:
+            commit: the commit that the job built.
+            base: the base commit, or None for none.
+
+        Returns:
+            The line, or None.
+        """
+        return rerun_failed_ci.undone_change_line(
+            "src/A.java:3: error: cannot find symbol", commit, lambda: base
+        )
+
+    def test_undone(self) -> None:
+        """A commit that removes the lines that an earlier one added, and vice versa, undid it."""
+        self.assertEqual(
+            self.undone(self.revert, self.repo.root),
+            f"commit {self.revert[:10]} (Revert) undid the change of commit"
+            f" {self.repo.later[:10]} (Change a2 again) to src/A.java",
+        )
+        # The error's line need not be a line that either commit changes.
+        self.assertEqual(
+            rerun_failed_ci.undone_change_line(
+                "src/A.java:1: error: x", self.revert, lambda: self.repo.root
+            ),
+            self.undone(self.revert, self.repo.root),
+        )
+
+    def test_not_undone(self) -> None:
+        """There is no line if no commit of the pull request undid another's change."""
+        # "Change a2 again" changes the line that "Change a2" added, but it does not undo it.
+        self.assertIsNone(self.undone(self.repo.later, self.repo.root))
+        # The base holds the commit whose change "Revert" undid, so the pull request's
+        # only commit is "Revert".
+        self.assertIsNone(self.undone(self.revert, self.repo.later))
+        # Another file.
+        self.assertIsNone(
+            rerun_failed_ci.undone_change_line(
+                "src/B.java:1: error: x", self.revert, lambda: self.repo.root
+            )
+        )
+
+    def test_unknown_base(self) -> None:
+        """There is no line if the base is unknown."""
+        self.assertIsNone(self.undone(self.revert, None))
+        self.assertIsNone(
+            rerun_failed_ci.undone_change_line("src/A.java:3: error: x", self.revert, None)
+        )
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 

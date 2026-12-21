@@ -477,6 +477,23 @@ the base branch into the pull request's branch brings in.  The pull request's au
 the author of its oldest such commit.  Two authors are the same if their email
 addresses, as .mailmap maps them, are equal regardless of case.
 
+A fix of a type-checker's error can be on a line other than the error's own, as when a
+commit changes the type of a formal parameter to fix an error at a use of the parameter,
+and a later commit can undo the fix.  So, if this command is examining the checks of a
+pull request, and the job's error names a file, then after the job's line and any
+"    first test failure: " line it prints a line if one of the pull request's own commits
+that change the file undid the change of an earlier such commit:  the later commit
+removes exactly the lines that the earlier one adds to the file, and adds exactly the
+lines that the earlier one removes, regardless of their positions.  The line is
+"    commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", as in
+"    commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
+Signature Checker errors) to src/A.java".  The pull request's own commits that change
+the file are those that the job's commit (for a merge that the job built, the head
+commit) descends from, that the base commit does not hold, and that are not merges, as
+`git log BASE..COMMIT -- FILE` lists them, in the repository of the current directory.
+This command examines the latest UNDONE_CHANGE_COMMITS of them, and names the latest
+later commit that undid a change.
+
 If the log of a failed job shows that the Checker Framework crashed, in a line such as
 "; The Checker Framework crashed.  Please report the crash." or "; A type system
 implementation is buggy.  Please report the crash to the maintainer.", then the job did
@@ -4858,6 +4875,119 @@ def error_line_last_change(
     return LineLastChange(hash_, summary, line, in_base, other_author, added)
 
 
+# How many of the pull request's own commits that change the file of a job's error, latest
+# first, undone_change_line examines.
+UNDONE_CHANGE_COMMITS = 100
+
+
+def line_changes(top_level: str, commit: str, path: str) -> tuple[list[str], list[str]] | None:
+    """Return the lines that `commit` removes from and adds to file `path`.
+
+    Args:
+        top_level: the top-level directory of the repository's working tree, such as
+            "/home/me/repo".
+        commit: the full hash of a commit that has one parent, such as "d3cf9464bf...".
+        path: the name of a file, relative to `top_level`, such as "src/A.java".
+
+    Returns:
+        The removed lines and the added lines, each sorted, without their "-" or "+"
+        prefix, as in (["a2"], ["a2 changed"]); or None if git fails.
+    """
+    diff = git_output(
+        [
+            *("-C", top_level, "diff", "--no-color", "--no-ext-diff", "-U0"),
+            *(f"{commit}^", commit, "--", path),
+        ]
+    )
+    if diff is None:
+        return None
+    removed = []
+    added = []
+    for line in diff.splitlines():
+        if line.startswith("-") and not line.startswith("--- "):
+            removed.append(line[1:])
+        elif line.startswith("+") and not line.startswith("+++ "):
+            added.append(line[1:])
+    return sorted(removed), sorted(added)
+
+
+def undone_change_line(
+    error: str, commit: str, get_base: Callable[[], str | None] | None
+) -> str | None:
+    """Return the line that says that a commit of a pull request undid an earlier one's change.
+
+    The commits are the pull request's own commits that change the file of `error`: those
+    that `commit` descends from, that the base commit does not hold, and that are not
+    merges, as `git log BASE..COMMIT -- FILE` lists them.  A later commit undid an earlier
+    commit's change if the later commit removes exactly the lines that the earlier one
+    adds to the file and adds exactly the lines that the earlier one removes, regardless
+    of their positions, as when a commit reverts a fix of an error that a type-checker
+    reported.  Such a fix can be on a line other than the error's own, as when a fix
+    changes the type of a formal parameter to fix an error at a use of the parameter, so
+    error_line_last_change does not name it.  This examines the UNDONE_CHANGE_COMMITS
+    latest commits, and it names the latest later commit that undid a change, and the
+    latest earlier commit whose change that commit undid.
+
+    Args:
+        error: a compiler's diagnostic, as compiler_error returns it, such as
+            "src/A.java:12: error: cannot find symbol".
+        commit: the full hash of the commit that the CI job that reported `error` built,
+            or of the head commit that the job merged into its base, such as
+            "d3cf9464bf...".
+        get_base: a function of no arguments that returns the full hash of the commit
+            into which the job merged `commit`, or else of the head commit of the base
+            branch of the pull request that the job tested, such as "95251ff41f...", or
+            None if it cannot tell which commit; or None if the job tested no pull
+            request.  This calls it only if tree_path finds the file.
+
+    Returns:
+        "commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", where
+        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes, as in
+        "commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
+        Signature Checker errors) to src/A.java"; or None if no commit undid a change, if
+        `commit` is not a full commit hash, if `error` names no file, if tree_path returns
+        None, if `get_base` is None or returns None, or if git fails.
+    """
+    location = SourceLocation.from_diagnostic(error)
+    if not COMMIT_HASH_RE.fullmatch(commit) or not location or get_base is None:
+        return None
+    path = tree_path(location.file, commit)
+    if path is None:
+        return None
+    base = get_base()
+    if base is None or not COMMIT_HASH_RE.fullmatch(base):
+        return None
+    top_level = git_output(["rev-parse", "--show-toplevel"])
+    if top_level is None:
+        return None
+    top_level = top_level.strip()
+    log = git_output(
+        [
+            *("-C", top_level, "log", "--no-show-signature", "--no-merges", "--no-color"),
+            *(f"-n{UNDONE_CHANGE_COMMITS}", "--format=%H%x00%s", f"{base}..{commit}"),
+            *("--", path),
+        ]
+    )
+    if not log:
+        return None
+    # The commits, latest first, each with its subject and the lines that it changes.
+    commits: list[tuple[str, str, tuple[list[str], list[str]]]] = []
+    for entry in log.splitlines():
+        hash_, _, subject = entry.partition("\0")
+        changes = line_changes(top_level, hash_, path)
+        if changes is None:
+            return None
+        commits.append((hash_, subject, changes))
+    for i, (later, later_subject, (removed, added)) in enumerate(commits):
+        for earlier, earlier_subject, earlier_changes in commits[i + 1 :]:
+            if (removed or added) and earlier_changes == (added, removed):
+                return (
+                    f"commit {later[:10]} ({later_subject}) undid the change of commit"
+                    f" {earlier[:10]} ({earlier_subject}) to {path}"
+                )
+    return None
+
+
 def git_tree_contains(commit: str, text: str, pathspec: str) -> bool | None:
     """Return True if a file of `commit` that `pathspec` matches contains `text`.
 
@@ -6285,6 +6415,13 @@ class Rerunner:
         the line is instead "    cannot read the earlier runs of the branch: " and the
         failure.
 
+        If `commit` is not None and undone_change_line returns a line for
+        examination.error, `commit`, and the base commit (the commit that
+        `get_merged_base` returns, if `get_merged_base` is not None, and otherwise the
+        commit that pr_base returns), then that line follows the lines of the test
+        failures, after "    ", as in "    commit b432cc3ef3 (Widen a parameter) undid the
+        change of commit 1738469743 (Fix Signature Checker errors) to src/A.java".
+
         If `clone_log` shows that the job cloned other repositories, as
         cloned_repositories returns them, then a line follows that starts with
         "    cloned: " and gives each repository's description, as
@@ -6352,6 +6489,14 @@ class Rerunner:
                 test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
             )
         )
+        if commit and examination.error:
+            undone = undone_change_line(
+                examination.error,
+                commit,
+                get_merged_base if get_merged_base is not None else self.pr_base,
+            )
+            if undone is not None:
+                print(f"    {undone}")
         if last_success is not None:
             try:
                 line = last_success(examination.last_change)
