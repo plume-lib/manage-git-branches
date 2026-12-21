@@ -6499,6 +6499,94 @@ class UntestedChangeTextTest(unittest.TestCase):
         )
 
 
+class GhaMergeParentsLineTest(unittest.TestCase):
+    """Tests for gha_merge_parents_line and gha_commit_job_outcome."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository whose commit "Merge" merges a commit "Change Top"."""
+        self.repo = BlameRepository(self)
+        self.other = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change Top")
+        self.repo.git("-C", str(self.repo.directory), "merge", "-q", "--no-edit", self.other)
+        self.merge = self.repo.git("-C", str(self.repo.directory), "rev-parse", "HEAD").strip()
+
+    def line(self, commit: str, outcomes: dict[str, str]) -> str | None:
+        """Return what gha_merge_parents_line returns for job build of a run of `commit`.
+
+        Args:
+            commit: the commit that the run tested.
+            outcomes: for each commit, the outcome of job build there; "absent" for a commit
+                that this does not map.
+
+        Returns:
+            The line, or None.
+        """
+        run_json = {"head_sha": commit, "workflow_id": 7}
+        with mock.patch.object(
+            rerun_failed_ci,
+            "gha_commit_job_outcome",
+            side_effect=lambda _repo, _workflow, c, _job: outcomes.get(c, "absent"),
+        ):
+            return rerun_failed_ci.gha_merge_parents_line("org/repo", run_json, "build")
+
+    def test_merge(self) -> None:
+        """The line gives the job's outcome at each parent of a merge."""
+        first = self.repo.later
+        self.assertEqual(
+            self.line(self.merge, {self.other: "success"}),
+            f"the tested commit {self.merge[:9]} is a merge; the job did not run at its first"
+            f" parent {first[:9]} and succeeded at its merged parent {self.other[:9]}",
+        )
+        self.assertEqual(
+            self.line(self.merge, {first: "success", self.other: "success"}),
+            f"the tested commit {self.merge[:9]} is a merge; the job succeeded at its first"
+            f" parent {first[:9]} and succeeded at its merged parent {self.other[:9]}, so the"
+            " merge, rather than either parent's changes alone, likely caused the failure",
+        )
+
+    def test_no_line(self) -> None:
+        """There is no line for a commit that is not a merge, or if no parent succeeded."""
+        self.assertIsNone(self.line(self.repo.later, {self.repo.change: "success"}))
+        self.assertIsNone(self.line(self.merge, {self.repo.later: "failure"}))
+        # A commit that the clone does not hold.
+        self.assertIsNone(self.line(sha(1), {}))
+
+    def test_outcome(self) -> None:
+        """The outcome at a commit is the most informative among the runs that tested it."""
+        path = f"repos/org/repo/actions/workflows/7/runs?head_sha={sha(1)}&per_page=100"
+        jobs = {
+            1: [{"name": "build", "conclusion": "failure"}],
+            2: [{"name": "build", "conclusion": "success"}, {"name": "lint", "conclusion": None}],
+            3: [{"name": "build", "conclusion": None}],
+            4: [{"name": "build", "conclusion": "skipped"}],
+            5: [{"name": "lint", "conclusion": "success"}],
+        }
+        for runs, expected in [
+            ([1, 2], "success"),
+            ([1, 3], "failure"),
+            ([3, 4], "running"),
+            ([4, 5], "skipped"),
+            ([5], "absent"),
+            ([], "absent"),
+        ]:
+            with (
+                self.subTest(runs=runs),
+                mock.patch.object(
+                    request_util,
+                    "gh_api",
+                    side_effect=lambda p, runs=runs: (
+                        {"workflow_runs": [{"id": r} for r in runs]} if p == path else None
+                    ),
+                ),
+                mock.patch.object(
+                    rerun_failed_ci, "gha_jobs", side_effect=lambda _repo, r, _which: jobs[r]
+                ),
+            ):
+                self.assertEqual(
+                    rerun_failed_ci.gha_commit_job_outcome("org/repo", 7, sha(1), "build"),
+                    expected,
+                )
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 
@@ -8837,6 +8925,28 @@ class LastSuccessTest(RerunTestCase):
             "repos/org/repo/actions/runs/96/jobs?filter=latest&per_page=100",
             self.server.gh_requests,
         )
+
+    def test_merge_parents(self) -> None:
+        """The line about the parents of a merge follows the line about the last success."""
+        self.serve([(1, "success")])
+        with mock.patch.object(
+            rerun_failed_ci, "gha_merge_parents_line", return_value="merge parents"
+        ) as merge_parents:
+            output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    last succeeded at commit 111111111 (1 tested commit earlier)\n    merge parents\n",
+            output,
+        )
+        merge_parents.assert_called_once_with(
+            "org/repo", self.server.gh["repos/org/repo/actions/runs/100"], "build"
+        )
+        with mock.patch.object(
+            rerun_failed_ci,
+            "gha_merge_parents_line",
+            side_effect=subprocess.CalledProcessError(1, ["gh"], "", "gh: boom"),
+        ):
+            output = self.assert_reruns([], self.URL)
+        self.assertIn("    cannot read the runs of the merge's parents: ", output)
 
     def test_previous_commit(self) -> None:
         """The line for a job that succeeded at the previous commit has no list of commits."""

@@ -795,6 +795,12 @@ The commands are:
   commit 52cd104ef8, which added line 281, is not among the tested
   commits, and the job last succeeded without it, so that commit of the
   pull request, rather than a merged commit, likely caused the error".
+  If the commit that a failed GitHub Actions run tested is a merge, another
+  line gives the job's outcome at each parent of the merge, as in "    the
+  tested commit 8a51f5a23 is a merge; the job did not run at its first
+  parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
+  reader can tell that the merged changes interact, unless the job succeeded
+  at no parent.
   If the log of a job that did not fail transiently shows that the job
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
