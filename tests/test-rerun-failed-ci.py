@@ -649,7 +649,9 @@ class FakeServer:
             [{"message": annotation, "annotation_level": level}]
         ]
 
-    def gha_api_log(self, job: int, steps: list[tuple[str, str, list[str]]]) -> None:
+    def gha_api_log(
+        self, job: int, steps: list[tuple[str, str, list[str]]], conclusion: str = "failure"
+    ) -> None:
         """Serve the steps and the whole log of GitHub Actions job `job`, as the API does.
 
         Step i, counting from 0, starts and completes in second i of 13:36 on 2026-12-03,
@@ -659,9 +661,11 @@ class FakeServer:
             job: a job's id.
             steps: for each step of the job, its name, its conclusion, such as "success",
                 and the lines that it writes, without timestamps.
+            conclusion: the conclusion of the job, such as "cancelled".
         """
         self.gh[f"repos/org/repo/actions/jobs/{job}"] = {
             "id": job,
+            "conclusion": conclusion,
             "steps": [
                 {
                     "number": i + 1,
@@ -1121,16 +1125,19 @@ class GhaLogFailedTest(unittest.TestCase):
     def gh_api(self, path: str) -> dict[str, Any]:
         """Serve `path`, a GitHub API request for attempt 2 of run 7 or for job 1.
 
-        Job 1 has one step, which failed.
+        Job 1 failed.  It has one step, which failed.
 
         Returns:
             The attempt, as a dict with keys "run_started_at" and "created_at", or the job,
-            as a dict with key "steps".
+            as a dict with keys "conclusion" and "steps".
         """
         if path == "repos/org/repo/actions/jobs/1":
             second = "2026-12-06T01:51:20Z"
             step = {"name": "build", "conclusion": "failure"}
-            return {"steps": [{**step, "started_at": second, "completed_at": second}]}
+            return {
+                "conclusion": "failure",
+                "steps": [{**step, "started_at": second, "completed_at": second}],
+            }
         self.assertEqual(path, "repos/org/repo/actions/runs/7/attempts/2")
         return {"run_started_at": "2026-12-06T01:51:13Z", "created_at": None}
 
@@ -1205,6 +1212,79 @@ class GhaLogFailedTest(unittest.TestCase):
         ):
             self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
         self.assertTrue(cache_file.exists())
+
+    def test_empty_output(self) -> None:
+        """If `gh run view` succeeds but prints nothing, the GitHub API serves the log."""
+        log_line = "2026-12-06T01:51:20.1Z line 1"
+
+        def gh(cmd: list[str]) -> str:
+            """Run `cmd`, a `gh` command, but `gh run view` prints only `view_output`.
+
+            Returns:
+                The output of `cmd`.
+            """
+            return f"{log_line}\n" if cmd[:2] == ["gh", "api"] else view_output
+
+        for view_output in ("", "\n"):
+            with (
+                self.subTest(view_output=view_output),
+                mock.patch.object(request_util, "run", gh),
+                mock.patch.object(request_util, "gh_api", self.gh_api),
+            ):
+                self.assertEqual(
+                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), f"1\tbuild\t{log_line}\n"
+                )
+
+    def test_no_failed_step(self) -> None:
+        """The whole log of a job that has no failed step is not requested."""
+        step = {
+            "name": "build",
+            "conclusion": "cancelled",
+            "started_at": "2026-12-06T01:51:20Z",
+            "completed_at": "2026-12-06T01:51:20Z",
+        }
+        with (
+            mock.patch.object(request_util, "run", return_value="") as run,
+            mock.patch.object(
+                request_util, "gh_api", return_value={"conclusion": "failure", "steps": [step]}
+            ),
+        ):
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+        self.assertEqual([call.args[0][:3] for call in run.mock_calls], [["gh", "run", "view"]])
+
+    def test_step_without_times(self) -> None:
+        """A failed step that lacks a time is omitted, as is a null list of steps."""
+        log_line = "2026-12-06T01:51:20.1Z line 1"
+        second = "2026-12-06T01:51:20Z"
+        build = {
+            "name": "build",
+            "conclusion": "failure",
+            "started_at": second,
+            "completed_at": second,
+        }
+        build_log = f"1\tbuild\t{log_line}\n"
+
+        def gh(cmd: list[str]) -> str:
+            """Run `cmd`, a `gh` command, but `gh run view` prints nothing.
+
+            Returns:
+                The output of `cmd`.
+            """
+            return f"{log_line}\n" if cmd[:2] == ["gh", "api"] else ""
+
+        for steps, expected in [
+            (None, ""),
+            ([{**build, "started_at": None}], ""),
+            ([{**build, "completed_at": None}], ""),
+            ([{**build, "name": "lost", "completed_at": None}, build], build_log),
+        ]:
+            job = {"conclusion": "failure", "steps": steps}
+            with (
+                self.subTest(steps=steps),
+                mock.patch.object(request_util, "run", gh),
+                mock.patch.object(request_util, "gh_api", return_value=job),
+            ):
+                self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), expected)
 
 
 ###########################################################################
@@ -7795,6 +7875,22 @@ class GithubActionsTest(RerunTestCase):
         self.assert_reruns([], self.RUN)
         # A URL that names the cancelled job examines only that job.
         self.assert_reruns(["gh run rerun --repo org/repo --job 103"], f"{self.RUN}/job/103")
+
+    def test_cancelled_after_failed_step(self) -> None:
+        """A step that failed before its job was cancelled does not affect the job."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "cancelled")])
+        s.gha_job(101, "Test failed")
+        # `gh run view --log-failed` prints nothing for a cancelled job.
+        s.gha_job(103, "", "The operation was canceled.")
+        for line in ("Connection reset", GHA_TIMEOUT):
+            with self.subTest(line=line):
+                s.gha_api_log(103, [("Install", "failure", [line])], conclusion="cancelled")
+                output = self.assert_reruns([], self.RUN)
+                self.assertIn("  c: cancelled", output)
+                self.assertIn(
+                    "Not rerunning the cancelled jobs:  a did not fail transiently.", output
+                )
 
     def test_cancelled_without_jobs(self) -> None:
         """A cancelled run that has no failed or cancelled job is reported as such."""
