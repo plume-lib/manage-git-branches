@@ -67,6 +67,8 @@ def claude_pids() -> list[int]:
         check=True,
         capture_output=True,
         text=True,
+        # A process can set its name to bytes that are not valid text.
+        errors="replace",
     ).stdout
     parents: dict[int, int] = {}
     commands: dict[int, str] = {}
@@ -111,17 +113,18 @@ def directory_regex(directory: str) -> re.Pattern[str]:
 
     Returns:
         a regular expression that matches the pathname, but not within a longer name such
-        as "/home/me/repo-branch-x" for "/home/me/repo".  If the directory is in the home
-        directory, the regular expression also matches the pathname written with "~",
+        as "/home/me/repo-branch-x" for "/home/me/repo".  If the directory is the home
+        directory or is in it, the regular expression also matches the pathname written with "~",
         "$HOME", or "${HOME}", as in '"$HOME"/repo'.  In each form, a backslash can
         precede each special character, such as a blank.
     """
     names = [shell_name_regex(directory)]
     homes = dict.fromkeys([str(Path.home()), str(Path.home().resolve())])
+    # A "~" that follows "=" and does not precede "/" is part of the operator "=~".
     names.extend(
-        r"(?:~|\$HOME\"?|\$\{HOME\}\"?)" + shell_name_regex(directory[len(home) :])
+        r"(?:(?<!=)~|~(?=/)|\$HOME\"?|\$\{HOME\}\"?)" + shell_name_regex(directory[len(home) :])
         for home in homes
-        if directory.startswith(home + "/")
+        if directory == home or directory.startswith(home + "/")
     )
     # The name can directly follow an option, as in "-C/home/me/repo", or "file://".
     start = r"(?:(?<![\w.~/-])(?:-[A-Za-z]+)?|\bfile://)"
@@ -221,6 +224,10 @@ def last_use(
 def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
     """Return the transcripts of a running session, including those of its subagents.
 
+    More than one configuration directory can have a record for `pid`, because a session that
+    crashes leaves its record, and a later session can have the same process id.  The result
+    includes the transcripts of every such record.
+
     Args:
         pid: the process id of the session.
         configs: the Claude Code configuration directories.
@@ -229,28 +236,32 @@ def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
         the transcripts, which is empty if the session still waits for its first prompt.
 
     Raises:
-        LookupError: if no configuration directory records the session, or if the session
-            has had a prompt but has no transcript, as for a session that
+        LookupError: if no configuration directory records the session, or if a recorded
+            session has had a prompt but has no transcript, as for a session that
             `claude -p --no-session-persistence` started.
     """
-    for config in configs:
-        record = config / "sessions" / f"{pid}.json"
-        if record.is_file():
-            session = json.loads(record.read_text(encoding="utf-8"))
-            session_id = session["sessionId"]
-            projects = config / "projects"
-            transcripts = [
-                *projects.glob(f"*/{session_id}.jsonl"),
-                *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
-            ]
-            # `claude -p` does not record "promptedAt", but it is never idle.
-            unprompted = session.get("status") == "idle" and "promptedAt" not in session
-            if not transcripts and not unprompted:
-                message = "it has no transcript"
-                raise LookupError(message)
-            return transcripts
-    message = "no Claude Code configuration directory records its session"
-    raise LookupError(message)
+    records = [
+        record for config in configs if (record := config / "sessions" / f"{pid}.json").is_file()
+    ]
+    if not records:
+        message = "no Claude Code configuration directory records its session"
+        raise LookupError(message)
+    result: list[Path] = []
+    for record in records:
+        session = json.loads(record.read_text(encoding="utf-8"))
+        session_id = session["sessionId"]
+        projects = record.parent.parent / "projects"
+        transcripts = [
+            *projects.glob(f"*/{session_id}.jsonl"),
+            *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
+        ]
+        # `claude -p` does not record "promptedAt", but it is never idle.
+        unprompted = session.get("status") == "idle" and "promptedAt" not in session
+        if not transcripts and not unprompted:
+            message = "it has no transcript"
+            raise LookupError(message)
+        result.extend(transcripts)
+    return result
 
 
 def main() -> None:
