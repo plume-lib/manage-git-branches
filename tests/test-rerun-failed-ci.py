@@ -336,7 +336,9 @@ class FakeServer:
         """Serve the given HTTP HEAD request, as request_util.head does."""
         self.http("HEAD", url)
 
-    def git_output(self, args: list[str], stdin: str = "") -> str | None:
+    def git_output(
+        self, args: list[str], stdin: str = "", *, keep_carriage_returns: bool = False
+    ) -> str | None:
         """Run git with arguments `args`, as rerun_failed_ci.git_output does.
 
         This serves `git ls-remote --heads` from remote_heads, and runs every other git
@@ -347,7 +349,7 @@ class FakeServer:
         """
         if args[:2] == ["ls-remote", "--heads"]:
             return f"0123456789abcdef\t{args[-1]}\n" if args[-1] in self.remote_heads else ""
-        return REAL_GIT_OUTPUT(args, stdin)
+        return REAL_GIT_OUTPUT(args, stdin, keep_carriage_returns=keep_carriage_returns)
 
     def run(self, cmd: list[str]) -> str:
         """Run the given `gh` command, as request_util.run does.
@@ -6660,6 +6662,191 @@ class GhaMergeParentsLineTest(unittest.TestCase):
                 )
         gh_api.assert_called_once()
         gha_jobs.assert_called_once()
+
+
+class UndoneChangeLineTest(unittest.TestCase):
+    """Tests for undone_change_line."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository, and a commit "Revert" that undoes "Change a2 again"."""
+        self.repo = BlameRepository(self)
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed\na3\n")
+        self.revert = self.repo.commit("Revert")
+
+    def undone(self, commit: str, base: str | None) -> str | None:
+        """Return what undone_change_line returns for an error in src/A.java.
+
+        Args:
+            commit: the commit that the job built.
+            base: the base commit, or None for none.
+
+        Returns:
+            The line, or None.
+        """
+        return rerun_failed_ci.undone_change_line(
+            "src/A.java:3: error: cannot find symbol", commit, lambda: base
+        )
+
+    def test_undone(self) -> None:
+        """A commit that removes the lines that an earlier one added, and vice versa, undid it."""
+        self.assertEqual(
+            self.undone(self.revert, self.repo.root),
+            f"commit {self.revert[:10]} (Revert) undid the change of commit"
+            f" {self.repo.later[:10]} (Change a2 again) to src/A.java",
+        )
+        # The error's line need not be a line that either commit changes.
+        self.assertEqual(
+            rerun_failed_ci.undone_change_line(
+                "src/A.java:1: error: x", self.revert, lambda: self.repo.root
+            ),
+            self.undone(self.revert, self.repo.root),
+        )
+
+    def test_not_undone(self) -> None:
+        """There is no line if no commit of the pull request undid another's change."""
+        # "Change a2 again" changes the line that "Change a2" added, but it does not undo it.
+        self.assertIsNone(self.undone(self.repo.later, self.repo.root))
+        # The base holds the commit whose change "Revert" undid, so the pull request's
+        # only commit is "Revert".
+        self.assertIsNone(self.undone(self.revert, self.repo.later))
+        # Another file.
+        self.assertIsNone(
+            rerun_failed_ci.undone_change_line(
+                "src/B.java:1: error: x", self.revert, lambda: self.repo.root
+            )
+        )
+
+    def commit_versions(self, path: str, *versions: str) -> list[str]:
+        """Commit each of `versions` as the contents of `path`, and return the commits.
+
+        Args:
+            path: the name of a file, relative to the working tree, such as "src/C.java".
+            versions: the successive contents of the file.
+
+        Returns:
+            The hash of each new commit, whose subject is "Version N", counting from 0.
+        """
+        file = self.repo.directory / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        commits = []
+        for i, version in enumerate(versions):
+            file.write_bytes(version.encode())
+            commits.append(self.repo.commit(f"Version {i}"))
+        return commits
+
+    def undone_in(self, path: str, commit: str, base: str) -> str | None:
+        """Return what undone_change_line returns for an error in `path`.
+
+        Args:
+            path: the name of a file, relative to the working tree, such as "src/C.java".
+            commit: the commit that the job built.
+            base: the base commit.
+
+        Returns:
+            The line, or None.
+        """
+        return rerun_failed_ci.undone_change_line(f"{path}:1: error: x", commit, lambda: base)
+
+    def assert_undone(self, path: str, commits: list[str], later: int, earlier: int) -> None:
+        """Assert that one of `commits` is reported to have undone another's change to `path`.
+
+        Args:
+            path: the name of a file, relative to the working tree, such as "src/C.java".
+            commits: the result of commit_versions.  The first one is the base, and the
+                last one is the commit that the job built.
+            later: the index in `commits` of the commit that undid a change.
+            earlier: the index in `commits` of the commit whose change was undone.
+        """
+        self.assertEqual(
+            self.undone_in(path, commits[-1], commits[0]),
+            f"commit {commits[later][:10]} (Version {later}) undid the change of commit"
+            f" {commits[earlier][:10]} (Version {earlier}) to {path}",
+        )
+
+    def test_coincidence(self) -> None:
+        """Changes of the same text in different places, or of only punctuation, do not match."""
+        for versions in (
+            # Add a blank line, then remove a different one.
+            ("a\n\nb\nc\n", "a\n\nb\n\nc\n", "a\nb\n\nc\n"),
+            # Add a statement, then remove an equal one elsewhere.
+            ("a\nreturn;\nb\nc\n", "a\nreturn;\nb\nreturn;\nc\n", "a\nb\nreturn;\nc\n"),
+            # Move a line twice.
+            ("x\na\nb\nc\nd\n", "a\nb\nx\nc\nd\n", "a\nb\nc\nd\nx\n"),
+            # Add and remove the same brace.
+            ("a\nb\n", "a\n}\nb\n", "a\nb\n"),
+        ):
+            with self.subTest(versions=versions):
+                commits = self.commit_versions("src/C.java", *versions)
+                self.assertIsNone(self.undone_in("src/C.java", commits[-1], commits[0]))
+
+    def test_shifted(self) -> None:
+        """A commit can undo a change whose line numbers another commit shifted."""
+        commits = self.commit_versions(
+            "src/C.java", "a\nb\nc\nd\n", "a\nb\nC\nd\n", "0\na\nb\nC\nd\n", "0\na\nb\nc\nd\n"
+        )
+        self.assert_undone("src/C.java", commits, 3, 1)
+
+    def test_like_diff_header(self) -> None:
+        """A changed line can start with "-- " or "++ "."""
+        for text in ("-- x", "++ x"):
+            with self.subTest(text=text):
+                commits = self.commit_versions(
+                    "src/C.sql", f"a\n{text}\nb\n", "a\nb\n", f"a\n{text}\nb\n"
+                )
+                self.assert_undone("src/C.sql", commits, 2, 1)
+
+    def test_restored(self) -> None:
+        """There is no line if a later commit restored the change, and changed another line."""
+        commits = self.commit_versions(
+            "src/C.java", "a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nd\n", "A\nb\nc\nD\n"
+        )
+        self.assertIsNone(self.undone_in("src/C.java", commits[-1], commits[0]))
+        # Without the restoration, the change of another line does not matter.
+        commits = self.commit_versions(
+            "src/C.java", "a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nd\n", "a\nb\nc\nD\n"
+        )
+        self.assert_undone("src/C.java", commits, 2, 1)
+
+    def test_line_separators(self) -> None:
+        """A character such as a form feed within a line does not end the line."""
+        for separator in ("\f", "\v", "\r", "\u2028"):
+            with self.subTest(separator=separator):
+                commits = self.commit_versions(
+                    "src/C.java",
+                    f"a\nq{separator}int y;\nb\n",
+                    f"a\nq{separator}int x;\nb\n",
+                    f"a\nq{separator}int z;\nb\n",
+                )
+                self.assertIsNone(self.undone_in("src/C.java", commits[-1], commits[0]))
+
+    def test_merged_branch(self) -> None:
+        """A commit that a merge brings in is not the pull request's own."""
+        base = self.revert
+        self.repo.git("checkout", "-q", "-b", "other")
+        self.commit_versions(
+            "src/A.java", "a1\nfix\na3\n", "a1\na2 changed\na3\n", "a1\nmore\na3\n"
+        )
+        self.repo.git("checkout", "-q", "-b", "pull-request", base)
+        (self.repo.directory / "src" / "B.java").write_text("b2\n")
+        self.repo.commit("Change B")
+        self.repo.git("merge", "-q", "--no-ff", "-m", "Merge", "other")
+        commit = self.repo.git("rev-parse", "HEAD").strip()
+        self.assertIsNone(self.undone(commit, base))
+
+    def test_glob_characters(self) -> None:
+        """A file name that contains glob characters matches only the file itself."""
+        base = self.commit_versions("src/[id]/A.java", "a\n")[0]
+        commit = self.commit_versions("src/i/A.java", "a\n", "b\n", "a\n")[-1]
+        self.assertIsNone(self.undone_in("src/[id]/A.java", commit, base))
+        commits = self.commit_versions("src/[id]/A.java", "a\nz\n", "b\nz\n", "a\nz\n")
+        self.assert_undone("src/[id]/A.java", commits, 2, 1)
+
+    def test_unknown_base(self) -> None:
+        """There is no line if the base is unknown."""
+        self.assertIsNone(self.undone(self.revert, None))
+        self.assertIsNone(
+            rerun_failed_ci.undone_change_line("src/A.java:3: error: x", self.revert, None)
+        )
 
 
 class ErrorLineLastChangeTest(unittest.TestCase):

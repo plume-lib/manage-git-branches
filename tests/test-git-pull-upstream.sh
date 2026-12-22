@@ -125,6 +125,115 @@ else
   fi
 fi
 
+# If the fork's branch and its upstream branch each have a commit of their
+# own that the other lacks, and the two conflict, as when two sessions changed
+# the branch in parallel, this command stops without pulling, and notes the
+# problem in AGENT-TODO.md.  After a person combines the two, it merges and
+# pushes.
+parallel="${testdir}/parallel"
+git clone -q -b feature "${fork_remote}" "${parallel}"
+commit_file "${parallel}" c.txt 'remote'
+git -C "${parallel}" push -q origin feature
+commit_file "${fork}" c.txt 'local'
+commit_file "${canonical_work}" a.txt 'a-parallel'
+git -C "${canonical_work}" push -q origin trunk
+before="$(git -C "${fork}" rev-parse HEAD)"
+if pull_upstream_nocompile "${fork}"; then
+  fail "parallel work: succeeded"
+elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
+  fail "parallel work: changed HEAD"
+elif git -C "${fork}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+  fail "parallel work: left a merge in progress"
+elif ! grep -q 'each have commits that the other lacks, and merging them has conflicts in c.txt' "${testdir}/errors"; then
+  fail "parallel work: wrong diagnostic: $(cat "${testdir}/errors")"
+elif ! grep -q '^## Combine parallel work on the branch (git-pull-upstream, ' "${fork}/AGENT-TODO.md" \
+  || ! grep -q '^Parallel work on branch feature is in .* has 1 commits of its own' "${fork}/AGENT-TODO.md"; then
+  fail "parallel work: no entry in AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md" 2> /dev/null)"
+fi
+
+# Another run stops in the same way, and does not add a second entry.
+if pull_upstream_nocompile "${fork}"; then
+  fail "parallel work, again: succeeded"
+elif [ "$(grep -c '^## Combine parallel work on the branch ' "${fork}/AGENT-TODO.md")" -ne 1 ]; then
+  fail "parallel work, again: not exactly 1 entry in AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md")"
+fi
+
+# While a person is combining the two, a run reports the merge in progress,
+# and leaves it in progress.
+git -C "${fork}" pull -q --no-rebase > /dev/null 2>&1 || true
+if pull_upstream_nocompile "${fork}"; then
+  fail "parallel work, merge in progress: succeeded"
+elif ! git -C "${fork}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+  fail "parallel work, merge in progress: aborted the merge"
+elif ! grep -q 'a merge is in progress in ' "${testdir}/errors" \
+  || grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
+  fail "parallel work, merge in progress: wrong diagnostic: $(cat "${testdir}/errors")"
+fi
+printf 'combined\n' > "${fork}/c.txt"
+git -C "${fork}" add c.txt
+git -C "${fork}" commit -q --no-edit
+if ! pull_upstream_nocompile "${fork}"; then
+  fail "parallel work, combined: failed: $(cat "${testdir}/errors")"
+elif [ "$(cat "${fork}/a.txt")" != 'a-parallel' ]; then
+  fail "parallel work, combined: did not merge a.txt"
+elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
+  fail "parallel work, combined: did not push"
+elif [ -e "${fork}/AGENT-TODO.md" ]; then
+  fail "parallel work, combined: did not delete AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md")"
+fi
+rm -f "${fork}/AGENT-TODO.md"
+
+# If `git rerere` recorded how a person combined the parallel work, this
+# command reuses the resolution rather than stopping.
+git -C "${fork}" config rerere.enabled true
+git -C "${parallel}" pull -q --no-rebase
+commit_file "${parallel}" c.txt 'remote rerere'
+git -C "${parallel}" push -q origin feature
+commit_file "${fork}" c.txt 'local rerere'
+before="$(git -C "${fork}" rev-parse HEAD)"
+git -C "${fork}" pull -q --no-rebase > /dev/null 2>&1 || true
+printf 'combined rerere\n' > "${fork}/c.txt"
+git -C "${fork}" add c.txt
+git -C "${fork}" commit -q --no-edit 2> /dev/null
+git -C "${fork}" reset -q --hard "${before}"
+if ! pull_upstream_nocompile "${fork}"; then
+  fail "parallel work, rerere: failed: $(cat "${testdir}/errors")"
+elif [ "$(cat "${fork}/c.txt")" != 'combined rerere' ]; then
+  fail "parallel work, rerere: wrong c.txt: $(cat "${fork}/c.txt")"
+elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
+  fail "parallel work, rerere: did not push"
+elif [ -e "${fork}/AGENT-TODO.md" ]; then
+  fail "parallel work, rerere: wrote AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md")"
+fi
+git -C "${fork}" config --unset rerere.enabled
+rm -f "${fork}/AGENT-TODO.md"
+
+# A commit that a merge of another branch, such as the branch of a
+# prerequisite pull request, brought into the current branch is not parallel
+# work on the current branch.  So this command pulls, and stops at the
+# conflict only because `--no-llm` leaves no AI agent to resolve it.
+before="$(git -C "${fork}" rev-parse HEAD)"
+git -C "${parallel}" pull -q --no-rebase
+git -C "${parallel}" switch -q -c feature-b
+commit_file "${parallel}" c.txt 'prerequisite'
+git -C "${parallel}" push -q origin feature-b
+git -C "${parallel}" switch -q feature
+commit_file "${parallel}" c.txt 'remote stacked'
+git -C "${parallel}" push -q origin feature
+git -C "${fork}" fetch -q origin feature-b
+git -C "${fork}" merge -q --no-ff --no-edit FETCH_HEAD
+if pull_upstream_nocompile "${fork}" --no-llm; then
+  fail "merged prerequisite: succeeded"
+elif grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
+  fail "merged prerequisite: reported parallel work: $(cat "${testdir}/errors")"
+elif ! git -C "${fork}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+  fail "merged prerequisite: did not pull: $(cat "${testdir}/errors")"
+fi
+git -C "${fork}" merge --abort
+git -C "${fork}" reset -q --hard "${before}"
+git -C "${fork}" pull -q --ff-only
+rm -f "${fork}/AGENT-TODO.md"
+
 # With `merge.log` set, the merge message has the commit summaries that
 # `git merge` writes, but not the comment lines, such as "# By AUTHOR", that
 # `git fmt-merge-msg` adds when someone other than the user wrote a commit.

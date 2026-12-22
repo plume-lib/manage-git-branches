@@ -801,6 +801,11 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
+  If one of a pull request's own commits that change the file of the job's
+  error undid an earlier such commit's change, a line says so, as in
+  "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
+  1738469743 (Fix Signature Checker errors) to src/A.java":  a fix of a
+  type-checker's error can be on a line other than the error's own.
   If the log of a job that did not fail transiently shows that the job
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at

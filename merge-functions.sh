@@ -553,6 +553,114 @@ settle_merge_in_progress() {
   return 0
 }
 
+## Usage: merge_stops_at_conflicts COMMIT
+## Returns 0 if merging COMMIT, such as "origin/feature", into the current
+## branch stops at a conflict that `git rerere` does not resolve, and 1
+## otherwise, as when `git rerere` has recorded a resolution of every
+## conflict or when the merge cannot start.  Makes the merge in the working
+## tree, without committing it, and then aborts it, so no merge can be in
+## progress already, and the tracked files must have no uncommitted changes.
+## Returns 2, after printing a diagnostic and noting the merge in
+## AGENT-TODO.md, if it cannot abort the merge.
+merge_stops_at_conflicts() {
+  # `rerere.autoUpdate` true stages each file that `git rerere` resolves, so
+  # only the unresolved files remain unmerged.
+  git -c rerere.autoUpdate=true merge -q --no-commit --no-ff --no-squash "$1" > /dev/null 2>&1 || true
+  # Unlike `git ls-files --unmerged`, `git diff` also lists the files that
+  # are outside the current directory.
+  msac_unresolved="$(git diff --name-only --diff-filter=U)"
+  if ! git rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+    return 1
+  fi
+  if ! git merge --abort; then
+    echo "${SCRIPT_NAME}: cannot abort a trial merge in $(pwd); the merge is in progress; abort it with \`git merge --abort\`" >&2
+    report_merge_in_progress_in . "It is a trial merge that \`${SCRIPT_NAME}\` could not abort."
+    return 2
+  fi
+  [ -n "${msac_unresolved}" ]
+}
+
+## Usage: refuse_conflicting_parallel_work [DEFAULT]
+## Returns 1, after printing a diagnostic and noting the problem in the file
+## AGENT-TODO.md, if the current branch, such as "feature", and its upstream
+## branch, such as "origin/feature", each have a commit of their own that the
+## other lacks, and if merging the upstream branch into the current branch
+## would have conflicts that `git rerere` does not resolve.  That
+## usually means that two people or AI agent sessions changed the branch in
+## parallel, perhaps in different ways for the same purpose, as when each
+## addressed the same review comments.  Combining such work takes a person's
+## judgment, so the caller should not pull, which would ask an AI agent to
+## resolve the conflicts.  Fetches the upstream branch first, into
+## FETCH_HEAD.
+##
+## A branch's own commits are the commits, other than merges, that are
+## reached by following only the first parent of each merge, other than a
+## commit of DEFAULT, the upstream repository's default branch, such as
+## "refs/remotes/upstream/master", if it is given.  So a commit that a merge
+## of another branch brought in, as when `git-push-to` merges the branch of a
+## prerequisite pull request, is not the branch's own.
+##
+## Does not append an entry to AGENT-TODO.md if the file already has an entry
+## about parallel work on the current branch in this working tree.  Removes
+## such an entry if there is no longer such work (see `prune_agent_todo`).
+##
+## Returns 0 otherwise, as when a merge is in progress (the pull then reports
+## the merge), when the current branch has no upstream branch, when the fetch
+## fails (the pull then reports the failure), or when git is older than 2.42,
+## which `merge_conflicts` needs.  Also returns 1, after printing a
+## diagnostic, if it cannot abort a trial merge (see
+## `merge_stops_at_conflicts`).  The tracked files must have no uncommitted
+## changes, unless a merge is in progress.
+refuse_conflicting_parallel_work() {
+  if git rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+    return 0
+  fi
+  git_at_least 42 2> /dev/null || return 0
+  if ! rcpw_top="$(git rev-parse --show-toplevel)" \
+    || ! rcpw_branch="$(current_branch)" \
+    || ! rcpw_remote="$(git config --get "branch.${rcpw_branch}.remote")" \
+    || ! rcpw_merge="$(git config --get "branch.${rcpw_branch}.merge")" \
+    || ! git fetch -q "${rcpw_remote}" "${rcpw_merge}" 2> /dev/null \
+    || ! rcpw_fetched="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')"; then
+    return 0
+  fi
+  rcpw_local="$(git rev-list --count --first-parent --no-merges HEAD "^${rcpw_fetched}" ${1:+"^$1"})" || return 0
+  rcpw_remote_only="$(git rev-list --count --first-parent --no-merges "${rcpw_fetched}" ^HEAD ${1:+"^$1"})" || return 0
+  rcpw_status=1
+  # shellcheck disable=SC2154 # `merge_conflicts` sets the variable.
+  if [ "${rcpw_local}" -gt 0 ] && [ "${rcpw_remote_only}" -gt 0 ] \
+    && merge_conflicts HEAD "${rcpw_fetched}" \
+    && [ "${merge_conflicts_regions}" -gt 0 ]; then
+    merge_stops_at_conflicts "${rcpw_fetched}"
+    rcpw_status=$?
+  fi
+  case "${rcpw_status}" in
+    0) ;;
+    1)
+      prune_agent_todo 0 parallel
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+  rcpw_upstream="$(upstream_description)"
+  # shellcheck disable=SC2154 # `merge_conflicts` sets the variable.
+  rcpw_files="$(printf '%s\n' "${merge_conflicts_files}" | awk 'NR > 1 { printf ", " } { printf "%s", $0 }')"
+  # prune-agent-todo.awk recognizes the start of the first line and the end
+  # of the last line.
+  rcpw_start="Parallel work on branch ${rcpw_branch} is in ${rcpw_top}:  "
+  rcpw_note="${rcpw_start}the branch has ${rcpw_local} commits of its own, other than merges, that ${rcpw_upstream} lacks, and ${rcpw_upstream} has ${rcpw_remote_only} that the branch lacks.  Merging them has ${merge_conflicts_regions} conflict regions, in ${rcpw_files}.
+Two people or sessions probably changed the branch in parallel.  Decide how to combine their work (perhaps one side's commits are obsolete), pull and commit the result, and run \`${SCRIPT_NAME}\` again; then delete this entry."
+  echo "${SCRIPT_NAME}: branch ${rcpw_branch} and ${rcpw_upstream} each have commits that the other lacks, and merging them has conflicts in ${rcpw_files}; this command does not pull, merge, or push; combine the two by hand, and run \`${SCRIPT_NAME}\` again" >&2
+  if ! rcpw_todo="$(agent_todo_path)" \
+    || { [ -f "${rcpw_todo}" ] && grep -q -F -e "${rcpw_start}" -- "${rcpw_todo}"; }; then
+    return 1
+  fi
+  if append_agent_note "${rcpw_todo}" 'Combine parallel work on the branch' "${rcpw_note}"; then
+    echo "${SCRIPT_NAME}: noted the parallel work in ${rcpw_todo}" >&2
+  fi
+  return 1
+}
+
 ## Usage: refuse_merge_in_progress DIRECTORY REASON
 ## Runs `settle_merge_in_progress` at the top level of the working tree that
 ## contains DIRECTORY, so that a merge in progress there that is redundant
