@@ -1294,7 +1294,11 @@ class GhaLogFailedTest(unittest.TestCase):
 
     def test_no_retry_if_no_log(self) -> None:
         """A request is not retried if the GitHub API reports that it has no log."""
-        for error in ("gh: Not Found (HTTP 404)", "gh: Server Error (HTTP 410)"):
+        for error in (
+            "gh: Not Found (HTTP 404)",
+            "gh: Server Error (HTTP 410)",
+            "gh: HTTP 404",
+        ):
             with self.subTest(error=error):
                 log, waits = self.unserved_log([error])
                 self.assertEqual(

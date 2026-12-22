@@ -1880,8 +1880,9 @@ GHA_POST_STEP_START_RE = re.compile(r"(?:\S+Z )?Post job cleanup\.$")
 GHA_INVALID_ZIP_RE = re.compile(r"zip: not a valid zip file")
 # Matches the error that `gh api` reports when GitHub does not have the requested log, such
 # as "gh: Not Found (HTTP 404)" for a job that has no log or "gh: Server Error (HTTP 410)"
-# for a log that GitHub has deleted because it is old.
-GHA_NO_LOG_RE = re.compile(r"\(HTTP (?:404|410)\)")
+# for a log that GitHub has deleted because it is old.  If the body of the response is not
+# JSON, `gh api` reports only the status, as in "gh: HTTP 404".
+GHA_NO_LOG_RE = re.compile(r"\bHTTP (?:404|410)\b")
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
