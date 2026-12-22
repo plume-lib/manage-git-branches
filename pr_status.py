@@ -3679,19 +3679,15 @@ def dependency_document(
             " versions is one that the branch could have without the PR."
             " A branch lacks the PR's changes if it has none of them, as when it merged the PR's"
             " branch and then reverted them, or when the PR has no changes."
-            ' PRs that land together, as "Land with #N" says, are one unit,'
-            " which may span repositories:  each member depends on every prerequisite of every"
-            " member, and on no member, even if its branch contains another member's commits."
-            " A PR whose base branch is another PR's branch is a fix to that PR if its"
-            ' description says to land before that PR (as in "Land before #N") or that PR\'s'
-            ' description says to land after it (as in "Land after #N"):'
-            " its branch is still updated from the other PR's branch, but it lands first."
+            " Exception: if a PR's base branch is another PR's branch, but either description says"
+            ' that the PR lands first (as in "Land before #N"), then the PR is a fix to the other'
+            ' PR, marked "(fix)".'
         ),
         "",
         *gen_status(models),
         *gen_clusters(models, cfg),
         *(gen_graph(models, cfg) if "graph" in optional else []),
-        *gen_updating_branches(models, all_commands),
+        *gen_updating_branches(all_commands),
         *gen_push_commands(conflicting_commands, base, conflicts_only=True),
         *gen_push_commands(all_commands, base),
     ]
@@ -4468,48 +4464,20 @@ def gen_push_commands(commands: PushCommands, base: str, conflicts_only: bool = 
     return headed("All dependency chains", None, lines, level=3)
 
 
-def gen_updating_branches(models: list[Model], commands: PushCommands) -> list[str]:
-    """Generate the "Updating branches" section.
+def gen_updating_branches(commands: PushCommands) -> list[str]:
+    """Generate the heading of the "Updating branches" section.
 
     Args:
-        models: a list of the models of the repositories, one per repository
-        commands: the shell commands that update the branches of the PRs of the models
+        commands: the shell commands that update the branches of the PRs
 
     Returns:
-        The section's lines:  an "Updating branches" heading and an introduction to the
-        "Dependency chains with conflicts" and "All dependency chains" sections that follow
-        it, or no lines if commands run no chain and have no note.
+        The lines of an "Updating branches" heading, whose subsections are the "Dependency
+        chains with conflicts" and "All dependency chains" sections that follow it, or no lines
+        if commands run no chain and have no note.
     """
     if commands.is_empty():
         return []
-    if len(models) == 1:
-        upstream = f"upstream `{models[0].repo.default_branch}`"
-    else:
-        upstream = "the upstream default branch"
-    lines = [
-        "Each command updates one dependency chain.",
-        (
-            "It pushes each PR's branch into the branches of the PRs that directly depend on it,"
-            " prerequisites first."
-        ),
-        (
-            "A chain whose first PR has a prerequisite among the PRs that these commands update"
-            " starts with that PR, whose branch an earlier command updates.  Every other chain"
-            f" starts with {upstream}, if it has a working copy.  So the branch of a PR that has"
-            f" a prerequisite among those PRs receives {upstream} only through its prerequisites;"
-            " receiving it directly as well would make later merges criss-cross merges."
-        ),
-        f"A chain may consist of {upstream} and a single PR that has no prerequisite or dependent.",
-        (
-            "Before the first chain that starts with a directory, a command pulls that"
-            " directory, unless an earlier chain pushed into it, and every chain passes"
-            " `--no-pull-first`, so that every chain that"
-            " starts with the directory merges the same commit of it.  To run a chain alone,"
-            " omit `--no-pull-first`."
-        ),
-        "`git-push-to` merges, compiles, and pushes; see its documentation.",
-    ]
-    return headed("Updating branches", None, lines)
+    return headed("Updating branches", None, [])
 
 
 # ---------- snapshot and changes ----------
