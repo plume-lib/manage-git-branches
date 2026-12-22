@@ -1444,7 +1444,9 @@ file_states() {
 '
   # BSD `stat` rejects "-c", and GNU `stat` reads "-f" as "--file-system".
   # The first " ./" precedes the pathname, because no earlier field has a "/".
-  # Only a line of `ls` starts with "-", which means a regular file.
+  # Only a line of `ls` starts with "-", which means a regular file.  `ls`
+  # prints each pathname as it is, unless $QUOTING_STYLE tells GNU `ls` to
+  # quote it, or $CLICOLOR_FORCE tells BSD `ls` to color it.
   # shellcheck disable=SC2016 # The inner shell expands "$@".
   find . -path './.git/*' -prune -o -type f ! -path "*${file_states_newline}*" ! -path '*\\*' "$@" \
     -exec sh -c '
@@ -1458,7 +1460,8 @@ file_states() {
       else
         stat -f "%Fm %N" -- "$@"
       fi
-      LC_ALL=C ls -dln -- "$@"' sh {} + 2> /dev/null \
+      unset CLICOLOR_FORCE
+      QUOTING_STYLE=literal LC_ALL=C ls -dln -- "$@"' sh {} + 2> /dev/null \
     | LC_ALL=C awk '
       /^-/ { print $1, $3, $4, substr($0, index($0, " ./") + 1); next }
       { print }'

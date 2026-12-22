@@ -1089,7 +1089,9 @@ done
 : > "${lfs_marker}"
 wait_for_later_time "${lfs_marker}" "${lfs_dir}" || fail "wait_for_later_time failed in ${lfs_dir}"
 lfs_paths="$(cd "${lfs_dir}" && working_tree_paths)"
-(cd "${lfs_dir}" && linked_files_snapshot "${lfs_marker}.linked") || fail "linked_files_snapshot failed"
+# These variables make GNU `ls` quote a pathname, and BSD `ls` color it.
+(export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
+  && cd "${lfs_dir}" && linked_files_snapshot "${lfs_marker}.linked") || fail "linked_files_snapshot failed"
 # Only the number of links of these files changes.
 ln "${lfs_dir}/same" "${WORK_DIR}/lfs-links/same2"
 ln "${lfs_dir}/blank  name" "${WORK_DIR}/lfs-links/blank2"
@@ -1111,7 +1113,8 @@ ln -f "${WORK_DIR}/lfs-links/other" "${lfs_dir}/replaced"
 ln -sf "${WORK_DIR}/lfs-links/symlinked" "${lfs_dir}/symlinked"
 echo "new" > "${lfs_dir}/single"
 lfs_goal="$(printf '%s\n' backdated edited forged mode replaced single symlinked touched)"
-lfs_actual="$(cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
+lfs_actual="$(export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
+  && cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
 if [ "${lfs_actual}" != "$(printf '%s\n' "${lfs_goal}" | sed -e 's/^/changed a file: /')" ]; then
   fail "working_tree_changes, after changes to hard links: ${lfs_actual}"
 fi
