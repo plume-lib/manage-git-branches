@@ -8,6 +8,8 @@
 #    in the working tree, and none that is an ancestor of itself;
 #  * it says that it cannot tell if the current directory of an agent cannot
 #    be read;
+#  * with --recent, it reports a session in another directory that recently
+#    named the working tree in a tool call, and no other session;
 #  * it rejects a directory that is not in a working tree, and bad usage.
 #
 # Usage:
@@ -108,6 +110,9 @@ check "no agent" 1 '' "${workdir}/one"
 check "not a working tree" 3 '' "${workdir}/plain"
 check "two arguments" 64 '' "${workdir}/one" "${workdir}/two"
 check "not a directory" 64 '' "${workdir}/absent"
+check "--recent without a number" 64 '' --recent
+check "--recent with a directory as the number" 64 '' --recent "${workdir}/one"
+check "--recent 0" 64 '' --recent 0 "${workdir}/one"
 
 if ! start_agent "${workdir}/one"; then
   echo "${SCRIPT_NAME}: skipping the tests of agents, because ps does not name the stand-in agent claude"
@@ -176,5 +181,68 @@ FIND_EOF
   agent_pid="${unreadable_pid}"
   stop_agent
 fi
+
+# The tests of --recent use a home directory that holds a stand-in session
+# record and transcript.  A stand-in `ps` hides each agent that this test did
+# not start, because no record in that home directory describes it.
+mkdir -p "${workdir}/ps-bin" "${workdir}/home/.claude-x/sessions" \
+  "${workdir}/home/.claude-x/projects/p/session-1/subagents"
+cat > "${workdir}/ps-bin/ps" << PS_EOF
+#!/bin/sh
+'$(command -v ps)' "\$@" | awk -v keep="\${VISIBLE_AGENT_PID}" '!/(^|[ \/])(claude|codex)\$/ || \$1 == keep'
+PS_EOF
+chmod +x "${workdir}/ps-bin/ps"
+transcript="${workdir}/home/.claude-x/projects/p/session-1.jsonl"
+subagent_transcript="${workdir}/home/.claude-x/projects/p/session-1/subagents/agent-1.jsonl"
+now="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
+
+## Usage: tool_call TIME COMMAND
+## Prints a line of a transcript that records a tool call at TIME that runs
+## COMMAND.
+tool_call() {
+  printf '{"timestamp":"%s","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"%s"}}]}}\n' "$1" "$2"
+}
+
+start_agent "${workdir}/two"
+saved_path="${PATH}"
+saved_home="${HOME}"
+PATH="${workdir}/ps-bin:${PATH}"
+HOME="${workdir}/home"
+VISIBLE_AGENT_PID="${agent_pid}"
+export HOME VISIBLE_AGENT_PID
+unset CLAUDE_CONFIG_DIR
+
+check "--recent, session without a record" 2 '' --recent 10 "${workdir}/one"
+printf '{"pid":%s,"sessionId":"session-1"}\n' "${agent_pid}" \
+  > "${workdir}/home/.claude-x/sessions/${agent_pid}.json"
+check "--recent, session without a transcript" 1 '' --recent 10 "${workdir}/one"
+
+tool_call "${now}" "touch ${workdir}/one/file" > "${transcript}"
+check "tool call, without --recent" 1 '' "${workdir}/one"
+check "--recent, tool call" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+check "--recent, tool call, query a subdirectory" 5 "${agent_pid} claude" --recent 10 "${workdir}/one/sub"
+check "--recent, agent in the working tree" 0 "${agent_pid} claude" --recent 10 "${workdir}/two"
+
+tool_call 2020-01-01T00:00:00.000Z "touch ${workdir}/one/file" > "${transcript}"
+check "--recent, old tool call" 1 '' --recent 10 "${workdir}/one"
+
+{
+  tool_call "${now}" "ls ${workdir}/one-branch-x ${workdir}/one.old /elsewhere${workdir}/one"
+  printf '{"timestamp":"%s","message":{"content":[{"type":"text","text":"%s and \\"tool_use\\""}]}}\n' "${now}" "${workdir}/one"
+  printf '{"timestamp":"%s","message":{"content":[{"type":"tool_use","input":{"command":"%s' "${now}" "${workdir}/one"
+} > "${transcript}"
+check "--recent, similar names, text, and an incomplete line" 1 '' --recent 10 "${workdir}/one"
+
+tool_call "${now}" "cd ${workdir}/one" > "${subagent_transcript}"
+check "--recent, subagent's tool call" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+
+git init -q -b main "${workdir}/home/repo"
+# shellcheck disable=SC2088 # The transcript holds the tilde itself.
+tool_call "${now}" '~/repo/script' > "${transcript}"
+check "--recent, name that starts with a tilde" 5 "${agent_pid} claude" --recent 10 "${workdir}/home/repo"
+
+PATH="${saved_path}"
+HOME="${saved_home}"
+stop_agent
 
 echo "${SCRIPT_NAME}: all tests passed"
