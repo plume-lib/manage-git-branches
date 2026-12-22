@@ -1661,10 +1661,12 @@ conflicts_recorded() {
 ## to FILE the three-way merge of thisimage and postimage, based on preimage,
 ## which `git merge-file` recomputes.  It removes FILE from MERGE_RR, the
 ## list of IDs of the merge in progress, so this function tries each
-## thisimage that is newer than AUTO_MERGE, which git writes just before
-## `git rerere` runs.  Another working tree of the repository, which shares
-## rr-cache, can overwrite thisimage, as when it replays the same
-## resolution; then FILE no longer matches, and this function returns 1.
+## thisimage that is not older than AUTO_MERGE, which git writes just before
+## `git rerere` runs.  The two files can have the same time, because a file
+## system's timestamps can be coarse, such as multiples of 4 milliseconds.
+## Another working tree of the repository, which shares rr-cache, can
+## overwrite thisimage, as when it replays the same resolution; then FILE no
+## longer matches, and this function returns 1.
 rerere_replayed() {
   if [ ! -f "$1" ] \
     || ! replayed_auto_merge="$(git rev-parse --git-path AUTO_MERGE)" \
@@ -1676,13 +1678,18 @@ rerere_replayed() {
   # A pathname from `find` contains no newline, because git names each
   # directory and file in rr-cache with only hexadecimal digits, letters,
   # and ".".
-  find "${replayed_cache}" -mindepth 2 -maxdepth 2 -type f -name 'thisimage*' \
-    -newer "${replayed_auto_merge}" 2> /dev/null | (
+  find "${replayed_cache}" -mindepth 2 -maxdepth 2 -type f -name 'thisimage*' 2> /dev/null | (
     # The parentheses make the loop a subshell in every shell, so that
     # `exit` ends only the loop.  A shell such as ksh93 runs a pipeline's
     # last command, such as a braced group, in the current shell, where
     # `exit` would end the script.
     while IFS= read -r replayed_this; do
+      # `find -newer` cannot select files that are as old as AUTO_MERGE.  A
+      # shell whose `-nt` compares only whole seconds tries more files.
+      # shellcheck disable=SC3013 # dash, bash, and ksh support `-nt`.
+      if [ "${replayed_auto_merge}" -nt "${replayed_this}" ]; then
+        continue
+      fi
       replayed_suffix="${replayed_this##*/thisimage}"
       replayed_dir="${replayed_this%/*}"
       replayed_pre="${replayed_dir}/preimage${replayed_suffix}"

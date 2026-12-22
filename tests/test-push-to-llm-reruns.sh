@@ -508,6 +508,11 @@ merge_outside_scripts
 if grep -q '^<<<<<<<' "${feature_dir}/file.txt"; then
   fail "rerun after a replay by rerere: rerere did not resolve file.txt"
 fi
+# Git writes AUTO_MERGE and then thisimage so quickly that a file system whose
+# timestamps are coarse can give both files the same time.
+rerere_auto_merge="$(git -C "${feature_dir}" rev-parse --path-format=absolute --git-path AUTO_MERGE)"
+rerere_cache="$(git -C "${feature_dir}" rev-parse --path-format=absolute --git-path rr-cache)"
+find "${rerere_cache}" -type f -name 'thisimage*' -exec touch -r "${rerere_auto_merge}" {} +
 push_to good --no-llm
 check_resolved "" "rerun after a replay by rerere"
 
