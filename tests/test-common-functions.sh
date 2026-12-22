@@ -1336,6 +1336,110 @@ case "${rmip_out}" in
   *) fail "refuse_merge_in_progress: wrong diagnostic for unmerged files: ${rmip_out}" ;;
 esac
 
+## Tests of merge_head_source and merge_in_progress_note.  The note says
+## which branch has the commit whose merge is in progress:  the upstream
+## branch of the current branch, the default branch of the upstream
+## repository, or neither.
+git init -q --bare -b main "${WORK_DIR}/mhs/upstream.git"
+git clone -q "${WORK_DIR}/mhs/upstream.git" "${WORK_DIR}/mhs/clone" 2> /dev/null
+mhs="${WORK_DIR}/mhs/clone"
+echo one > "${mhs}/file.txt"
+git -C "${mhs}" add file.txt
+git -C "${mhs}" commit -q -m one
+git -C "${mhs}" push -q origin main
+git -C "${mhs}" remote set-head origin --auto > /dev/null
+git -C "${mhs}" switch -q -c feature
+git -C "${mhs}" push -q -u origin feature
+## A commit on the upstream branch "origin/feature" that conflicts with a
+## local commit, as when two sessions changed the branch.
+git -C "${mhs}" switch -q -c other
+echo remote > "${mhs}/file.txt"
+git -C "${mhs}" commit -q -a -m remote
+git -C "${mhs}" push -q origin other:feature
+git -C "${mhs}" switch -q feature
+git -C "${mhs}" fetch -q origin
+echo local > "${mhs}/file.txt"
+git -C "${mhs}" commit -q -a -m local
+git -C "${mhs}" merge -q origin/feature > /dev/null 2>&1 || true
+mhs_note="$(cd -- "${mhs}" && merge_in_progress_note 'It was in progress.')"
+case "${mhs_note}" in
+  *"It was in progress.
+The merged commit is in the history of origin/feature, the upstream branch of branch feature.
+Finish it"*) ;;
+  *) fail "merge_in_progress_note for the upstream branch: wrong note: ${mhs_note}" ;;
+esac
+git -C "${mhs}" merge --abort
+## A commit on the default branch of the upstream repository.
+git -C "${mhs}" switch -q main
+echo default > "${mhs}/file.txt"
+git -C "${mhs}" commit -q -a -m default
+git -C "${mhs}" push -q origin main
+git -C "${mhs}" switch -q feature
+git -C "${mhs}" fetch -q origin
+git -C "${mhs}" merge -q origin/main > /dev/null 2>&1 || true
+mhs_source="$(cd -- "${mhs}" && merge_head_source "$(git -C "${mhs}" rev-parse MERGE_HEAD)")"
+if [ "${mhs_source}" != 'The merged commit is in the history of origin/main, the default branch of the upstream repository.' ]; then
+  fail "merge_head_source for the default branch: wrong sentence: ${mhs_source}"
+fi
+git -C "${mhs}" merge --abort
+## A commit that only a local branch has.
+git -C "${mhs}" switch -q -c local-only main
+echo local-only > "${mhs}/file.txt"
+git -C "${mhs}" commit -q -a -m local-only
+git -C "${mhs}" switch -q feature
+git -C "${mhs}" merge -q local-only > /dev/null 2>&1 || true
+mhs_source="$(cd -- "${mhs}" && merge_head_source "$(git -C "${mhs}" rev-parse MERGE_HEAD)")"
+if [ "${mhs_source}" != 'The merged commit is in the history of neither the upstream branch of branch feature nor the default branch of the upstream repository.' ]; then
+  fail "merge_head_source for a local branch: wrong sentence: ${mhs_source}"
+fi
+## Usage: expect_merge_head_source DESCRIPTION EXPECTED
+## Checks that `merge_head_source` prints EXPECTED, which is a sentence or the
+## empty string, for the merge in progress in ${mhs}.
+expect_merge_head_source() {
+  mhs_source="$(cd -- "${mhs}" && merge_head_source "$(git rev-parse MERGE_HEAD)")"
+  if [ "${mhs_source}" != "$2" ]; then
+    fail "merge_head_source for $1: wrong sentence: [${mhs_source}], not [$2]"
+  fi
+}
+## A redundant merge, whose upstream branch has the merged commit even though
+## the remote-tracking branch lacks the commit.  The note must not contradict
+## itself.
+mhs_note="$(cd -- "${mhs}" && merge_in_progress_note 'It was in progress.' "branch 'feature' of origin")"
+case "${mhs_note}" in
+  *"It was in progress.
+It is probably redundant:  branch 'feature' of origin, the upstream branch, already contains both of its sides."*) ;;
+  *) fail "merge_in_progress_note for a redundant merge: wrong note: ${mhs_note}" ;;
+esac
+## The default branch of the upstream repository is unknown, because
+## `origin/HEAD` does not exist.  The function must not ask the remote, which
+## would create `origin/HEAD`.
+git -C "${mhs}" remote set-head origin --delete
+expect_merge_head_source 'an unknown default branch' ''
+if git -C "${mhs}" symbolic-ref --quiet refs/remotes/origin/HEAD > /dev/null; then
+  fail 'merge_head_source contacted the remote to determine its default branch'
+fi
+git -C "${mhs}" remote set-head origin main
+## The upstream branch has no remote-tracking branch, because the branch's
+## remote is a pathname.
+git -C "${mhs}" config branch.feature.remote "${WORK_DIR}/mhs/upstream.git"
+expect_merge_head_source 'an upstream branch without a remote-tracking branch' ''
+git -C "${mhs}" config branch.feature.remote origin
+## The clone's only remote is a fork, and the default branch of the fork's
+## upstream repository is in refs/fork-upstream, if it was fetched.
+git -C "${mhs}" config remote.origin.url https://github.com/me/proj.git
+git -C "${mhs}" config github-fork.me/proj.upstream someone/proj
+expect_merge_head_source 'a fork whose upstream repository was not fetched' ''
+git -C "${mhs}" update-ref refs/fork-upstream/someone/proj local-only
+expect_merge_head_source "the default branch of a fork's upstream repository" \
+  'The merged commit is in the history of refs/fork-upstream/someone/proj, the default branch of the upstream repository.'
+git -C "${mhs}" merge --abort
+## The fork's own default branch is not that of the upstream repository.
+git -C "${mhs}" update-ref refs/fork-upstream/someone/proj main~1
+git -C "${mhs}" merge -q origin/main > /dev/null 2>&1 || true
+expect_merge_head_source "a fork's own default branch" \
+  'The merged commit is in the history of neither the upstream branch of branch feature nor the default branch of the upstream repository.'
+git -C "${mhs}" merge --abort
+
 ## Tests of current_branch.  A tag with the branch's name does not change the
 ## name that it prints.
 git init -q -b main "${WORK_DIR}/cb"
