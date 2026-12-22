@@ -2352,8 +2352,10 @@ git init -q -b main "${gcc_dir}"
 mkdir -p "${gcc_dir}/.git/info" "${gcc_dir}/.git/hooks"
 for gcc_file in info/attributes hooks/pre-commit; do
   echo "bskwkyvhmy" > "${gcc_dir}/.git/${gcc_file}"
-  if ! (cd "${gcc_dir}" && git_control_record && ! git_control_changed); then
-    fail "git_control_changed reported a change when nothing changed"
+  (cd "${gcc_dir}" && git_control_record) \
+    || fail "git_control_record failed when testing ${gcc_file}"
+  if (cd "${gcc_dir}" && git_control_record && git_control_changed); then
+    fail "git_control_changed reported a change when nothing changed, when testing ${gcc_file}"
   fi
   if ! (cd "${gcc_dir}" && git_control_record \
     && echo "dojeqksyey" > ".git/${gcc_file}" && git_control_changed); then
@@ -2393,7 +2395,7 @@ fi
 # Without a program that computes a digest, the function fails, rather than
 # omitting the digests.
 if gcc_output="$(
-  # shellcheck disable=SC2329 # Is called by git_control_files_state.
+  # shellcheck disable=SC2329 # git_control_files_state calls this function.
   command() {
     case "$*" in
       (*sha256sum* | *shasum*) return 1 ;;
