@@ -6,7 +6,7 @@
 # agent does not edit, commit, or push where another one is working.
 #
 # Usage:
-#   is-agent-working [DIRECTORY]
+#   is-agent-working [--recent MINUTES] [DIRECTORY]
 #
 # DIRECTORY is the current directory by default.  An AI agent is working in
 # DIRECTORY's working tree if a process of the current user whose command
@@ -14,28 +14,47 @@
 # working tree, but not in another working tree nested in it, such as
 # DIRECTORY/.claude/worktrees/NAME (see `processes_in` in
 # merge-functions.sh).  An agent that edits the working tree from a current
-# directory elsewhere is not found.  Neither is the agent that runs this
-# command, directly or through other processes, nor any other ancestor of
-# this command:  a session that asks whether another agent is working in its
-# own directory gets the answer about the other agents.
+# directory elsewhere is not found, except with --recent.  The agent that
+# runs this command, directly or through other processes, is never found, nor
+# is any other ancestor of this command:  a session that asks whether another
+# agent is working in its own directory gets the answer about the other
+# agents.
+#
+# With --recent, if no AI agent has its current directory in the working tree,
+# this command also searches for a running Claude Code session that, within
+# the past MINUTES minutes, made a tool call whose input contains the absolute
+# pathname of the working tree or of a file in it, or made a tool call while
+# the current directory of the session's shell was in the working tree (see
+# agents_naming_directory.py).  Such a session might be working in the working
+# tree, or might only have read it.  The search does not find a Codex session,
+# a tool call that a session made before the user ran `/clear` in it, or a
+# tool call that names the working tree in another way, such as through a
+# symbolic link or by a pathname relative to a directory outside the working
+# tree.  It does find a session that named another working tree nested in
+# DIRECTORY's.  --recent requires Python 3.9 or later.
 #
 # For each AI agent that is working there, this command prints a line to
 # standard output:  its process id, a blank, and its command name, as in
-# "4242 claude".
+# "4242 claude".  With --recent, it prints the same line for each session that
+# the search finds, and prints a diagnostic that says when the session last
+# named or used the working tree.
 #
 # The exit status is:
 #  * 0 if an AI agent is working in DIRECTORY's working tree,
 #  * 1 if none is,
 #  * 2 if the current directory of some running AI agent cannot be read, so
-#    that it might be working in DIRECTORY, after printing a diagnostic,
+#    that it might be working in DIRECTORY, or if --recent could not search
+#    the tool calls of some running session, after printing a diagnostic,
 #  * 3 if DIRECTORY is not in a working tree, after printing a diagnostic,
 #  * 4 if this command cannot tell at all, because the system offers no way
 #    to read the current directories of processes, after printing a
 #    diagnostic,
+#  * 5 if none is known to be working there, but the search of --recent found
+#    a session that might be; this takes precedence over 2,
 #  * 64 if this command was invoked incorrectly.
 # A caller that must not start an agent while another one might be working
 # there starts one only after status 1.  A caller that need not be so careful
-# also starts one after status 3 or 4, but not after status 0 or 2.
+# also starts one after status 3 or 4, but not after status 0, 2, or 5.
 
 # Resolve $0 through any symbolic links, so that ${SCRIPT_DIR} is the
 # directory that contains this package's other files even when this script is
@@ -87,19 +106,36 @@ fi
 unset_git_location_variables
 
 usage() {
-  echo "Usage: ${SCRIPT_NAME} [DIRECTORY]"
+  echo "Usage: ${SCRIPT_NAME} [--recent MINUTES] [DIRECTORY]"
 }
 
-case "${1:-}" in
-  -h | --help)
-    usage
-    exit 0
-    ;;
-  -*)
-    usage >&2
-    exit 64
-    ;;
-esac
+# The number of minutes given with --recent, or empty without --recent.
+recent=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --recent)
+      # The limit on digits keeps the number in the range of dates.
+      case "${2:-}" in
+        '' | *[!0-9]* | 0* | ????????*)
+          echo "${SCRIPT_NAME}: --recent requires a positive number of minutes, of at most 7 digits" >&2
+          usage >&2
+          exit 64
+          ;;
+      esac
+      recent="$2"
+      shift 2
+      ;;
+    -*)
+      usage >&2
+      exit 64
+      ;;
+    *) break ;;
+  esac
+done
 if [ "$#" -gt 1 ]; then
   usage >&2
   exit 64
@@ -120,6 +156,16 @@ found_status=$?
 if [ -n "${found}" ]; then
   printf '%s\n' "${found}"
   exit 0
+fi
+if [ -n "${recent}" ] && [ "${found_status}" -ne 1 ]; then
+  if ! recent_found="$(python3 "${SCRIPT_DIR}/agents_naming_directory.py" "${SCRIPT_NAME}" "${recent}" "${top}")"; then
+    echo "${SCRIPT_NAME}: cannot tell whether some AI agent recently named or used ${top}" >&2
+    found_status=2
+  fi
+  if [ -n "${recent_found}" ]; then
+    printf '%s\n' "${recent_found}"
+    exit 5
+  fi
 fi
 case "${found_status}" in
   0) exit 1 ;;

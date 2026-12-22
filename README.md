@@ -476,7 +476,7 @@ The commands are:
   a diagnostic, if another script holds one of them.  A script typically
   runs `working-tree-lock lock "$$" NAME .` when it starts, and
   `working-tree-lock unlock "$$" NAME .` in an EXIT trap.
-* [`is-agent-working`](is-agent-working) `[DIRECTORY]`:
+* [`is-agent-working`](is-agent-working) `[--recent MINUTES] [DIRECTORY]`:
   Tests whether an AI agent, such as a Claude Code or Codex session, is
   working in the working tree of DIRECTORY (by default, the current
   directory), without starting an agent:  whether a process named `claude`
@@ -489,6 +489,17 @@ The commands are:
   before it starts an agent in a directory, as in
   `is-agent-working > /dev/null; if [ "$?" -eq 1 ]; then claude ...; fi`,
   which starts an agent only if it is sure that none is working there.
+
+  An agent can edit DIRECTORY from a current directory elsewhere.  To detect
+  that, `--recent` also searches the transcript of each running Claude Code
+  session for a tool call, within the past MINUTES minutes, that contains the
+  absolute pathname of the working tree or of a file in it, or that the
+  session made while its shell's current directory was in the working tree.
+  If it finds one, the exit status is 5:  the session might be working there,
+  or might only have read a file there.  If it cannot search the transcripts
+  of some running session, the exit status is 2.  It does not search Codex
+  sessions, nor what a session did before the user ran `/clear` in it.
+  `--recent` requires Python 3.9 or later.
 * [`fix-ci-all`](fix-ci-all)
   `[--dry-run] [--no-pr-status] [-C DIR] [-- CLAUDE-OPTION...]`:
   Runs `pr-status --previous-arguments --no-change-report`, then runs
@@ -921,6 +932,9 @@ takes effect when it is set to a non-empty value.
 * `MAKE_FLAGS`: `compile-project` passes this to `make`.
 * `ERR_IF_NO_BUILDFILE`: `compile-project` fails if it finds no buildfile.
   Otherwise, `compile-project` succeeds when it finds no buildfile.
+* `CLAUDE_CONFIG_DIR`: `is-agent-working --recent` searches the Claude Code
+  sessions of this configuration directory, in addition to those of `~/.claude`
+  and of each directory `~/.claude-*`.
 * `MANAGE_GIT_BRANCHES_SKIP_COMPILE_PROJECT`: `git-push-to`,
   `git-pull-from`, `git-pull-upstream`, and `git-rebase-to` skip the
   compilation step, and push whenever the merge succeeds.
