@@ -1806,6 +1806,8 @@ CIRCLECI_FAILED = ("failed", "infrastructure_fail", "timedout")
 # jobs.
 AZURE_RERUN_CHECKS = 4
 AZURE_RERUN_CHECK_INTERVAL = 5
+# How long, in seconds, gha_log_failed waits before it retries a request for a log.
+GHA_LOG_RETRY_WAIT = 5
 # The status of a cancelled CircleCI job or workflow.
 CIRCLECI_CANCELLED = "canceled"
 # The reason to rerun a CircleCI job whose status is "infrastructure_fail".
@@ -1876,6 +1878,10 @@ GHA_POST_STEP_START_RE = re.compile(r"(?:\S+Z )?Post job cleanup\.$")
 # Actions run is not a valid zip file, such as "failed to get run log: zip: not a valid
 # zip file".
 GHA_INVALID_ZIP_RE = re.compile(r"zip: not a valid zip file")
+# Matches the error that `gh api` reports when GitHub does not have the requested log, such
+# as "gh: Not Found (HTTP 404)" for a job that has no log or "gh: Server Error (HTTP 410)"
+# for a log that GitHub has deleted because it is old.
+GHA_NO_LOG_RE = re.compile(r"\(HTTP (?:404|410)\)")
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
@@ -5648,9 +5654,9 @@ def gha_failed_steps(log: str) -> list[FailedStep]:
     then, as with "if: always()".
 
     Args:
-        log: the log of the failed steps of a GitHub Actions job, as gha_log_failed
-            returns it, in which each line starts with the job's name or id and the
-            step's name, each followed by a tab.
+        log: the log of the failed steps of a GitHub Actions job, as in the `text` of the
+            GhaLog that gha_log_failed returns, in which each line starts with the job's
+            name or id and the step's name, each followed by a tab.
 
     Returns:
         The failed steps, in the order of the log.  Each one's step is the name with which
@@ -7851,7 +7857,7 @@ class Rerunner:
             log_failed = self.prefetcher.call(
                 gha_log_failed, repo, run, job["id"], None, not in_progress
             )
-            log = gha_job_log(log_failed, job_annotations(job["id"]))
+            log = gha_job_log(log_failed.text, job_annotations(job["id"]))
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
             # The label of `reason`, as for print_rerun_reason.
@@ -7872,7 +7878,7 @@ class Rerunner:
                 f"https://github.com/{repo}/actions/runs/{run}/job/{job['id']}",
                 (lambda job=job: [gha_timed_out_step(repo, job)])
                 if timed_out
-                else functools.partial(gha_failed_steps, log_failed),
+                else functools.partial(gha_failed_steps, log_failed.text),
             )
             if job["conclusion"] == GITHUB_CANCELLED and job_annotations(job["id"]) is None:
                 # Its annotations would show whether it ran longer than its time limit, even
@@ -8002,7 +8008,7 @@ class Rerunner:
                 else:
                     self.warn(
                         f"cannot read the log of the failed steps of GitHub Actions job"
-                        f" {job['name']} ({job['id']})",
+                        f" {job['name']} ({job['id']}): {log_failed.unread_reason}",
                         in_progress=in_progress,
                     )
                 all_transient = False
@@ -9354,16 +9360,34 @@ GHA_LOG_DOWNLOAD_LOCKS: dict[tuple[str, int, int | None], threading.Lock] = {}
 GHA_CACHED_LOGS: set[tuple[str, int, int | None]] = set()
 
 
+class GhaLog(NamedTuple):
+    """The log of the failed steps of a GitHub Actions job.
+
+    Attributes:
+        text: the log, in the form of the output of `gh run view --log-failed`, or "" if the
+            log could not be read.
+        unread_reason: the reason that the log could not be read, on one line, such as "gh
+            run view: log not found; GitHub API: gh: Not Found (HTTP 404)", or None if the
+            log was read; used for diagnostics.
+    """
+
+    text: str
+    unread_reason: str | None
+
+
 def gha_log_failed(
     repo: str, run: int, job: int, attempt: int | None = None, completed: bool = True
-) -> str:
+) -> GhaLog:
     """Return the log of the failed steps of GitHub Actions job `job`, as `gh` prints it.
 
-    If `completed` is true, the result is the output of `gh run view --log-failed`.  If
-    `completed` is false, or if that command fails or prints nothing, the result is instead
-    the log that gha_api_log_failed returns.  The GitHub API serves the log of each job that
+    If `completed` is true, the log is the output of `gh run view --log-failed`.  If
+    `completed` is false, or if that command fails or prints nothing, the log is instead
+    the one that gha_api_log_failed returns.  The GitHub API serves the log of each job that
     has finished, but `gh run view` prints no log of a run that is still in progress, and it
     can exit with status 0 without printing the log of a job of a run that has finished.
+
+    If gha_api_log_failed fails, this calls it once more, after GHA_LOG_RETRY_WAIT seconds,
+    unless the error shows that GitHub does not have the log.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -9377,19 +9401,32 @@ def gha_log_failed(
             progress.
 
     Returns:
-        The log, or "" if neither `gh run view` nor the GitHub API serves it.
+        The log, or the reason that neither `gh run view` nor the GitHub API serves it.
     """
+    reasons = []
     if completed:
         try:
             log = gha_view_log_failed(repo, run, job, attempt)
             if log.strip():
-                return log
-        except request_util.REQUEST_ERRORS:
-            pass
+                return GhaLog(log, None)
+            reasons.append("gh run view: no output")
+        except request_util.REQUEST_ERRORS as e:
+            reasons.append(f"gh run view: {request_util.failure(e)}")
     try:
-        return gha_api_log_failed(repo, job)
-    except request_util.REQUEST_ERRORS:
-        return ""
+        try:
+            log = gha_api_log_failed(repo, job)
+        except request_util.REQUEST_ERRORS as e:
+            if GHA_NO_LOG_RE.search(request_util.failure(e)):
+                raise
+            time.sleep(GHA_LOG_RETRY_WAIT)
+            log = gha_api_log_failed(repo, job)
+        if log.strip():
+            return GhaLog(log, None)
+        reasons.append("GitHub API: no output of a failed step")
+    except request_util.REQUEST_ERRORS as e:
+        reasons.append(f"GitHub API: {request_util.failure(e)}")
+    # An error message can consist of several lines.
+    return GhaLog("", " ".join("; ".join(reasons).split()))
 
 
 def gha_view_log_failed(repo: str, run: int, job: int, attempt: int | None) -> str:
@@ -9538,7 +9575,8 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
     up job" and "Complete job" steps, though the log in the result is then empty.
 
     Args:
-        log: the log of a job's failed steps, as gha_log_failed returns it.
+        log: the log of a job's failed steps, as in the `text` of the GhaLog that
+            gha_log_failed returns.
         annotations: the job's failure annotations, as gha_failure_annotations returns
             them, or None if they cannot be read.
 
@@ -9615,7 +9653,8 @@ def gha_earlier_runs(
             annotations: list[str] | None = gha_failure_annotations(repo, j["id"])
         except request_util.REQUEST_ERRORS:
             annotations = None
-        log = gha_job_log(gha_log_failed(repo, run, j["id"], j.get("run_attempt")), annotations)
+        log_failed = gha_log_failed(repo, run, j["id"], j.get("run_attempt"))
+        log = gha_job_log(log_failed.text, annotations)
         job_run = JobRun.from_log(log)
         # Like gha_rerun_failed, this procedure examines a run that ran longer than its
         # time limit like a failed one.
