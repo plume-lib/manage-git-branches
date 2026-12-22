@@ -132,24 +132,25 @@ TRANSIENT_NETWORK_PATTERNS = [
 def run(cmd: list[str]) -> str:
     """Run the given command, and return its standard output.
 
-    If the command fails, this raises subprocess.CalledProcessError.  If it runs longer
-    than COMMAND_TIMEOUT seconds, this stops it and raises subprocess.TimeoutExpired.
+    If the command fails, this raises subprocess.CalledProcessError, whose stdout and stderr
+    are strings.  If the command runs longer than COMMAND_TIMEOUT seconds, this stops it and
+    raises subprocess.TimeoutExpired.
 
     Args:
         cmd: a command and its arguments, such as ["gh", "api", "repos/ORG/REPO"].
 
     Returns:
         The command's standard output, in which any byte that is not part of a UTF-8
-        character is replaced.
+        character is replaced.  The output retains each carriage return, as in the
+        progress messages of a CI job's log.
     """
-    return subprocess.run(
-        cmd,
-        check=True,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=COMMAND_TIMEOUT,
-    ).stdout
+    # Given an encoding, subprocess.run would convert each "\r" and "\r\n" to "\n".
+    result = subprocess.run(cmd, check=False, capture_output=True, timeout=COMMAND_TIMEOUT)
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace")
+        raise subprocess.CalledProcessError(result.returncode, cmd, stdout, stderr)
+    return stdout
 
 
 def gh_api(path: str, *, paginate: bool = False) -> Any:

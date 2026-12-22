@@ -363,6 +363,17 @@ class FakeServer:
             if path not in self.gh:
                 raise subprocess.CalledProcessError(1, cmd, "", "gh: Not Found (HTTP 404)")
             response = self.gh[path]
+            if (
+                isinstance(response, str)
+                and "\x1b" in response
+                and "--allow-escape-sequences" not in cmd
+            ):
+                # Like `gh`, this refuses to print terminal escape sequences.
+                stderr = (
+                    "the response contains terminal escape sequences; pass"
+                    " --allow-escape-sequences to output it anyway"
+                )
+                raise subprocess.CalledProcessError(1, cmd, "", stderr)
             return response if isinstance(response, str) else json.dumps(response)
         if cmd[:3] == ["gh", "run", "view"]:
             self.gh_log_requests.append(" ".join(cmd))
@@ -663,7 +674,7 @@ class FakeServer:
             ],
         }
         self.gh[f"repos/org/repo/actions/jobs/{job}/logs"] = "\ufeff" + "".join(
-            f"2026-12-03T13:36:{i:02}.4940402Z {line}\n"
+            f"2026-12-03T13:36:{i:02}.4940402Z {line}\r\n"
             for i, (_, _, lines) in enumerate(steps)
             for line in lines
         )
@@ -1141,7 +1152,7 @@ class GhaLogFailedTest(unittest.TestCase):
                 subprocess.CalledProcessError: if the cache file is partial.
             """
             if cmd[:2] == ["gh", "api"]:
-                self.assertEqual(cmd[2], "repos/org/repo/actions/jobs/1/logs")
+                self.assertEqual(cmd[-1], "repos/org/repo/actions/jobs/1/logs")
                 return "".join(f"{line}\n" for line in log_lines)
             if not cache_file.exists():
                 downloads.append(cmd)
@@ -7383,16 +7394,27 @@ class LastChangeRerunTest(RerunTestCase):
         output = self.assert_reruns([], url)
         self.assertIn(unknown, output)
 
-        def checkout_log(head: str, base: str) -> None:
-            """Serve a whole log of job 101 that shows a checkout of a merge of `head`."""
+        def checkout_log(head: str, base: str, last: str = "Done") -> None:
+            """Serve a whole log of job 101 that shows a checkout of a merge of `head`.
+
+            Args:
+                head: the full hash of the merged head commit.
+                base: the full hash of the commit into which the job merged `head`.
+                last: the text of the log's last line.
+            """
             s.gh["repos/org/repo/actions/jobs/101/logs"] = (
                 "\ufeff2026-12-03T13:36:00.4940402Z HEAD is now at 1234567"
-                f" Merge {head} into {base}\r\n2026-12-03T13:36:01.4940402Z Done\r\n"
+                f" Merge {head} into {base}\r\n2026-12-03T13:36:01.4940402Z {last}\r\n"
             )
 
         # The base did not change src/A.java, so the merge's line 2 is the head's.
         kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
         checkout_log(self.repo.built, kept)
+        output = self.assert_reruns([], url)
+        self.assertIn(f"  a: {self.expected}", output)
+        # The log holds a color code, as Gradle writes, which `gh api` prints only with
+        # --allow-escape-sequences.
+        checkout_log(self.repo.built, kept, "\x1b[31mFAILURE\x1b[0m")
         output = self.assert_reruns([], url)
         self.assertIn(f"  a: {self.expected}", output)
         # The base changed src/A.java.
@@ -8592,6 +8614,8 @@ Cleaning up orphan processes
         for lines, status, classification in [
             (("Test failed",), 4, "d: not transient"),
             (("Connection reset",), 0, "d: transient: Connection reset"),
+            # The text after a carriage return belongs to the line that holds it.
+            (("\x1b[31mDownloading\rConnection reset\x1b[0m",), 0, "d: transient: "),
         ]:
             with self.subTest(lines=lines):
                 s.gha_api_log(
@@ -9662,6 +9686,21 @@ class ClonedRerunTest(RerunTestCase):
         self.assertIn(
             "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
         )
+
+    def test_cloned_escape_sequences(self) -> None:
+        """A clone's description omits the terminal escape sequences in the job's log."""
+        self.serve(
+            [
+                (
+                    "\x1b[1mgit-clone-related: About to run: git clone -q -b master"
+                    " 'https://github.com/plume-lib/\x1b[2Jplume-util.git' /tmp/plume-util\x1b[0m"
+                ),
+                "git-clone-related: /tmp/plume-util is at 31627429c774f4c0e13c20c10a5535f8635096d1",
+            ]
+        )
+        output = self.assert_reruns([], self.URL)
+        self.assertIn("    cloned: plume-lib/plume-util at 31627429c\n", output)
+        self.assertNotIn("\x1b", output)
 
     def test_error_in_clone(self) -> None:
         """A job whose error is in a file of a cloned repository says so."""

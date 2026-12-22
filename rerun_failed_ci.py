@@ -771,10 +771,10 @@ GitHub about newer runs.  It omits the "; commit " suffix, because a log file do
 show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
 transient failure, and 1 otherwise.
 
-This command requires `gh`, authenticated to GitHub.  Rerunning an Azure Pipelines
-build or a CircleCI job requires credentials, as described in `ci_build.py`.  The Azure
-DevOps token needs the "Build (Read & execute)" scope.  Reading the logs of a public
-project's jobs does not require credentials.
+This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an
+Azure Pipelines build or a CircleCI job requires credentials, as described in
+`ci_build.py`.  The Azure DevOps token needs the "Build (Read & execute)" scope.
+Reading the logs of a public project's jobs does not require credentials.
 """
 
 from __future__ import annotations
@@ -5276,6 +5276,29 @@ def merge_keeps_file(head: str, base: str, file: str, path: str) -> bool:
     return unchanged is not None
 
 
+def gha_api_job_log(repo: str, job: int) -> str:
+    """Return the whole log of GitHub Actions job `job`, from the GitHub API.
+
+    A log can contain terminal escape sequences, such as the color codes that Gradle
+    writes.  `gh api` refuses to print such a log unless it is passed
+    --allow-escape-sequences, so this passes that option.  `gh` 2.97.0 introduced that
+    option; an older `gh` rejects it.  If `gh` fails, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        job: the id of a job of a run of the repository, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+
+    Returns:
+        The log, each of whose lines starts with a time, such as
+        "2026-12-06T06:31:06.2239290Z".
+    """
+    return request_util.run(
+        ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job}/logs"]
+    )
+
+
 @functools.cache
 def gha_whole_job_log(repo: str, job: int) -> str | None:
     """Return the whole log of GitHub Actions job `job`, from the GitHub API.
@@ -5290,7 +5313,7 @@ def gha_whole_job_log(repo: str, job: int) -> str | None:
         "2026-12-06T06:31:06.2239290Z", or None if the GitHub API does not serve it.
     """
     try:
-        return request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+        return gha_api_job_log(repo, job)
     except request_util.REQUEST_ERRORS:
         return None
 
@@ -6534,9 +6557,9 @@ class Rerunner:
         failures, after "    ", as in "    commit b432cc3ef3 (Widen a parameter) undid the
         change of commit 1738469743 (Fix Signature Checker errors) to src/A.java".
 
-        If `clone_log` shows that the job cloned other repositories, as
-        cloned_repositories returns them, then a line follows that starts with
-        "    cloned: " and gives each repository's description, as
+        If `clone_log`, as normalize_log normalizes it, shows that the job cloned other
+        repositories, as cloned_repositories returns them, then a line follows that
+        starts with "    cloned: " and gives each repository's description, as
         ClonedRepository.description returns it, separated by ", ", as in "    cloned:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
@@ -6628,6 +6651,9 @@ class Rerunner:
             if line is not None:
                 print(f"    {line}")
         log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        # Normalizing the log removes its terminal escape sequences, which could otherwise
+        # reach the terminal through a clone's description.
+        log = normalize_log(log) if log else log
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
@@ -9242,7 +9268,7 @@ def gha_api_log_failed(repo: str, job: int) -> str:
         The lines of the log that the job's failed steps wrote.
     """
     steps = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")["steps"]
-    log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job}/logs"])
+    log = gha_api_job_log(repo, job)
     # Each failed step's name, and the seconds in which it started and completed, such as
     # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings.
     failed = [
@@ -9251,7 +9277,11 @@ def gha_api_log_failed(repo: str, job: int) -> str:
         if step["conclusion"] in GITHUB_FAILED
     ]
     result = []
-    for line in log.splitlines():
+    # Only "\n" ends a line of the log, which the GitHub API ends with "\r\n"; a step's
+    # output can hold "\r", and the text after it belongs to the line, whose time precedes
+    # the "\r".  Like `gh`, this omits the "\r" that ends a line.
+    for line in log.split("\n"):
+        line = line.removesuffix("\r")
         # The first line of the log starts with a byte order mark.
         second = line.lstrip("﻿")[:19]
         name = next((name for name, start, end in failed if start <= second <= end), None)
@@ -9569,10 +9599,8 @@ def gha_slow_runner_reason(repo: str, run_json: dict[str, Any], job: dict[str, A
     if reference is None:
         return None
     reference_run, reference_job = reference
-    log = request_util.run(["gh", "api", f"repos/{repo}/actions/jobs/{job['id']}/logs"])
-    reference_log = request_util.run(
-        ["gh", "api", f"repos/{repo}/actions/jobs/{reference_job['id']}/logs"]
-    )
+    log = gha_api_job_log(repo, job["id"])
+    reference_log = gha_api_job_log(repo, reference_job["id"])
     reference_url = (
         f"https://github.com/{repo}/actions/runs/{reference_run}/job/{reference_job['id']}"
     )

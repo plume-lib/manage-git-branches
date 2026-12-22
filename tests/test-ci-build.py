@@ -226,6 +226,20 @@ class CiBuildTest(unittest.TestCase):
             request_util.run(["sleep", "10"])
         self.assertIsInstance(cm.exception, subprocess.TimeoutExpired)
 
+    def test_command_output(self) -> None:
+        """A command's output keeps its carriage returns, and invalid UTF-8 is replaced."""
+        output = request_util.run(["printf", r"50%%\r100%%\r\nd\303\251j\303\240 \377\n"])
+        self.assertEqual(output, "50%\r100%\r\nd\u00e9j\u00e0 \ufffd\n")
+
+    def test_command_failure(self) -> None:
+        """The error for a command that fails holds the command's output, as strings."""
+        with self.assertRaises(subprocess.CalledProcessError) as cm:
+            request_util.run(["sh", "-c", r"printf 'a\rb\n'; printf 'bad \377\n' >&2; exit 3"])
+        self.assertEqual(cm.exception.returncode, 3)
+        self.assertEqual(cm.exception.stdout, "a\rb\n")
+        self.assertEqual(cm.exception.stderr, "bad \ufffd\n")
+        self.assertEqual(request_util.failure(cm.exception), "bad \ufffd")
+
     def test_azure_temporary_failure(self) -> None:
         """A temporary failure of an anonymous request does not mark the project private."""
         url = "https://dev.azure.com/org/project/_apis/build/builds"
