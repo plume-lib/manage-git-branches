@@ -493,10 +493,12 @@ The commands are:
   An agent can edit DIRECTORY from a current directory elsewhere.  To detect
   that, `--recent` also searches the transcript of each running Claude Code
   session for a tool call, within the past MINUTES minutes, that contains the
-  absolute pathname of the working tree or of a file in it.  If it finds one,
-  the exit status is 5:  the session might be working there, or might only
-  have read a file there.  If it cannot search the transcripts of some running
-  session, the exit status is 2.  It does not search Codex sessions.
+  absolute pathname of the working tree or of a file in it, or that the
+  session made while its shell's current directory was in the working tree.
+  If it finds one, the exit status is 5:  the session might be working there,
+  or might only have read a file there.  If it cannot search the transcripts
+  of some running session, the exit status is 2.  It does not search Codex
+  sessions, nor what a session did before the user ran `/clear` in it.
   `--recent` requires Python 3.9 or later.
 * [`fix-ci-all`](fix-ci-all)
   `[--dry-run] [--no-pr-status] [-C DIR] [-- CLAUDE-OPTION...]`:

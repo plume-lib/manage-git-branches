@@ -23,19 +23,21 @@
 # With --recent, if no AI agent has its current directory in the working tree,
 # this command also searches for a running Claude Code session that, within
 # the past MINUTES minutes, made a tool call whose input contains the absolute
-# pathname of the working tree or of a file in it (see
+# pathname of the working tree or of a file in it, or made a tool call while
+# the current directory of the session's shell was in the working tree (see
 # agents_naming_directory.py).  Such a session might be working in the working
 # tree, or might only have read it.  The search does not find a Codex session,
-# nor a tool call that names the working tree in another way, such as by a
-# relative pathname or through a symbolic link.  It does find a session that
-# named another working tree nested in DIRECTORY's.  --recent requires Python
-# 3.9 or later.
+# a tool call that a session made before the user ran `/clear` in it, or a
+# tool call that names the working tree in another way, such as through a
+# symbolic link or by a pathname relative to a directory outside the working
+# tree.  It does find a session that named another working tree nested in
+# DIRECTORY's.  --recent requires Python 3.9 or later.
 #
 # For each AI agent that is working there, this command prints a line to
 # standard output:  its process id, a blank, and its command name, as in
 # "4242 claude".  With --recent, it prints the same line for each session that
 # the search finds, and prints a diagnostic that says when the session last
-# named the working tree.
+# named or used the working tree.
 #
 # The exit status is:
 #  * 0 if an AI agent is working in DIRECTORY's working tree,
@@ -157,7 +159,7 @@ if [ -n "${found}" ]; then
 fi
 if [ -n "${recent}" ] && [ "${found_status}" -ne 1 ]; then
   if ! recent_found="$(python3 "${SCRIPT_DIR}/agents_naming_directory.py" "${SCRIPT_NAME}" "${recent}" "${top}")"; then
-    echo "${SCRIPT_NAME}: cannot tell whether some AI agent recently named ${top}" >&2
+    echo "${SCRIPT_NAME}: cannot tell whether some AI agent recently named or used ${top}" >&2
     found_status=2
   fi
   if [ -n "${recent_found}" ]; then

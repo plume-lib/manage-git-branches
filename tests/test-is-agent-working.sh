@@ -9,7 +9,8 @@
 #  * it says that it cannot tell if the current directory of an agent cannot
 #    be read;
 #  * with --recent, it reports a session in another directory that recently
-#    named the working tree in a tool call, and no other session;
+#    named the working tree in a tool call or made a tool call there, and no
+#    other session;
 #  * it rejects a directory that is not in a working tree, and bad usage.
 #
 # Usage:
@@ -184,23 +185,41 @@ fi
 
 # The tests of --recent use a home directory that holds a stand-in session
 # record and transcript.  A stand-in `ps` hides each agent that this test did
-# not start, because no record in that home directory describes it.
+# not start, because no record in that home directory describes it.  It
+# prints each line of the file ${EXTRA_PS_LINES} too.  If the file
+# ${EXIT_AFTER_PS} exists, it stops the visible agent after printing it;
+# `is-agent-working` runs `ps` before agents_naming_directory.py does, so
+# the stand-in creates that file when it runs with ${EXIT_AFTER_PS} set.
 mkdir -p "${workdir}/ps-bin" "${workdir}/home/.claude-x/sessions" \
   "${workdir}/home/.claude-x/projects/p/session-1/subagents"
 cat > "${workdir}/ps-bin/ps" << PS_EOF
 #!/bin/sh
 '$(command -v ps)' "\$@" | awk -v keep="\${VISIBLE_AGENT_PID}" '!/(^|[ \/])(claude|codex)\$/ || \$1 == keep'
+if [ -n "\${EXTRA_PS_LINES}" ]; then cat "\${EXTRA_PS_LINES}"; fi
+if [ -n "\${EXIT_AFTER_PS}" ]; then
+  if [ -e "\${EXIT_AFTER_PS}" ]; then kill "\${VISIBLE_AGENT_PID}" 2> /dev/null; fi
+  : > "\${EXIT_AFTER_PS}"
+fi
 PS_EOF
 chmod +x "${workdir}/ps-bin/ps"
 transcript="${workdir}/home/.claude-x/projects/p/session-1.jsonl"
 subagent_transcript="${workdir}/home/.claude-x/projects/p/session-1/subagents/agent-1.jsonl"
 now="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
 
-## Usage: tool_call TIME COMMAND
+## Usage: tool_call TIME COMMAND [CWD]
 ## Prints a line of a transcript that records a tool call at TIME that runs
-## COMMAND.
+## COMMAND, which is the contents of a JSON string.
+## With CWD, the session's shell is in that directory.
 tool_call() {
-  printf '{"timestamp":"%s","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"%s"}}]}}\n' "$1" "$2"
+  printf '{"cwd":"%s","timestamp":"%s","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"%s"}}]}}\n' "${3:-/}" "$1" "$2"
+}
+
+## Usage: session_record [FIELDS]
+## Writes the session record of the agent that `start_agent` started last.
+## FIELDS is more fields of the JSON object, starting with a comma.
+session_record() {
+  printf '{"pid":%s,"sessionId":"session-1"%s}\n' "${agent_pid}" "${1:-}" \
+    > "${workdir}/home/.claude-x/sessions/${agent_pid}.json"
 }
 
 start_agent "${workdir}/two"
@@ -213,9 +232,14 @@ export HOME VISIBLE_AGENT_PID
 unset CLAUDE_CONFIG_DIR
 
 check "--recent, session without a record" 2 '' --recent 10 "${workdir}/one"
-printf '{"pid":%s,"sessionId":"session-1"}\n' "${agent_pid}" \
-  > "${workdir}/home/.claude-x/sessions/${agent_pid}.json"
-check "--recent, session without a transcript" 1 '' --recent 10 "${workdir}/one"
+# A session has no transcript until its first prompt.  A session that never
+# saves a transcript, such as `claude -p --no-session-persistence`, is busy.
+session_record ',"status":"idle"'
+check "--recent, session that waits for its first prompt" 1 '' --recent 10 "${workdir}/one"
+session_record ',"status":"busy"'
+check "--recent, busy session without a transcript" 2 '' --recent 10 "${workdir}/one"
+session_record ',"status":"idle","promptedAt":1797914949006'
+check "--recent, prompted session without a transcript" 2 '' --recent 10 "${workdir}/one"
 
 tool_call "${now}" "touch ${workdir}/one/file" > "${transcript}"
 check "tool call, without --recent" 1 '' "${workdir}/one"
@@ -235,11 +259,57 @@ check "--recent, similar names, text, and an incomplete line" 1 '' --recent 10 "
 
 tool_call "${now}" "cd ${workdir}/one" > "${subagent_transcript}"
 check "--recent, subagent's tool call" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+: > "${subagent_transcript}"
 
 git init -q -b main "${workdir}/home/repo"
 # shellcheck disable=SC2088 # The transcript holds the tilde itself.
 tool_call "${now}" '~/repo/script' > "${transcript}"
 check "--recent, name that starts with a tilde" 5 "${agent_pid} claude" --recent 10 "${workdir}/home/repo"
+
+# In each of these commands, a shell or a program finds the working tree's
+# name next to other characters.  The transcript holds "$HOME" itself.
+git init -q -b main "${workdir}/home/my repo"
+# shellcheck disable=SC2016
+for command in "cd ${workdir}/home/my\\\\ repo" "cd '${workdir}/home/my repo'" \
+  "cd ~/my\\\\ repo" 'cd \"$HOME\"/my\\ repo' 'cd \"${HOME}/my repo\"'; do
+  tool_call "${now}" "${command}" > "${transcript}"
+  check "--recent, name with a blank: ${command}" 5 "${agent_pid} claude" --recent 10 "${workdir}/home/my repo"
+done
+# shellcheck disable=SC2016
+for command in 'cd \"$HOME\"/repo' 'cd \"${HOME}\"/repo' "git -C${workdir}/home/repo status" \
+  "gcc -isystem${workdir}/home/repo/include x.c" 'gcc -I$HOME/repo x.c' \
+  "curl file://${workdir}/home/repo/x"; do
+  tool_call "${now}" "${command}" > "${transcript}"
+  check "--recent, ${command}" 5 "${agent_pid} claude" --recent 10 "${workdir}/home/repo"
+done
+tool_call "${now}" "ls a-b${workdir}/one x/-C${workdir}/one" > "${transcript}"
+check "--recent, longer names that contain the name" 1 '' --recent 10 "${workdir}/one"
+
+# A tool call can name a file by a pathname relative to the shell's directory.
+for cwd in one one/sub; do
+  tool_call "${now}" 'touch file' "${workdir}/${cwd}" > "${transcript}"
+  check "--recent, tool call in ${cwd}" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+done
+for cwd in one/nested one-branch-x two; do
+  tool_call "${now}" 'touch file' "${workdir}/${cwd}" > "${transcript}"
+  check "--recent, tool call in ${cwd}" 1 '' --recent 10 "${workdir}/one"
+done
+tool_call 2020-01-01T00:00:00.000Z 'touch file' "${workdir}/one" > "${transcript}"
+check "--recent, old tool call in one" 1 '' --recent 10 "${workdir}/one"
+
+# A process can have an empty name.
+printf '%s\n' "999999999 $(id -u) 1 S " > "${workdir}/extra-ps-lines"
+EXTRA_PS_LINES="${workdir}/extra-ps-lines"
+export EXTRA_PS_LINES
+check "--recent, process with an empty name" 1 '' --recent 10 "${workdir}/one"
+unset EXTRA_PS_LINES
+
+# A session that exits during the search is not working anywhere.
+mv "${workdir}/home/.claude-x/sessions/${agent_pid}.json" "${workdir}/old-record.json"
+EXIT_AFTER_PS="${workdir}/exit-after-ps"
+export EXIT_AFTER_PS
+check "--recent, session that exits during the search" 1 '' --recent 10 "${workdir}/one"
+unset EXIT_AFTER_PS
 
 PATH="${saved_path}"
 HOME="${saved_home}"

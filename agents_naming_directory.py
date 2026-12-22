@@ -1,24 +1,27 @@
-"""Print each running Claude Code session that recently named a directory in a tool call.
+"""Print each running Claude Code session that recently named or used a directory.
 
 Usage:
   python3 agents_naming_directory.py PROGRAM MINUTES DIRECTORY
 
 `is-agent-working --recent` runs this program to find a session that works in DIRECTORY
 from a current directory elsewhere.  PROGRAM is the name that begins each diagnostic.
-DIRECTORY is an absolute pathname.
+DIRECTORY is the absolute pathname of the top level of a git working tree.
 
 A Claude Code session records its process id and its session id in the file
-sessions/PID.json of its configuration directory, and records each tool call in a
-transcript, projects/PROJECT/SESSION-ID.jsonl.  A subagent's transcript is in the
-directory projects/PROJECT/SESSION-ID/subagents.  The configuration directories are
-$CLAUDE_CONFIG_DIR, if it is set, and each directory whose name is ".claude" or starts
-with ".claude-" in the home directory.
+sessions/PID.json of its configuration directory.  It records each tool call in a
+transcript, projects/PROJECT/SESSION-ID.jsonl, with the current directory of the
+session's shell, which can differ from that of the session's process.  A subagent's
+transcript is in the directory projects/PROJECT/SESSION-ID/subagents.  The configuration
+directories are $CLAUDE_CONFIG_DIR, if it is set, and each directory whose name is
+".claude" or starts with ".claude-" in the home directory.
 
-For each session that made a tool call within the past MINUTES minutes whose input
-contains the name of DIRECTORY or of a file in it, this program prints the session's
-process id, a blank, and "claude", as in "4242 claude", and prints a diagnostic that says
-when the session made the most recent such tool call.  It ignores this process's
-ancestors, so a session that runs this program does not find itself.
+This program searches for each session that made a tool call within the past MINUTES
+minutes whose input contains the name of DIRECTORY or of a file in it, or that the session
+made while its shell's current directory was in the working tree DIRECTORY.  For each such
+session, this program prints the session's process id, a blank, and "claude", as in
+"4242 claude", and prints a diagnostic that says when the session made the most recent
+such tool call.  This program ignores its own ancestors, so a session that runs this
+program does not find itself.
 
 The exit status is 0 if this program examined every running session, and 3 if it could
 not examine some session, after printing a diagnostic.
@@ -32,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -55,10 +59,11 @@ def claude_pids() -> list[int]:
     """Return the process id of each Claude Code process of the current user.
 
     Returns:
-        the process ids, except those of this process's ancestors.
+        the process ids, except those of this process's ancestors and of processes that
+        have exited.
     """
     listing = subprocess.run(
-        ["ps", "-A", "-o", "pid=", "-o", "uid=", "-o", "ppid=", "-o", "comm="],
+        ["ps", "-A", "-o", "pid=", "-o", "uid=", "-o", "ppid=", "-o", "stat=", "-o", "comm="],
         check=True,
         capture_output=True,
         text=True,
@@ -66,9 +71,11 @@ def claude_pids() -> list[int]:
     parents: dict[int, int] = {}
     commands: dict[int, str] = {}
     for line in listing.splitlines():
-        pid, uid, parent, command = line.split(None, 3)
+        # The command name is absent if the process set its name to the empty string.
+        pid, uid, parent, state, command = [*line.split(None, 4), ""][:5]
         parents[int(pid)] = int(parent)
-        if int(uid) == os.getuid():
+        # A state that starts with "Z" is that of a process that has exited.
+        if int(uid) == os.getuid() and not state.startswith("Z"):
             # On macOS, `ps` prints the executable's full pathname.
             commands[int(pid)] = command.rpartition("/")[2].strip()
     ancestors: set[int] = set()
@@ -81,6 +88,21 @@ def claude_pids() -> list[int]:
     ]
 
 
+def shell_name_regex(name: str) -> str:
+    """Return a regular expression for a pathname as a shell command writes it.
+
+    Args:
+        name: a pathname or a part of one.
+
+    Returns:
+        a regular expression that matches `name`, with or without a backslash before each
+        character that is special to a shell, such as a blank.
+    """
+    return "".join(
+        re.escape(char) if re.match(r"[\w./-]", char) else r"\\?" + re.escape(char) for char in name
+    )
+
+
 def directory_regex(directory: str) -> re.Pattern[str]:
     """Return a regular expression for a mention of a directory or of a file in it.
 
@@ -91,18 +113,21 @@ def directory_regex(directory: str) -> re.Pattern[str]:
         a regular expression that matches the pathname, but not within a longer name such
         as "/home/me/repo-branch-x" for "/home/me/repo".  If the directory is in the home
         directory, the regular expression also matches the pathname written with "~",
-        "$HOME", or "${HOME}".
+        "$HOME", or "${HOME}", as in '"$HOME"/repo'.  In each form, a backslash can
+        precede each special character, such as a blank.
     """
-    names = [re.escape(directory)]
+    names = [shell_name_regex(directory)]
     homes = dict.fromkeys([str(Path.home()), str(Path.home().resolve())])
     names.extend(
-        r"(?:~|\$HOME|\$\{HOME\})" + re.escape(directory[len(home) :])
+        r"(?:~|\$HOME\"?|\$\{HOME\}\"?)" + shell_name_regex(directory[len(home) :])
         for home in homes
         if directory.startswith(home + "/")
     )
+    # The name can directly follow an option, as in "-C/home/me/repo", or "file://".
+    start = r"(?:(?<![\w.~/-])(?:-[A-Za-z]+)?|\bfile://)"
     # A period continues a name only if a name character follows it, so a period that ends
     # a sentence does not.
-    return re.compile(r"(?<![\w.~/-])(?:" + "|".join(names) + r")(?![\w-]|\.[\w-])")
+    return re.compile(start + "(?:" + "|".join(names) + r")(?![\w-]|\.[\w-])")
 
 
 def strings_in(value: Any) -> Iterator[str]:
@@ -124,18 +149,42 @@ def strings_in(value: Any) -> Iterator[str]:
             yield from strings_in(element)
 
 
-def last_mention(
-    transcript: Path, regex: re.Pattern[str], since: dt.datetime
+def in_working_tree(cwd: str, top: Path) -> bool:
+    """Return true if a directory is in a working tree, but not in one nested in it.
+
+    Args:
+        cwd: an absolute pathname, which need not exist.
+        top: the top level of a git working tree.
+
+    Returns:
+        true if `cwd` is `top` or is below it, and no directory from `cwd` up to but not
+        including `top` is the top level of another working tree.
+    """
+    path = Path(cwd)
+    if path != top and top not in path.parents:
+        return False
+    while path != top:
+        if (path / ".git").exists():
+            return False
+        path = path.parent
+    return True
+
+
+def last_use(
+    transcript: Path, directory: str, regex: re.Pattern[str], since: dt.datetime
 ) -> dt.datetime | None:
-    """Return the time of the last tool call in `transcript` whose input matches `regex`.
+    """Return the time of the last tool call in `transcript` that names or uses `directory`.
 
     Args:
         transcript: a file of JSON objects, one per line.
-        regex: what to search for in the input of each tool call.
+        directory: the absolute pathname of the top level of a git working tree.
+        regex: the result of `directory_regex(directory)`.
         since: the time before which tool calls are ignored.
 
     Returns:
-        the time of the last matching tool call, or None if there is none since `since`.
+        the time of the last tool call whose input matches `regex` or that the session made
+        while its shell's current directory was in the working tree `directory`, or None if
+        there is none since `since`.
     """
     if transcript.stat().st_mtime < since.timestamp():
         return None
@@ -147,20 +196,25 @@ def last_mention(
                 continue
             try:
                 entry = json.loads(line)
-                time = dt.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
+                call_time = dt.datetime.fromisoformat(entry["timestamp"].replace("Z", "+00:00"))
                 content = entry["message"]["content"]
             except (ValueError, KeyError, TypeError, AttributeError):
                 # The line is not a message, or the session is still writing it.
                 continue
-            if time < since or not isinstance(content, list):
+            if call_time < since or not isinstance(content, list):
                 continue
-            if any(
-                regex.search(string)
+            inputs = [
+                block.get("input")
                 for block in content
                 if isinstance(block, dict) and block.get("type") == "tool_use"
-                for string in strings_in(block.get("input"))
+            ]
+            if not inputs:
+                continue
+            cwd = entry.get("cwd")
+            if (isinstance(cwd, str) and in_working_tree(cwd, Path(directory))) or any(
+                regex.search(string) for string in strings_in(inputs)
             ):
-                result = time if result is None else max(result, time)
+                result = call_time if result is None else max(result, call_time)
     return result
 
 
@@ -172,50 +226,70 @@ def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
         configs: the Claude Code configuration directories.
 
     Returns:
-        the transcripts, which is empty if the session has not written one yet.
+        the transcripts, which is empty if the session still waits for its first prompt.
 
     Raises:
-        LookupError: if no configuration directory records the session.
+        LookupError: if no configuration directory records the session, or if the session
+            has had a prompt but has no transcript, as for a session that
+            `claude -p --no-session-persistence` started.
     """
     for config in configs:
         record = config / "sessions" / f"{pid}.json"
         if record.is_file():
-            session_id = json.loads(record.read_text(encoding="utf-8"))["sessionId"]
+            session = json.loads(record.read_text(encoding="utf-8"))
+            session_id = session["sessionId"]
             projects = config / "projects"
-            return [
+            transcripts = [
                 *projects.glob(f"*/{session_id}.jsonl"),
                 *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
             ]
+            # `claude -p` does not record "promptedAt", but it is never idle.
+            unprompted = session.get("status") == "idle" and "promptedAt" not in session
+            if not transcripts and not unprompted:
+                message = "it has no transcript"
+                raise LookupError(message)
+            return transcripts
     message = "no Claude Code configuration directory records its session"
     raise LookupError(message)
 
 
 def main() -> None:
-    """Print the sessions that recently named a directory."""
+    """Print the sessions that recently named or used a directory."""
     program, minutes, directory = sys.argv[1:]
     since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=int(minutes))
     regex = directory_regex(directory)
     configs = config_dirs()
-    status = 0
+    # Maps the process id of each session that cannot be examined to the reason.
+    failures: dict[int, Exception] = {}
     for pid in claude_pids():
         try:
-            times = [last_mention(t, regex, since) for t in session_transcripts(pid, configs)]
+            times = [
+                last_use(t, directory, regex, since) for t in session_transcripts(pid, configs)
+            ]
         except (OSError, ValueError, LookupError, TypeError) as e:
-            print(
-                f"{program}: cannot read the tool calls of claude (process {pid}): {e}",
-                file=sys.stderr,
-            )
-            status = 3
+            failures[pid] = e
             continue
-        mentions = [time for time in times if time is not None]
-        if mentions:
-            when = max(mentions).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        uses = [use for use in times if use is not None]
+        if uses:
+            when = max(uses).astimezone().strftime("%Y-%m-%d %H:%M:%S")
             print(f"{pid} claude")
             print(
-                f"{program}: claude (process {pid}) named {directory} in a tool call at {when}",
+                f"{program}: claude (process {pid}) named or used {directory}"
+                f" in a tool call at {when}",
                 file=sys.stderr,
             )
-    sys.exit(status)
+    if failures:
+        # A session deletes its record shortly before its process exits.  Ignore a session
+        # that has exited.
+        time.sleep(1)
+        running = set(claude_pids())
+        failures = {pid: e for pid, e in failures.items() if pid in running}
+    for pid, e in failures.items():
+        print(
+            f"{program}: cannot read the tool calls of claude (process {pid}): {e}",
+            file=sys.stderr,
+        )
+    sys.exit(3 if failures else 0)
 
 
 if __name__ == "__main__":
