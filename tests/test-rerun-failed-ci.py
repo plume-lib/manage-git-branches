@@ -1410,6 +1410,19 @@ class ClassifyTest(unittest.TestCase):
                     " github.com"
                 ),
             ),
+            # curl could not connect to GitHub, as in a GitHub Actions job of
+            # typetools/checker-framework.
+            (
+                (
+                    "2026-12-18T19:58:03.6522777Z fatal: unable to access"
+                    " 'https://github.com/a/b.git/': Failed to connect to github.com port 443"
+                    " after 56 ms: Could not connect to server"
+                ),
+                (
+                    "fatal: unable to access 'https://github.com/a/b.git/': Failed to connect"
+                    " to github.com port 443 after 56 ms: Could not connect to server"
+                ),
+            ),
             # GitHub closed git's SSH connection, as in a CircleCI job of
             # typetools/checker-framework.
             (
@@ -1471,6 +1484,26 @@ class ClassifyTest(unittest.TestCase):
                     "urllib.error.HTTPError: HTTP Error 503: Service Unavailable"
                 ),
                 None,
+            ),
+            # A CircleCI step that ran longer than its time limit while `wget` waited on a
+            # stalled connection, as in a CircleCI job of typetools/checker-framework.
+            (
+                (
+                    "CI_INFO=/root/project/checker/bin-devel/.git-scripts/.plume-scripts/"
+                    "set-ci-org-and-branch\n\nSIGHUP received.\n"
+                    "Redirecting output to \u2018wget-log\u2019.\n\n"
+                    "Too long with no output (exceeded 10m0s): context deadline exceeded"
+                ),
+                "Redirecting output to \u2018wget-log\u2019.",
+            ),
+            # Likewise, in the ASCII quotes of the C locale, to a file that is not the first,
+            # in a GitHub Actions step that ran longer than its time limit.
+            (
+                (
+                    "SIGHUP received.\nRedirecting output to 'wget-log.1'.\n"
+                    "##[error]The action 'Run tests' has timed out after 30 minutes."
+                ),
+                "Redirecting output to 'wget-log.1'.",
             ),
             # A JVM crash, in a test's output that Gradle indents.
             (
@@ -1822,6 +1855,13 @@ class ClassifyTest(unittest.TestCase):
             ),
             # Maven Central refused to serve metadata, which Maven reports only as a warning.
             f"{MAVEN_CENTRAL_METADATA_403}\n[ERROR] COMPILATION ERROR",
+            # A PostgreSQL client could not connect, because the job never started its
+            # database server.
+            (
+                "psql: could not connect to server: No such file or directory\n"
+                "\tIs the server running locally and accepting connections on Unix domain"
+                ' socket "/var/run/postgresql/.s.PGSQL.5432"?'
+            ),
             # A repository other than Maven Central refused to serve an artifact.
             (
                 "Could not transfer artifact com.example:x:pom:1.0 from/to private"
@@ -1990,6 +2030,16 @@ class ClassifyTest(unittest.TestCase):
                 "#\n"
                 "warning: [nullness:argument] incompatible argument\n"
                 "##[error]Bash exited with code '1'."
+            ),
+            # A command that mentions wget's redirection, which a shell echoes under `set -o
+            # verbose`.
+            "echo \"Redirecting output to 'wget-log'.\" >&2\nerror: cannot find symbol",
+            # A `wget` in the background that received SIGHUP when a step failed for another
+            # reason and CircleCI ended the step's session.
+            (
+                "error: cannot find symbol\n"
+                "SIGHUP received.\nRedirecting output to \u2018wget-log\u2019.\n"
+                "Exited with code exit status 1"
             ),
             # A shell comment that mentions a JVM crash, outside a fatal error report.
             "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00\nerror: cannot find symbol",

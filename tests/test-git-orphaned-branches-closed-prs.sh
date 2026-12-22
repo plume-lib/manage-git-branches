@@ -44,14 +44,39 @@ sanitize_git_env "${work}"
 # open pull requests whose base is a branch (and fails if it is "fail"), and
 # prints ${FAKE_GH_PRS} for any other query; and
 # any other `gh api` prints ${FAKE_GH_REST}, the lines that the real `gh`
-# would print after applying the `--jq` filter.  All fail if ${FAKE_GH_FAIL}
-# is non-empty.  Each call's arguments are appended to ${work}/gh.log.  The
+# would print after applying the `--jq` filter.  In a line of
+# ${FAKE_GH_PRS} or ${FAKE_GH_REST}, the field "@" says that the pull
+# request's last commit is the commit that the remote branch names now, and
+# the fake `gh` replaces it with that commit.  The branch is the one that the
+# line's alias, such as "b0", names in the arguments, as in "b0=feature", or,
+# for a line of the REST API, whose alias is "-", the one that the argument
+# "head=OWNER:BRANCH" names.  All fail if ${FAKE_GH_FAIL} is non-empty.  Each call's arguments are appended to ${work}/gh.log.  The
 # test of an option among the arguments is literal, but enough for the calls
 # that git-orphaned-branches makes.
 mkdir -p "${work}/bin"
 cat > "${work}/bin/gh" << EOF
 #!/bin/sh
 printf '%s\n' "\$*" >> "${work}/gh.log"
+resolve_last() {
+  while IFS= read -r line; do
+    case "\${line}" in
+      *' @ '*)
+        alias="\${line%% *}"
+        branch=''
+        for arg in "\$@"; do
+          case "\${alias} \${arg}" in
+            "\${alias} \${alias}="*) branch="\${arg#*=}" ;;
+            '- head='*:*) branch="\${arg#*:}" ;;
+          esac
+        done
+        last="\$(git -C "${work}/remote.git" rev-parse --verify --quiet "refs/heads/\${branch}")" \
+          || last=0000000000000000000000000000000000000000
+        line="\${line% @ *} \${last} \${line##* @ }"
+        ;;
+    esac
+    printf '%s\n' "\${line}"
+  done
+}
 if [ -n "\${FAKE_GH_FAIL}" ]; then exit 1; fi
 case "\$1 \$2" in
   'repo view') printf '%s %s\n' "\${FAKE_GH_PARENT:-someone/proj}" "\${FAKE_GH_DEFAULT:-main}" ;;
@@ -64,9 +89,9 @@ case "\$1 \$2" in
         exit 0
         ;;
     esac
-    if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}"; fi
+    if [ -n "\${FAKE_GH_PRS}" ]; then printf '%s\n' "\${FAKE_GH_PRS}" | resolve_last "\$@"; fi
     ;;
-  'api -X') if [ -n "\${FAKE_GH_REST}" ]; then printf '%s\n' "\${FAKE_GH_REST}"; fi ;;
+  'api -X') if [ -n "\${FAKE_GH_REST}" ]; then printf '%s\n' "\${FAKE_GH_REST}" | resolve_last "\$@"; fi ;;
   *) exit 1 ;;
 esac
 EOF
@@ -91,9 +116,11 @@ fi
 
 # Prints the lines of ${FAKE_GH_PRS} for the branch whose GraphQL alias is
 # $1:  "viewer me", which says that the user's GitHub login is "me"; then one
-# "ALIAS MORE STATE NUMBER AUTHOR HEAD" for each "STATE NUMBER HEAD [AUTHOR]"
-# argument after $2, where AUTHOR defaults to "me"; and then
-# "ALIAS MORE END", where MORE is $2.
+# "ALIAS MORE STATE NUMBER AUTHOR LAST HEAD" for each
+# "STATE NUMBER HEAD [AUTHOR [LAST]]" argument after $2, where AUTHOR
+# defaults to "me" and LAST, the pull request's last commit, defaults to "@",
+# which the fake `gh` replaces with the commit that the remote branch names;
+# and then "ALIAS MORE END", where MORE is $2.
 prs() {
   prs_alias="$1"
   prs_more="$2"
@@ -101,8 +128,8 @@ prs() {
   echo 'viewer me'
   for prs_pr in "$@"; do
     # shellcheck disable=SC2086 # Split the argument into its fields.
-    set -- ${prs_pr} me
-    printf '%s %s %s %s %s %s\n' "${prs_alias}" "${prs_more}" "$1" "$2" "$4" "$3"
+    set -- ${prs_pr}
+    printf '%s %s %s %s %s %s %s\n' "${prs_alias}" "${prs_more}" "$1" "$2" "${4:-me}" "${5:-@}" "$3"
   done
   printf '%s %s END\n' "${prs_alias}" "${prs_more}"
 }
@@ -546,7 +573,7 @@ scan FAKE_GH_PARENT='someone/upstream' FAKE_GH_PRS="$(prs b0 false 'CLOSED 8 som
 # More pull requests than one GraphQL answer holds:  the REST API, which
 # filters by owner, is asked instead, and it finds an open one.
 : > "${work}/gh.log"
-scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 true 'CLOSED 7 someone/proj')" FAKE_GH_REST='- - OPEN 12 me someone/proj'
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 true 'CLOSED 7 someone/proj')" FAKE_GH_REST='- - OPEN 12 me @ someone/proj'
 [ -z "${err}" ] || fail "warned though the REST API found an open pull request: [${err}]"
 if ! grep -q -F -- 'api -X GET repos/someone/proj/pulls -f head=someone:feature' "${work}/gh.log"; then
   fail "the REST API was not asked about someone:feature: $(cat "${work}/gh.log")"
@@ -556,7 +583,7 @@ if ! grep '^api -X GET' "${work}/gh.log" | grep -q -F -- '--hostname github.com'
 fi
 # The REST API's answer, too, is filtered by head repository.
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 true 'OPEN 8 other/proj')" \
-  FAKE_GH_REST="$(printf '%s\n' '- - MERGED 9 me someone/proj' '- - OPEN 12 me someone/other' '- - OPEN 13 me -')"
+  FAKE_GH_REST="$(printf '%s\n' '- - MERGED 9 me @ someone/proj' '- - OPEN 12 me @ someone/other' '- - OPEN 13 me @ -')"
 case "${err}" in
   *"warning: not listing ${dir}:  every pull request for branch feature of someone/proj is closed or merged (someone/proj #9 (merged))"*) ;;
   *) fail "unexpected warning from the REST API's answer: [${err}]" ;;
@@ -699,11 +726,12 @@ if git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/feature > /
   fail "the removal commands left the remote branch feature"
 fi
 
-# A branch with a commit that nothing else holds, such as one pushed after its
-# pull request landed:  the first command deletes the remote branch, and then
-# `git-remove-branch-directory` refuses, because the directory holds the only
-# copy of that commit.  The fake `gh` reports no landed pull request at that
-# commit.
+# A branch with a commit that nothing else holds:  the first command deletes
+# the remote branch, and then `git-remove-branch-directory` refuses, because
+# the directory holds the only copy of that commit.  The fake `gh` reports a
+# landed pull request whose last commit is that commit to
+# `git-orphaned-branches`, but no pull request to the REST API, which
+# `git-remove-branch-directory` asks.
 echo "after landing" >> "${work}/seed/file.txt"
 git -C "${work}/seed" commit -q -a -m "Commit pushed after the pull request landed"
 git -C "${work}/seed" push -q origin HEAD:refs/heads/feature3
@@ -757,9 +785,10 @@ case "${err}" in
 esac
 
 # --remove pushes the branch back if `git-remove-branch-directory` refuses
-# to remove the directory, which holds the only copy of a commit that was
-# pushed after the pull request landed.  The fake `gh` reports no landed pull
-# request at that commit.
+# to remove the directory, which holds the only copy of a commit.  The fake
+# `gh` reports a landed pull request whose last commit is that commit to
+# `git-orphaned-branches`, but no pull request to the REST API, which
+# `git-remove-branch-directory` asks.
 branch_dir later
 later_head="$(git -C "${bdir}" rev-parse HEAD)"
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 22 someone/proj')" --remove
@@ -770,6 +799,46 @@ scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false 'MERGED 22 someone/proj')" --
 case "${err}" in
   *"restored the branch later of someone/proj"*) ;;
   *) fail "--remove did not say that it restored the branch later: [${err}]" ;;
+esac
+rm -rf "${bdir}"
+
+# A branch that names a commit other than the last commit of its merged pull
+# request, as when a commit was pushed to it after the pull request landed:
+# the warning says so and gives no commands, and --remove deletes neither the
+# branch nor the directory.
+branch_dir advanced
+landed_last="$(git -C "${bdir}" rev-parse HEAD)"
+echo "after landing" >> "${bdir}/advanced.txt"
+git -C "${bdir}" commit -q -a -m "Commit pushed after the pull request landed"
+git -C "${bdir}" push -q origin advanced
+advanced_head="$(git -C "${bdir}" rev-parse HEAD)"
+
+# Usage: expect_advanced_kept [ARGUMENT]...
+# Runs git-orphaned-branches with the ARGUMENTs, when the remote branch
+# advanced names ${advanced_head} and its merged pull request #30 has the last
+# commit ${landed_last}, and fails if the scan lists, deletes, or removes
+# anything or does not warn.
+expect_advanced_kept() {
+  eak_scan="git-orphaned-branches${1:+ $*}"
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "MERGED 30 someone/proj me ${landed_last}")" "$@"
+  [ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for ${eak_scan} of a branch that changed after its pull request landed: [${err}]"
+  [ -z "${out}" ] || fail "${eak_scan} listed [${out}], whose branch changed after its pull request landed"
+  [ -e "${bdir}/advanced.txt" ] || fail "${eak_scan} removed ${bdir}, whose branch changed after its pull request landed"
+  [ "$(git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/advanced)" = "${advanced_head}" ] \
+    || fail "${eak_scan} deleted or changed the branch advanced, which changed after its pull request landed: [${err}]"
+  [ "${err}" = "git-orphaned-branches: warning: not listing ${bdir}:  every pull request for branch advanced of someone/proj is closed or merged (someone/proj #30 (merged)), but the branch still exists in the remote; the branch does not end with the last commit of a merged pull request (#30), and its changes have not landed" ] \
+    || fail "unexpected warning for ${eak_scan} of a branch that changed after its pull request landed: [${err}]"
+}
+expect_advanced_kept
+expect_advanced_kept --remove
+# Another merged pull request whose last commit is the one that the remote
+# branch names makes the branch landed.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "MERGED 30 someone/proj me ${landed_last}" 'MERGED 31 someone/proj')"
+case "${err}" in
+  *"(someone/proj #30 (merged) #31 (merged)), but the branch still exists in the remote; to delete the remote branch and then the directory, run the following"*"
+  git -C ${bdir} push --force-with-lease=refs/heads/advanced:${advanced_head} origin --delete refs/heads/advanced
+  git-remove-branch-directory ${bdir}") ;;
+  *) fail "no removal commands for a branch whose second pull request landed with its commit: [${err}]" ;;
 esac
 rm -rf "${bdir}"
 

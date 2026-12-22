@@ -1853,6 +1853,15 @@ JOB_TIMEOUT_RE = re.compile(
 STEP_TIMEOUT_RE = re.compile(
     r"##\[error\](?:The action '.*' has timed out after \d+ minutes|The task has timed out)"
 )
+# Matches the line with which CircleCI reports that a step ran longer than its time limit,
+# such as "Too long with no output (exceeded 10m0s): context deadline exceeded".
+CIRCLECI_STEP_TIMEOUT_RE = re.compile(r"context deadline exceeded$")
+# Matches the line in which `wget` reports that it received SIGHUP and writes the rest of
+# its output to a file, as in "Redirecting output to 'wget-log'." (whose quotes are curly
+# in a UTF-8 locale) or, if that file exists, "Redirecting output to 'wget-log.1'.".  The
+# regular expression is anchored, so that it does not match a command that a shell echoes
+# under `set -o verbose`.
+WGET_SIGHUP_RE = re.compile(r"^\s*Redirecting output to ['\u2018`]wget-log(\.\d+)?['\u2019]\.$")
 # Matches the line with which a CI service reports, in the output of a step, that it stopped
 # the step, as when the step or its job ran longer than its time limit:  a line that
 # STEP_TIMEOUT_RE matches, "##[error]The operation was canceled." (GitHub Actions or Azure
@@ -2938,6 +2947,33 @@ def is_recurring_git_refusal(lines: list[str], i: int) -> bool:
     return False
 
 
+def is_wget_hangup_at_timeout(lines: list[str], i: int) -> bool:
+    """Return True if lines[i] shows that a step timed out while `wget` waited on the network.
+
+    That is the case if WGET_SIGHUP_RE matches lines[i] and CIRCLECI_STEP_TIMEOUT_RE,
+    STEP_TIMEOUT_RE, or JOB_TIMEOUT_RE matches a later line.  A CI service sends SIGHUP to
+    a step that it stops because the step ran longer than its time limit, and then `wget`
+    prints the line that WGET_SIGHUP_RE matches.  Without the later line, the line does
+    not show a transient failure:  `wget` also prints it if it runs in the background
+    (`wget URL &`) when the step fails for another reason and the CI service ends the
+    step's session.
+
+    Args:
+        lines: a list of lines of a log, as examined_lines returns them.
+        i: the index of a line in lines.
+
+    Returns:
+        True if `wget` received SIGHUP when the step or its job ran longer than its time
+        limit.
+    """
+    return bool(WGET_SIGHUP_RE.match(lines[i])) and any(
+        CIRCLECI_STEP_TIMEOUT_RE.search(line)
+        or STEP_TIMEOUT_RE.match(line)
+        or JOB_TIMEOUT_RE.search(line)
+        for line in lines[i + 1 :]
+    )
+
+
 def is_class_name_listing(lines: list[str], i: int) -> bool:
     """Return True if lines[i] names a Java class in a listing of classes.
 
@@ -2986,11 +3022,12 @@ def transient_reason(lines: list[str]) -> str | None:
     Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
     shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
-    Of those lines, one shows a transient failure if it matches TRANSIENT_RE,
-    PYTHON_WARNING_RE does not match it, and is_recurring_git_refusal and
-    is_class_name_listing return False for it.  If no line shows a transient failure,
-    the result is as for slow_typechecking_reason or, if that is None, as for
-    missing_artifacts_reason or, if that is None, as for maven_missing_artifacts_reason.
+    Of those lines, one shows a transient failure if is_wget_hangup_at_timeout returns
+    True for it, or if it matches TRANSIENT_RE, PYTHON_WARNING_RE does not match it, and
+    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    shows a transient failure, the result is as for slow_typechecking_reason or, if that
+    is None, as for missing_artifacts_reason or, if that is None, as for
+    maven_missing_artifacts_reason.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -3004,7 +3041,7 @@ def transient_reason(lines: list[str]) -> str | None:
     """
     last_run = last_gradle_run(lines)
     for i, line in enumerate(last_run):
-        if (
+        if is_wget_hangup_at_timeout(last_run, i) or (
             TRANSIENT_RE.search(line)
             and not PYTHON_WARNING_RE.search(line)
             and not is_recurring_git_refusal(last_run, i)

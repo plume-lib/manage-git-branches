@@ -100,6 +100,12 @@ TRANSIENT_NETWORK_PATTERNS = [
     r"Read timed out",
     r"SocketTimeoutException",
     r"Network is unreachable",
+    # curl's report that it could not connect, as in "Failed to connect to github.com port
+    # 443 after 56 ms: Could not connect to server".  The pattern requires curl's "Failed to
+    # connect to HOST port N", so that it does not match a PostgreSQL client's "could not
+    # connect to server: No such file or directory", which usually means that the job
+    # never started its database server.
+    r"Failed to connect to \S+ port \d+.*: Could(n't| not) connect to server",
     r"UnknownHostException",
     r"Temporary failure in name resolution",
     r"Could not resolve host",
