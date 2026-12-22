@@ -738,6 +738,10 @@ class RerunTestCase(unittest.TestCase):
             rerun_failed_ci.gha_finished_run_jobs,
             rerun_failed_ci.gha_earlier_branch_runs,
             rerun_failed_ci.gha_commit_runs,
+            rerun_failed_ci.azure_branch_builds,
+            rerun_failed_ci.azure_build_records,
+            rerun_failed_ci.circleci_branch_pipelines,
+            rerun_failed_ci.circleci_pipeline_jobs,
         ]:
             cached.cache_clear()
         output = io.StringIO()
@@ -9975,12 +9979,166 @@ class ClonedRerunTest(RerunTestCase):
         s.circleci_workflow(4, "failed")
         s.circleci_jobs(4, [(41, "failed")])
         s.circleci_job(41, "\n".join([*CLONE_LINES, "Test failed"]))
+        s.gh["repos/org/repo"] = {"default_branch": "main"}
+        s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": []}
         output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
         self.assertIn(
             "  job41: not transient\n"
             "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n",
             output,
         )
+
+
+class DefaultBranchTest(RerunTestCase):
+    """Tests for the line that compares a failure to the job's results on the default branch.
+
+    Each test examines a job of an Azure Pipelines build and a job of a CircleCI workflow
+    that fail with the same error.
+    """
+
+    ERROR = "src/A.java:12: error: cannot find symbol"
+    SAME_WAY = (
+        "    on main, the latest {job} failed the same way (commit 101010101, 2026-12-20), so the"
+        " change under test probably did not cause the failure\n"
+    )
+
+    def setUp(self) -> None:
+        """Serve build 500 and workflow 4, in each of which a job failed."""
+        super().setUp()
+        self.server.gh["repos/org/repo"] = {"default_branch": "main"}
+        self.serve_failure(self.ERROR)
+
+    def serve_failure(self, log: str) -> None:
+        """Serve build 500 and workflow 4, each with one job, which failed.
+
+        Args:
+            log: the log of each job.
+        """
+        s = self.server
+        s.azure_build(500, "completed", "failed")
+        s.urls[f"{AZURE}/500"].update(
+            {
+                "id": 500,
+                "definition": {"id": 3, "name": "pipeline"},
+                "repository": {"id": "org/repo", "type": "GitHub"},
+            }
+        )
+        s.azure_timeline(500, ("s1", 1, "a", "failed", log))
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(4, [(41, "failed")])
+        s.circleci_job(41, log)
+
+    def serve_main(self, *results: tuple[str, str]) -> None:
+        """Serve the latest builds and pipelines of main, each with one job.
+
+        The first is of commit 101010..., created on 2026-12-20, the second is of commit
+        111111..., created on 2026-12-19, and so on.  Build 500 and the pipeline of
+        workflow 4, which are examined, precede them.
+
+        Args:
+            results: for each build, latest first, the result of its job, "failed",
+                "succeeded", or "canceled", and the job's log.
+        """
+        s = self.server
+        builds: list[dict[str, Any]] = [{"id": 500}]
+        pipelines: list[dict[str, Any]] = [{"id": "pipe-4"}]
+        for i, (result, log) in enumerate(results):
+            n = 10 + i
+            commit = str(n) * 20
+            created = f"2026-12-{20 - i}T10:00:00Z"
+            builds.append({"id": n, "sourceVersion": commit, "queueTime": created})
+            s.azure_timeline(n, ("s1", 1, "a", result, log))
+            pipelines.append(
+                {"id": f"pipe-{n}", "vcs": {"revision": commit}, "created_at": created}
+            )
+            s.circleci_workflow(n, "failed")
+            s.circleci_jobs(n, [(n * 10, "success" if result == "succeeded" else result)])
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"]["items"][0]["name"] = "job41"
+            s.circleci_job(n * 10, log)
+        s.urls[AZURE] = {"value": builds}
+        s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": pipelines}
+
+    def outputs(self) -> dict[str, str]:
+        """Examine build 500 and workflow 4, without rerunning either.
+
+        Returns:
+            A map from the name of the failed job of each to the output about it.
+        """
+        return {
+            "a": self.assert_reruns(
+                [], "https://dev.azure.com/org/proj/_build/results?buildId=500"
+            ),
+            "job41": self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}"),
+        }
+
+    def assert_line(self, line: str) -> None:
+        """Check that the output about each failed job contains a line about main.
+
+        Args:
+            line: the line, in which "{job}" stands for the job's name.
+        """
+        for job, output in self.outputs().items():
+            with self.subTest(job=job):
+                self.assertIn(line.format(job=job), output)
+
+    def test_same_failure(self) -> None:
+        """A job that fails the same way on main says so."""
+        self.serve_main(("failed", self.ERROR), ("succeeded", ""))
+        self.assert_line(self.SAME_WAY)
+
+    def test_different_failure(self) -> None:
+        """A job that fails with another error on main says so."""
+        self.serve_main(("failed", "src/B.java:7: error: ';' expected"), ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} failed in a different way (commit 101010101,"
+            " 2026-12-20)\n"
+        )
+
+    def test_no_excerpt(self) -> None:
+        """If neither log shows an error, the two jobs only possibly failed the same way."""
+        self.serve_failure("Test failed")
+        self.serve_main(("failed", "Test failed"))
+        self.assert_line(
+            "    on main, the latest {job} failed, possibly in the same way (commit 101010101,"
+            " 2026-12-20)\n"
+        )
+
+    def test_fixed_on_main(self) -> None:
+        """If main succeeds now but its latest failure was the same, the line says both."""
+        self.serve_main(("succeeded", ""), ("succeeded", ""), ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20), but it failed"
+            " the same way at commit 121212121 (2026-12-18), so a commit on main since then might"
+            " have fixed the failure\n"
+        )
+
+    def test_succeeded(self) -> None:
+        """If main succeeds and its latest failure was different, the line mentions only success."""
+        self.serve_main(
+            ("succeeded", ""),
+            ("failed", "src/B.java:7: error: ';' expected"),
+            ("failed", self.ERROR),
+        )
+        self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
+
+    def test_transient_or_cancelled_on_main(self) -> None:
+        """A job on main that was cancelled or that failed transiently is ignored."""
+        self.serve_main(
+            ("canceled", ""), ("failed", "Connection reset by peer"), ("failed", self.ERROR)
+        )
+        self.assert_line("    on main, the latest {job} failed the same way (commit 121212121,")
+
+    def test_no_result(self) -> None:
+        """If main has no build other than the examined one, there is no line."""
+        self.serve_main()
+        for output in self.outputs().values():
+            self.assertIn("not transient; error: src/A.java:12", output)
+            self.assertNotIn("on main", output)
+            self.assertNotIn("default branch", output)
+
+    def test_unreadable(self) -> None:
+        """If the builds of main cannot be read, a line says so."""
+        self.assert_line("    cannot read the job's results on the default branch: ")
 
 
 class BlockedTest(RerunTestCase):

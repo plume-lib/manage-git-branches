@@ -608,6 +608,27 @@ completed runs of the same workflow there, as in "    on master, the latest
 plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)".  A job that also fails on the
 default branch probably does not fail because of the change under test.
 
+The code on the default branch can be broken, and then a job fails for every pull
+request.  So, for an Azure Pipelines or CircleCI job that did not fail transiently and
+that built a GitHub repository, a line gives the result of the latest job of the same
+name on the repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed
+builds of the same pipeline (for Azure Pipelines) or the latest DEFAULT_BRANCH_RUNS
+pipelines (for CircleCI) there.  The line ignores a job that failed transiently.  If the
+job succeeded there, the line is like "    on master, the latest systemTest_jdk25
+succeeded (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command
+compares the two failures, as for the note "; same failure as JOB in BUILD" below, and
+the line says "failed the same way", "failed in a different way", or, if this command
+extracted no error from either log, "failed, possibly in the same way".  After "failed
+the same way" and the parenthetical, the line ends with ", so the change under test
+probably did not cause the failure", as in "    on master, the latest systemTest_jdk25
+failed the same way (commit 6acf662bd, 2026-12-19), so the change under test probably
+did not cause the failure".  The default branch might have been fixed after CI tested
+the change.  So if the job succeeded there, but the latest failure among those builds
+or pipelines was the same, the line ends with that failure, as in "    on master, the
+latest systemTest_jdk25 succeeded (commit 6b49d9dd6, 2026-12-22), but it failed the same
+way at commit 6acf662bd (2026-12-19), so a commit on master since then might have fixed
+the failure".  For a GitHub Actions job, this command does not compare the failures.
+
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
 failed or cancelled jobs that such jobs require, directly or through other jobs that did
@@ -812,7 +833,7 @@ import ci_build
 import request_util
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Hashable
+    from collections.abc import Callable, Hashable, Iterator
 
 PROGRAM = Path(sys.argv[0]).name
 # The most unfinished jobs that the line about a GitHub Actions workflow run that is still
@@ -1245,9 +1266,14 @@ GIT_CLONE_VALUE_OPTIONS = frozenset(
 GITHUB_REPOSITORY_URL_RE = re.compile(
     r"(?:https?://|ssh://git@|git@)github\.com[/:](?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?"
 )
-# How many of the latest completed workflow runs on the default branch
-# gha_default_branch_job_result searches for a job of the same name as a failed job.
+# How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
+# pipelines on the default branch gha_default_branch_job_result,
+# azure_default_branch_job_result, and circleci_default_branch_job_result search for jobs
+# of the same name as a failed job.
 DEFAULT_BRANCH_RUNS = 5
+# The outcome of a job on the default branch that failed in the same way as the job of the
+# same name that is being examined.
+FAILED_THE_SAME_WAY = "failed the same way"
 # The longest time, in seconds, that this command waits for a git command that tells which
 # commit last changed the line of a compiler's error.
 GIT_TIMEOUT = 30
@@ -1795,6 +1821,8 @@ BAD_OUTPUT_FALLBACK = "{}: using the organization of this clone's origin instead
 # The results of a failed Azure Pipelines job or task.  Azure Pipelines abandons a job
 # whose agent stops responding.
 AZURE_FAILED = ("failed", "abandoned")
+# The results of a successful Azure Pipelines job.
+AZURE_SUCCEEDED = ("succeeded", "succeededWithIssues")
 # The result of a cancelled Azure Pipelines job.
 AZURE_CANCELLED = "canceled"
 # The results of an Azure Pipelines build that did not fail.
@@ -6251,6 +6279,28 @@ class ReportedFailure(NamedTuple):
     test_failure: str | None
     other_class_failures: tuple[str, ...]
 
+    @classmethod
+    def from_examination(
+        cls, header: str, timed_out: bool, examination: LogExamination
+    ) -> ReportedFailure:
+        """Return the failure of a job whose log `examination` describes.
+
+        Args:
+            header: the line that names the job's build, as for the attribute header.
+            timed_out: True if the job ran longer than its time limit.
+            examination: what the job's log shows, as examine_log returns it.
+
+        Returns:
+            The failure.
+        """
+        return cls(
+            header,
+            timed_out,
+            examination._replace(last_change=None).not_transient_suffix(),
+            examination.test_failure,
+            examination.other_class_failures,
+        )
+
     def build(self) -> str:
         """Return the name of the job's build: header without its URL and commit.
 
@@ -6271,6 +6321,25 @@ class ReportedFailure(NamedTuple):
             the same text.
         """
         return self.comparison_key() == other.comparison_key()
+
+    def compared_outcome(self, log: str) -> str | None:
+        """Return how another failed job ended, compared to this failure.
+
+        Args:
+            log: the log of the failed steps of a failed job.
+
+        Returns:
+            FAILED_THE_SAME_WAY if the two jobs failed the same way and their logs show
+            an error; "failed, possibly in the same way" if neither log shows an error
+            that this command extracts; "failed in a different way" if the jobs failed
+            differently; or None if `log` shows a transient failure.
+        """
+        examination = examine_log(log)
+        if examination.transient is not None:
+            return None
+        if not self.same_failure(ReportedFailure.from_examination("", self.timed_out, examination)):
+            return "failed in a different way"
+        return FAILED_THE_SAME_WAY if self.has_excerpt() else "failed, possibly in the same way"
 
     def comparison_key(self) -> ReportedFailure:
         """Return this without the parts that differ between jobs that failed the same way.
@@ -6649,6 +6718,7 @@ class Rerunner:
         clone_log: str | Callable[[], str | None] | None = None,
         get_default_branch_result: Callable[[], str | None] | None = None,
         merge_parents: Callable[[], str | None] | None = None,
+        compare_default_branch: Callable[[ReportedFailure], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -6673,7 +6743,12 @@ class Rerunner:
         tested commit 8a51f5a23 is a merge; the job has no result at its first parent
         5045bb8e4 and succeeded at its merged parent 4a27e3efb".  If `merge_parents`
         raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
-        runs of the merge's parents: " and the failure.
+        runs of the merge's parents: " and the failure.  If `compare_default_branch` returns
+        a line, it follows, after "    ", as in "    on master, the latest systemTest_jdk25
+        failed the same way (commit 6acf662bd, 2026-12-19), so the change under test
+        probably did not cause the failure".  If `compare_default_branch` raises one of
+        request_util.REQUEST_ERRORS, the line is instead "    cannot read the job's results
+        on the default branch: " and the failure.
 
         If `commit` is not None and undone_change_line returns a line for
         examination.error, `commit`, and the base commit (the commit that
@@ -6731,6 +6806,11 @@ class Rerunner:
                 how a job of the same name ended at each parent of the commit that the
                 job built, if that commit is a merge, as gha_merge_parents_line returns
                 it, or None for no line; or None if the CI service is not supported.
+            compare_default_branch: a function that returns the line that says how the
+                latest job of the same name on the repository's default branch ended, and
+                whether it failed in the same way as its argument, the failure of the
+                given job, as azure_default_branch_job_result returns it, or None for no
+                line; or None if the CI service is not supported.
         """
         if get_merged_base is not None:
             # Both error_line_last_change and test_added_line can call it.
@@ -6773,6 +6853,17 @@ class Rerunner:
                 line = merge_parents()
             except request_util.REQUEST_ERRORS as e:
                 line = f"cannot read the runs of the merge's parents: {request_util.failure(e)}"
+            if line is not None:
+                print(f"    {line}")
+        if compare_default_branch is not None:
+            failure = ReportedFailure.from_examination(self.header, timed_out, examination)
+            try:
+                line = compare_default_branch(failure)
+            except request_util.REQUEST_ERRORS as e:
+                line = (
+                    "cannot read the job's results on the default branch:"
+                    f" {request_util.failure(e)}"
+                )
             if line is not None:
                 print(f"    {line}")
         log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
@@ -6824,13 +6915,7 @@ class Rerunner:
         """
         if self.commit is None:
             return ""
-        failure = ReportedFailure(
-            self.header,
-            timed_out,
-            examination._replace(last_change=None).not_transient_suffix(),
-            examination.test_failure,
-            examination.other_class_failures,
-        )
+        failure = ReportedFailure.from_examination(self.header, timed_out, examination)
         earlier = self.reported_failures.setdefault((self.commit, job), [])
         same = next(
             (e for e in earlier if e.header != failure.header and e.same_failure(failure)),
@@ -7195,7 +7280,16 @@ class Rerunner:
                 # merge of the pull request's head into its base.
                 commit = build_json.get("sourceVersion")
                 self.report_real_failure(
-                    job["name"], examination, commit=commit, clone_log=log.text
+                    job["name"],
+                    examination,
+                    commit=commit,
+                    clone_log=log.text,
+                    compare_default_branch=functools.partial(
+                        azure_default_branch_job_result,
+                        ci_build.azure_api(org, project),
+                        build_json,
+                        job["name"],
+                    ),
                 )
                 self.record_failed_steps(
                     job["name"],
@@ -7518,6 +7612,9 @@ class Rerunner:
                         examination,
                         commit=details.get("vcs_revision"),
                         clone_log=log,
+                        compare_default_branch=functools.partial(
+                            circleci_default_branch_job_result, wf, job["name"]
+                        ),
                     )
                     self.record_failed_steps(
                         job["name"],
@@ -8921,6 +9018,130 @@ def azure_job_failed_steps(
     return [TIMED_OUT_STEP._replace(last_lines=azure_last_lines(lines))]
 
 
+@functools.cache
+def azure_branch_builds(builds: str, definition: int, branch: str) -> tuple[dict[str, Any], ...]:
+    """Return the latest completed builds of a branch by an Azure Pipelines pipeline.
+
+    If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        builds: the URL of a project's builds in the Azure DevOps API, as
+            ci_build.azure_api returns it for no build.
+        definition: the id of a pipeline of the project, an integer such as 4.
+        branch: a branch of the repository that the pipeline builds, such as "master".
+
+    Returns:
+        At most DEFAULT_BRANCH_RUNS builds, latest first, each as a dict parsed from the
+        Azure DevOps API's JSON, with keys such as "id", "sourceVersion", and "queueTime".
+        A build of a pull request is not a build of the pull request's base branch.
+    """
+    query = urllib.parse.urlencode(
+        {
+            "definitions": definition,
+            "branchName": f"refs/heads/{branch}",
+            "statusFilter": "completed",
+            "queryOrder": "queueTimeDescending",
+            "$top": DEFAULT_BRANCH_RUNS,
+            "api-version": "7.1",
+        }
+    )
+    return tuple(ci_build.azure_get(f"{builds}?{query}")["value"])
+
+
+@functools.cache
+def azure_build_records(api: str) -> list[dict[str, Any]]:
+    """Return the records of the timeline of an Azure Pipelines build that has completed.
+
+    If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        api: the URL of a build in the Azure DevOps API.
+
+    Returns:
+        The records, each as for azure_stage.  The list is empty if the build has no
+        timeline, as when its configuration file was invalid.
+    """
+    timeline = ci_build.azure_get(f"{api}/timeline?api-version=7.1") or {}
+    return timeline.get("records") or []
+
+
+def azure_default_branch_job_result(
+    builds: str, build_json: dict[str, Any], job: str, failure: ReportedFailure
+) -> str | None:
+    """Return the line that compares `failure` to the results of `job` on the default branch.
+
+    The results are those of azure_branch_job_results for the default branch of the
+    repository of `build_json`.
+
+    If GitHub or Azure Pipelines cannot be read, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        builds: the URL of the builds of the project of `build_json`, as for
+            azure_branch_builds.
+        build_json: a build, as a dict parsed from the Azure DevOps API's JSON, with keys
+            such as "id", "definition", and "repository".
+        job: the name of a job of the build, such as "systemTest_jdk25".
+        failure: how the job failed in the build.
+
+    Returns:
+        The line, as compared_results_line returns it; or None if there is no such result
+        or if the build's repository is not on GitHub.
+    """
+    repository = build_json.get("repository") or {}
+    definition = build_json["definition"].get("id")
+    if repository.get("type") != "GitHub" or definition is None:
+        return None
+    branch = gha_default_branch(repository["id"])
+    return compared_results_line(
+        branch, job, azure_branch_job_results(builds, build_json, branch, job, failure)
+    )
+
+
+def azure_branch_job_results(
+    builds: str, build_json: dict[str, Any], branch: str, job: str, failure: ReportedFailure
+) -> Iterator[BranchJobResult]:
+    """Yield the results of the jobs named `job` in the latest builds of `branch`.
+
+    The builds are those that azure_branch_builds returns for the pipeline of
+    `build_json`, other than `build_json` itself.  This omits a job that failed
+    transiently or that neither succeeded nor failed.  This reads a build only when the
+    caller reaches it.
+
+    If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        builds: the URL of the builds of the project of `build_json`, as for
+            azure_branch_builds.
+        build_json: a build, as for azure_default_branch_job_result.
+        branch: a branch of the repository of `build_json`, such as "master".
+        job: the name of a job of the build, such as "systemTest_jdk25".
+        failure: how the job failed in the build.
+
+    Yields:
+        The results, latest first.  The outcome is "failed" if the log of the job on
+        `branch` cannot be read.
+    """
+    for build in azure_branch_builds(builds, build_json["definition"]["id"], branch):
+        if build["id"] == build_json["id"]:
+            continue
+        api = f"{builds}/{build['id']}"
+        records = azure_build_records(api)
+        record = next((r for r in records if r["type"] == "Job" and r["name"] == job), None)
+        if record is None:
+            continue
+        outcome = None
+        if record["result"] in AZURE_SUCCEEDED:
+            outcome = "succeeded"
+        elif record["result"] in AZURE_FAILED:
+            log = azure_job_log(api, record, records)
+            outcome = failure.compared_outcome(log.text) if log.read else "failed"
+        if outcome is not None:
+            yield BranchJobResult(
+                outcome, build.get("sourceVersion") or "", build.get("queueTime") or ""
+            )
+
+
 def azure_earlier_timeline(api: str, timeline_id: str) -> list[dict[str, Any]] | None:
     """Return the records of the timeline `timeline_id` of the build `api`.
 
@@ -9249,6 +9470,132 @@ def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
         return {j["name"]: j for j in ci_build.circleci_items(f"/v2/workflow/{workflow['id']}/job")}
     except request_util.REQUEST_ERRORS:
         return None
+
+
+@functools.cache
+def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], ...]:
+    """Return the latest CircleCI pipelines of a branch.
+
+    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        slug: a project slug, such as "gh/ORG/REPO".
+        branch: a branch of the project's repository, such as "master".
+
+    Returns:
+        At most DEFAULT_BRANCH_RUNS pipelines, latest first, each as a dict parsed from
+        the CircleCI API's JSON, with keys such as "id", "vcs", and "created_at".  A
+        pipeline of a pull request from a fork is not a pipeline of the pull request's
+        base branch, nor of the branch of the fork, because CircleCI calls its branch
+        "pull/N".
+    """
+    query = urllib.parse.urlencode({"branch": branch})
+    page = request_util.request_object(
+        "GET",
+        f"{ci_build.CIRCLECI_API}/v2/project/{slug}/pipeline?{query}",
+        ci_build.circleci_headers(),
+    )
+    return tuple(page["items"][:DEFAULT_BRANCH_RUNS])
+
+
+@functools.cache
+def circleci_pipeline_jobs(pipeline: str, workflow_name: str) -> list[dict[str, Any]]:
+    """Return the jobs of the latest workflow named `workflow_name` of a CircleCI pipeline.
+
+    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        pipeline: a pipeline's id, a UUID such as "5034460f-...".
+        workflow_name: the name of a workflow, such as "build".
+
+    Returns:
+        The jobs, each as a dict parsed from the CircleCI API's JSON, with keys such as
+        "name", "status", and "job_number"; or an empty list if the pipeline has no such
+        workflow.
+    """
+    # Rerunning a workflow creates another one, of the same name, in the same pipeline.
+    workflow = max(
+        (
+            w
+            for w in ci_build.circleci_items(f"/v2/pipeline/{pipeline}/workflow")
+            if w["name"] == workflow_name
+        ),
+        key=operator.itemgetter("created_at"),
+        default=None,
+    )
+    if workflow is None:
+        return []
+    return list(ci_build.circleci_items(f"/v2/workflow/{workflow['id']}/job"))
+
+
+def circleci_default_branch_job_result(
+    workflow_json: dict[str, Any], job: str, failure: ReportedFailure
+) -> str | None:
+    """Return the line that compares `failure` to the results of `job` on the default branch.
+
+    The results are those of circleci_branch_job_results for the default branch of the
+    repository of `workflow_json`.
+
+    If GitHub or CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        workflow_json: a workflow, as a dict parsed from the CircleCI API's JSON, with
+            keys such as "name", "project_slug", and "pipeline_id".
+        job: the name of a job of the workflow, such as "systemTest-jdk25".
+        failure: how the job failed in the workflow.
+
+    Returns:
+        The line, as compared_results_line returns it; or None if there is no such result
+        or if the workflow's repository is not on GitHub.
+    """
+    vcs, _, repo = workflow_json["project_slug"].partition("/")
+    if ci_build.CIRCLECI_VCS_NAMES.get(vcs) != "github":
+        return None
+    branch = gha_default_branch(repo)
+    return compared_results_line(
+        branch, job, circleci_branch_job_results(workflow_json, branch, job, failure)
+    )
+
+
+def circleci_branch_job_results(
+    workflow_json: dict[str, Any], branch: str, job: str, failure: ReportedFailure
+) -> Iterator[BranchJobResult]:
+    """Yield the results of the jobs named `job` in the latest pipelines of `branch`.
+
+    The pipelines are those that circleci_branch_pipelines returns for the project of
+    `workflow_json`, other than the pipeline of `workflow_json` itself.  This omits a job
+    that failed transiently or that neither succeeded nor failed.  This reads a pipeline
+    only when the caller reaches it.
+
+    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_result.
+        branch: a branch of the repository of `workflow_json`, such as "master".
+        job: the name of a job of the workflow, such as "systemTest-jdk25".
+        failure: how the job failed in the workflow.
+
+    Yields:
+        The results, latest first.
+    """
+    slug = workflow_json["project_slug"]
+    for pipeline in circleci_branch_pipelines(slug, branch):
+        if pipeline["id"] == workflow_json["pipeline_id"]:
+            continue
+        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
+            if j["name"] != job:
+                continue
+            outcome = None
+            if j["status"] == "success":
+                outcome = "succeeded"
+            elif j["status"] in CIRCLECI_FAILED and j["status"] != "infrastructure_fail":
+                outcome = failure.compared_outcome(circleci_job_output(slug, j["job_number"]).log)
+            if outcome is not None:
+                yield BranchJobResult(
+                    outcome,
+                    (pipeline.get("vcs") or {}).get("revision") or "",
+                    pipeline.get("created_at") or "",
+                )
 
 
 def circleci_earlier_runs(
@@ -9688,6 +10035,76 @@ def gha_default_branch_runs(repo: str, workflow: int) -> tuple[dict[str, Any], .
     return tuple(runs["workflow_runs"])
 
 
+class BranchJobResult(NamedTuple):
+    """How a job ended in a CI build of a branch.
+
+    Attributes:
+        outcome: how the job ended, such as "succeeded", "failed", or
+            FAILED_THE_SAME_WAY.
+        commit: the full hash of the commit that the job built, or "" if it is unknown.
+        created: when the build was created, such as "2026-12-12T10:00:00Z", or "" if it
+            is unknown.
+    """
+
+    outcome: str
+    commit: str
+    created: str
+
+    def latest_line(self, branch: str, job: str) -> str:
+        """Return the line that says that this is the latest result of `job` on `branch`.
+
+        Args:
+            branch: a branch of a repository, such as "master".
+            job: the name of a job, such as "plume_lib_jdk25".
+
+        Returns:
+            "on BRANCH, the latest JOB OUTCOME (commit SHA, DATE)", as in "on master, the
+            latest plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)", where SHA is
+            the abbreviated commit and DATE is the day on which the build was created.
+        """
+        commit = f"commit {self.commit[:SHORT_SHA_LENGTH]}" if self.commit else ""
+        details = ", ".join(d for d in [commit, self.created[:10]] if d)
+        return f"on {branch}, the latest {job} {self.outcome}" + (
+            f" ({details})" if details else ""
+        )
+
+
+def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResult]) -> str | None:
+    """Return the line that says whether a failure of `job` also occurs on `branch`.
+
+    Args:
+        branch: the default branch of a repository, such as "master".
+        job: the name of a job that failed in a build of another commit, such as
+            "systemTest_jdk25".
+        results: the results of the jobs named `job` on `branch`, latest first.  The
+            outcome of each one that failed the same way as the given job is
+            FAILED_THE_SAME_WAY.
+
+    Returns:
+        The line of the latest result, as BranchJobResult.latest_line returns it.  If
+        that job failed the same way, then ", so the change under test probably did not
+        cause the failure" follows.  If that job succeeded, but the latest one that did
+        not succeed failed the same way, then ", but it failed the same way at commit SHA
+        (DATE), so a commit on BRANCH since then might have fixed the failure" follows.
+        None if `results` is empty.
+    """
+    latest = next(results, None)
+    if latest is None:
+        return None
+    line = latest.latest_line(branch, job)
+    if latest.outcome == FAILED_THE_SAME_WAY:
+        return f"{line}, so the change under test probably did not cause the failure"
+    if latest.outcome == "succeeded":
+        failed = next((r for r in results if r.outcome != "succeeded"), None)
+        if failed is not None and failed.outcome == FAILED_THE_SAME_WAY:
+            return (
+                f"{line}, but it {FAILED_THE_SAME_WAY} at commit"
+                f" {failed.commit[:SHORT_SHA_LENGTH]} ({failed.created[:10]}), so a commit on"
+                f" {branch} since then might have fixed the failure"
+            )
+    return line
+
+
 def gha_default_branch_job_result(repo: str, run_json: dict[str, Any], job: str) -> str | None:
     """Return the line that describes the latest result of `job` on the default branch.
 
@@ -9725,14 +10142,9 @@ def gha_default_branch_job_result(repo: str, run_json: dict[str, Any], job: str)
                     result = {"success": "succeeded", "failure": "failed"}.get(
                         j["conclusion"], "timed out"
                     )
-                    date = run.get("created_at", "")[:10]
-                    commit = run.get("head_sha", "")[:SHORT_SHA_LENGTH]
-                    details = ", ".join(
-                        d for d in [f"commit {commit}" if commit else "", date] if d
-                    )
-                    return f"on {branch}, the latest {job} {result}" + (
-                        f" ({details})" if details else ""
-                    )
+                    return BranchJobResult(
+                        result, run.get("head_sha", ""), run.get("created_at", "")
+                    ).latest_line(branch, job)
     except request_util.REQUEST_ERRORS:
         return None
     return None
