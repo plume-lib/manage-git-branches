@@ -591,7 +591,8 @@ PRS_PER_PAGE = 20
 
 # A GraphQL selection, on a check run or commit status, of the fields that failed_check_urls reads.
 CHECK_FIELDS = (
-    "... on CheckRun { status conclusion detailsUrl } ... on StatusContext { state targetUrl }"
+    "... on CheckRun { status conclusion detailsUrl checkSuite { id conclusion } }"
+    " ... on StatusContext { state targetUrl }"
 )
 
 REVIEW_THREADS_QUERY = (
@@ -685,7 +686,7 @@ def paginated_query(repo: Repo, query: str, jq: str, *fields: str) -> list[Any]:
 
 
 # The conclusions of a completed check run, and the states of a commit status, that mean failure.
-# A cancelled check run is not a failure.
+# A cancelled check run is not in this set; see failed_check_urls.
 CHECK_FAILURES = {"ACTION_REQUIRED", "FAILURE", "STARTUP_FAILURE", "TIMED_OUT"}
 STATUS_FAILURES = {"ERROR", "FAILURE"}
 
@@ -693,10 +694,17 @@ STATUS_FAILURES = {"ERROR", "FAILURE"}
 def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
     """Return the URLs of the given checks that failed.
 
+    A cancelled check run failed if its check suite (for GitHub Actions, its workflow run)
+    failed and no other check run of the suite accounts for that failure.  GitHub reports a job
+    this way if it could not assign a runner to the job.  Any other cancelled check run did not
+    fail:  someone cancelled the whole workflow run, or the failure of another job of the
+    workflow run cancelled it.
+
     Args:
         checks: a commit's checks, each a dict parsed from the GitHub GraphQL API's JSON:  a
-            check run, with keys "status", "conclusion", and "detailsUrl", or a commit
-            status, with keys "state" and "targetUrl".
+            check run, with keys "status", "conclusion", "detailsUrl", and "checkSuite" (a
+            dict with keys "id" and "conclusion"), or a commit status, with keys "state" and
+            "targetUrl".
 
     Returns:
         The URL of each check that failed, even if other checks are still running, in the
@@ -704,11 +712,25 @@ def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
         as https://github.com/ORG/REPO/actions/runs/123/job/456 for a GitHub Actions job,
         or None if the CI service does not give one.
     """
-    return [
-        c.get("detailsUrl") or c.get("targetUrl")
+    checks = list(checks)
+    # The ids of the check suites that have a check run that failed without being cancelled.
+    explained_suites = {
+        c["checkSuite"]["id"]
         for c in checks
-        if c.get("conclusion") in CHECK_FAILURES or c.get("state") in STATUS_FAILURES
-    ]
+        if c.get("conclusion") in CHECK_FAILURES and c.get("checkSuite")
+    }
+
+    def failed(check: dict[str, Any]) -> bool:
+        if check.get("conclusion") == "CANCELLED":
+            suite = check.get("checkSuite")
+            return (
+                bool(suite)
+                and suite["conclusion"] in CHECK_FAILURES
+                and suite["id"] not in explained_suites
+            )
+        return check.get("conclusion") in CHECK_FAILURES or check.get("state") in STATUS_FAILURES
+
+    return [c.get("detailsUrl") or c.get("targetUrl") for c in checks if failed(c)]
 
 
 # Matches the parameter of the URL of an Azure Pipelines job that names the job, such as
