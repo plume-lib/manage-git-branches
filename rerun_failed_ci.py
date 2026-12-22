@@ -7963,8 +7963,8 @@ class Rerunner:
                 continue
             if reason is None:
                 if job["conclusion"] == GITHUB_CANCELLED and not timed_out:
-                    # A cancelled job has no failed steps, so the only part of its log
-                    # is its failure annotations, and an empty log is not a problem.
+                    # gha_log_failed returns "" for a cancelled job, so the only part of
+                    # its log is its failure annotations, and an empty log is not a problem.
                     print(f"  {job['name']}: cancelled, not rerun")
                     superseded = True
                     continue
@@ -9377,7 +9377,8 @@ def gha_log_failed(
             progress.
 
     Returns:
-        The log, or "" if neither `gh run view` nor the GitHub API serves it.
+        The log, or "" if the job did not fail (for example, if it was cancelled) or if
+        neither `gh run view` nor the GitHub API serves the log.
     """
     if completed:
         try:
@@ -9466,6 +9467,10 @@ def gha_api_log_failed(repo: str, job: int) -> str:
     therefore hold some lines of the step that precedes or follows a failed step, from the
     second in which the failed step started or completed.
 
+    Like `gh run view --log-failed`, this returns "" for a job that did not fail, such as a
+    cancelled job, even if one of the job's steps failed.  The result omits a failed step
+    for which the GitHub API does not give both times.
+
     If the GitHub API does not serve the job or its log, this raises one of
     request_util.REQUEST_ERRORS.
 
@@ -9477,13 +9482,17 @@ def gha_api_log_failed(repo: str, job: int) -> str:
     Returns:
         The lines of the log that the job's failed steps wrote.
     """
-    steps = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")["steps"]
+    job_json = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")
+    if job_json["conclusion"] not in GITHUB_FAILED:
+        return ""
     # Each failed step's name, and the seconds in which it started and completed, such as
     # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings.
     failed = [
         (step["name"], step["started_at"][:19], step["completed_at"][:19])
-        for step in steps
+        for step in job_json["steps"] or []
         if step["conclusion"] in GITHUB_FAILED
+        and step.get("started_at")
+        and step.get("completed_at")
     ]
     if not failed:
         return ""
