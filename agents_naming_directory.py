@@ -221,12 +221,73 @@ def last_use(
     return result
 
 
-def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
-    """Return the transcripts of a running session, including those of its subagents.
+def process_start(pid: int) -> str | None:
+    """Return the start time of a process, in the form that a session record uses on Linux.
+
+    Args:
+        pid: a process id.
+
+    Returns:
+        the number of clock ticks from the system's boot to the process's start, such as
+        "7013853", or None if the process has exited or the system has no /proc/PID/stat.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    # The second field is the command name in parentheses, which can contain blanks and
+    # parentheses.  The start time is the 22nd field.
+    return stat.rpartition(b")")[2].split()[19].decode()
+
+
+def session_record(pid: int, configs: list[Path]) -> tuple[Path, dict[str, Any]]:
+    """Return the record of a running session.
 
     More than one configuration directory can have a record for `pid`, because a session that
-    crashes leaves its record, and a later session can have the same process id.  The result
-    includes the transcripts of every such record.
+    crashes leaves its record, and a later session can have the same process id.  The running
+    session's record is the one whose "procStart" is the start time of the process.  If the
+    start time is not available, as on macOS, or a record lacks "procStart", then the running
+    session's record is the one with the latest "startedAt".
+
+    Args:
+        pid: the process id of the session.
+        configs: the Claude Code configuration directories.
+
+    Returns:
+        the configuration directory that holds the record, and the record, as a dict parsed
+        from JSON, with keys such as "sessionId" and "status".
+
+    Raises:
+        LookupError: if no configuration directory records the session, or if a record is not
+            valid JSON and no other record has the start time of the process.
+    """
+    start = process_start(pid)
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    malformed: Path | None = None
+    for config in configs:
+        file = config / "sessions" / f"{pid}.json"
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            malformed = file
+            continue
+        if start is not None and record.get("procStart") == start:
+            return config, record
+        if start is None or "procStart" not in record:
+            candidates.append((config, record))
+    if malformed is not None:
+        message = f"{malformed} is not valid JSON"
+        raise LookupError(message)
+    if not candidates:
+        message = "no Claude Code configuration directory records its session"
+        raise LookupError(message)
+    return max(candidates, key=lambda candidate: candidate[1].get("startedAt", 0))
+
+
+def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
+    """Return the transcripts of a running session, including those of its subagents.
 
     Args:
         pid: the process id of the session.
@@ -236,32 +297,23 @@ def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
         the transcripts, which is empty if the session still waits for its first prompt.
 
     Raises:
-        LookupError: if no configuration directory records the session, or if a recorded
-            session has had a prompt but has no transcript, as for a session that
+        LookupError: if `session_record` cannot find the session's record, or if the session
+            has had a prompt but has no transcript, as for a session that
             `claude -p --no-session-persistence` started.
     """
-    records = [
-        record for config in configs if (record := config / "sessions" / f"{pid}.json").is_file()
+    config, record = session_record(pid, configs)
+    session_id = record["sessionId"]
+    projects = config / "projects"
+    transcripts = [
+        *projects.glob(f"*/{session_id}.jsonl"),
+        *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
     ]
-    if not records:
-        message = "no Claude Code configuration directory records its session"
+    # `claude -p` does not record "promptedAt", but it is never idle.
+    unprompted = record.get("status") == "idle" and "promptedAt" not in record
+    if not transcripts and not unprompted:
+        message = "it has no transcript"
         raise LookupError(message)
-    result: list[Path] = []
-    for record in records:
-        session = json.loads(record.read_text(encoding="utf-8"))
-        session_id = session["sessionId"]
-        projects = record.parent.parent / "projects"
-        transcripts = [
-            *projects.glob(f"*/{session_id}.jsonl"),
-            *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
-        ]
-        # `claude -p` does not record "promptedAt", but it is never idle.
-        unprompted = session.get("status") == "idle" and "promptedAt" not in session
-        if not transcripts and not unprompted:
-            message = "it has no transcript"
-            raise LookupError(message)
-        result.extend(transcripts)
-    return result
+    return transcripts
 
 
 def main() -> None:

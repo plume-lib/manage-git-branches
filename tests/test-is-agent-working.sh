@@ -299,13 +299,31 @@ check "--recent, text that resembles the home directory" 1 '' --recent 10 "${wor
 
 # A session that crashed leaves its record, and a later session with another
 # configuration directory can have the same process id.  The search reads
-# .claude before .claude-x.
+# .claude, which holds the record of the crashed session, before .claude-x.
 mkdir -p "${workdir}/home/.claude/sessions" "${workdir}/home/.claude/projects/p"
-printf '{"pid":%s,"sessionId":"session-0"}\n' "${agent_pid}" \
-  > "${workdir}/home/.claude/sessions/${agent_pid}.json"
-tool_call 2020-01-01T00:00:00.000Z 'ls' > "${workdir}/home/.claude/projects/p/session-0.jsonl"
+stale_record="${workdir}/home/.claude/sessions/${agent_pid}.json"
+stale_transcript="${workdir}/home/.claude/projects/p/session-0.jsonl"
+printf '{"pid":%s,"sessionId":"session-0","startedAt":1000}\n' "${agent_pid}" > "${stale_record}"
+session_record ',"startedAt":2000'
 tool_call "${now}" "touch ${workdir}/one/file" > "${transcript}"
-check "--recent, two records for one process id" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+check "--recent, crashed session without a transcript" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+tool_call "${now}" "touch ${workdir}/one/file" > "${stale_transcript}"
+tool_call "${now}" 'ls' > "${transcript}"
+check "--recent, crashed session's tool call" 1 '' --recent 10 "${workdir}/one"
+
+# Where /proc exists, the start time of the process identifies its record.
+if [ -r "/proc/${agent_pid}/stat" ]; then
+  agent_start="$(sed 's/.*) //' "/proc/${agent_pid}/stat" | cut -d ' ' -f 20)"
+  tool_call "${now}" "touch ${workdir}/one/file" > "${transcript}"
+  session_record ",\"procStart\":\"${agent_start}\""
+  printf '{"pid":' > "${stale_record}"
+  check "--recent, crashed session's incomplete record" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+  # The running session has not written its record.
+  session_record ',"procStart":"1"'
+  mv "${stale_record}" "${workdir}/incomplete-record.json"
+  check "--recent, only a crashed session's record" 2 '' --recent 10 "${workdir}/one"
+  session_record
+fi
 mv "${workdir}/home/.claude" "${workdir}/old-config"
 
 # A tool call can name a file by a pathname relative to the shell's directory.
