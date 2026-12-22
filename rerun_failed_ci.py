@@ -616,9 +616,12 @@ builds of the same pipeline (for Azure Pipelines) or the latest DEFAULT_BRANCH_R
 pipelines (for CircleCI) there.  The line ignores a job that failed transiently.  If the
 job succeeded there, the line is like "    on master, the latest systemTest_jdk25
 succeeded (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command
-compares the two failures, as for the note "; same failure as JOB in BUILD" below, and
-the line says "failed the same way", "failed in a different way", or, if this command
-extracted no error from either log, "failed, possibly in the same way".  After "failed
+compares the two failures, as for the note "; same failure as JOB in BUILD" below, but
+ignoring line numbers, because the two jobs built different commits.  The line says
+"failed the same way", "failed in a different way", or, if the two failures look the same
+but this command extracted no specific cause (such as a compiler's error or a failed
+test) from the logs, "failed, possibly in the same way".  The line says just "failed" if
+the log of the job there cannot be read.  After "failed
 the same way" and the parenthetical, the line ends with ", so the change under test
 probably did not cause the failure", as in "    on master, the latest systemTest_jdk25
 failed the same way (commit 6acf662bd, 2026-12-19), so the change under test probably
@@ -626,8 +629,8 @@ did not cause the failure".  The default branch might have been fixed after CI t
 the change.  So if the job succeeded there, but the latest failure among those builds
 or pipelines was the same, the line ends with that failure, as in "    on master, the
 latest systemTest_jdk25 succeeded (commit 6b49d9dd6, 2026-12-22), but it failed the same
-way at commit 6acf662bd (2026-12-19), so a commit on master since then might have fixed
-the failure".  For a GitHub Actions job, this command does not compare the failures.
+way at commit 6acf662bd (2026-12-19)".  For a GitHub Actions job, this command does not
+compare the failures.
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
@@ -1052,6 +1055,15 @@ MAX_LINT_DIFF_OTHERS = 10
 # hexadecimal digits, so that it does not match a version number, as in "lodash@4", or a
 # word, as in "x@cafe.com".  It misses the 1 in 4096 hash codes that have fewer digits.
 IDENTITY_HASH_CODE_RE = re.compile(r"@[0-9a-f]{5,8}\b")
+# Matches a position in a source file:  its line number and, if any, its column number, and
+# the text just before them, which is group "prefix".  The position is in one of the forms
+# "A.java:12", "a.c:3:5", "A.java:[12,5]" (from Maven), "A.kt: (3, 5)" (from older versions
+# of the Kotlin compiler), or "line 12 column 5" (from a report of the Checker Framework's
+# crash).
+SOURCE_POSITION_RE = re.compile(
+    r"(?P<prefix>\.\w+:|\bline )"
+    r"(?:\d+(?::\d+| column \d+)?\b|\[\d+,\d+\]| \(\d+, \d+\))"
+)
 # The greatest length of an identity hash code, as in "@3c918156".
 MAX_IDENTITY_HASH_CODE_LENGTH = 9
 # The most test classes other than the class of the first test that failed, of which
@@ -4238,6 +4250,23 @@ class LogExamination(NamedTuple):
         tests = f"; {self.tests}" if self.tests else ""
         return formatting + hooks + error + lint_diff + last_change + crash + gradle + tests
 
+    def shows_cause(self) -> bool:
+        """Return True if this shows a specific cause of the job's failure.
+
+        Two jobs can have the same formatting, hooks, or gradle even if they failed for
+        different reasons, as when gradle is "Gradle task :typecheck failed: Process
+        'command 'make'' finished with non-zero exit value 2".
+
+        Returns:
+            True if this shows a compiler's error or warning, a failed test, or a crash of
+            the Checker Framework.
+        """
+        if self.error or self.crash or self.tests or self.test_failure:
+            return True
+        gradle = self.gradle or ""
+        detail = gradle.partition(" failed: ")[2]
+        return bool(COMPILER_ERROR_RE.search(gradle) or COMPILER_WARNING_RE.match(detail))
+
 
 def examine_log(log: str) -> LogExamination:
     """Return what `log` shows about the failure of its job.
@@ -6271,6 +6300,8 @@ class ReportedFailure(NamedTuple):
             None if no test failed.
         other_class_failures: the first failed test of each other class, as
             LogExamination.other_class_failures.
+        shows_cause: True if the job's log shows a specific cause of the failure, as
+            LogExamination.shows_cause determines.
     """
 
     header: str
@@ -6278,6 +6309,7 @@ class ReportedFailure(NamedTuple):
     suffix: str
     test_failure: str | None
     other_class_failures: tuple[str, ...]
+    shows_cause: bool
 
     @classmethod
     def from_examination(
@@ -6299,6 +6331,7 @@ class ReportedFailure(NamedTuple):
             examination._replace(last_change=None).not_transient_suffix(),
             examination.test_failure,
             examination.other_class_failures,
+            examination.shows_cause(),
         )
 
     def build(self) -> str:
@@ -6322,43 +6355,58 @@ class ReportedFailure(NamedTuple):
         """
         return self.comparison_key() == other.comparison_key()
 
-    def compared_outcome(self, log: str) -> str | None:
-        """Return how another failed job ended, compared to this failure.
+    def compared_outcome(self, log: str, *, timed_out: bool = False) -> str | None:
+        """Return how another failed job, which built another commit, ended, compared to this.
+
+        The comparison ignores line numbers, because a line of code can have a different
+        line number in each commit.
 
         Args:
             log: the log of the failed steps of a failed job.
+            timed_out: True if that job ran longer than its time limit.
 
         Returns:
             FAILED_THE_SAME_WAY if the two jobs failed the same way and their logs show
-            an error; "failed, possibly in the same way" if neither log shows an error
-            that this command extracts; "failed in a different way" if the jobs failed
-            differently; or None if `log` shows a transient failure.
+            a specific cause; "failed, possibly in the same way" if the two failures look
+            the same but the logs show no specific cause; "failed in a different way" if
+            the jobs failed differently; or None if `log` shows a transient failure.
         """
         examination = examine_log(log)
         if examination.transient is not None:
             return None
-        if not self.same_failure(ReportedFailure.from_examination("", self.timed_out, examination)):
+        other = ReportedFailure.from_examination("", timed_out, examination)
+        if self.comparison_key(ignore_line_numbers=True) != other.comparison_key(
+            ignore_line_numbers=True
+        ):
             return "failed in a different way"
-        return FAILED_THE_SAME_WAY if self.has_excerpt() else "failed, possibly in the same way"
+        return FAILED_THE_SAME_WAY if self.shows_cause else "failed, possibly in the same way"
 
-    def comparison_key(self) -> ReportedFailure:
+    def comparison_key(self, *, ignore_line_numbers: bool = False) -> ReportedFailure:
         """Return this without the parts that differ between jobs that failed the same way.
+
+        Args:
+            ignore_line_numbers: True if the line numbers of two jobs that failed the same
+                way can differ, as when the two jobs built different commits.
 
         Returns:
             a copy of this whose header is "" and in whose other attributes "@N" replaces
-            each match of IDENTITY_HASH_CODE_RE.
+            each match of IDENTITY_HASH_CODE_RE and, if `ignore_line_numbers` is True, "N"
+            replaces the numbers of each match of SOURCE_POSITION_RE.
         """
 
         def normalize(text: str) -> str:
-            """Return `text` with "@N" in place of each identity hash code.
+            """Return `text` without the parts that this comparison ignores.
 
             Args:
                 text: a text that describes a failure.
 
             Returns:
-                `text`, with each match of IDENTITY_HASH_CODE_RE replaced by "@N".
+                `text`, with the replacements that comparison_key describes.
             """
-            return IDENTITY_HASH_CODE_RE.sub("@N", text)
+            text = IDENTITY_HASH_CODE_RE.sub("@N", text)
+            if ignore_line_numbers:
+                text = SOURCE_POSITION_RE.sub(r"\g<prefix>N", text)
+            return text
 
         return self._replace(
             header="",
@@ -7236,11 +7284,7 @@ class Rerunner:
             # What the job's log shows, or an empty examination if this does not examine
             # the log.
             examination = LogExamination(None, None, None, None)
-            if (
-                job["result"] == AZURE_CANCELLED
-                and not JOB_TIMEOUT_RE.search(log.text)
-                and not azure_failed_tasks(job, records)
-            ):
+            if not azure_job_failed(job, records, log):
                 # A cancelled job's log need not be readable.
                 reason = CANCELLED
             else:
@@ -7282,6 +7326,7 @@ class Rerunner:
                 self.report_real_failure(
                     job["name"],
                     examination,
+                    timed_out=azure_timed_out(job, log),
                     commit=commit,
                     clone_log=log.text,
                     compare_default_branch=functools.partial(
@@ -8971,6 +9016,40 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
     return JobLog("\n".join(parts), read)
 
 
+def azure_timed_out(job: dict[str, Any], log: JobLog) -> bool:
+    """Return True if the given Azure Pipelines job ran longer than its time limit.
+
+    Args:
+        job: a job's record in the timeline, as for azure_stage.
+        log: the job's log, as azure_job_log returns it.
+
+    Returns:
+        True if the job's result is AZURE_CANCELLED, which is the result that Azure
+        Pipelines gives such a job, and JOB_TIMEOUT_RE matches the log.
+    """
+    return job["result"] == AZURE_CANCELLED and bool(JOB_TIMEOUT_RE.search(log.text))
+
+
+def azure_job_failed(job: dict[str, Any], records: list[dict[str, Any]], log: JobLog) -> bool:
+    """Return True if the given Azure Pipelines job failed, rather than just being cancelled.
+
+    Args:
+        job: the record in the timeline, as for azure_stage, of a job that did not
+            succeed.
+        records: the timeline of the job's build, a list of records.
+        log: the job's log, as azure_job_log returns it.
+
+    Returns:
+        True if the job's result is in AZURE_FAILED, if the job ran longer than its time
+        limit, or if a task of the job failed.
+    """
+    return (
+        job["result"] in AZURE_FAILED
+        or azure_timed_out(job, log)
+        or bool(azure_failed_tasks(job, records))
+    )
+
+
 def azure_job_failed_steps(
     api: str, job: dict[str, Any], records: list[dict[str, Any]], log: str
 ) -> list[FailedStep]:
@@ -9105,8 +9184,8 @@ def azure_branch_job_results(
 
     The builds are those that azure_branch_builds returns for the pipeline of
     `build_json`, other than `build_json` itself.  This omits a job that failed
-    transiently or that neither succeeded nor failed.  This reads a build only when the
-    caller reaches it.
+    transiently or that neither succeeded nor failed, as azure_job_failed determines.
+    This reads a build only when the caller reaches it.
 
     If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
 
@@ -9120,7 +9199,7 @@ def azure_branch_job_results(
 
     Yields:
         The results, latest first.  The outcome is "failed" if the log of the job on
-        `branch` cannot be read.
+        `branch` cannot be read and the errors that the job reports are not transient.
     """
     for build in azure_branch_builds(builds, build_json["definition"]["id"], branch):
         if build["id"] == build_json["id"]:
@@ -9133,9 +9212,12 @@ def azure_branch_job_results(
         outcome = None
         if record["result"] in AZURE_SUCCEEDED:
             outcome = "succeeded"
-        elif record["result"] in AZURE_FAILED:
+        elif record["result"] in {*AZURE_FAILED, AZURE_CANCELLED}:
             log = azure_job_log(api, record, records)
-            outcome = failure.compared_outcome(log.text) if log.read else "failed"
+            if azure_job_failed(record, records, log):
+                outcome = failure.compared_outcome(log.text, timed_out=azure_timed_out(record, log))
+                if outcome is not None and not log.read:
+                    outcome = "failed"
         if outcome is not None:
             yield BranchJobResult(
                 outcome, build.get("sourceVersion") or "", build.get("queueTime") or ""
@@ -9567,7 +9649,8 @@ def circleci_branch_job_results(
     that failed transiently or that neither succeeded nor failed.  This reads a pipeline
     only when the caller reaches it.
 
-    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
+    If the pipelines or their jobs cannot be read, this raises one of
+    request_util.REQUEST_ERRORS.
 
     Args:
         workflow_json: a workflow, as for circleci_default_branch_job_result.
@@ -9576,7 +9659,8 @@ def circleci_branch_job_results(
         failure: how the job failed in the workflow.
 
     Yields:
-        The results, latest first.
+        The results, latest first.  The outcome is "failed" if the log of the job on
+        `branch` cannot be read.
     """
     slug = workflow_json["project_slug"]
     for pipeline in circleci_branch_pipelines(slug, branch):
@@ -9589,7 +9673,12 @@ def circleci_branch_job_results(
             if j["status"] == "success":
                 outcome = "succeeded"
             elif j["status"] in CIRCLECI_FAILED and j["status"] != "infrastructure_fail":
-                outcome = failure.compared_outcome(circleci_job_output(slug, j["job_number"]).log)
+                try:
+                    log = circleci_job_output(slug, j["job_number"]).log
+                except request_util.REQUEST_ERRORS:
+                    outcome = "failed"
+                else:
+                    outcome = failure.compared_outcome(log)
             if outcome is not None:
                 yield BranchJobResult(
                     outcome,
@@ -10078,15 +10167,17 @@ def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResu
             "systemTest_jdk25".
         results: the results of the jobs named `job` on `branch`, latest first.  The
             outcome of each one that failed the same way as the given job is
-            FAILED_THE_SAME_WAY.
+            FAILED_THE_SAME_WAY.  Advancing the iterator can raise one of
+            request_util.REQUEST_ERRORS.  This propagates the exception only if it
+            occurs before the latest result.
 
     Returns:
         The line of the latest result, as BranchJobResult.latest_line returns it.  If
         that job failed the same way, then ", so the change under test probably did not
         cause the failure" follows.  If that job succeeded, but the latest one that did
         not succeed failed the same way, then ", but it failed the same way at commit SHA
-        (DATE), so a commit on BRANCH since then might have fixed the failure" follows.
-        None if `results` is empty.
+        (DATE)" follows.  The text does not say that a later commit fixed the failure,
+        because the job might be flaky.  None if `results` is empty.
     """
     latest = next(results, None)
     if latest is None:
@@ -10095,12 +10186,15 @@ def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResu
     if latest.outcome == FAILED_THE_SAME_WAY:
         return f"{line}, so the change under test probably did not cause the failure"
     if latest.outcome == "succeeded":
-        failed = next((r for r in results if r.outcome != "succeeded"), None)
+        try:
+            failed = next((r for r in results if r.outcome != "succeeded"), None)
+        except request_util.REQUEST_ERRORS:
+            # The latest result is still known.
+            failed = None
         if failed is not None and failed.outcome == FAILED_THE_SAME_WAY:
             return (
                 f"{line}, but it {FAILED_THE_SAME_WAY} at commit"
-                f" {failed.commit[:SHORT_SHA_LENGTH]} ({failed.created[:10]}), so a commit on"
-                f" {branch} since then might have fixed the failure"
+                f" {failed.commit[:SHORT_SHA_LENGTH]} ({failed.created[:10]})"
             )
     return line
 

@@ -3730,7 +3730,7 @@ class AzureTest(RerunTestCase):
             }
         ]
         output = self.assert_reruns([], self.BUILD)
-        self.assertIn("b: not transient", output)
+        self.assertIn("b: timed out, not transient", output)
         self.assertIn("c: cancelled", output)
         self.assertIn(
             "Not rerunning the cancelled jobs:  some job did not fail transiently.", output
@@ -10103,13 +10103,12 @@ class DefaultBranchTest(RerunTestCase):
             " 2026-12-20)\n"
         )
 
-    def test_fixed_on_main(self) -> None:
+    def test_succeeded_after_same_failure(self) -> None:
         """If main succeeds now but its latest failure was the same, the line says both."""
         self.serve_main(("succeeded", ""), ("succeeded", ""), ("failed", self.ERROR))
         self.assert_line(
             "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20), but it failed"
-            " the same way at commit 121212121 (2026-12-18), so a commit on main since then might"
-            " have fixed the failure\n"
+            " the same way at commit 121212121 (2026-12-18)\n"
         )
 
     def test_succeeded(self) -> None:
@@ -10127,6 +10126,108 @@ class DefaultBranchTest(RerunTestCase):
             ("canceled", ""), ("failed", "Connection reset by peer"), ("failed", self.ERROR)
         )
         self.assert_line("    on main, the latest {job} failed the same way (commit 121212121,")
+
+    def test_line_numbers(self) -> None:
+        """Two failures are the same even if the erroneous line has another line number."""
+        for error, main_error in [
+            (self.ERROR, "src/A.java:9: error: cannot find symbol"),
+            ("a.c:3:5: error: unknown type name 'foo'", "a.c:10:7: error: unknown type name 'foo'"),
+            ("e: src/A.kt: (3, 5): Unresolved reference: foo",
+             "e: src/A.kt: (10, 7): Unresolved reference: foo"),
+            ("[ERROR] /r/src/A.java:[12,5] cannot find symbol",
+             "[ERROR] /r/src/A.java:[9,13] cannot find symbol"),
+        ]:  # fmt: skip
+            with self.subTest(error=error):
+                self.serve_failure(error)
+                self.serve_main(("failed", main_error))
+                self.assert_line(self.SAME_WAY)
+
+    def test_generic_gradle_message(self) -> None:
+        """If the logs show only which Gradle task failed, the failures are possibly the same."""
+        gradle = """
+> Task :typecheck FAILED
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':typecheck'.
+> Process 'command 'make'' finished with non-zero exit value 2
+"""
+        self.serve_failure(f"Problem in A{gradle}")
+        self.serve_main(("failed", f"Problem in B{gradle}"))
+        for output in self.outputs().values():
+            self.assertIn("not transient; Gradle task :typecheck failed: Process", output)
+        self.assert_line(
+            "    on main, the latest {job} failed, possibly in the same way (commit 101010101,"
+            " 2026-12-20)\n"
+        )
+
+    def test_azure_timeout_on_main(self) -> None:
+        """A job on main that ran longer than its time limit failed, though Azure cancels it."""
+
+        def serve_timeout(build: int) -> None:
+            """Make the job of `build` run longer than its time limit.
+
+            Args:
+                build: the id of a build whose timeline is served.
+            """
+            for r in self.server.urls[f"{AZURE}/{build}/timeline"]["records"]:
+                if r["type"] == "Job":
+                    r["issues"] = [
+                        {
+                            "type": "error",
+                            "message": "The job running on agent Azure Pipelines 3 ran longer than"
+                            " the maximum time of 60 minutes.",
+                        }
+                    ]
+
+        self.serve_main(("canceled", ""), ("succeeded", ""))
+        serve_timeout(10)
+        self.assertIn(
+            "    on main, the latest a failed in a different way (commit 101010101, 2026-12-20)\n",
+            self.outputs()["a"],
+        )
+        # The examined job has no error that this command extracts, and it did not time out.
+        self.serve_failure("Test failed")
+        self.assertIn("on main, the latest a failed in a different way", self.outputs()["a"])
+        # The examined job timed out too.
+        self.server.azure_timeline(500, ("s1", 1, "a", "canceled", ""))
+        serve_timeout(500)
+        self.assertIn(
+            "    on main, the latest a failed, possibly in the same way (commit 101010101,"
+            " 2026-12-20)\n",
+            self.outputs()["a"],
+        )
+
+    def test_unreadable_log_on_main(self) -> None:
+        """A job on main whose log cannot be read failed."""
+        self.serve_main(("failed", self.ERROR))
+        del self.server.urls[f"{AZURE}/10/logs/1"]
+        del self.server.urls["https://logs/out-100"]
+        self.assert_line("    on main, the latest {job} failed (commit 101010101, 2026-12-20)\n")
+
+    def test_azure_transient_with_unreadable_log_on_main(self) -> None:
+        """A job on main is ignored if its errors are transient, even if its log is unreadable."""
+        self.serve_main(("failed", ""), ("failed", self.ERROR))
+        self.server.azure_timeline(
+            10,
+            ("s1", 1, "a", "failed", None),
+            issue={
+                "type": "error",
+                "message": "We stopped hearing from agent Azure Pipelines 3. Verify the agent"
+                " machine is running and has a healthy network connection.",
+            },
+        )
+        self.assertIn(
+            "    on main, the latest a failed the same way (commit 111111111,", self.outputs()["a"]
+        )
+
+    def test_unreadable_older_build(self) -> None:
+        """If an older build of main cannot be read, the line gives the latest result."""
+        self.serve_main(("succeeded", ""), ("failed", self.ERROR))
+        del self.server.urls[f"{AZURE}/11/timeline"]
+        del self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(11)}/job"]
+        self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
 
     def test_no_result(self) -> None:
         """If main has no build other than the examined one, there is no line."""

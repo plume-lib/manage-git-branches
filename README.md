@@ -817,8 +817,7 @@ The commands are:
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
   same way (commit 6acf662bd, 2026-12-19), so the change under test probably
   did not cause the failure".  If the job has succeeded there since such a
-  failure, the line says that a commit on the default branch might have fixed
-  the failure.
+  failure, the line gives both results.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
