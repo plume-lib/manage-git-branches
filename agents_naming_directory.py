@@ -67,6 +67,8 @@ def claude_pids() -> list[int]:
         check=True,
         capture_output=True,
         text=True,
+        # A process can set its name to bytes that are not valid text.
+        errors="replace",
     ).stdout
     parents: dict[int, int] = {}
     commands: dict[int, str] = {}
@@ -111,17 +113,21 @@ def directory_regex(directory: str) -> re.Pattern[str]:
 
     Returns:
         a regular expression that matches the pathname, but not within a longer name such
-        as "/home/me/repo-branch-x" for "/home/me/repo".  If the directory is in the home
-        directory, the regular expression also matches the pathname written with "~",
+        as "/home/me/repo-branch-x" for "/home/me/repo".  If the directory is the home
+        directory or is in it, the regular expression also matches the pathname written with "~",
         "$HOME", or "${HOME}", as in '"$HOME"/repo'.  In each form, a backslash can
         precede each special character, such as a blank.
     """
     names = [shell_name_regex(directory)]
     homes = dict.fromkeys([str(Path.home()), str(Path.home().resolve())])
+    # A "~" that follows "=" and does not precede "/" is part of the operator "=~".
+    # "~+" and "~+1" are directories in the shell's directory stack.  The end of the regular
+    # expression that this function returns excludes "~-", "~-1", "~1", and "~user".
+    home_regex = r"(?:(?<!=)~(?!\+)|~(?=/)|\$HOME\"?|\$\{HOME\}\"?)"
     names.extend(
-        r"(?:~|\$HOME\"?|\$\{HOME\}\"?)" + shell_name_regex(directory[len(home) :])
+        home_regex + shell_name_regex(directory[len(home) :])
         for home in homes
-        if directory.startswith(home + "/")
+        if directory == home or directory.startswith(home + "/")
     )
     # The name can directly follow an option, as in "-C/home/me/repo", or "file://".
     start = r"(?:(?<![\w.~/-])(?:-[A-Za-z]+)?|\bfile://)"
@@ -218,6 +224,71 @@ def last_use(
     return result
 
 
+def process_start(pid: int) -> str | None:
+    """Return the start time of a process, in the form that a session record uses on Linux.
+
+    Args:
+        pid: a process id.
+
+    Returns:
+        the number of clock ticks from the system's boot to the process's start, such as
+        "7013853", or None if the process has exited or the system has no /proc/PID/stat.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    # The second field is the command name in parentheses, which can contain blanks and
+    # parentheses.  The start time is the 22nd field.
+    return stat.rpartition(b")")[2].split()[19].decode()
+
+
+def session_record(pid: int, configs: list[Path]) -> tuple[Path, dict[str, Any]]:
+    """Return the record of a running session.
+
+    More than one configuration directory can have a record for `pid`, because a session that
+    crashes leaves its record, and a later session can have the same process id.  The running
+    session's record is the one whose "procStart" is the start time of the process.  If the
+    start time is not available, as on macOS, or a record lacks "procStart", then the running
+    session's record is the one with the latest "startedAt".
+
+    Args:
+        pid: the process id of the session.
+        configs: the Claude Code configuration directories.
+
+    Returns:
+        the configuration directory that holds the record, and the record, as a dict parsed
+        from JSON, with keys such as "sessionId" and "status".
+
+    Raises:
+        LookupError: if no configuration directory records the session, or if a record is not
+            valid JSON and no other record has the start time of the process.
+    """
+    start = process_start(pid)
+    candidates: list[tuple[Path, dict[str, Any]]] = []
+    malformed: Path | None = None
+    for config in configs:
+        file = config / "sessions" / f"{pid}.json"
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except ValueError:
+            malformed = file
+            continue
+        if start is not None and record.get("procStart") == start:
+            return config, record
+        if start is None or "procStart" not in record:
+            candidates.append((config, record))
+    if malformed is not None:
+        message = f"{malformed} is not valid JSON"
+        raise LookupError(message)
+    if not candidates:
+        message = "no Claude Code configuration directory records its session"
+        raise LookupError(message)
+    return max(candidates, key=lambda candidate: candidate[1].get("startedAt", 0))
+
+
 def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
     """Return the transcripts of a running session, including those of its subagents.
 
@@ -229,28 +300,23 @@ def session_transcripts(pid: int, configs: list[Path]) -> list[Path]:
         the transcripts, which is empty if the session still waits for its first prompt.
 
     Raises:
-        LookupError: if no configuration directory records the session, or if the session
+        LookupError: if `session_record` cannot find the session's record, or if the session
             has had a prompt but has no transcript, as for a session that
             `claude -p --no-session-persistence` started.
     """
-    for config in configs:
-        record = config / "sessions" / f"{pid}.json"
-        if record.is_file():
-            session = json.loads(record.read_text(encoding="utf-8"))
-            session_id = session["sessionId"]
-            projects = config / "projects"
-            transcripts = [
-                *projects.glob(f"*/{session_id}.jsonl"),
-                *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
-            ]
-            # `claude -p` does not record "promptedAt", but it is never idle.
-            unprompted = session.get("status") == "idle" and "promptedAt" not in session
-            if not transcripts and not unprompted:
-                message = "it has no transcript"
-                raise LookupError(message)
-            return transcripts
-    message = "no Claude Code configuration directory records its session"
-    raise LookupError(message)
+    config, record = session_record(pid, configs)
+    session_id = record["sessionId"]
+    projects = config / "projects"
+    transcripts = [
+        *projects.glob(f"*/{session_id}.jsonl"),
+        *projects.glob(f"*/{session_id}/subagents/**/*.jsonl"),
+    ]
+    # `claude -p` does not record "promptedAt", but it is never idle.
+    unprompted = record.get("status") == "idle" and "promptedAt" not in record
+    if not transcripts and not unprompted:
+        message = "it has no transcript"
+        raise LookupError(message)
+    return transcripts
 
 
 def main() -> None:
