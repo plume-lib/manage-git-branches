@@ -1079,8 +1079,9 @@ lfs_dir="${WORK_DIR}/lfs"
 lfs_marker="${WORK_DIR}/lfs-marker"
 mkdir "${WORK_DIR}/lfs-links"
 git init -q -b main "${lfs_dir}"
-for lfs_file in same unlinked 'blank  name' edited backdated mode replaced symlinked single; do
-  echo "old" > "${lfs_dir}/${lfs_file}"
+for lfs_file in same unlinked 'blank  name' edited backdated forged touched mode replaced symlinked single; do
+  # `cksum` prints the same line for "bskwkyvhmy" as for "dojeqksyey".
+  echo "bskwkyvhmy" > "${lfs_dir}/${lfs_file}"
   if [ "${lfs_file}" != single ]; then
     ln "${lfs_dir}/${lfs_file}" "${WORK_DIR}/lfs-links/${lfs_file}"
   fi
@@ -1097,13 +1098,19 @@ rm "${WORK_DIR}/lfs-links/unlinked"
 echo "new" > "${lfs_dir}/edited"
 echo "new" > "${lfs_dir}/backdated"
 touch -t 200001010000 "${lfs_dir}/backdated"
+# The content of "forged" changes, but its `cksum` output and its modification
+# time do not.
+touch -r "${lfs_dir}/forged" "${WORK_DIR}/lfs-time"
+echo "dojeqksyey" > "${lfs_dir}/forged"
+touch -r "${WORK_DIR}/lfs-time" "${lfs_dir}/forged"
+touch "${lfs_dir}/touched"
 chmod u+x "${lfs_dir}/mode"
 echo "new" > "${WORK_DIR}/lfs-links/other"
 touch -t 200001010000 "${WORK_DIR}/lfs-links/other"
 ln -f "${WORK_DIR}/lfs-links/other" "${lfs_dir}/replaced"
 ln -sf "${WORK_DIR}/lfs-links/symlinked" "${lfs_dir}/symlinked"
 echo "new" > "${lfs_dir}/single"
-lfs_goal="$(printf '%s\n' backdated edited mode replaced single symlinked)"
+lfs_goal="$(printf '%s\n' backdated edited forged mode replaced single symlinked touched)"
 lfs_actual="$(cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
 if [ "${lfs_actual}" != "$(printf '%s\n' "${lfs_goal}" | sed -e 's/^/changed a file: /')" ]; then
   fail "working_tree_changes, after changes to hard links: ${lfs_actual}"

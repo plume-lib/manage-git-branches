@@ -599,8 +599,9 @@ resolve_with_agent() {
   # be on different file systems.  The working tree's pathnames are listed
   # after the wait, which creates a directory in the working tree and then
   # removes it.  Another program can change a file's ctime by making or
-  # removing a hard link to it, so the content of each file that has several
-  # hard links is recorded too (see `unchanged_linked_files`).
+  # removing a hard link to it, so the state of each file that has several
+  # hard links, such as its content, is recorded too (see
+  # `unchanged_linked_files`).
   rwa_index="$(index_digest)"
   if ! rwa_marker="$(git rev-parse --path-format=absolute --git-path manage-git-branches-agent-start)" \
     || ! : > "${rwa_marker}"; then
@@ -1425,24 +1426,42 @@ working_tree_paths() {
 }
 
 ## Usage: file_states TEST...
-## Prints two lines for each regular file of the working tree whose top level
-## is the current directory, other than the contents of `.git`, that satisfies
-## each TEST, an argument of `find` such as "-links +1":  "CHECKSUM SIZE FILE",
-## as `cksum` prints it, and "MODE UID GID FILE", such as
-## "-rw-r--r-- 1000 1000 ./src/main.c".  Each FILE begins with "./".  Prints
-## at most one line for a file that cannot be read.  Omits a file whose
-## pathname contains a newline.  Runs no git command, because
-## `working_tree_changes` can run after an AI agent changed git's
-## configuration.
+## Prints three lines for each regular file of the working tree whose top
+## level is the current directory, other than the contents of `.git`, that
+## satisfies each TEST, an argument of `find` such as "-links +1":
+##  * "DIGEST  FILE", where DIGEST is the SHA-256 digest of the content.  An
+##    AI agent could forge a weaker checksum, such as that of `cksum`.
+##  * "TIME FILE", where TIME is the modification time, such as
+##    "2026-12-22 16:28:12.495876346 +0000" or "1798216092.495876346".
+##  * "MODE UID GID FILE", such as "-rw-r--r-- 1000 1000 ./src/main.c".
+## Each FILE begins with "./".  Prints fewer lines for a file that cannot be
+## read, or if no program that computes a line is installed.  Omits a file
+## whose pathname contains a newline or a backslash, which `sha256sum` would
+## escape.  Runs no git command, because `working_tree_changes` can run after
+## an AI agent changed git's configuration.
 file_states() {
   file_states_newline='
 '
-  find . -path './.git/*' -prune -o -type f ! -path "*${file_states_newline}*" "$@" \
-    -exec cksum {} + 2> /dev/null || true
+  # BSD `stat` rejects "-c", and GNU `stat` reads "-f" as "--file-system".
   # The first " ./" precedes the pathname, because no earlier field has a "/".
-  find . -path './.git/*' -prune -o -type f ! -path "*${file_states_newline}*" "$@" \
-    -exec env LC_ALL=C ls -dln {} + 2> /dev/null \
-    | LC_ALL=C awk '{ print $1, $3, $4, substr($0, index($0, " ./") + 1) }'
+  # Only a line of `ls` starts with "-", which means a regular file.
+  # shellcheck disable=SC2016 # The inner shell expands "$@".
+  find . -path './.git/*' -prune -o -type f ! -path "*${file_states_newline}*" ! -path '*\\*' "$@" \
+    -exec sh -c '
+      if command -v sha256sum > /dev/null; then
+        sha256sum -- "$@"
+      else
+        shasum -a 256 -- "$@"
+      fi
+      if stat -c %y . > /dev/null; then
+        TZ=UTC0 stat -c "%y %n" -- "$@"
+      else
+        stat -f "%Fm %N" -- "$@"
+      fi
+      LC_ALL=C ls -dln -- "$@"' sh {} + 2> /dev/null \
+    | LC_ALL=C awk '
+      /^-/ { print $1, $3, $4, substr($0, index($0, " ./") + 1); next }
+      { print }'
 }
 
 ## Usage: linked_files_snapshot SNAPSHOT
@@ -1459,16 +1478,18 @@ linked_files_snapshot() {
 ## Usage: unchanged_linked_files MARKER
 ## Prints, one per line, the pathname, such as "./src/main.c", of each file
 ## whose status changed after MARKER, a file, was last modified, but whose
-## content, permissions, and owner are those that `linked_files_snapshot
-## MARKER.linked` recorded.  Such a file's status changed only because
-## another program made or removed a hard link to it, or did something else
-## that left the file as it was.  For example, `uv` makes each file of a
-## Python virtual environment a hard link to a file in its cache, so creating
-## or deleting one virtual environment changes the status of the files of
-## every other one.  Prints nothing if MARKER.linked does not exist.
+## content, modification time, permissions, and owner are those that
+## `linked_files_snapshot MARKER.linked` recorded.  Such a file's status
+## changed only because another program made or removed a hard link to it, or
+## did something else that left the file as it was.  For example, `uv` makes
+## each file of a Python virtual environment a hard link to a file in its
+## cache, so creating or deleting one virtual environment changes the status
+## of the files of every other one.  Prints nothing if MARKER.linked does not
+## exist.
 ##
-## The modification time would not tell whether the content changed, because
-## an AI agent can set it.
+## The modification time alone would not tell whether the content changed,
+## because an AI agent can set it.  A change to only the modification time
+## matters too, because it can keep `make` from rebuilding a file.
 unchanged_linked_files() {
   if [ ! -s "$1.linked" ]; then
     return 0
@@ -1476,7 +1497,7 @@ unchanged_linked_files() {
   file_states -cnewer "$1" | LC_ALL=C awk '
     NR == FNR { before[$0] = 1; next }
     $0 in before { same[substr($0, index($0, " ./") + 1)]++ }
-    END { for (file in same) if (same[file] == 2) print file }' "$1.linked" -
+    END { for (file in same) if (same[file] == 3) print file }' "$1.linked" -
 }
 
 ## Usage: working_tree_changes PATHS MARKER
