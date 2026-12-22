@@ -296,6 +296,10 @@ done
 # shellcheck disable=SC2016
 tool_call "${now}" '[[ $x =~ ^a ]]; git show HEAD~; ls ~other $HOMEPAGE' > "${transcript}"
 check "--recent, text that resembles the home directory" 1 '' --recent 10 "${workdir}/home"
+for command in 'ls ~+' 'ls ~+/x' 'ls ~+1' 'ls ~-' 'ls ~-/x' 'ls ~-1' 'ls ~1'; do
+  tool_call "${now}" "${command}" > "${transcript}"
+  check "--recent, directory stack: ${command}" 1 '' --recent 10 "${workdir}/home"
+done
 
 # A session that crashed leaves its record, and a later session with another
 # configuration directory can have the same process id.  The search reads

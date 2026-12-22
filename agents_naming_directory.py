@@ -121,8 +121,11 @@ def directory_regex(directory: str) -> re.Pattern[str]:
     names = [shell_name_regex(directory)]
     homes = dict.fromkeys([str(Path.home()), str(Path.home().resolve())])
     # A "~" that follows "=" and does not precede "/" is part of the operator "=~".
+    # "~+" and "~+1" are directories in the shell's directory stack.  The end of the regular
+    # expression that this function returns excludes "~-", "~-1", "~1", and "~user".
+    home_regex = r"(?:(?<!=)~(?!\+)|~(?=/)|\$HOME\"?|\$\{HOME\}\"?)"
     names.extend(
-        r"(?:(?<!=)~|~(?=/)|\$HOME\"?|\$\{HOME\}\"?)" + shell_name_regex(directory[len(home) :])
+        home_regex + shell_name_regex(directory[len(home) :])
         for home in homes
         if directory == home or directory.startswith(home + "/")
     )
