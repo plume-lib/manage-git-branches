@@ -1463,11 +1463,16 @@ git_config_unchanged() {
 ## Usage: git_control_files_state
 ## Prints a summary of the repository's `info/attributes` file and of its
 ## hooks that are outside the working tree, which name commands that git
-## runs, or choose among them.  The summary changes if any of them changes.
-## It contains SHA-256 digests, because an AI agent could forge a weaker
-## checksum, such as that of `cksum`.  Returns 1, after printing a
+## runs, or choose among them.  The summary changes if the contents of any of
+## them changes, or if a hook becomes executable or stops being executable,
+## because git ignores a hook that is not executable.  If a hook is a symbolic
+## link, the same holds for the file to which the link leads, unless that file
+## is in the working tree.
+## The summary contains SHA-256 digests, because an AI agent could forge a
+## weaker checksum, such as that of `cksum`.  Returns 1, after printing a
 ## diagnostic, if neither `sha256sum` nor `shasum` is installed; also returns
-## 1 if it cannot read the attributes file or a hook.
+## 1 if it cannot read the attributes file, a hook, or the file to which a
+## hook leads.
 ## The current directory must be the top level of the working tree.
 git_control_files_state() {
   # The positional parameters are the command that prints a digest.
@@ -1493,8 +1498,8 @@ git_control_files_state() {
   # file of the working tree, which `resolve_with_agent` checks:  it rejects
   # an agent's change to such a hook unless the hook is a conflicted file,
   # whose conflicts the agent resolves.  So the summary omits the contents of a
-  # directory of hooks in the working tree, and the contents of the file that
-  # a hook links to.  A link is summarized by its target.
+  # directory of hooks in the working tree, and the contents of a file in the
+  # working tree that a hook links to.
   git_control_hooks_physical="$(physical_path "${git_control_hooks}")" || return 1
   git_control_top="$(pwd -P)"
   case "${git_control_hooks_physical}/" in
@@ -1506,11 +1511,53 @@ git_control_files_state() {
   esac
   # A pipeline's status is that of its last command, so do not pipe `find`
   # to `sort`, which would hide a failure to read a hook.
-  # shellcheck disable=SC2016 # The inner shell expands ${link}.
-  git_control_hooks_state="$(find "${git_control_hooks}" \( -type f -exec "$@" {} + \) \
-    -o \( -type l -exec sh -c 'for link; do printf "%s -> %s\n" "${link}" "$(readlink -- "${link}")"; done' sh {} + \) \
+  # shellcheck disable=SC2016 # The inner shell expands ${hook}.
+  git_control_hooks_state="$(find "${git_control_hooks}" \( -type f -exec "$@" {} + \
+    -exec sh -c 'for hook; do if [ -x "${hook}" ]; then printf "executable: %s\n" "${hook}"; fi; done' sh {} + \) \
     -o -print)" || return 1
   printf '%s\n' "${git_control_hooks_state}" | sort
+  git_control_links="$(find "${git_control_hooks}" -type l -print)" || return 1
+  printf '%s\n' "${git_control_links}" | sort | while IFS= read -r git_control_link; do
+    if [ ! -L "${git_control_link}" ]; then continue; fi
+    printf '%s -> %s\n' "${git_control_link}" "$(readlink -- "${git_control_link}")"
+    git_control_target="$(link_pathnames "${git_control_link}" | tail -n 1)"
+    printf 'leads to: %s\n' "${git_control_target}"
+    case "${git_control_target}" in
+      "${git_control_top}/.git/"*) ;;
+      "${git_control_top}/"*) continue ;;
+    esac
+    if [ -f "${git_control_target}" ]; then
+      "$@" < "${git_control_target}" || exit 1
+      if [ -x "${git_control_target}" ]; then
+        echo "executable"
+      fi
+    fi
+  done
+}
+
+## Usage: link_pathnames LINK
+## Prints, one per line, the absolute pathname of each file to which the
+## symbolic link LINK leads:  LINK's target, then, if that target is itself a
+## symbolic link, its target, and so on.  Resolves symbolic links in the
+## directory of each pathname.  Stops before a pathname whose directory does
+## not exist, and after 40 links, as the kernel's resolution does, in case
+## the links form a loop.  Prints nothing if LINK is not a symbolic link.
+link_pathnames() {
+  lp_path="$1"
+  lp_count=0
+  while [ -L "${lp_path}" ] && [ "${lp_count}" -lt 40 ]; do
+    lp_count=$((lp_count + 1))
+    lp_target="$(readlink -- "${lp_path}")" || break
+    case "${lp_target}" in
+      /*) lp_path="${lp_target}" ;;
+      *) lp_path="$(dirname -- "${lp_path}")/${lp_target}" ;;
+    esac
+    # The directory of the link's target can itself be reached through a
+    # link.
+    lp_dir="$(physical_path "$(dirname -- "${lp_path}")" 2> /dev/null)" || break
+    lp_path="${lp_dir%/}/$(basename -- "${lp_path}")"
+    printf '%s\n' "${lp_path}"
+  done
 }
 
 ## Usage: working_tree_hooks
@@ -2210,20 +2257,7 @@ hook_link_targets() {
   fi
   hlt_top="$(pwd -P)"
   for hlt_hook in "${hlt_hooks}"/*; do
-    hlt_path="${hlt_hook}"
-    # A loop of links ends after 40 links, as the kernel's resolution does.
-    hlt_count=0
-    while [ -L "${hlt_path}" ] && [ "${hlt_count}" -lt 40 ]; do
-      hlt_count=$((hlt_count + 1))
-      hlt_target="$(readlink -- "${hlt_path}")" || break
-      case "${hlt_target}" in
-        /*) hlt_path="${hlt_target}" ;;
-        *) hlt_path="$(dirname -- "${hlt_path}")/${hlt_target}" ;;
-      esac
-      # The directory of the link's target can itself be reached through a
-      # link.
-      hlt_dir="$(physical_path "$(dirname -- "${hlt_path}")" 2> /dev/null)" || break
-      hlt_path="${hlt_dir%/}/$(basename -- "${hlt_path}")"
+    link_pathnames "${hlt_hook}" | while IFS= read -r hlt_path; do
       case "${hlt_path}" in
         "${hlt_top}/"*) printf '%s\n' "${hlt_path#"${hlt_top}"/}" ;;
       esac
