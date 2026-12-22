@@ -1471,8 +1471,9 @@ git_maybe_batch() {
 ## fetched it, prints a diagnostic and uses the remote that `upstream_remote`
 ## chooses.  If FETCH is 2, this function behaves as if FETCH were 0, except
 ## that it contacts no repository and does not fall back to that remote:  if
-## the ref is not available locally, that is a failure.  Returns 1, after
-## printing a diagnostic, on failure.
+## the ref is not available locally, or if that remote is a GitHub repository
+## and no earlier call recorded whether it is a fork (see `fork_upstream`),
+## that is a failure.  Returns 1, after printing a diagnostic, on failure.
 find_upstream_ref() {
   find_parent_ref "$1" "${2:-0}"
   case "$?" in
@@ -1497,8 +1498,9 @@ find_upstream_ref() {
 ##  * 2 if the upstream repository is that remote.
 ##  * 3, after printing a diagnostic, if the upstream repository might be
 ##    another one but its default branch is not available:  GitHub cannot be
-##    asked which repository it is, or its URL cannot be fetched, or FETCH is
-##    0 or 2 and no earlier call fetched it.
+##    asked which repository it is, or FETCH is 2 and no earlier call recorded
+##    which repository it is, or its URL cannot be fetched, or FETCH is 0 or 2
+##    and no earlier call fetched it.
 ## FETCH and BATCH are as for `find_upstream_ref`.  Returns 1, after printing
 ## a diagnostic, on any other failure.
 # shellcheck disable=SC2034 # set for the caller
@@ -1625,7 +1627,8 @@ remote_slug() {
 ## is 1, asks GitHub and records the answer.  GitHub is not asked if `gh` is
 ## not installed or has no token for github.com, as when no user has logged
 ## in with `gh auth login`.  Returns 1, after printing a diagnostic and
-## recording nothing, if asking GitHub fails.
+## recording nothing, if asking GitHub fails, or if FETCH is 2 and the
+## variable is not set.
 fork_upstream() {
   fork_upstream_repo=''
   fork_upstream_key="github-fork.$(lowercase "$1").upstream"
@@ -1634,6 +1637,10 @@ fork_upstream() {
       fork_upstream_repo="${fork_upstream_value}"
     fi
     return 0
+  fi
+  if [ "$2" -eq 2 ]; then
+    echo "${SCRIPT_NAME}: the upstream repository of $1 is not recorded in ${fork_upstream_key}" >&2
+    return 1
   fi
   if [ "$2" -ne 1 ] || ! gh_usable; then
     return 0
