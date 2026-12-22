@@ -675,14 +675,16 @@ changes can interact.  So, for a GitHub Actions job that did not fail transientl
 the commit that the run tested is a merge, as git finds in the repository of the current
 directory, this command prints a line after the "    last succeeded" line, if any, that
 gives the job's outcome at each parent of the merge, as in "    the tested commit
-8a51f5a23 is a merge; the job did not run at its first parent 5045bb8e4 and succeeded
+8a51f5a23 is a merge; the job has no result at its first parent 5045bb8e4 and succeeded
 at its merged parent 4a27e3efb".  The outcome at a parent comes from the runs of the
 same workflow that tested the parent, in the repository of the run, as for the line
-above:  "succeeded", "failed", "is still running", "was skipped or cancelled", or "did
-not run".  If the job succeeded at each parent, then ", so the merge, rather than either
-parent's changes alone, likely caused the failure" follows.  There is no such line if
-the job succeeded at no parent.  This command does not print such a line for an Azure
-Pipelines or CircleCI job.
+above:  "succeeded", "failed", "is still running", "was skipped or cancelled", or "has
+no result".  The last includes a job that ran only for an event such as "pull_request",
+whose run can test a commit other than the parent.  If the job succeeded at each parent,
+and it did not succeed at the tested commit in another run of the workflow, then ", so
+the merge, rather than either parent's changes alone, likely caused the failure" follows.
+There is no such line if the job succeeded at no parent.  This command does not print
+such a line for an Azure Pipelines or CircleCI job.
 
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
@@ -6300,7 +6302,7 @@ class Rerunner:
         the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
         the line is instead "    cannot read the earlier runs of the branch: " and the
         failure.  If `merge_parents` returns a line, it follows, after "    ", as in "    the
-        tested commit 8a51f5a23 is a merge; the job did not run at its first parent
+        tested commit 8a51f5a23 is a merge; the job has no result at its first parent
         5045bb8e4 and succeeded at its merged parent 4a27e3efb".  If `merge_parents`
         raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
         runs of the merge's parents: " and the failure.
@@ -9667,9 +9669,41 @@ def untested_change_text(
     )
 
 
+@functools.cache
+def gha_commit_runs(repo: str, workflow: int, commit: str) -> tuple[dict[str, Any], ...]:
+    """Return the runs of `workflow` that tested `commit`.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        workflow: the id of a workflow of the repository, an integer such as 7, as the
+            "workflow_id" of a workflow run gives it.
+        commit: the full hash of a commit, such as "2b7f55687d...".
+
+    Returns:
+        The runs, each a dict parsed from the GitHub API's JSON, with keys such as "id",
+        "status", and "event".  Each run is for an event that GITHUB_EVENTS_BUILDING_HEAD
+        lists, because a run for another event, such as "pull_request", can build some
+        commit other than `commit`.
+    """
+    query = urllib.parse.urlencode({"head_sha": commit, "per_page": 100})
+    pages = request_util.gh_api(
+        f"repos/{repo}/actions/workflows/{workflow}/runs?{query}", paginate=True
+    )
+    return tuple(
+        run
+        for page in pages
+        for run in page["workflow_runs"]
+        if run.get("event") in GITHUB_EVENTS_BUILDING_HEAD
+    )
+
+
 def gha_commit_job_outcome(repo: str, workflow: int, commit: str, job: str) -> str:
     """Return the outcome of the jobs named `job` in the runs of `workflow` that tested `commit`.
 
+    The runs are those that gha_commit_runs returns.  Because gha_commit_runs caches the
+    runs, this reads again the status of a run that had not completed when it was cached.
     If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
 
     Args:
@@ -9681,27 +9715,23 @@ def gha_commit_job_outcome(repo: str, workflow: int, commit: str, job: str) -> s
 
     Returns:
         A key of LAST_SUCCESS_OUTCOMES:  "success" if such a job succeeded in the latest
-        attempt of some run; otherwise "failure" if one failed; otherwise "running" if one
-        has not finished; otherwise "skipped" if one was skipped or cancelled; otherwise
-        "absent", as when no run of the workflow tested `commit`.  Only a run for an event
-        that GITHUB_EVENTS_BUILDING_HEAD lists counts, because a run for another event, such
-        as "pull_request", can build some commit other than `commit`.
+        attempt of some run; otherwise "failure" if one failed; otherwise "running" if a
+        run has not completed, even if GitHub does not list such a job in the run, because
+        GitHub might not yet list a job that waits for another job; otherwise "skipped" if
+        such a job was skipped or cancelled; otherwise "absent", as when no run of the
+        workflow tested `commit`.
     """
-    query = urllib.parse.urlencode({"head_sha": commit, "per_page": 100})
-    pages = request_util.gh_api(
-        f"repos/{repo}/actions/workflows/{workflow}/runs?{query}", paginate=True
-    )
     conclusions: set[str] = set()
     running = False
-    for r in [run for page in pages for run in page["workflow_runs"]]:
-        if r.get("event") not in GITHUB_EVENTS_BUILDING_HEAD:
-            continue
-        for j in gha_jobs(repo, r["id"], "latest"):
-            if j["name"] == job:
-                if j.get("conclusion"):
-                    conclusions.add(j["conclusion"])
-                else:
-                    running = True
+    for r in gha_commit_runs(repo, workflow, commit):
+        # The cached run might have completed since gha_commit_runs read it.
+        finished = r["status"] == "completed" or gha_run(repo, r["id"])["status"] == "completed"
+        # gha_finished_run_jobs caches the jobs, so it is only for a run that has finished.
+        jobs = (
+            gha_finished_run_jobs(repo, r["id"]) if finished else gha_jobs(repo, r["id"], "latest")
+        )
+        conclusions |= {j["conclusion"] for j in jobs if j["name"] == job and j.get("conclusion")}
+        running = running or not finished
     if "success" in conclusions:
         return "success"
     if conclusions & set(GITHUB_FAILED):
@@ -9718,7 +9748,8 @@ MERGE_PARENT_OUTCOMES = {
     "failure": "failed",
     "running": "is still running",
     "skipped": "was skipped or cancelled",
-    "absent": "did not run",
+    # The job might have run for an event that GITHUB_EVENTS_BUILDING_HEAD does not list.
+    "absent": "has no result",
 }
 
 
@@ -9743,10 +9774,11 @@ def gha_merge_parents_line(repo: str, run_json: dict[str, Any], job: str) -> str
         and OUTCOME at its merged parent PARENT", with one " and OUTCOME at its merged parent
         PARENT" for each parent after the first, where each COMMIT and PARENT is the first
         SHORT_SHA_LENGTH hexadecimal digits of a hash and each OUTCOME is a value of
-        MERGE_PARENT_OUTCOMES, as in "the tested commit 8a51f5a23 is a merge; the job did
-        not run at its first parent 5045bb8e4 and succeeded at its merged parent
-        4a27e3efb".  If the job succeeded at every parent, then ", so the merge, rather
-        than either parent's changes alone, likely caused the failure" follows.  None if
+        MERGE_PARENT_OUTCOMES, as in "the tested commit 8a51f5a23 is a merge; the job has
+        no result at its first parent 5045bb8e4 and succeeded at its merged parent
+        4a27e3efb".  If the job succeeded at every parent, and it did not succeed at the
+        tested commit in another run of the workflow, then ", so the merge, rather than
+        either parent's changes alone, likely caused the failure" follows.  None if
         the run is for an event that GITHUB_EVENTS_BUILDING_HEAD does not list (so the
         run's head might not be the commit that it tested, as for "pull_request"), if the
         run names no commit, if git cannot find the commit, if the commit is not a merge,
@@ -9782,7 +9814,12 @@ def gha_merge_parents_line(repo: str, run_json: dict[str, Any], job: str) -> str
     line = (
         f"the tested commit {commit[:SHORT_SHA_LENGTH]} is a merge; the job {' and '.join(parts)}"
     )
-    if all(outcome == "success" for outcome in outcomes):
+    # If the job succeeded at the merge in another run, such as a "push" run when this run is
+    # for "schedule", then the merge did not cause the failure.
+    if (
+        all(outcome == "success" for outcome in outcomes)
+        and gha_commit_job_outcome(repo, run_json["workflow_id"], commit, job) != "success"
+    ):
         line += (
             ", so the merge, rather than either parent's changes alone, likely caused the failure"
         )

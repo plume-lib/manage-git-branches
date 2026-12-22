@@ -724,6 +724,7 @@ class RerunTestCase(unittest.TestCase):
             rerun_failed_ci.gha_whole_job_log,
             rerun_failed_ci.gha_finished_run_jobs,
             rerun_failed_ci.gha_earlier_branch_runs,
+            rerun_failed_ci.gha_commit_runs,
         ]:
             cached.cache_clear()
         output = io.StringIO()
@@ -6500,7 +6501,7 @@ class UntestedChangeTextTest(unittest.TestCase):
 
 
 class GhaMergeParentsLineTest(unittest.TestCase):
-    """Tests for gha_merge_parents_line and gha_commit_job_outcome."""
+    """Tests for gha_merge_parents_line, gha_commit_job_outcome, and gha_commit_runs."""
 
     def setUp(self) -> None:
         """Create a BlameRepository whose commit "Merge" merges a commit "Change Top"."""
@@ -6534,7 +6535,7 @@ class GhaMergeParentsLineTest(unittest.TestCase):
         first = self.repo.later
         self.assertEqual(
             self.line(self.merge, {self.other: "success"}),
-            f"the tested commit {self.merge[:9]} is a merge; the job did not run at its first"
+            f"the tested commit {self.merge[:9]} is a merge; the job has no result at its first"
             f" parent {first[:9]} and succeeded at its merged parent {self.other[:9]}",
         )
         self.assertEqual(
@@ -6542,6 +6543,15 @@ class GhaMergeParentsLineTest(unittest.TestCase):
             f"the tested commit {self.merge[:9]} is a merge; the job succeeded at its first"
             f" parent {first[:9]} and succeeded at its merged parent {self.other[:9]}, so the"
             " merge, rather than either parent's changes alone, likely caused the failure",
+        )
+
+    def test_succeeded_at_merge(self) -> None:
+        """The line does not blame a merge at which the job succeeded in another run."""
+        first = self.repo.later
+        self.assertEqual(
+            self.line(self.merge, {first: "success", self.other: "success", self.merge: "success"}),
+            f"the tested commit {self.merge[:9]} is a merge; the job succeeded at its first"
+            f" parent {first[:9]} and succeeded at its merged parent {self.other[:9]}",
         )
 
     def test_no_line(self) -> None:
@@ -6558,7 +6568,7 @@ class GhaMergeParentsLineTest(unittest.TestCase):
         (self.repo.directory / ".git" / "shallow").write_text(f"{self.merge}\n")
         self.assertEqual(
             self.line(self.merge, {self.other: "success"}),
-            f"the tested commit {self.merge[:9]} is a merge; the job did not run at its first"
+            f"the tested commit {self.merge[:9]} is a merge; the job has no result at its first"
             f" parent {self.repo.later[:9]} and succeeded at its merged parent"
             f" {self.other[:9]}",
         )
@@ -6574,7 +6584,13 @@ class GhaMergeParentsLineTest(unittest.TestCase):
             5: [{"name": "lint", "conclusion": "success"}],
             # A run for "pull_request", which built a merge rather than the commit.
             6: [{"name": "build", "conclusion": "success"}],
+            # A run that has not completed, for which GitHub does not yet list job build.
+            7: [{"name": "setup", "conclusion": None}],
+            # A run that completed after gha_commit_runs read it.
+            8: [{"name": "build", "conclusion": "skipped"}],
         }
+        # The status of each run that had not completed when gha_commit_runs read it.
+        statuses = {3: "in_progress", 7: "in_progress", 8: "completed"}
         for runs, expected in [
             ([1, 2], "success"),
             ([1, 3], "failure"),
@@ -6584,10 +6600,24 @@ class GhaMergeParentsLineTest(unittest.TestCase):
             ([], "absent"),
             ([1, 6], "failure"),
             ([6], "absent"),
+            ([7], "running"),
+            ([4, 7], "running"),
+            ([1, 7], "failure"),
+            ([8], "skipped"),
         ]:
+            rerun_failed_ci.gha_commit_runs.cache_clear()
+            rerun_failed_ci.gha_finished_run_jobs.cache_clear()
             # Each run is on a page of its own, so that the outcome depends on every page.
             pages = [
-                {"workflow_runs": [{"id": r, "event": "pull_request" if r == 6 else "push"}]}
+                {
+                    "workflow_runs": [
+                        {
+                            "id": r,
+                            "event": "pull_request" if r == 6 else "push",
+                            "status": "in_progress" if r in statuses else "completed",
+                        }
+                    ]
+                }
                 for r in runs
             ]
             with (
@@ -6600,6 +6630,9 @@ class GhaMergeParentsLineTest(unittest.TestCase):
                     ),
                 ),
                 mock.patch.object(
+                    rerun_failed_ci, "gha_run", side_effect=lambda _repo, r: {"status": statuses[r]}
+                ),
+                mock.patch.object(
                     rerun_failed_ci, "gha_jobs", side_effect=lambda _repo, r, _which: jobs[r]
                 ),
             ):
@@ -6607,6 +6640,26 @@ class GhaMergeParentsLineTest(unittest.TestCase):
                     rerun_failed_ci.gha_commit_job_outcome("org/repo", 7, sha(1), "build"),
                     expected,
                 )
+
+    def test_outcome_requests(self) -> None:
+        """The outcomes of several jobs at a commit cost one request for each list."""
+        rerun_failed_ci.gha_commit_runs.cache_clear()
+        rerun_failed_ci.gha_finished_run_jobs.cache_clear()
+        pages = [{"workflow_runs": [{"id": 1, "event": "push", "status": "completed"}]}]
+        jobs = [
+            {"name": "build", "conclusion": "success"},
+            {"name": "lint", "conclusion": "failure"},
+        ]
+        with (
+            mock.patch.object(request_util, "gh_api", return_value=pages) as gh_api,
+            mock.patch.object(rerun_failed_ci, "gha_jobs", return_value=jobs) as gha_jobs,
+        ):
+            for job, expected in [("build", "success"), ("lint", "failure")]:
+                self.assertEqual(
+                    rerun_failed_ci.gha_commit_job_outcome("org/repo", 7, sha(1), job), expected
+                )
+        gh_api.assert_called_once()
+        gha_jobs.assert_called_once()
 
 
 class ErrorLineLastChangeTest(unittest.TestCase):
