@@ -2344,4 +2344,39 @@ case "${car_output}" in
   *) fail "agent_available, unknown agent: wrong output: ${car_output}" ;;
 esac
 
+## Tests that git_control_changed detects a change to `info/attributes` or to
+## a hook, even if `cksum` prints the same line for the new content as for the
+## old, as it does for "bskwkyvhmy" and "dojeqksyey".
+gcc_dir="${WORK_DIR}/gcc"
+git init -q -b main "${gcc_dir}"
+mkdir -p "${gcc_dir}/.git/info" "${gcc_dir}/.git/hooks"
+for gcc_file in info/attributes hooks/pre-commit; do
+  echo "bskwkyvhmy" > "${gcc_dir}/.git/${gcc_file}"
+  if ! (cd "${gcc_dir}" && git_control_record && ! git_control_changed); then
+    fail "git_control_changed reported a change when nothing changed"
+  fi
+  if ! (cd "${gcc_dir}" && git_control_record \
+    && echo "dojeqksyey" > ".git/${gcc_file}" && git_control_changed); then
+    fail "git_control_changed did not detect a change to ${gcc_file}"
+  fi
+done
+# Without a program that computes a digest, the function fails, rather than
+# omitting the digests.
+if gcc_output="$(
+  # shellcheck disable=SC2329 # Is called by git_control_files_state.
+  command() {
+    case "$*" in
+      (*sha256sum* | *shasum*) return 1 ;;
+      (*) return 0 ;;
+    esac
+  }
+  cd "${gcc_dir}" && git_control_files_state 2>&1
+)"; then
+  fail "git_control_files_state succeeded without a program that computes a digest"
+fi
+case "${gcc_output}" in
+  *"neither sha256sum nor shasum is installed") ;;
+  *) fail "git_control_files_state, no digest program: wrong output: ${gcc_output}" ;;
+esac
+
 echo "${SCRIPT_NAME}: OK"

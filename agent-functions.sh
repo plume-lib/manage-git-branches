@@ -1464,11 +1464,24 @@ git_config_unchanged() {
 ## Prints a summary of the repository's `info/attributes` file and of its
 ## hooks that are outside the working tree, which name commands that git
 ## runs, or choose among them.  The summary changes if any of them changes.
+## It contains SHA-256 digests, because an AI agent could forge a weaker
+## checksum, such as that of `cksum`.  Returns 1, after printing a
+## diagnostic, if neither `sha256sum` nor `shasum` is installed; also returns
+## 1 if it cannot read the attributes file or find the hooks.
 ## The current directory must be the top level of the working tree.
 git_control_files_state() {
+  # The positional parameters are the command that prints a digest.
+  if command -v sha256sum > /dev/null; then
+    set -- sha256sum
+  elif command -v shasum > /dev/null; then
+    set -- shasum -a 256
+  else
+    echo "${SCRIPT_NAME}: neither sha256sum nor shasum is installed" >&2
+    return 1
+  fi
   git_control_attributes="$(git rev-parse --path-format=absolute --git-path info/attributes)" || return 1
   if [ -f "${git_control_attributes}" ]; then
-    cksum < "${git_control_attributes}"
+    "$@" < "${git_control_attributes}" || return 1
   else
     echo "no ${git_control_attributes}"
   fi
@@ -1492,7 +1505,7 @@ git_control_files_state() {
       ;;
   esac
   # shellcheck disable=SC2016 # The inner shell expands ${link}.
-  find "${git_control_hooks}" \( -type f -exec cksum {} + \) \
+  find "${git_control_hooks}" \( -type f -exec "$@" {} + \) \
     -o \( -type l -exec sh -c 'for link; do printf "%s -> %s\n" "${link}" "$(readlink -- "${link}")"; done' sh {} + \) \
     -o -print | sort
 }
