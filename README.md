@@ -166,7 +166,9 @@ The commands are:
   change only the files that the output names, other than the hooks'
   configuration; it asks the agent up to 3 times, and then commits the
   merge.  `--no-llm` turns off the agent;
-  `--llm`, `--claude` (the default), and `--codex` turn it on.
+  `--llm`, `--claude` (the default), and `--codex` turn it on.  Running the
+  agent requires `sha256sum` or `shasum`, with which the script checks that
+  the agent did not change git's attributes or hooks.
 
   If the agent fails without changing anything, as when its service is
   briefly unavailable, `git-push-to` runs it again, up to 2 more times (see

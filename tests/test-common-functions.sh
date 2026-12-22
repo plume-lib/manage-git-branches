@@ -2369,6 +2369,27 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
   chmod u+r "${gcc_dir}/.git/hooks/pre-commit"
 fi
+# Without `sha256sum`, the function uses `shasum`, whose digests are the same.
+if command -v sha256sum > /dev/null && command -v shasum > /dev/null; then
+  gcc_sha256sum_state="$(cd "${gcc_dir}" && git_control_files_state)" \
+    || fail "git_control_files_state failed with sha256sum"
+  gcc_shasum_state="$(
+    # git_control_files_state calls this function.
+    # shellcheck disable=SC2329
+    command() {
+      [ "$*" != "-v sha256sum" ]
+    }
+    # If git_control_files_state chooses `sha256sum` anyway, this function
+    # makes git_control_files_state fail.
+    # shellcheck disable=SC2329
+    sha256sum() {
+      return 1
+    }
+    cd "${gcc_dir}" && git_control_files_state
+  )" || fail "git_control_files_state failed with shasum"
+  [ "${gcc_shasum_state}" = "${gcc_sha256sum_state}" ] \
+    || fail "git_control_files_state: printed [${gcc_shasum_state}] with shasum, but [${gcc_sha256sum_state}] with sha256sum"
+fi
 # Without a program that computes a digest, the function fails, rather than
 # omitting the digests.
 if gcc_output="$(
