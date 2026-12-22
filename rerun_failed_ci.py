@@ -484,13 +484,17 @@ pull request, and the job's error names a file, then after the job's line and an
 "    first test failure: " line it prints a line if one of the pull request's own commits
 that change the file undid the change of an earlier such commit:  the later commit
 removes exactly the lines that the earlier one adds to the file, and adds exactly the
-lines that the earlier one removes, regardless of their positions.  The line is
+lines that the earlier one removes, next to the same unchanged lines, regardless of line
+numbers.  This command disregards a change that contains no letter or digit, such as a
+change to a blank line, and a later commit whose change the job's commit does not fully
+contain, as when a third commit restored the fix.  The line is
 "    commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", as in
 "    commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
 Signature Checker errors) to src/A.java".  The pull request's own commits that change
 the file are those that the job's commit (for a merge that the job built, the head
-commit) descends from, that the base commit does not hold, and that are not merges, as
-`git log BASE..COMMIT -- FILE` lists them, in the repository of the current directory.
+commit) descends from through first parents, that the base commit does not hold, and that
+are not merges, as `git log --first-parent --no-merges BASE..COMMIT -- FILE` lists them,
+in the repository of the current directory.
 This command examines the latest UNDONE_CHANGE_COMMITS of them, and names the latest
 later commit that undid a change.
 
@@ -4490,7 +4494,9 @@ class SourceLocation(NamedTuple):
         return cls(match["file"], int(line["line"])) if line else None
 
 
-def git_output(args: list[str], stdin: str = "") -> str | None:
+def git_output(
+    args: list[str], stdin: str = "", *, keep_carriage_returns: bool = False
+) -> str | None:
     """Return the standard output of git, run in the current directory with arguments `args`.
 
     git neither prompts for credentials nor fetches an object that a partial clone lacks.
@@ -4498,6 +4504,9 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
     Args:
         args: a list of arguments of git, such as ["rev-parse", "HEAD"].
         stdin: the text that git reads from its standard input.
+        keep_carriage_returns: True if the result contains each carriage return that git
+            writes.  If False, the result contains a newline in place of each pair of
+            a carriage return and a newline, and in place of each other carriage return.
 
     Returns:
         The standard output, or None if git cannot be run, exits with a nonzero status,
@@ -4506,17 +4515,20 @@ def git_output(args: list[str], stdin: str = "") -> str | None:
     try:
         result = subprocess.run(
             ["git", *args],
-            input=stdin,
+            input=stdin.encode(),
             capture_output=True,
             check=False,
-            encoding="utf-8",
-            errors="replace",
             timeout=GIT_TIMEOUT,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return result.stdout if result.returncode == 0 else None
+    if result.returncode != 0:
+        return None
+    output = result.stdout.decode("utf-8", errors="replace")
+    if keep_carriage_returns:
+        return output
+    return output.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
@@ -4880,35 +4892,103 @@ def error_line_last_change(
 UNDONE_CHANGE_COMMITS = 100
 
 
-def line_changes(top_level: str, commit: str, path: str) -> tuple[list[str], list[str]] | None:
-    """Return the lines that `commit` removes from and adds to file `path`.
+class FileChange(NamedTuple):
+    """The difference between two versions of a file, as a list of hunks.
 
-    Args:
-        top_level: the top-level directory of the repository's working tree, such as
-            "/home/me/repo".
-        commit: the full hash of a commit that has one parent, such as "d3cf9464bf...".
-        path: the name of a file, relative to `top_level`, such as "src/A.java".
+    A hunk is a group of nearby changed lines, with one unchanged line of context before
+    the group and one after it.
 
-    Returns:
-        The removed lines and the added lines, each sorted, without their "-" or "+"
-        prefix, as in (["a2"], ["a2 changed"]); or None if git fails.
+    Attributes:
+        before: for each hunk, the lines of the hunk in the old version, including the
+            context, as in [["a1", "a2", "a3"]].
+        after: for each hunk, the lines of the hunk in the new version, including the
+            context, as in [["a1", "a2 changed", "a3"]].
+        removed: the lines that only the old version contains, without context, each with
+            its number of occurrences, as in Counter({"a2": 1}).
+        added: the lines that only the new version contains, without context, each with
+            its number of occurrences, as in Counter({"a2 changed": 1}).
     """
-    diff = git_output(
-        [
-            *("-C", top_level, "diff", "--no-color", "--no-ext-diff", "-U0"),
-            *(f"{commit}^", commit, "--", path),
-        ]
-    )
-    if diff is None:
-        return None
-    removed = []
-    added = []
-    for line in diff.splitlines():
-        if line.startswith("-") and not line.startswith("--- "):
-            removed.append(line[1:])
-        elif line.startswith("+") and not line.startswith("+++ "):
-            added.append(line[1:])
-    return sorted(removed), sorted(added)
+
+    before: list[list[str]]
+    after: list[list[str]]
+    removed: collections.Counter[str]
+    added: collections.Counter[str]
+
+    @staticmethod
+    def between(top_level: str, old: str, new: str, path: str) -> FileChange | None:
+        """Return the change from commit `old` to commit `new` of file `path`.
+
+        Args:
+            top_level: the top-level directory of a repository's working tree, such as
+                "/home/me/repo".
+            old: a commit, such as "d3cf9464bf..." or "d3cf9464bf...^".
+            new: another commit, such as "95251ff41f...".
+            path: the name of a file, relative to `top_level`, such as "src/A.java".
+
+        Returns:
+            The change, which has no hunks if the versions are the same; or None if git
+            fails.
+        """
+        diff = git_output(
+            [
+                *("-C", top_level, "--literal-pathspecs", "diff", "--no-color"),
+                *("--no-ext-diff", "-U1", old, new, "--", path),
+            ],
+            keep_carriage_returns=True,
+        )
+        if diff is None:
+            return None
+        change = FileChange([], [], collections.Counter(), collections.Counter())
+        # str.splitlines would also split at a form feed or a carriage return within a line.
+        for line in diff.removesuffix("\n").split("\n"):
+            if line.startswith("@@ "):
+                change.before.append([])
+                change.after.append([])
+            elif not change.before or line.startswith("\\"):
+                # The line is in the header, such as "--- a/src/A.java", or it is
+                # "\ No newline at end of file".
+                continue
+            elif line.startswith("-"):
+                change.before[-1].append(line[1:])
+                change.removed[line[1:]] += 1
+            elif line.startswith("+"):
+                change.after[-1].append(line[1:])
+                change.added[line[1:]] += 1
+            else:
+                change.before[-1].append(line[1:])
+                change.after[-1].append(line[1:])
+        return change
+
+    def undoes(self, earlier: FileChange) -> bool:
+        """Return True if this change is the inverse of `earlier`.
+
+        Args:
+            earlier: another change to the same file.
+
+        Returns:
+            True if each hunk of this change replaces the text that the corresponding hunk
+            of `earlier` produced by the text that the hunk of `earlier` replaced, including
+            the context, regardless of line numbers.  False if no changed line contains a
+            letter or a digit, because changes to blank lines and punctuation, such as "}",
+            can be inverses by coincidence.
+        """
+        return (
+            self.before == earlier.after
+            and self.after == earlier.before
+            and any(c.isalnum() for line in (*self.removed, *self.added) for c in line)
+        )
+
+    def includes(self, other: FileChange) -> bool:
+        """Return True if this change removes and adds every line that `other` does.
+
+        Args:
+            other: another change to the same file.
+
+        Returns:
+            True if this change removes each line at least as many times as `other` removes
+            the line, and adds each line at least as many times as `other` adds the line.
+        """
+        return other.removed <= self.removed and other.added <= self.added
 
 
 def undone_change_line(
@@ -4917,16 +4997,18 @@ def undone_change_line(
     """Return the line that says that a commit of a pull request undid an earlier one's change.
 
     The commits are the pull request's own commits that change the file of `error`: those
-    that `commit` descends from, that the base commit does not hold, and that are not
-    merges, as `git log BASE..COMMIT -- FILE` lists them.  A later commit undid an earlier
-    commit's change if the later commit removes exactly the lines that the earlier one
-    adds to the file and adds exactly the lines that the earlier one removes, regardless
-    of their positions, as when a commit reverts a fix of an error that a type-checker
-    reported.  Such a fix can be on a line other than the error's own, as when a fix
-    changes the type of a formal parameter to fix an error at a use of the parameter, so
-    error_line_last_change does not name it.  This examines the UNDONE_CHANGE_COMMITS
-    latest commits, and it names the latest later commit that undid a change, and the
-    latest earlier commit whose change that commit undid.
+    that `commit` descends from through first parents, that the base commit does not hold,
+    and that are not merges, as `git log --first-parent --no-merges BASE..COMMIT -- FILE`
+    lists them.  A later commit undid an earlier commit's change if FileChange.undoes
+    returns True for the two commits' changes to the file, as when a commit reverts a fix
+    of an error that a type-checker reported.  Such a fix can be on a line other than the
+    error's own, as when a fix changes the type of a formal parameter to fix an error at a
+    use of the parameter, so error_line_last_change does not name it.
+
+    This disregards a later commit if `commit` does not contain all of the later commit's
+    change, as when a third commit restored the fix.  This examines the
+    UNDONE_CHANGE_COMMITS latest commits, and it names the latest later commit that undid a
+    change, and the latest earlier commit whose change that commit undid.
 
     Args:
         error: a compiler's diagnostic, as compiler_error returns it, such as
@@ -4963,28 +5045,36 @@ def undone_change_line(
     top_level = top_level.strip()
     log = git_output(
         [
-            *("-C", top_level, "log", "--no-show-signature", "--no-merges", "--no-color"),
-            *(f"-n{UNDONE_CHANGE_COMMITS}", "--format=%H%x00%s", f"{base}..{commit}"),
-            *("--", path),
-        ]
+            *("-C", top_level, "--literal-pathspecs", "log", "--no-show-signature"),
+            *("--first-parent", "--no-merges", "--no-color", f"-n{UNDONE_CHANGE_COMMITS}"),
+            *("--format=%H%x00%s", f"{base}..{commit}", "--", path),
+        ],
+        keep_carriage_returns=True,
     )
     if not log:
         return None
-    # The commits, latest first, each with its subject and the lines that it changes.
-    commits: list[tuple[str, str, tuple[list[str], list[str]]]] = []
-    for entry in log.splitlines():
+    # The commits, latest first, each with its subject and its change to the file.
+    commits: list[tuple[str, str, FileChange]] = []
+    for entry in log.removesuffix("\n").split("\n"):
         hash_, _, subject = entry.partition("\0")
-        changes = line_changes(top_level, hash_, path)
-        if changes is None:
+        change = FileChange.between(top_level, f"{hash_}^", hash_, path)
+        if change is None:
             return None
-        commits.append((hash_, subject, changes))
-    for i, (later, later_subject, (removed, added)) in enumerate(commits):
-        for earlier, earlier_subject, earlier_changes in commits[i + 1 :]:
-            if (removed or added) and earlier_changes == (added, removed):
-                return (
-                    f"commit {later[:10]} ({later_subject}) undid the change of commit"
-                    f" {earlier[:10]} ({earlier_subject}) to {path}"
-                )
+        commits.append((hash_, subject, change))
+    for i, (later, later_subject, later_change) in enumerate(commits):
+        for earlier, earlier_subject, earlier_change in commits[i + 1 :]:
+            if not later_change.undoes(earlier_change):
+                continue
+            change_since = FileChange.between(top_level, f"{later}^", commit, path)
+            if change_since is None:
+                return None
+            if not change_since.includes(later_change):
+                # A commit after `later` changed the lines again.
+                break
+            return (
+                f"commit {later[:10]} ({later_subject}) undid the change of commit"
+                f" {earlier[:10]} ({earlier_subject}) to {path}"
+            )
     return None
 
 
