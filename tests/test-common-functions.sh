@@ -1135,6 +1135,31 @@ if ! (cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}"
   fail "working_tree_changes without a snapshot did not report a new hard link"
 fi
 
+## Tests that working_tree_changes and hook_fix_untracked_changes report a file
+## that has the content and modification time that it had, if a file of the
+## working tree became a hard link to it, because a later write to the link
+## would change the file.  "linked" has a hard link outside the working tree
+## before linked_files_snapshot runs, and then "permitted" becomes another.
+ltf_dir="${WORK_DIR}/ltf"
+ltf_marker="${WORK_DIR}/ltf-marker"
+git init -q -b main "${ltf_dir}"
+echo "content" > "${ltf_dir}/linked"
+ln "${ltf_dir}/linked" "${WORK_DIR}/ltf-link"
+echo "old" > "${ltf_dir}/permitted"
+: > "${ltf_marker}"
+wait_for_later_time "${ltf_marker}" "${ltf_dir}" || fail "wait_for_later_time failed in ${ltf_dir}"
+ltf_paths="$(cd "${ltf_dir}" && working_tree_paths)"
+(cd "${ltf_dir}" && linked_files_snapshot "${ltf_marker}.linked") || fail "linked_files_snapshot failed"
+ln -f "${ltf_dir}/linked" "${ltf_dir}/permitted"
+ltf_actual="$(cd "${ltf_dir}" && echo permitted | working_tree_changes "${ltf_paths}" "${ltf_marker}")"
+if [ "${ltf_actual}" != "changed a file: linked" ]; then
+  fail "working_tree_changes, after a permitted file became a hard link: ${ltf_actual}"
+fi
+ltf_actual="$(cd "${ltf_dir}" && hook_fix_untracked_changes "${ltf_marker}" | LC_ALL=C sort)"
+if [ "${ltf_actual}" != "$(printf '%s\n' linked permitted)" ]; then
+  fail "hook_fix_untracked_changes, after a file became a hard link: ${ltf_actual}"
+fi
+
 ## Usage: hum_commit DIRECTORY FILE MESSAGE
 ## Writes MESSAGE to FILE in DIRECTORY and commits it with that message.
 hum_commit() {

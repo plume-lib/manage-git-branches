@@ -1497,6 +1497,12 @@ linked_files_snapshot() {
 ## of only the inode number means that the pathname now names a different
 ## file, so a later write to another link to that file would change it.
 ##
+## This function does not print a file if another pathname of the working tree
+## became a hard link to it after MARKER was last modified, because a later
+## write to that pathname, which an AI agent might be permitted to change,
+## would change the file.  It does not detect such a pathname that contains a
+## newline or a backslash, which `file_states` omits.
+##
 ## This function does not detect a change to an extended attribute, or to an
 ## entry of an access control list (ACL) that the file already had:  it
 ## prints the pathname of a file that changed in only such a way.
@@ -1506,8 +1512,18 @@ unchanged_linked_files() {
   fi
   file_states -cnewer "$1" | LC_ALL=C awk '
     NR == FNR { before[$0] = 1; next }
-    $0 in before { same[substr($0, index($0, " ./") + 1)]++ }
-    END { for (file in same) if (same[file] == 3) print file }' "$1.linked" -
+    { file = substr($0, index($0, " ./") + 1) }
+    $0 in before { same[file]++ }
+    # A line "INODE TIME FILE".  A line "DIGEST  FILE" has two spaces.
+    /^[0-9]+ [^ ]/ {
+      if ($0 in before) inode[file] = $1
+      else new_link[$1] = 1
+    }
+    END {
+      for (file in same) {
+        if (same[file] == 3 && !(inode[file] in new_link)) print file
+      }
+    }' "$1.linked" -
 }
 
 ## Usage: working_tree_changes PATHS MARKER
