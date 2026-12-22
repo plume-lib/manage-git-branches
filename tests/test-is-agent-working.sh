@@ -285,6 +285,29 @@ done
 tool_call "${now}" "ls a-b${workdir}/one x/-C${workdir}/one" > "${transcript}"
 check "--recent, longer names that contain the name" 1 '' --recent 10 "${workdir}/one"
 
+# The working tree can be the home directory itself.
+git init -q -b main "${workdir}/home"
+# shellcheck disable=SC2016
+for command in 'echo x >> ~/.bashrc' 'cd ~' 'cp x --target-directory=~/bin' \
+  'ls $HOME' 'ls \"${HOME}\"/bin'; do
+  tool_call "${now}" "${command}" > "${transcript}"
+  check "--recent, home directory: ${command}" 5 "${agent_pid} claude" --recent 10 "${workdir}/home"
+done
+# shellcheck disable=SC2016
+tool_call "${now}" '[[ $x =~ ^a ]]; git show HEAD~; ls ~other $HOMEPAGE' > "${transcript}"
+check "--recent, text that resembles the home directory" 1 '' --recent 10 "${workdir}/home"
+
+# A session that crashed leaves its record, and a later session with another
+# configuration directory can have the same process id.  The search reads
+# .claude before .claude-x.
+mkdir -p "${workdir}/home/.claude/sessions" "${workdir}/home/.claude/projects/p"
+printf '{"pid":%s,"sessionId":"session-0"}\n' "${agent_pid}" \
+  > "${workdir}/home/.claude/sessions/${agent_pid}.json"
+tool_call 2020-01-01T00:00:00.000Z 'ls' > "${workdir}/home/.claude/projects/p/session-0.jsonl"
+tool_call "${now}" "touch ${workdir}/one/file" > "${transcript}"
+check "--recent, two records for one process id" 5 "${agent_pid} claude" --recent 10 "${workdir}/one"
+mv "${workdir}/home/.claude" "${workdir}/old-config"
+
 # A tool call can name a file by a pathname relative to the shell's directory.
 for cwd in one one/sub; do
   tool_call "${now}" 'touch file' "${workdir}/${cwd}" > "${transcript}"
@@ -297,11 +320,12 @@ done
 tool_call 2020-01-01T00:00:00.000Z 'touch file' "${workdir}/one" > "${transcript}"
 check "--recent, old tool call in one" 1 '' --recent 10 "${workdir}/one"
 
-# A process can have an empty name.
+# A process can have an empty name, or one that is not valid UTF-8.
 printf '%s\n' "999999999 $(id -u) 1 S " > "${workdir}/extra-ps-lines"
+printf '%s \377\n' "999999998 $(id -u) 1 S" >> "${workdir}/extra-ps-lines"
 EXTRA_PS_LINES="${workdir}/extra-ps-lines"
 export EXTRA_PS_LINES
-check "--recent, process with an empty name" 1 '' --recent 10 "${workdir}/one"
+check "--recent, processes with odd names" 1 '' --recent 10 "${workdir}/one"
 unset EXTRA_PS_LINES
 
 # A session that exits during the search is not working anywhere.
