@@ -927,7 +927,11 @@ agent_todo_entries_only() {
 ##    `agent_rerun_advice`), and RERUN is "merge" and the entry is about the
 ##    merge in progress in the working tree, or RERUN is "build" and the
 ##    entry is about a failed build of the working tree, as when the script
-##    is about to write a newer entry or to run the agent again.
+##    is about to write a newer entry or to run the agent again; or
+##  * RERUN is "parallel", which says that the current branch and its upstream
+##    branch have no parallel work that conflicts, and the entry is about
+##    such work on the current branch in the working tree, as
+##    `refuse_conflicting_parallel_work` writes.
 ## An entry is about the working tree if it names the working tree's top
 ## level.  Each other entry is kept:  one with a heading of another form, such
 ## as one that a person wrote; one of another kind, such as an entry of
@@ -976,6 +980,10 @@ prune_agent_todo() {
 "
   done
   prune_merge_head="$(git rev-parse --verify --quiet MERGE_HEAD)" || prune_merge_head=''
+  prune_branch=''
+  if [ "${prune_rerun}" = parallel ]; then
+    prune_branch="$(current_branch)" || prune_branch=''
+  fi
   # A copy of the file, which awk reads, and awk's output are written in the
   # git directory, which is outside the working tree.  The copy also shows
   # whether the file changed while awk read the copy.
@@ -999,6 +1007,7 @@ prune_agent_todo() {
   # way, awk or the shell prints the cause.
   if ! PRUNE_DIRS="${prune_dirs}" PRUNE_CD_PREFIXES="${prune_prefixes}" \
     PRUNE_MERGE_HEAD="${prune_merge_head}" PRUNE_BUILT="${prune_built}" \
+    PRUNE_PARALLEL_BRANCH="${prune_branch}" \
     PRUNE_RERUN="${prune_rerun}" PRUNE_RERUN_END="${agent_rerun_advice_end}" \
     awk -f "${SCRIPT_DIR}/prune-agent-todo.awk" < "${prune_old}" > "${prune_output}" \
     || ! prune_counts="$(head -n 1 "${prune_output}")" || [ -z "${prune_counts}" ]; then
