@@ -9997,10 +9997,7 @@ class DefaultBranchTest(RerunTestCase):
     """
 
     ERROR = "src/A.java:12: error: cannot find symbol"
-    SAME_WAY = (
-        "    on main, the latest {job} failed the same way (commit 101010101, 2026-12-20), so the"
-        " change under test probably did not cause the failure\n"
-    )
+    SAME_WAY = "    on main, the latest {job} failed the same way (commit 101010101, 2026-12-20)\n"
 
     def setUp(self) -> None:
         """Serve build 500 and workflow 4, in each of which a job failed."""
@@ -10136,6 +10133,7 @@ class DefaultBranchTest(RerunTestCase):
              "e: src/A.kt: (10, 7): Unresolved reference: foo"),
             ("[ERROR] /r/src/A.java:[12,5] cannot find symbol",
              "[ERROR] /r/src/A.java:[9,13] cannot find symbol"),
+            ("bin/tool:12: error: Incompatible types", "bin/tool:9: error: Incompatible types"),
         ]:  # fmt: skip
             with self.subTest(error=error):
                 self.serve_failure(error)
@@ -10197,6 +10195,24 @@ Execution failed for task ':typecheck'.
             "    on main, the latest a failed, possibly in the same way (commit 101010101,"
             " 2026-12-20)\n",
             self.outputs()["a"],
+        )
+
+    def test_circleci_timeout_on_main(self) -> None:
+        """A job that ran longer than its time limit failed differently than one that did not."""
+        self.serve_failure("Test failed")
+        self.serve_main(("timedout", ""))
+        self.assertIn(
+            "    on main, the latest job41 failed in a different way (commit 101010101,"
+            " 2026-12-20)\n",
+            self.outputs()["job41"],
+        )
+        # The examined job timed out too.
+        self.server.circleci_jobs(4, [(41, "timedout")])
+        self.assertIn(
+            "  job41: timed out, not transient\n"
+            "    on main, the latest job41 failed, possibly in the same way (commit 101010101,"
+            " 2026-12-20)\n",
+            self.outputs()["job41"],
         )
 
     def test_unreadable_log_on_main(self) -> None:

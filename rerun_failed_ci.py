@@ -620,17 +620,18 @@ compares the two failures, as for the note "; same failure as JOB in BUILD" belo
 ignoring line numbers, because the two jobs built different commits.  The line says
 "failed the same way", "failed in a different way", or, if the two failures look the same
 but this command extracted no specific cause (such as a compiler's error or a failed
-test) from the logs, "failed, possibly in the same way".  The line says just "failed" if
-the log of the job there cannot be read.  After "failed
-the same way" and the parenthetical, the line ends with ", so the change under test
-probably did not cause the failure", as in "    on master, the latest systemTest_jdk25
-failed the same way (commit 6acf662bd, 2026-12-19), so the change under test probably
-did not cause the failure".  The default branch might have been fixed after CI tested
-the change.  So if the job succeeded there, but the latest failure among those builds
-or pipelines was the same, the line ends with that failure, as in "    on master, the
-latest systemTest_jdk25 succeeded (commit 6b49d9dd6, 2026-12-22), but it failed the same
-way at commit 6acf662bd (2026-12-19)".  For a GitHub Actions job, this command does not
-compare the failures.
+test) from the logs, "failed, possibly in the same way", as in "    on master, the latest
+systemTest_jdk25 failed the same way (commit 6acf662bd, 2026-12-19)".  The line says just
+"failed" if the log of the job there cannot be read.  A job that failed the same way on
+the default branch does not show that the change under test is correct:  the comparison
+covers only what this command extracts from each log, such as the first compiler's error,
+so the change can cause another failure of the job; and if the change has landed, then
+the build of the default branch can contain it.  The default branch might have been fixed
+after CI tested the change.  So if the job succeeded there, but the latest failure among
+those builds or pipelines was the same, the line ends with that failure, as in
+"    on master, the latest systemTest_jdk25 succeeded (commit 6b49d9dd6, 2026-12-22), but
+it failed the same way at commit 6acf662bd (2026-12-19)".  For a GitHub Actions job, this
+command does not compare the failures.
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
@@ -1059,9 +1060,10 @@ IDENTITY_HASH_CODE_RE = re.compile(r"@[0-9a-f]{5,8}\b")
 # the text just before them, which is group "prefix".  The position is in one of the forms
 # "A.java:12", "a.c:3:5", "A.java:[12,5]" (from Maven), "A.kt: (3, 5)" (from older versions
 # of the Kotlin compiler), or "line 12 column 5" (from a report of the Checker Framework's
-# crash).
+# crash).  If the file name has no extension, the regex requires a colon after the position,
+# as in "bin/tool:12: error: ...", so that it does not match a value, as in "expected:5".
 SOURCE_POSITION_RE = re.compile(
-    r"(?P<prefix>\.\w+:|\bline )"
+    r"(?P<prefix>\.\w+:|[^\s:]:(?=\d+(?::\d+)?:)|\bline )"
     r"(?:\d+(?::\d+| column \d+)?\b|\[\d+,\d+\]| \(\d+, \d+\))"
 )
 # The greatest length of an identity hash code, as in "@3c918156".
@@ -6793,10 +6795,9 @@ class Rerunner:
         raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
         runs of the merge's parents: " and the failure.  If `compare_default_branch` returns
         a line, it follows, after "    ", as in "    on master, the latest systemTest_jdk25
-        failed the same way (commit 6acf662bd, 2026-12-19), so the change under test
-        probably did not cause the failure".  If `compare_default_branch` raises one of
-        request_util.REQUEST_ERRORS, the line is instead "    cannot read the job's results
-        on the default branch: " and the failure.
+        failed the same way (commit 6acf662bd, 2026-12-19)".  If `compare_default_branch`
+        raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
+        job's results on the default branch: " and the failure.
 
         If `commit` is not None and undone_change_line returns a line for
         examination.error, `commit`, and the base commit (the commit that
@@ -7655,6 +7656,7 @@ class Rerunner:
                     self.report_real_failure(
                         job["name"],
                         examination,
+                        timed_out=job["status"] == "timedout",
                         commit=details.get("vcs_revision"),
                         clone_log=log,
                         compare_default_branch=functools.partial(
@@ -9678,7 +9680,7 @@ def circleci_branch_job_results(
                 except request_util.REQUEST_ERRORS:
                     outcome = "failed"
                 else:
-                    outcome = failure.compared_outcome(log)
+                    outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
             if outcome is not None:
                 yield BranchJobResult(
                     outcome,
@@ -10173,18 +10175,15 @@ def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResu
 
     Returns:
         The line of the latest result, as BranchJobResult.latest_line returns it.  If
-        that job failed the same way, then ", so the change under test probably did not
-        cause the failure" follows.  If that job succeeded, but the latest one that did
-        not succeed failed the same way, then ", but it failed the same way at commit SHA
-        (DATE)" follows.  The text does not say that a later commit fixed the failure,
-        because the job might be flaky.  None if `results` is empty.
+        that job succeeded, but the latest one that did not succeed failed the same way,
+        then ", but it failed the same way at commit SHA (DATE)" follows.  The text does
+        not say that a later commit fixed the failure, because the job might be flaky.
+        None if `results` is empty.
     """
     latest = next(results, None)
     if latest is None:
         return None
     line = latest.latest_line(branch, job)
-    if latest.outcome == FAILED_THE_SAME_WAY:
-        return f"{line}, so the change under test probably did not cause the failure"
     if latest.outcome == "succeeded":
         try:
             failed = next((r for r in results if r.outcome != "succeeded"), None)
