@@ -1071,6 +1071,54 @@ if [ ! -L "${WORK_DIR}/wflt/symlink/.manage-git-branches-time-probe" ]; then
   fail "wait_for_later_time removed an existing symbolic link whose name is the probe's"
 fi
 
+## Tests that working_tree_changes and hook_fix_untracked_changes do not
+## report a file merely because its number of hard links changed.  Each file
+## of the working tree but "single" has a hard link outside the working tree
+## before linked_files_snapshot runs.
+lfs_dir="${WORK_DIR}/lfs"
+lfs_marker="${WORK_DIR}/lfs-marker"
+mkdir "${WORK_DIR}/lfs-links"
+git init -q -b main "${lfs_dir}"
+for lfs_file in same unlinked 'blank  name' edited backdated mode replaced symlinked single; do
+  echo "old" > "${lfs_dir}/${lfs_file}"
+  if [ "${lfs_file}" != single ]; then
+    ln "${lfs_dir}/${lfs_file}" "${WORK_DIR}/lfs-links/${lfs_file}"
+  fi
+done
+: > "${lfs_marker}"
+wait_for_later_time "${lfs_marker}" "${lfs_dir}" || fail "wait_for_later_time failed in ${lfs_dir}"
+lfs_paths="$(cd "${lfs_dir}" && working_tree_paths)"
+(cd "${lfs_dir}" && linked_files_snapshot "${lfs_marker}.linked") || fail "linked_files_snapshot failed"
+# Only the number of links of these files changes.
+ln "${lfs_dir}/same" "${WORK_DIR}/lfs-links/same2"
+ln "${lfs_dir}/blank  name" "${WORK_DIR}/lfs-links/blank2"
+rm "${WORK_DIR}/lfs-links/unlinked"
+# These files change in other ways.
+echo "new" > "${lfs_dir}/edited"
+echo "new" > "${lfs_dir}/backdated"
+touch -t 200001010000 "${lfs_dir}/backdated"
+chmod u+x "${lfs_dir}/mode"
+echo "new" > "${WORK_DIR}/lfs-links/other"
+touch -t 200001010000 "${WORK_DIR}/lfs-links/other"
+ln -f "${WORK_DIR}/lfs-links/other" "${lfs_dir}/replaced"
+ln -sf "${WORK_DIR}/lfs-links/symlinked" "${lfs_dir}/symlinked"
+echo "new" > "${lfs_dir}/single"
+lfs_goal="$(printf '%s\n' backdated edited mode replaced single symlinked)"
+lfs_actual="$(cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
+if [ "${lfs_actual}" != "$(printf '%s\n' "${lfs_goal}" | sed -e 's/^/changed a file: /')" ]; then
+  fail "working_tree_changes, after changes to hard links: ${lfs_actual}"
+fi
+lfs_actual="$(cd "${lfs_dir}" && hook_fix_untracked_changes "${lfs_marker}" | LC_ALL=C sort)"
+if [ "${lfs_actual}" != "${lfs_goal}" ]; then
+  fail "hook_fix_untracked_changes, after changes to hard links: ${lfs_actual}"
+fi
+# Without a snapshot, each file whose status changed is reported.
+rm "${lfs_marker}.linked"
+if ! (cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}") \
+  | grep -q -F -x 'changed a file: same'; then
+  fail "working_tree_changes without a snapshot did not report a new hard link"
+fi
+
 ## Usage: hum_commit DIRECTORY FILE MESSAGE
 ## Writes MESSAGE to FILE in DIRECTORY and commits it with that message.
 hum_commit() {
