@@ -45,10 +45,12 @@
 #    `git-push-to`, under "Asking an AI agent"),
 #  * stop, noting the problem in AGENT-TODO.md, if the current branch and its
 #    upstream branch each have commits of their own that the other lacks,
-#    other than merges and commits of the upstream repository's default
-#    branch, and merging them would have conflicts:  two people or sessions
-#    probably changed the branch in parallel, and combining their work takes
-#    a person's judgment rather than an AI agent's resolution of conflicts,
+#    other than merges and the commits that merges of other branches brought
+#    in, and merging them would have conflicts that `git rerere` does not
+#    resolve:  two people or sessions probably changed the branch in
+#    parallel, and combining their work takes a person's judgment rather than
+#    an AI agent's resolution of conflicts (a later run that finds no such
+#    conflict deletes the entry of AGENT-TODO.md),
 #  * pull the current branch from its upstream branch,
 #  * merge the upstream repository's default branch into the current branch,
 #    first merging the final version of each pull request that landed in it

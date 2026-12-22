@@ -17,11 +17,16 @@
 #                     tree, as a full hash, or empty if none is
 #   PRUNE_BUILT       1 if the working tree's HEAD was just built
 #                     successfully, and 0 otherwise
+#   PRUNE_PARALLEL_BRANCH
+#                     the branch, such as "feature", whose entries about
+#                     parallel work in the working tree to remove, or empty to
+#                     remove no such entry
 #   PRUNE_RERUN       "merge" to remove also each entry about the merge in
 #                     progress in the working tree, and "build" to remove
 #                     also each entry about a failed build of the working
 #                     tree, that says that running the script again
-#                     suffices; empty otherwise
+#                     suffices; any other value, such as the empty string,
+#                     removes neither
 #   PRUNE_RERUN_END   the end of a line that says that running the script
 #                     again suffices, as `agent_rerun_advice` writes it, such
 #                     as ", so no person needs to."
@@ -36,14 +41,19 @@
 BEGIN {
   merge_head = ENVIRON["PRUNE_MERGE_HEAD"]
   built = ENVIRON["PRUNE_BUILT"]
+  parallel_branch = ENVIRON["PRUNE_PARALLEL_BRANCH"]
   rerun = ENVIRON["PRUNE_RERUN"]
   rerun_end = ENVIRON["PRUNE_RERUN_END"]
   dir_count = split(ENVIRON["PRUNE_DIRS"], dirs, "\n")
   prefix_count = split(ENVIRON["PRUNE_CD_PREFIXES"], prefixes, "\n")
   merge_start = "The merge of commit "
   merge_middle = " is in progress in "
+  # The start of the paragraph that `refuse_conflicting_parallel_work` writes:
+  # "Parallel work on branch BRANCH is in DIRECTORY:  ".
+  parallel_start = "Parallel work on branch "
   # The end of the last line of the paragraph that `merge_in_progress_note`
-  # prints, in each of its forms.
+  # prints, in each of its forms, and of the paragraph that
+  # `refuse_conflicting_parallel_work` writes.
   merge_end = "; then delete this entry."
   # The start of the line that `merge_build_note` writes to name the working
   # tree whose build failed:  "The build failed in DIRECTORY."
@@ -127,13 +137,14 @@ function is_working_tree(directory, i) {
 # Returns 1 if the entry in entry_lines has a line that no script of
 # manage-git-branches writes, as when a person added a note after its
 # command, and 0 otherwise.  A script writes, after the heading, blank lines,
-# paragraphs that start as `merge_in_progress_note` starts its paragraph,
+# paragraphs that start as `merge_in_progress_note` or
+# `refuse_conflicting_parallel_work` starts its paragraph,
 # lines that name the working tree whose build failed and lines that say
 # that running the script again suffices, as `merge_build_note` writes them,
 # lines that name the saved output of a failed build, lines that introduce
 # the command of one of several sessions, and code blocks that start with
-# "```sh".  A line that a person added to the paragraph of
-# `merge_in_progress_note`, before its last line, is not recognized.
+# "```sh".  A line that a person added to such a paragraph, before its last
+# line, is not recognized.
 function has_added_text(i, line, in_note, in_code) {
   in_note = 0
   in_code = 0
@@ -149,7 +160,7 @@ function has_added_text(i, line, in_note, in_code) {
       if (ends_with(line, merge_end)) {
         in_note = 0
       }
-    } else if (starts_with(line, merge_start)) {
+    } else if (starts_with(line, merge_start) || starts_with(line, parallel_start)) {
       in_note = 1
     } else if (line == "```sh") {
       in_code = 1
@@ -157,6 +168,19 @@ function has_added_text(i, line, in_note, in_code) {
       || is_rerun_advice(line)) {
       continue
     } else if (line !~ session_re) {
+      return 1
+    }
+  }
+  return 0
+}
+
+# Returns 1 if LINE starts the paragraph that
+# `refuse_conflicting_parallel_work` writes about parallel work on
+# ${PRUNE_PARALLEL_BRANCH} in the working tree, and 0 otherwise.
+function is_parallel_work(line, i) {
+  for (i = 1; i <= dir_count; i++) {
+    if (dirs[i] != "" \
+      && starts_with(line, parallel_start parallel_branch " is in " dirs[i] ":  ")) {
       return 1
     }
   }
@@ -186,6 +210,13 @@ function is_obsolete(i, j, line, rest, middle, commit, directory) {
     directory = substr(directory, 1, length(directory) - 1)
     if (is_working_tree(directory)) {
       return commit != merge_head || (rerun == "merge" && has_rerun_advice())
+    }
+  }
+  if (parallel_branch != "") {
+    for (i = 2; i <= entry_count; i++) {
+      if (is_parallel_work(entry_lines[i])) {
+        return 1
+      }
     }
   }
   # An entry that says that running the script again suffices to fix the
