@@ -1373,9 +1373,10 @@ upstream_remote() {
 ## the remote REMOTE, such as `refs/remotes/upstream/master`.  If FETCH is 1,
 ## fetches REMOTE first and updates `REMOTE/HEAD` to name the remote's default
 ## branch, which replaces a `REMOTE/HEAD` that was set by hand.  Otherwise,
-## sets `REMOTE/HEAD` with `git remote set-head REMOTE --auto` only if it does
-## not exist or names a branch that does not exist.  Returns 1, after printing
-## a diagnostic, on failure.
+## if `REMOTE/HEAD` does not exist or names a branch that does not exist, then
+## if FETCH is 0, sets `REMOTE/HEAD` with `git remote set-head REMOTE --auto`,
+## which contacts REMOTE, and if FETCH is 2, fails without contacting REMOTE.
+## Returns 1, after printing a diagnostic, on failure.
 ##
 ## If BATCH is 1, the git commands that contact REMOTE run under
 ## `git_batch_ssh`, so that they fail rather than prompt.
@@ -1409,7 +1410,8 @@ upstream_default_branch() {
   if [ "${upstream_default_branch_ask}" -eq 1 ] \
     || ! upstream_default_branch_branch="$(git symbolic-ref --quiet "${upstream_default_branch_head}")" \
     || ! git rev-parse --verify --quiet "${upstream_default_branch_branch}" > /dev/null; then
-    if ! git_maybe_batch "${upstream_default_branch_batch}" remote set-head "${upstream_default_branch_remote}" --auto > /dev/null \
+    if [ "$2" -eq 2 ] \
+      || ! git_maybe_batch "${upstream_default_branch_batch}" remote set-head "${upstream_default_branch_remote}" --auto > /dev/null \
       || ! upstream_default_branch_branch="$(git symbolic-ref --quiet "${upstream_default_branch_head}")"; then
       echo "${SCRIPT_NAME}: cannot determine the default branch of ${upstream_default_branch_remote}" >&2
       return 1
@@ -1467,14 +1469,23 @@ git_maybe_batch() {
 ## such a URL is not fetched, and the ref that an earlier call fetched it into
 ## is used.  If the URL cannot be fetched, or FETCH is 0 and no earlier call
 ## fetched it, prints a diagnostic and uses the remote that `upstream_remote`
-## chooses.  Returns 1, after printing a diagnostic, on failure.
+## chooses.  If FETCH is 2, this function behaves as if FETCH were 0, except
+## that it contacts no repository and does not fall back to that remote:  if
+## the ref is not available locally, that is a failure.  Returns 1, after
+## printing a diagnostic, on failure.
 find_upstream_ref() {
   find_parent_ref "$1" "${2:-0}"
   case "$?" in
     0) return 0 ;;
-    2 | 3) upstream_ref="$(upstream_default_branch "${upstream_source}" "$1" "${2:-0}")" ;;
+    2) ;;
+    3)
+      if [ "$1" -eq 2 ]; then
+        return 1
+      fi
+      ;;
     *) return 1 ;;
   esac
+  upstream_ref="$(upstream_default_branch "${upstream_source}" "$1" "${2:-0}")"
 }
 
 ## Usage: find_parent_ref FETCH [BATCH]
@@ -1487,7 +1498,7 @@ find_upstream_ref() {
 ##  * 3, after printing a diagnostic, if the upstream repository might be
 ##    another one but its default branch is not available:  GitHub cannot be
 ##    asked which repository it is, or its URL cannot be fetched, or FETCH is
-##    0 and no earlier call fetched it.
+##    0 or 2 and no earlier call fetched it.
 ## FETCH and BATCH are as for `find_upstream_ref`.  Returns 1, after printing
 ## a diagnostic, on any other failure.
 # shellcheck disable=SC2034 # set for the caller
