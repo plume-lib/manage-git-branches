@@ -1079,7 +1079,7 @@ lfs_dir="${WORK_DIR}/lfs"
 lfs_marker="${WORK_DIR}/lfs-marker"
 mkdir "${WORK_DIR}/lfs-links"
 git init -q -b main "${lfs_dir}"
-for lfs_file in same unlinked 'blank  name' edited backdated forged touched mode replaced symlinked single; do
+for lfs_file in same unlinked 'blank  name' edited backdated forged touched mode replaced copied symlinked single; do
   # `cksum` prints the same line for "bskwkyvhmy" as for "dojeqksyey".
   echo "bskwkyvhmy" > "${lfs_dir}/${lfs_file}"
   if [ "${lfs_file}" != single ]; then
@@ -1110,9 +1110,13 @@ chmod u+x "${lfs_dir}/mode"
 echo "new" > "${WORK_DIR}/lfs-links/other"
 touch -t 200001010000 "${WORK_DIR}/lfs-links/other"
 ln -f "${WORK_DIR}/lfs-links/other" "${lfs_dir}/replaced"
+# "copied" becomes a link to a different file, with the same content,
+# modification time, permissions, and owner.
+cp -p "${lfs_dir}/copied" "${WORK_DIR}/lfs-links/copy"
+ln -f "${WORK_DIR}/lfs-links/copy" "${lfs_dir}/copied"
 ln -sf "${WORK_DIR}/lfs-links/symlinked" "${lfs_dir}/symlinked"
 echo "new" > "${lfs_dir}/single"
-lfs_goal="$(printf '%s\n' backdated edited forged mode replaced single symlinked touched)"
+lfs_goal="$(printf '%s\n' backdated copied edited forged mode replaced single symlinked touched)"
 lfs_actual="$(export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
   && cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
 if [ "${lfs_actual}" != "$(printf '%s\n' "${lfs_goal}" | sed -e 's/^/changed a file: /')" ]; then

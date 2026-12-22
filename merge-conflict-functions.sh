@@ -1431,7 +1431,8 @@ working_tree_paths() {
 ## satisfies each TEST, an argument of `find` such as "-links +1":
 ##  * "DIGEST  FILE", where DIGEST is the SHA-256 digest of the content.  An
 ##    AI agent could forge a weaker checksum, such as that of `cksum`.
-##  * "TIME FILE", where TIME is the modification time, such as
+##  * "INODE TIME FILE", where INODE is the inode number, such as 672908, and
+##    TIME is the modification time, such as
 ##    "2026-12-22 16:28:12.495876346 +0000" or "1798216092.495876346".
 ##  * "MODE UID GID FILE", such as "-rw-r--r-- 1000 1000 ./src/main.c".
 ## Each FILE begins with "./".  Prints fewer lines for a file that cannot be
@@ -1456,9 +1457,9 @@ file_states() {
         shasum -a 256 -- "$@"
       fi
       if stat -c %y . > /dev/null; then
-        TZ=UTC0 stat -c "%y %n" -- "$@"
+        TZ=UTC0 stat -c "%i %y %n" -- "$@"
       else
-        stat -f "%Fm %N" -- "$@"
+        stat -f "%i %Fm %N" -- "$@"
       fi
       unset CLICOLOR_FORCE
       QUOTING_STYLE=literal LC_ALL=C ls -dln -- "$@"' sh {} + 2> /dev/null \
@@ -1481,8 +1482,8 @@ linked_files_snapshot() {
 ## Usage: unchanged_linked_files MARKER
 ## Prints, one per line, the pathname, such as "./src/main.c", of each file
 ## whose status changed after MARKER, a file, was last modified, but whose
-## content, modification time, permissions, and owner are those that
-## `linked_files_snapshot MARKER.linked` recorded.  Such a file's status
+## inode number, content, modification time, permissions, and owner are those
+## that `linked_files_snapshot MARKER.linked` recorded.  Such a file's status
 ## changed only because another program made or removed a hard link to it, or
 ## did something else that left the file as it was.  For example, `uv` makes
 ## each file of a Python virtual environment a hard link to a file in its
@@ -1492,7 +1493,13 @@ linked_files_snapshot() {
 ##
 ## The modification time alone would not tell whether the content changed,
 ## because an AI agent can set it.  A change to only the modification time
-## matters too, because it can keep `make` from rebuilding a file.
+## matters too, because it can keep `make` from rebuilding a file.  A change
+## of only the inode number means that the pathname now names a different
+## file, so a later write to another link to that file would change it.
+##
+## This function does not detect a change to an extended attribute, or to an
+## entry of an access control list (ACL) that the file already had:  it
+## prints the pathname of a file that changed in only such a way.
 unchanged_linked_files() {
   if [ ! -s "$1.linked" ]; then
     return 0
