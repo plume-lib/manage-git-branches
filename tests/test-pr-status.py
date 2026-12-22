@@ -2998,7 +2998,7 @@ class DependencyDocumentTest(unittest.TestCase):
         )
         self.assertTrue(
             text.endswith(
-                " its branch is still updated from the other PR's branch, but it lands first.\n\n"
+                ' then the PR is a fix to the other PR, marked "(fix)".\n\n'
                 "## status\n\n## clusters\n\n## updating_branches\n\n"
                 "### conflicting commands only\n\n"
                 "### all commands\n\n"
@@ -3260,7 +3260,7 @@ class GenUpdatingBranchesTest(unittest.TestCase):
 
     @staticmethod
     def generate(chain_count, notes=()):
-        """Run gen_updating_branches for one repository, with the given chains and notes.
+        """Run gen_updating_branches with the given chains and notes.
 
         Args:
             chain_count: the number of chains that the push commands run, such as 1
@@ -3269,25 +3269,22 @@ class GenUpdatingBranchesTest(unittest.TestCase):
         Returns:
             The section's lines.
         """
-        model = types.SimpleNamespace(repo=types.SimpleNamespace(default_branch="master"))
         commands = pr_status.PushCommands([], list(notes), chain_count)
-        return pr_status.gen_updating_branches([model], commands)
+        return pr_status.gen_updating_branches(commands)
 
     def test_empty_without_chains(self):
         """With no chain and no note, the section is empty."""
         self.assertEqual(self.generate(0), [])
 
     def test_heading_with_notes(self):
-        """With a note but no chain, the section has a heading."""
-        self.assertEqual(
-            self.generate(0, ["No working copy"])[:3], ["", "## Updating branches", ""]
-        )
+        """With a note but no chain, the section is just a heading."""
+        lines = self.generate(0, ["No working copy"])
+        self.assertEqual([line for line in lines if line], ["## Updating branches"])
 
     def test_heading_with_chains(self):
-        """With a chain, the section has a heading and names upstream."""
+        """With a chain, the section is just a heading."""
         lines = self.generate(1)
-        self.assertEqual(lines[:3], ["", "## Updating branches", ""])
-        self.assertIn("upstream `master`", lines[5])
+        self.assertEqual([line for line in lines if line], ["## Updating branches"])
 
 
 class SimpleSectionsTest(unittest.TestCase):
