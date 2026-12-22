@@ -3455,6 +3455,7 @@ class AzureTest(RerunTestCase):
                     "shell": "/usr/bin/bash {0}",
                     "script": "./gradlew test",
                     "timed_out": False,
+                    "last_lines": None,
                 }
             ],
         )
@@ -3730,6 +3731,33 @@ class AzureTest(RerunTestCase):
         self.assertIn(
             "Not rerunning the cancelled jobs:  some job did not fail transiently.", output
         )
+        # The last lines are those of the task that was stopped, not of the task that failed.
+        records = s.urls[f"{AZURE}/500/timeline"]["records"]
+        records += [
+            {"id": "t1", "parentId": "b", "type": "Task", "order": 1, "result": "failed"}
+            | {"log": {"id": 71}},
+            {"id": "t3", "parentId": "b", "type": "Task", "order": 3, "result": "canceled"}
+            | {"log": None},
+            {"id": "t2", "parentId": "b", "type": "Task", "order": 2, "result": "canceled"}
+            | {"log": {"id": 72}},
+        ]
+        # The fake server's own canceled task of job b has no log.
+        next(r for r in records if r["id"] == "task-b")["log"] = None
+        s.urls[f"{AZURE}/500/logs/71"] = "##[section]Starting: Test\nTest failed\n"
+        s.urls[f"{AZURE}/500/logs/72"] = (
+            "2026-10-31T13:39:57.3265176Z ##[section]Starting: Clean up\n"
+            "2026-10-31T13:39:58.3265176Z Cleaning\n"
+            "2026-10-31T14:39:57.3265176Z ##[error]The operation was canceled.\n"
+            "2026-10-31T14:39:57.3265176Z ##[section]Finishing: Clean up\n"
+        )
+        (step,) = failed_steps(self, [], self.BUILD)
+        self.assertTrue(step["timed_out"])
+        self.assertEqual(step["last_lines"], ["##[section]Starting: Clean up", "Cleaning"])
+        # If the log of the stopped task cannot be read, its last lines are unknown.
+        del s.urls[f"{AZURE}/500/logs/72"]
+        (step,) = failed_steps(self, [], self.BUILD)
+        self.assertTrue(step["timed_out"])
+        self.assertIsNone(step["last_lines"])
 
     def test_warning_issue(self) -> None:
         """A warning that a task reports does not make a job transient."""
@@ -3848,6 +3876,36 @@ class CircleciTest(RerunTestCase):
             f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(2)}",
         )
 
+    def test_timed_out_last_lines(self) -> None:
+        """A step that timed out has its own last lines, not those of a later failed step."""
+        s = self.server
+        url = f"{CIRCLECI}/v1.1/project/github/org/repo/22"
+        s.urls[url]["steps"] = [
+            {
+                "name": "Run tests",
+                # The first container's output is not available.
+                "actions": [
+                    {"status": "timedout", "index": 0},
+                    {"status": "timedout", "index": 1, "output_url": "https://logs/hung"},
+                ],
+            },
+            {
+                "name": "Upload results",
+                "actions": [{"status": "failed", "output_url": "https://logs/upload"}],
+            },
+        ]
+        s.urls["https://logs/hung"] = [
+            {"message": "Running test 7\n"},
+            {"message": "Too long with no output (exceeded 10m0s): context deadline exceeded"},
+        ]
+        s.urls["https://logs/upload"] = [{"message": "No results to upload"}]
+        rerun = f'POST {CIRCLECI}/v2/workflow/{uuid(2)}/rerun {{"jobs": ["id21", "id23"]}}'
+        steps = failed_steps(self, [rerun], f"https://app.circleci.com/workflow/{uuid(2)}")
+        self.assertEqual(
+            [(step["step"], step["timed_out"], step["last_lines"]) for step in steps],
+            [("Run tests", True, ["Running test 7"]), ("Upload results", False, None)],
+        )
+
     def test_failed_steps_file(self) -> None:
         """--failed-steps-file records the failed steps of the jobs that need a fix."""
         url = f"https://app.circleci.com/workflow/{uuid(2)}"
@@ -3868,6 +3926,7 @@ class CircleciTest(RerunTestCase):
                     "shell": "/bin/bash -eo pipefail {0}",
                     "script": "make test",
                     "timed_out": False,
+                    "last_lines": None,
                 }
             ],
         )
@@ -4505,7 +4564,11 @@ class FailedStepsTest(unittest.TestCase):
         )
         self.assertEqual(
             rerun_failed_ci.gha_failed_steps(log),
-            [rerun_failed_ci.FailedStep("Test", None, None, timed_out=True)],
+            [
+                rerun_failed_ci.FailedStep(
+                    "Test", None, None, timed_out=True, last_lines=("Testing",)
+                )
+            ],
         )
 
     def test_gha_labeled_carriage_return(self) -> None:
@@ -4610,7 +4673,15 @@ class FailedStepsTest(unittest.TestCase):
             rerun_failed_ci.azure_failed_steps(
                 log + "2026-12-03T13:36:28.4940402Z ##[error]The task has timed out.\n"
             ),
-            [rerun_failed_ci.FailedStep("Run tests", None, None, timed_out=True)],
+            [
+                rerun_failed_ci.FailedStep(
+                    "Run tests",
+                    None,
+                    None,
+                    timed_out=True,
+                    last_lines=("error: cannot find symbol",),
+                )
+            ],
         )
         # A log that shows no task has no failed step.
         self.assertEqual(rerun_failed_ci.azure_failed_steps("error: cannot find symbol"), [])
@@ -4647,9 +4718,82 @@ class FailedStepsTest(unittest.TestCase):
         # A step that has no name has None as its name.
         self.assertEqual(
             rerun_failed_ci.circleci_failed_steps(
-                {"steps": [{"actions": [{"status": "failed", "bash_command": "make"}]}]}
+                "gh/org/repo",
+                1,
+                {"steps": [{"actions": [{"status": "failed", "bash_command": "make"}]}]},
             ),
             [rerun_failed_ci.FailedStep(None, rerun_failed_ci.CIRCLECI_DEFAULT_SHELL, "make")],
+        )
+
+
+class LastLinesTest(unittest.TestCase):
+    """Tests of last_lines, and of the last lines of the steps of a job's log."""
+
+    def test_last_lines(self) -> None:
+        """The last 5 nonblank lines of a step's output are its last lines."""
+        self.assertEqual(
+            rerun_failed_ci.last_lines(
+                ["a", "b", "c", "CI_INFO=/x/y", "", " SIGHUP received.", "Redirecting output", ""]
+            ),
+            ("b", "c", "CI_INFO=/x/y", "SIGHUP received.", "Redirecting output"),
+        )
+        self.assertIsNone(rerun_failed_ci.last_lines(["", "##[error]The operation was canceled."]))
+
+    def test_stopped(self) -> None:
+        """The lines after the CI service stopped the step are not among the last lines."""
+        for report in [
+            "##[error]The operation was canceled.",
+            "##[error]The action 'Test' has timed out after 30 minutes.",
+            "##[error]The task has timed out.",
+            "Too long with no output (exceeded 10m0s): context deadline exceeded",
+        ]:
+            with self.subTest(report=report):
+                self.assertEqual(
+                    rerun_failed_ci.last_lines(["Running test 7", report, "Cleaning up"]),
+                    ("Running test 7",),
+                )
+
+    def test_output_mentions_timeout(self) -> None:
+        """A step's own output that looks like a report of a timeout does not end the output."""
+        output = (
+            "The job ran longer than the maximum time of 5 minutes.",
+            "echo '##[error]The operation was canceled.'",
+            "##[error]The operation was canceled.",
+            "Running test 7",
+        )
+        self.assertEqual(
+            rerun_failed_ci.last_lines([*output, "##[error]The operation was canceled."]), output
+        )
+
+    def test_gha_each_step(self) -> None:
+        """Each GitHub Actions step that timed out has the last lines of its own output."""
+        log = "".join(
+            f"build\t{name}\t{line}\n"
+            for name in ("A", "B")
+            for line in [
+                f"##[group]Run ./{name}",
+                f"./{name}",
+                "shell: /usr/bin/bash -e {0}",
+                "##[endgroup]",
+                f"output of {name}",
+                f"##[error]The action '{name}' has timed out after 30 minutes.",
+            ]
+        )
+        self.assertEqual(
+            [step.last_lines for step in rerun_failed_ci.gha_failed_steps(log)],
+            [("output of A",), ("output of B",)],
+        )
+
+    def test_azure_each_task(self) -> None:
+        """Each Azure Pipelines task that timed out has the last lines of its own output."""
+        log = "".join(
+            f"##[section]Starting: {name}\n1\n2\n3\n4\noutput of {name}\n"
+            "##[error]The task has timed out.\n"
+            for name in ("A", "B")
+        )
+        self.assertEqual(
+            [step.last_lines for step in rerun_failed_ci.azure_failed_steps(log)],
+            [("1", "2", "3", "4", "output of A"), ("1", "2", "3", "4", "output of B")],
         )
 
 
@@ -7569,12 +7713,20 @@ class GithubActionsTest(RerunTestCase):
                     "shell": "/usr/bin/bash -e {0}",
                     "script": "./gradlew build",
                     "timed_out": False,
+                    "last_lines": None,
                 }
             ],
         )
         # A job whose log shows no failed step has one whose step and script are unknown.
         s.gh_logs[103] = "c\tUNKNOWN STEP\t2026-10-31T13:39:57.3265176Z Test failed\n"
-        unknown = {**job, "step": None, "shell": None, "script": None, "timed_out": False}
+        unknown = {
+            **job,
+            "step": None,
+            "shell": None,
+            "script": None,
+            "timed_out": False,
+            "last_lines": None,
+        }
         self.assertEqual(
             failed_steps(self, ["gh run rerun --repo org/repo --job 101"], self.RUN), [unknown]
         )
@@ -8256,6 +8408,67 @@ Cleaning up orphan processes
         output = self.assert_reruns([], self.RUN)
         self.assertIn("Not rerunning the cancelled jobs:  c did not fail transiently.", output)
 
+    def test_timed_out_last_lines(self) -> None:
+        """A job that reached its time limit has the last lines of the step that was stopped."""
+        s = self.server
+        s.gha_run("completed", "cancelled", [(103, "c", "cancelled")])
+        # `gh run view --log-failed` prints only the step that failed.
+        s.gha_job(103, "Test failed\n##[error]Process completed with exit code 1.", GHA_TIMEOUT)
+
+        def header(script: str) -> list[str]:
+            return [f"##[group]Run {script}", script, "shell: /usr/bin/bash -e {0}", "##[endgroup]"]
+
+        def last_lines(output: list[str]) -> Any:
+            """Return the "last_lines" of job 103 if its stopped step wrote `output`.
+
+            Args:
+                output: the lines that the stopped step wrote.
+
+            Returns:
+                The value in the file that --failed-steps-file names.
+            """
+            rerun_failed_ci.gha_whole_job_log.cache_clear()
+            s.gha_api_log(
+                103,
+                [
+                    (
+                        "Test",
+                        "failure",
+                        [
+                            *header("make"),
+                            "Test failed",
+                            "##[error]Process completed with exit code 1.",
+                        ],
+                    ),
+                    (
+                        "Clean up",
+                        "cancelled",
+                        # The preceding step wrote its last line in the same second.
+                        [
+                            "Last line of Test",
+                            *header("./clean"),
+                            *output,
+                            "##[error]The operation was canceled.",
+                        ],
+                    ),
+                    ("Skipped", "skipped", []),
+                    ("Post Checkout", "success", ["Post job cleanup."]),
+                ],
+            )
+            (job,) = next(
+                pages[0]["jobs"]
+                for path, pages in s.gh.items()
+                if path.startswith("repos/org/repo/actions/runs/100/jobs?filter=latest")
+            )
+            job["steps"] = s.gh["repos/org/repo/actions/jobs/103"]["steps"]
+            (step,) = failed_steps(self, [], self.RUN)
+            self.assertTrue(step["timed_out"])
+            return step["last_lines"]
+
+        self.addCleanup(rerun_failed_ci.gha_whole_job_log.cache_clear)
+        self.assertEqual(last_lines(["Cleaning", "", "Waiting"]), ["Cleaning", "Waiting"])
+        self.assertIsNone(last_lines([]))
+
     def test_timed_out_slow_runner(self) -> None:
         """A job that ran longer than its time limit on a slow runner failed transiently."""
         s = self.server
@@ -8580,6 +8793,8 @@ Cleaning up orphan processes
                     "shell": None,
                     "script": None,
                     "timed_out": True,
+                    # GitHub does not say which step it stopped.
+                    "last_lines": None,
                 }
             ],
         )
