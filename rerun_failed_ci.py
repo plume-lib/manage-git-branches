@@ -9360,9 +9360,42 @@ def gha_log_failed(
     """Return the log of the failed steps of GitHub Actions job `job`, as `gh` prints it.
 
     If `completed` is true, the result is the output of `gh run view --log-failed`.  If
-    `completed` is false, or if that command fails, the result is instead the log that
-    gha_api_log_failed returns, because `gh run view` prints no log of a run that is still
-    in progress, though the GitHub API serves the log of each job that has finished.
+    `completed` is false, or if that command fails or prints nothing, the result is instead
+    the log that gha_api_log_failed returns.  The GitHub API serves the log of each job that
+    has finished, but `gh run view` prints no log of a run that is still in progress, and it
+    can exit with status 0 without printing the log of a job of a run that has finished.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run: the id of a workflow run of the repository, an integer such as 123 in
+            "https://github.com/ORG/REPO/actions/runs/123".
+        job: the id of a job of the run, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+        attempt: the attempt of the run that the job belongs to, an integer such as 2, or
+            None for the latest attempt.
+        completed: True if the attempt has completed, and False if it is still in
+            progress.
+
+    Returns:
+        The log, or "" if neither `gh run view` nor the GitHub API serves it.
+    """
+    if completed:
+        try:
+            log = gha_view_log_failed(repo, run, job, attempt)
+            if log.strip():
+                return log
+        except request_util.REQUEST_ERRORS:
+            pass
+    try:
+        return gha_api_log_failed(repo, job)
+    except request_util.REQUEST_ERRORS:
+        return ""
+
+
+def gha_view_log_failed(repo: str, run: int, job: int, attempt: int | None) -> str:
+    """Return the output of `gh run view --log-failed` for GitHub Actions job `job`.
+
+    If the command fails, this raises one of request_util.REQUEST_ERRORS.
 
     Until a `gh run view` command for the attempt succeeds, this runs each such command
     while it holds the attempt's lock in GHA_LOG_DOWNLOAD_LOCKS, so that no other command
@@ -9384,49 +9417,40 @@ def gha_log_failed(
             None for the latest attempt.  Given the id of a job of an earlier attempt,
             `gh run view` prints the log of the job with the same name in the latest
             attempt unless it is told the earlier attempt.
-        completed: True if the attempt has completed, and False if it is still in
-            progress.
 
     Returns:
-        The log, or "" if neither `gh run view` nor the GitHub API serves it.
+        The output, each of whose lines starts with the job's name and the name of a step,
+        each followed by a tab.
     """
-    if completed:
-        attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
-        cmd = [
-            "gh",
-            "run",
-            "view",
-            "--repo",
-            repo,
-            "--job",
-            str(job),
-            *attempt_args,
-            "--log-failed",
-        ]
-        attempt_key = (repo, run, attempt)
-        try:
+    attempt_args = [] if attempt is None else ["--attempt", str(attempt)]
+    cmd = [
+        "gh",
+        "run",
+        "view",
+        "--repo",
+        repo,
+        "--job",
+        str(job),
+        *attempt_args,
+        "--log-failed",
+    ]
+    attempt_key = (repo, run, attempt)
+    if attempt_key not in GHA_CACHED_LOGS:
+        with GHA_LOG_DOWNLOAD_LOCKS.setdefault(attempt_key, threading.Lock()):
+            # Another thread might have cached the logs while this one waited.
             if attempt_key not in GHA_CACHED_LOGS:
-                with GHA_LOG_DOWNLOAD_LOCKS.setdefault(attempt_key, threading.Lock()):
-                    # Another thread might have cached the logs while this one waited.
-                    if attempt_key not in GHA_CACHED_LOGS:
-                        try:
-                            log = request_util.run(cmd)
-                        except request_util.REQUEST_ERRORS as e:
-                            if isinstance(e, subprocess.TimeoutExpired) or (
-                                isinstance(e, subprocess.CalledProcessError)
-                                and GHA_INVALID_ZIP_RE.search(e.stderr or "")
-                            ):
-                                gha_remove_cached_logs(repo, run, attempt)
-                            raise
-                        GHA_CACHED_LOGS.add(attempt_key)
-                        return log
-            return request_util.run(cmd)
-        except request_util.REQUEST_ERRORS:
-            pass
-    try:
-        return gha_api_log_failed(repo, job)
-    except request_util.REQUEST_ERRORS:
-        return ""
+                try:
+                    log = request_util.run(cmd)
+                except request_util.REQUEST_ERRORS as e:
+                    if isinstance(e, subprocess.TimeoutExpired) or (
+                        isinstance(e, subprocess.CalledProcessError)
+                        and GHA_INVALID_ZIP_RE.search(e.stderr or "")
+                    ):
+                        gha_remove_cached_logs(repo, run, attempt)
+                    raise
+                GHA_CACHED_LOGS.add(attempt_key)
+                return log
+    return request_util.run(cmd)
 
 
 def gha_api_log_failed(repo: str, job: int) -> str:
@@ -9454,7 +9478,6 @@ def gha_api_log_failed(repo: str, job: int) -> str:
         The lines of the log that the job's failed steps wrote.
     """
     steps = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")["steps"]
-    log = gha_api_job_log(repo, job)
     # Each failed step's name, and the seconds in which it started and completed, such as
     # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings.
     failed = [
@@ -9462,6 +9485,9 @@ def gha_api_log_failed(repo: str, job: int) -> str:
         for step in steps
         if step["conclusion"] in GITHUB_FAILED
     ]
+    if not failed:
+        return ""
+    log = gha_api_job_log(repo, job)
     result = []
     # Only "\n" ends a line of the log, which the GitHub API ends with "\r\n"; a step's
     # output can hold "\r", and the text after it belongs to the line, whose time precedes

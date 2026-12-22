@@ -1202,6 +1202,43 @@ class GhaLogFailedTest(unittest.TestCase):
             self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
         self.assertTrue(cache_file.exists())
 
+    def test_empty_output(self) -> None:
+        """If `gh run view` succeeds but prints nothing, the GitHub API serves the log."""
+        log_line = "2026-12-06T01:51:20.1Z line 1"
+
+        def gh(cmd: list[str]) -> str:
+            """Run `cmd`, a `gh` command, but `gh run view` prints only `view_output`.
+
+            Returns:
+                The output of `cmd`.
+            """
+            return f"{log_line}\n" if cmd[:2] == ["gh", "api"] else view_output
+
+        for view_output in ("", "\n"):
+            with (
+                self.subTest(view_output=view_output),
+                mock.patch.object(request_util, "run", gh),
+                mock.patch.object(request_util, "gh_api", self.gh_api),
+            ):
+                self.assertEqual(
+                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), f"1\tbuild\t{log_line}\n"
+                )
+
+    def test_no_failed_step(self) -> None:
+        """The whole log of a job that has no failed step is not requested."""
+        step = {
+            "name": "build",
+            "conclusion": "cancelled",
+            "started_at": "2026-12-06T01:51:20Z",
+            "completed_at": "2026-12-06T01:51:20Z",
+        }
+        with (
+            mock.patch.object(request_util, "run", return_value="") as run,
+            mock.patch.object(request_util, "gh_api", return_value={"steps": [step]}),
+        ):
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+        self.assertEqual([call.args[0][:3] for call in run.mock_calls], [["gh", "run", "view"]])
+
 
 ###########################################################################
 ### --classify
