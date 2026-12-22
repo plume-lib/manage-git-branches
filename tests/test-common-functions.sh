@@ -2360,6 +2360,15 @@ for gcc_file in info/attributes hooks/pre-commit; do
     fail "git_control_changed did not detect a change to ${gcc_file}"
   fi
 done
+# If a hook cannot be read, git_control_files_state fails, rather than
+# omitting the hook's digest.  Root can read every file.
+if [ "$(id -u)" -ne 0 ]; then
+  chmod a-r "${gcc_dir}/.git/hooks/pre-commit"
+  if (cd "${gcc_dir}" && git_control_files_state > /dev/null 2>&1); then
+    fail "git_control_files_state succeeded even though it could not read a hook"
+  fi
+  chmod u+r "${gcc_dir}/.git/hooks/pre-commit"
+fi
 # Without a program that computes a digest, the function fails, rather than
 # omitting the digests.
 if gcc_output="$(

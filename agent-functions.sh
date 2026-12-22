@@ -385,7 +385,7 @@ run_agent() {
   # Each agent's sandbox keeps it from changing git's configuration or hooks,
   # which name commands that git runs.  Check that anyway.
   if ! git_control_record; then
-    echo "${SCRIPT_NAME}: cannot read git's configuration in $(pwd)" >&2
+    echo "${SCRIPT_NAME}: cannot read git's configuration, attributes, or hooks in $(pwd)" >&2
     return 1
   fi
   run_agent_limit="${MANAGE_GIT_BRANCHES_LLM_TIMEOUT:-1800}"
@@ -1467,7 +1467,7 @@ git_config_unchanged() {
 ## It contains SHA-256 digests, because an AI agent could forge a weaker
 ## checksum, such as that of `cksum`.  Returns 1, after printing a
 ## diagnostic, if neither `sha256sum` nor `shasum` is installed; also returns
-## 1 if it cannot read the attributes file or find the hooks.
+## 1 if it cannot read the attributes file or a hook.
 ## The current directory must be the top level of the working tree.
 git_control_files_state() {
   # The positional parameters are the command that prints a digest.
@@ -1504,10 +1504,13 @@ git_control_files_state() {
       return 0
       ;;
   esac
+  # A pipeline's status is that of its last command, so do not pipe `find`
+  # to `sort`, which would hide a failure to read a hook.
   # shellcheck disable=SC2016 # The inner shell expands ${link}.
-  find "${git_control_hooks}" \( -type f -exec "$@" {} + \) \
+  git_control_hooks_state="$(find "${git_control_hooks}" \( -type f -exec "$@" {} + \) \
     -o \( -type l -exec sh -c 'for link; do printf "%s -> %s\n" "${link}" "$(readlink -- "${link}")"; done' sh {} + \) \
-    -o -print | sort
+    -o -print)" || return 1
+  printf '%s\n' "${git_control_hooks_state}" | sort
 }
 
 ## Usage: working_tree_hooks
