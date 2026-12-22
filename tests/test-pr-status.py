@@ -1041,6 +1041,38 @@ class ModelTest(unittest.TestCase):
         )
         self.assertEqual(result.ci_failed, {1: [JOB_URL, None, STATUS_URL]})
 
+    def test_failed_check_urls_of_cancelled_checks(self):
+        """A cancelled check failed only if its workflow run failed and no other check says so."""
+
+        def check(conclusion, suite_id, suite_conclusion, url):
+            return {
+                "status": "COMPLETED",
+                "conclusion": conclusion,
+                "detailsUrl": url,
+                "checkSuite": {"id": suite_id, "conclusion": suite_conclusion},
+            }
+
+        # GitHub never assigned a runner to the job, so the job is cancelled and its run failed.
+        no_runner = check("CANCELLED", "A", "FAILURE", JOB_URL)
+        passed = check("SUCCESS", "A", "FAILURE", "passed")
+        self.assertEqual(pr_status.failed_check_urls([passed, no_runner]), [JOB_URL])
+        # A failure in another workflow run does not explain the failure of this one.
+        other_failed = check("FAILURE", "B", "FAILURE", "other")
+        self.assertEqual(pr_status.failed_check_urls([other_failed, no_runner]), ["other", JOB_URL])
+        # The failure of one job of a matrix cancelled the other.
+        failed = check("FAILURE", "A", "FAILURE", "failed")
+        self.assertEqual(pr_status.failed_check_urls([no_runner, failed]), ["failed"])
+        # The whole run was cancelled, or another of its jobs is still running.
+        for suite_conclusion in ("CANCELLED", None):
+            with self.subTest(suite_conclusion=suite_conclusion):
+                cancelled = check("CANCELLED", "A", suite_conclusion, JOB_URL)
+                self.assertEqual(pr_status.failed_check_urls([cancelled]), [])
+
+    def test_check_fields_select_the_workflow_run(self):
+        """The queries ask for the check suite that failed_check_urls reads."""
+        for query in (pr_status.REVIEW_THREADS_QUERY, pr_status.PR_CHECKS_QUERY):
+            self.assertIn("checkSuite { id conclusion }", query)
+
     def test_read_reviews_and_ci_reads_checks_beyond_the_first_page(self):
         """A PR whose failed check is not among its first 100 checks has failed CI."""
         passed = {"status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "ok"}
