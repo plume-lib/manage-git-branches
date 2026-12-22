@@ -1090,6 +1090,7 @@ done
 wait_for_later_time "${lfs_marker}" "${lfs_dir}" || fail "wait_for_later_time failed in ${lfs_dir}"
 lfs_paths="$(cd "${lfs_dir}" && working_tree_paths)"
 # These variables make GNU `ls` quote a pathname, and BSD `ls` color it.
+# shellcheck disable=SC2030 # The variables should be set only in the subshell.
 (export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
   && cd "${lfs_dir}" && linked_files_snapshot "${lfs_marker}.linked") || fail "linked_files_snapshot failed"
 # Only the number of links of these files changes.
@@ -1117,6 +1118,7 @@ ln -f "${WORK_DIR}/lfs-links/copy" "${lfs_dir}/copied"
 ln -sf "${WORK_DIR}/lfs-links/symlinked" "${lfs_dir}/symlinked"
 echo "new" > "${lfs_dir}/single"
 lfs_goal="$(printf '%s\n' backdated copied edited forged mode replaced single symlinked touched)"
+# shellcheck disable=SC2030,SC2031 # The variables should be set only in the subshell.
 lfs_actual="$(export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
   && cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
 if [ "${lfs_actual}" != "$(printf '%s\n' "${lfs_goal}" | sed -e 's/^/changed a file: /')" ]; then
