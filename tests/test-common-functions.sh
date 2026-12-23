@@ -1071,6 +1071,95 @@ if [ ! -L "${WORK_DIR}/wflt/symlink/.manage-git-branches-time-probe" ]; then
   fail "wait_for_later_time removed an existing symbolic link whose name is the probe's"
 fi
 
+## Tests that working_tree_changes and hook_fix_untracked_changes do not
+## report a file merely because its number of hard links changed.  Each file
+## of the working tree but "single" has a hard link outside the working tree
+## before linked_files_snapshot runs.
+lfs_dir="${WORK_DIR}/lfs"
+lfs_marker="${WORK_DIR}/lfs-marker"
+mkdir "${WORK_DIR}/lfs-links"
+git init -q -b main "${lfs_dir}"
+for lfs_file in same unlinked 'blank  name' edited backdated forged touched mode replaced copied symlinked single; do
+  # `cksum` prints the same line for "bskwkyvhmy" as for "dojeqksyey".
+  echo "bskwkyvhmy" > "${lfs_dir}/${lfs_file}"
+  if [ "${lfs_file}" != single ]; then
+    ln "${lfs_dir}/${lfs_file}" "${WORK_DIR}/lfs-links/${lfs_file}"
+  fi
+done
+: > "${lfs_marker}"
+wait_for_later_time "${lfs_marker}" "${lfs_dir}" || fail "wait_for_later_time failed in ${lfs_dir}"
+lfs_paths="$(cd "${lfs_dir}" && working_tree_paths)"
+# These variables make GNU `ls` quote a pathname, and BSD `ls` color it.
+# shellcheck disable=SC2030 # The variables should be set only in the subshell.
+(export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
+  && cd "${lfs_dir}" && linked_files_snapshot "${lfs_marker}.linked") || fail "linked_files_snapshot failed"
+# Only the number of links of these files changes.
+ln "${lfs_dir}/same" "${WORK_DIR}/lfs-links/same2"
+ln "${lfs_dir}/blank  name" "${WORK_DIR}/lfs-links/blank2"
+rm "${WORK_DIR}/lfs-links/unlinked"
+# These files change in other ways.
+echo "new" > "${lfs_dir}/edited"
+echo "new" > "${lfs_dir}/backdated"
+touch -t 200001010000 "${lfs_dir}/backdated"
+# The content of "forged" changes, but its `cksum` output and its modification
+# time do not.
+touch -r "${lfs_dir}/forged" "${WORK_DIR}/lfs-time"
+echo "dojeqksyey" > "${lfs_dir}/forged"
+touch -r "${WORK_DIR}/lfs-time" "${lfs_dir}/forged"
+touch "${lfs_dir}/touched"
+chmod u+x "${lfs_dir}/mode"
+echo "new" > "${WORK_DIR}/lfs-links/other"
+touch -t 200001010000 "${WORK_DIR}/lfs-links/other"
+ln -f "${WORK_DIR}/lfs-links/other" "${lfs_dir}/replaced"
+# "copied" becomes a link to a different file, with the same content,
+# modification time, permissions, and owner.
+cp -p "${lfs_dir}/copied" "${WORK_DIR}/lfs-links/copy"
+ln -f "${WORK_DIR}/lfs-links/copy" "${lfs_dir}/copied"
+ln -sf "${WORK_DIR}/lfs-links/symlinked" "${lfs_dir}/symlinked"
+echo "new" > "${lfs_dir}/single"
+lfs_goal="$(printf '%s\n' backdated copied edited forged mode replaced single symlinked touched)"
+# shellcheck disable=SC2030,SC2031 # The variables should be set only in the subshell.
+lfs_actual="$(export QUOTING_STYLE=shell-escape-always CLICOLOR_FORCE=1 \
+  && cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}")"
+if [ "${lfs_actual}" != "$(printf '%s\n' "${lfs_goal}" | sed -e 's/^/changed a file: /')" ]; then
+  fail "working_tree_changes, after changes to hard links: ${lfs_actual}"
+fi
+lfs_actual="$(cd "${lfs_dir}" && hook_fix_untracked_changes "${lfs_marker}" | LC_ALL=C sort)"
+if [ "${lfs_actual}" != "${lfs_goal}" ]; then
+  fail "hook_fix_untracked_changes, after changes to hard links: ${lfs_actual}"
+fi
+# Without a snapshot, each file whose status changed is reported.
+rm "${lfs_marker}.linked"
+if ! (cd "${lfs_dir}" && : | working_tree_changes "${lfs_paths}" "${lfs_marker}") \
+  | grep -q -F -x 'changed a file: same'; then
+  fail "working_tree_changes without a snapshot did not report a new hard link"
+fi
+
+## Tests that working_tree_changes and hook_fix_untracked_changes report a file
+## that has the content and modification time that it had, if a file of the
+## working tree became a hard link to it, because a later write to the link
+## would change the file.  "linked" has a hard link outside the working tree
+## before linked_files_snapshot runs, and then "permitted" becomes another.
+ltf_dir="${WORK_DIR}/ltf"
+ltf_marker="${WORK_DIR}/ltf-marker"
+git init -q -b main "${ltf_dir}"
+echo "content" > "${ltf_dir}/linked"
+ln "${ltf_dir}/linked" "${WORK_DIR}/ltf-link"
+echo "old" > "${ltf_dir}/permitted"
+: > "${ltf_marker}"
+wait_for_later_time "${ltf_marker}" "${ltf_dir}" || fail "wait_for_later_time failed in ${ltf_dir}"
+ltf_paths="$(cd "${ltf_dir}" && working_tree_paths)"
+(cd "${ltf_dir}" && linked_files_snapshot "${ltf_marker}.linked") || fail "linked_files_snapshot failed"
+ln -f "${ltf_dir}/linked" "${ltf_dir}/permitted"
+ltf_actual="$(cd "${ltf_dir}" && echo permitted | working_tree_changes "${ltf_paths}" "${ltf_marker}")"
+if [ "${ltf_actual}" != "changed a file: linked" ]; then
+  fail "working_tree_changes, after a permitted file became a hard link: ${ltf_actual}"
+fi
+ltf_actual="$(cd "${ltf_dir}" && hook_fix_untracked_changes "${ltf_marker}" | LC_ALL=C sort)"
+if [ "${ltf_actual}" != "$(printf '%s\n' linked permitted)" ]; then
+  fail "hook_fix_untracked_changes, after a file became a hard link: ${ltf_actual}"
+fi
+
 ## Usage: hum_commit DIRECTORY FILE MESSAGE
 ## Writes MESSAGE to FILE in DIRECTORY and commits it with that message.
 hum_commit() {
