@@ -1516,6 +1516,7 @@ git -C "${mhs}" config branch.feature.remote origin
 ## The clone's only remote is a fork, and the default branch of the fork's
 ## upstream repository is in refs/fork-upstream, if it was fetched.
 git -C "${mhs}" config remote.origin.url https://github.com/me/proj.git
+expect_merge_head_source 'a commit of neither branch, in a repository that might be a fork' ''
 git -C "${mhs}" config github-fork.me/proj.upstream someone/proj
 expect_merge_head_source 'a fork whose upstream repository was not fetched' ''
 git -C "${mhs}" update-ref refs/fork-upstream/someone/proj local-only
@@ -1527,6 +1528,14 @@ git -C "${mhs}" update-ref refs/fork-upstream/someone/proj main~1
 git -C "${mhs}" merge -q origin/main > /dev/null 2>&1 || true
 expect_merge_head_source "a fork's own default branch" \
   'The merged commit is in the history of neither the upstream branch of branch feature nor the default branch of the upstream repository.'
+## Whether the repository is a fork is unknown, because no earlier command
+## recorded the answer.
+git -C "${mhs}" config --unset github-fork.me/proj.upstream
+expect_merge_head_source 'the default branch of a repository that might be a fork' ''
+## The repository is known to be its own upstream repository.
+git -C "${mhs}" config github-fork.me/proj.upstream none
+expect_merge_head_source 'the default branch of a repository that is not a fork' \
+  'The merged commit is in the history of origin/main, the default branch of the upstream repository.'
 git -C "${mhs}" merge --abort
 
 ## Tests of current_branch.  A tag with the branch's name does not change the

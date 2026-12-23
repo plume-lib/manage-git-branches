@@ -1123,7 +1123,8 @@ merge_in_progress_note() {
 ## remote.  Prints nothing if HEAD is detached, or if neither branch is known
 ## to have COMMIT and the clone has no ref for one of them, as when the
 ## current branch has no upstream branch, when `branch.NAME.remote` is a URL,
-## or when `upstream/HEAD` does not exist.
+## or when `upstream/HEAD` does not exist, or if the clone does not record
+## whether its GitHub repository is a fork (see `fork_upstream`).
 merge_head_source() {
   if ! source_branch="$(current_branch)"; then
     return 0
