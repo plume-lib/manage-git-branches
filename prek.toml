@@ -234,18 +234,14 @@ hooks = [{ id = "gitleaks", exclude = { glob = ["**/AdjacentTest*"] } }]
 [[repos]]
 repo = "https://github.com/shellcheck-py/shellcheck-py"
 rev = "v0.11.0.1"
-# The hook's own definition sets `require_serial = true`, so that one process
-# checks every file and can therefore find each file that another file sources.
-# With `-x`, shellcheck reads each sourced file even if it is not an argument, so
-# several processes can divide the files.  Each process can use 2 GB of memory; to
-# run fewer than one per CPU core, set environment variable
-# PREK_CONCURRENT_BATCHES.
+# The hook's own definition runs one shellcheck process, which checks every file.
+# This entry runs up to 4 processes at a time, each of which checks one file.
+# With `-x`, shellcheck reads each sourced file even if it is not an argument.
+# The entry limits the number of processes because one process can use 4 GB of
+# memory.  Do not set `require_serial = false` instead:  prek would run one process
+# per CPU core.
 hooks = [
-  { id = "shellcheck", args = [
-    "-x",
-    "-P",
-    "SCRIPTDIR",
-  ], exclude = { glob = [
+  { id = "shellcheck", entry = '''sh -c 'printf "%s\0" "$@" | xargs -0 -n 1 -P 4 shellcheck -x -P SCRIPTDIR' sh''', exclude = { glob = [
     "classfile_check_version",
     "cronic-orig",
     "scripts/browser_emacs",
@@ -253,7 +249,7 @@ hooks = [
     "scripts/find-dtrace",
     "share/csail-athena-tickets.bash",
     "tests/kvasir-tests/**/*",
-  ] }, require_serial = false },
+  ] } },
 ]
 
 [[repos]]
