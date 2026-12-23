@@ -240,6 +240,16 @@ class CiBuildTest(unittest.TestCase):
         self.assertEqual(cm.exception.stderr, "bad \ufffd\n")
         self.assertEqual(request_util.failure(cm.exception), "bad \ufffd")
 
+    def test_missing_field(self) -> None:
+        """The description of a response that lacks a field says so, and names the field."""
+        response = json.loads('{"id": 151}')
+        with self.assertRaises(request_util.REQUEST_ERRORS) as cm:
+            response["conclusion"]
+        self.assertEqual(
+            request_util.failure(cm.exception),
+            "the response lacks an expected field: 'conclusion'",
+        )
+
     def test_azure_temporary_failure(self) -> None:
         """A temporary failure of an anonymous request does not mark the project private."""
         url = "https://dev.azure.com/org/project/_apis/build/builds"

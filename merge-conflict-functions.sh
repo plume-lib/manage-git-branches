@@ -598,7 +598,10 @@ resolve_with_agent() {
   # changes has a later ctime.  The working tree and the git directory can
   # be on different file systems.  The working tree's pathnames are listed
   # after the wait, which creates a directory in the working tree and then
-  # removes it.
+  # removes it.  Another program can change a file's ctime by making or
+  # removing a hard link to it, so the state of each file that has several
+  # hard links, such as its content, is recorded too (see
+  # `unchanged_linked_files`).
   rwa_index="$(index_digest)"
   if ! rwa_marker="$(git rev-parse --path-format=absolute --git-path manage-git-branches-agent-start)" \
     || ! : > "${rwa_marker}"; then
@@ -610,6 +613,7 @@ resolve_with_agent() {
     return 1
   fi
   rwa_paths="$(working_tree_paths)"
+  linked_files_snapshot "${rwa_marker}.linked"
   # The files that git tracks, which the agent can change or delete.  `-z`
   # keeps git from quoting a pathname, as it quotes one that contains a
   # quotation mark.  `print_nul_lines` turns each newline within a pathname
@@ -618,7 +622,7 @@ resolve_with_agent() {
   # stages, and `--deduplicate`, which needs git 2.31, lists it once.
   if ! rwa_tracked="$(print_nul_lines git ls-files -z --deduplicate)"; then
     echo "${SCRIPT_NAME}: cannot list the files that git tracks in $(pwd)" >&2
-    rm -f -- "${rwa_marker}"
+    rm -f -- "${rwa_marker}" "${rwa_marker}.linked"
     return 1
   fi
   # Git runs a hook when the script commits, outside the agent's sandbox.
@@ -648,7 +652,7 @@ $(printf '%s\n' "${rwa_rerere}" | sed -e 's/^/  /')
   # specific to this script.
   if ! rwa_instructions="$(cat -- "${SCRIPT_DIR}/merge-conflict-instructions.md")"; then
     echo "${SCRIPT_NAME}: cannot read ${SCRIPT_DIR}/merge-conflict-instructions.md" >&2
-    rm -f -- "${rwa_marker}"
+    rm -f -- "${rwa_marker}" "${rwa_marker}.linked"
     return 1
   fi
   rwa_prompt="You are resolving merge conflicts in the git working tree $(pwd).
@@ -673,8 +677,9 @@ Finish with a summary that says, for each conflict, what each side changed and h
 
   echo "${SCRIPT_NAME}: asking ${rmc_with} to resolve the conflicts in $(pwd)" >&2
   rwa_agent_ran=1
-  # `run_agent` uses the same marker, pathnames, and copy of AGENT-TODO.md to
-  # tell whether a failed attempt changed anything.
+  # `run_agent` uses the same marker, pathnames, record of files with several
+  # hard links, and copy of AGENT-TODO.md to tell whether a failed attempt
+  # changed anything.
   agent_todo_snapshot "${rwa_marker}.agent-todo"
   run_agent "${rmc_with}" "${rwa_prompt}" "${rwa_marker}" "${rwa_paths}"
   rwa_agent_status=$?
@@ -698,7 +703,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
     rwa_changes="$(printf '%s\n' "${rwa_changes}" | without_agent_todo_change)"
     rwa_todo_grew="${agent_todo_grew}"
   fi
-  rm -f -- "${rwa_marker}" "${rwa_marker}.agent-todo"
+  rm -f -- "${rwa_marker}" "${rwa_marker}.agent-todo" "${rwa_marker}.linked"
   if [ "${rwa_todo_grew}" -eq 1 ]; then
     review_notice "entries were appended to ${agent_todo_file} while ${rmc_with} ran, by another program or by ${rmc_with}; review them"
   fi
@@ -1420,13 +1425,115 @@ working_tree_paths() {
   find . -path './.git/*' -prune -o -print
 }
 
+## Usage: file_states TEST...
+## Prints three lines for each regular file of the working tree whose top
+## level is the current directory, other than the contents of `.git`, that
+## satisfies each TEST, an argument of `find` such as "-links +1":
+##  * "DIGEST  FILE", where DIGEST is the SHA-256 digest of the content.  An
+##    AI agent could forge a weaker checksum, such as that of `cksum`.
+##  * "INODE TIME FILE", where INODE is the inode number, such as 672908, and
+##    TIME is the modification time, such as
+##    "2026-12-22 16:28:12.495876346 +0000" or "1798216092.495876346".
+##  * "MODE UID GID FILE", such as "-rw-r--r-- 1000 1000 ./src/main.c".
+## Each FILE begins with "./".  Prints fewer lines for a file that cannot be
+## read, or if no program that computes a line is installed.  Omits a file
+## whose pathname contains a newline or a backslash, which `sha256sum` would
+## escape.  Runs no git command, because `working_tree_changes` can run after
+## an AI agent changed git's configuration.
+file_states() {
+  file_states_newline='
+'
+  # BSD `stat` rejects "-c", and GNU `stat` reads "-f" as "--file-system".
+  # The first " ./" precedes the pathname, because no earlier field has a "/".
+  # Only a line of `ls` starts with "-", which means a regular file.  `ls`
+  # prints each pathname as it is, unless $QUOTING_STYLE tells GNU `ls` to
+  # quote it, or $CLICOLOR_FORCE tells BSD `ls` to color it.
+  # shellcheck disable=SC2016 # The inner shell expands "$@".
+  find . -path './.git/*' -prune -o -type f ! -path "*${file_states_newline}*" ! -path '*\\*' "$@" \
+    -exec sh -c '
+      if command -v sha256sum > /dev/null; then
+        sha256sum -- "$@"
+      else
+        shasum -a 256 -- "$@"
+      fi
+      if stat -c %y . > /dev/null; then
+        TZ=UTC0 stat -c "%i %y %n" -- "$@"
+      else
+        stat -f "%i %Fm %N" -- "$@"
+      fi
+      unset CLICOLOR_FORCE
+      QUOTING_STYLE=literal LC_ALL=C ls -dln -- "$@"' sh {} + 2> /dev/null \
+    | LC_ALL=C awk '
+      /^-/ { print $1, $3, $4, substr($0, index($0, " ./") + 1); next }
+      { print }'
+}
+
+## Usage: linked_files_snapshot SNAPSHOT
+## Writes to SNAPSHOT, a pathname in the git directory, which no AI agent can
+## write, such as "/home/me/myrepo/.git/manage-git-branches-agent-start.linked",
+## the state (see `file_states`) of each file of the working tree that has
+## more than one hard link, so that `unchanged_linked_files` can later tell
+## whether the file changed.  Removes SNAPSHOT instead if it cannot be
+## written.  The current directory must be the top level of the working tree.
+linked_files_snapshot() {
+  file_states -links +1 2> /dev/null > "$1" || rm -f -- "$1"
+}
+
+## Usage: unchanged_linked_files MARKER
+## Prints, one per line, the pathname, such as "./src/main.c", of each file
+## whose status changed after MARKER, a file, was last modified, but whose
+## inode number, content, modification time, permissions, and owner are those
+## that `linked_files_snapshot MARKER.linked` recorded.  Such a file's status
+## changed only because another program made or removed a hard link to it, or
+## did something else that left the file as it was.  For example, `uv` makes
+## each file of a Python virtual environment a hard link to a file in its
+## cache, so creating or deleting one virtual environment changes the status
+## of the files of every other one.  Prints nothing if MARKER.linked does not
+## exist.
+##
+## The modification time alone would not tell whether the content changed,
+## because an AI agent can set it.  A change to only the modification time
+## matters too, because it can keep `make` from rebuilding a file.  A change
+## of only the inode number means that the pathname now names a different
+## file, so a later write to another link to that file would change it.
+##
+## This function does not print a file if another pathname of the working tree
+## became a hard link to it after MARKER was last modified, because a later
+## write to that pathname, which an AI agent might be permitted to change,
+## would change the file.  It does not detect such a pathname that contains a
+## newline or a backslash, which `file_states` omits.
+##
+## This function does not detect a change to an extended attribute, or to an
+## entry of an access control list (ACL) that the file already had:  it
+## prints the pathname of a file that changed in only such a way.
+unchanged_linked_files() {
+  if [ ! -s "$1.linked" ]; then
+    return 0
+  fi
+  file_states -cnewer "$1" | LC_ALL=C awk '
+    NR == FNR { before[$0] = 1; next }
+    { file = substr($0, index($0, " ./") + 1) }
+    $0 in before { same[file]++ }
+    # A line "INODE TIME FILE".  A line "DIGEST  FILE" has two spaces.
+    /^[0-9]+ [^ ]/ {
+      if ($0 in before) inode[file] = $1
+      else new_link[$1] = 1
+    }
+    END {
+      for (file in same) {
+        if (same[file] == 3 && !(inode[file] in new_link)) print file
+      }
+    }' "$1.linked" -
+}
+
 ## Usage: working_tree_changes PATHS MARKER
 ## Compares the working tree whose top level is the current directory with
 ## PATHS, an earlier output of `working_tree_paths`.  Prints, one per line,
 ## "created a file: FILE" or "deleted a file: FILE" for each pathname that
 ## was added to or removed from PATHS, and "changed a file: FILE" for each
 ## other file, not a directory, whose status changed after MARKER, a file,
-## was last modified.  FILE is relative to the top level.  Standard input is
+## was last modified, except each file that `unchanged_linked_files MARKER`
+## prints.  FILE is relative to the top level.  Standard input is
 ## a list of the pathnames whose creation, deletion, or change is permitted,
 ## one per line, relative to the top level, such as "src/main.c"; nothing is
 ## printed for one of them or for a directory that contains one of them.
@@ -1440,6 +1547,7 @@ working_tree_changes() {
     working_tree_paths | sed -e 's/^/after /'
     find . -path './.git/*' -prune -o ! -type d -cnewer "$2" -print \
       | sed -e 's/^/changed /'
+    unchanged_linked_files "$2" | sed -e 's/^/unchanged /'
   } | awk '
     # A permitted pathname, and each directory that contains it, such as
     # "./src" for "src/main.c".
@@ -1459,6 +1567,7 @@ working_tree_changes() {
       file = substr($0, 9)
       if (!(file in allowed)) changed[file] = 1
     }
+    /^unchanged / { delete changed[substr($0, 11)] }
     function relative(file) { sub(/^\.\//, "", file); return file }
     END {
       for (file in count) {

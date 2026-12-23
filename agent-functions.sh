@@ -351,9 +351,11 @@ agent_read_dir=''
 ## changes:  MARKER is a file in the git directory, which neither agent can
 ## write, and PATHS is the output of `working_tree_paths`, which the caller
 ## ran after `wait_for_later_time MARKER`, and the caller also ran
+## `linked_files_snapshot MARKER.linked` and
 ## `agent_todo_snapshot MARKER.agent-todo`; see `resolve_with_agent`.  This
-## function then uses them too, and leaves MARKER and MARKER.agent-todo in
-## place.  Otherwise, it writes a marker and a copy of AGENT-TODO.md of its
+## function then uses them too, and leaves MARKER, MARKER.linked, and
+## MARKER.agent-todo in place.  Otherwise, it writes a marker, a record of
+## the files with several hard links, and a copy of AGENT-TODO.md of its
 ## own, waits, and lists the pathnames, before the first attempt.  An
 ## attempt that changed nothing leaves them valid for the next attempt.
 ##
@@ -447,6 +449,7 @@ run_agent() {
     run_agent_own_marker="${run_agent_marker}"
     if wait_for_later_time "${run_agent_marker}" "$(pwd)"; then
       run_agent_paths="$(working_tree_paths)"
+      linked_files_snapshot "${run_agent_marker}.linked"
       agent_todo_snapshot "${run_agent_marker}.agent-todo"
       run_agent_watched=1
     fi
@@ -640,10 +643,12 @@ run_agent() {
 }
 
 ## Usage: run_agent_remove_marker
-## For `run_agent`:  removes the marker that it wrote, if any.
+## For `run_agent`:  removes the marker that it wrote, if any, and the files
+## that go with the marker.
 run_agent_remove_marker() {
   if [ -n "${run_agent_own_marker}" ]; then
-    rm -f -- "${run_agent_own_marker}" "${run_agent_own_marker}.agent-todo"
+    rm -f -- "${run_agent_own_marker}" "${run_agent_own_marker}.agent-todo" \
+      "${run_agent_own_marker}.linked"
   fi
 }
 
@@ -1118,7 +1123,8 @@ merge_in_progress_note() {
 ## remote.  Prints nothing if HEAD is detached, or if neither branch is known
 ## to have COMMIT and the clone has no ref for one of them, as when the
 ## current branch has no upstream branch, when `branch.NAME.remote` is a URL,
-## or when `upstream/HEAD` does not exist.
+## or when `upstream/HEAD` does not exist, or if the clone does not record
+## whether its GitHub repository is a fork (see `fork_upstream`).
 merge_head_source() {
   if ! source_branch="$(current_branch)"; then
     return 0
@@ -2116,6 +2122,7 @@ $(tail -n 100 "${hook_fix_log}")"
       echo "${SCRIPT_NAME}: cannot create a file in the git directory of $(pwd)" >&2
       return 1
     fi
+    linked_files_snapshot "${hook_fix_marker}.linked"
     echo "${SCRIPT_NAME}: asking ${hook_fix_with} to fix what the ${hook_fix_hook} hook rejected in $(pwd) (attempt ${hook_fix_attempt} of ${hook_fix_attempts})" >&2
     run_agent "${hook_fix_with}" "${hook_fix_prompt}"
     hook_fix_agent_status=$?
@@ -2159,16 +2166,16 @@ $(tail -n 100 "${hook_fix_log}")"
       || [ "${hook_fix_now_untracked}" != "${hook_fix_untracked}" ] \
       || ! hook_fix_now_ignored="$(hook_fix_files ignored_each_file)" \
       || [ "${hook_fix_now_ignored}" != "${hook_fix_ignored}" ]; then
-      rm -f -- "${hook_fix_marker}"
+      rm -f -- "${hook_fix_marker}" "${hook_fix_marker}.linked"
       echo "${SCRIPT_NAME}: ${hook_fix_with} created or deleted a file in $(pwd)" >&2
       return 1
     fi
     if ! hook_fix_touched="$(hook_fix_untracked_changes "${hook_fix_marker}")"; then
-      rm -f -- "${hook_fix_marker}"
+      rm -f -- "${hook_fix_marker}" "${hook_fix_marker}.linked"
       echo "${SCRIPT_NAME}: cannot find the files that ${hook_fix_with} changed in $(pwd)" >&2
       return 1
     fi
-    rm -f -- "${hook_fix_marker}"
+    rm -f -- "${hook_fix_marker}" "${hook_fix_marker}.linked"
     if [ -n "${hook_fix_touched}" ]; then
       echo "${SCRIPT_NAME}: ${hook_fix_with} changed files that git does not track in $(pwd):" \
         "$(printf '%s\n' "${hook_fix_touched}" | paste -s -d ' ' -)" >&2
@@ -2220,7 +2227,8 @@ ignored_each_file() {
 ## Prints, one per line, each file of the working tree, other than a
 ## directory, that git does not track and whose status changed -- by a
 ## write, a rename, or a change of its permissions -- after the file MARKER
-## was last modified, without AGENT-TODO.md and the files in ${fix_log_dir}
+## was last modified, without the files that `unchanged_linked_files MARKER`
+## prints, AGENT-TODO.md, and the files in ${fix_log_dir}
 ## (see `hook_fix_files`).  So it finds a change that an AI agent made to an
 ## existing file that git ignores or does not track, which a hook might read
 ## or run; it also finds a change that another program made meanwhile.  The
@@ -2232,14 +2240,15 @@ hook_fix_untracked_changes() {
     return 0
   fi
   hfuc_tracked="$(print_nul_lines git ls-files -z)" || return 1
-  # A line that is a control-A character ends the tracked files; no
+  hfuc_unchanged="$(unchanged_linked_files "$1" | sed -e 's/^\.\///')"
+  # A line that is a control-A character ends the files to omit; no
   # pathname is such a line, as `print_nul_lines` prints it.
-  printf '%s\n' "${hfuc_tracked}" "$(printf '\001')" "${hfuc_found}" \
+  printf '%s\n' "${hfuc_tracked}" "${hfuc_unchanged}" "$(printf '\001')" "${hfuc_found}" \
     | awk '
       $0 == "\001" { found = 1; next }
-      !found { tracked[$0] = 1; next }
+      !found { omit[$0] = 1; next }
       { sub(/^\.\//, "") }
-      !($0 in tracked)' \
+      !($0 in omit)' \
     | grep -F -x -v -e "${agent_todo_file}" | without_fix_log_dir
 }
 
