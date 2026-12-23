@@ -410,6 +410,9 @@ def failure(e: Exception) -> str:
     if isinstance(e, urllib.error.HTTPError):
         body = e.read().decode(errors="replace") if e.fp else ""
         return f"{e} {error_message(body)}".strip()
+    if isinstance(e, KeyError):
+        # str(e) is only the name of the field, in quotation marks.
+        return f"the response lacks an expected field: {e}"
     return str(e)
 
 

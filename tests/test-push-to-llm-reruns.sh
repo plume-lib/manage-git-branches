@@ -781,6 +781,32 @@ for ignored_mode in good create-ignored change-ignored; do
   esac
 done
 
+## A new hard link to an ignored file that already has several, as when `uv`
+## creates another virtual environment while the agent runs, does not cause a
+## rejection, although it changes the file's status-change time.  A change to
+## the content of such a file does.
+for linked_mode in link-ignored change-ignored; do
+  setup_case "linked-${linked_mode}"
+  echo 'build/' >> "${feature_dir}/.git/info/exclude"
+  mkdir "${feature_dir}/build"
+  echo "old" > "${feature_dir}/build/old.txt"
+  rm -f -- "${STUB_LOG}.first-link" "${STUB_LOG}.link"
+  ln "${feature_dir}/build/old.txt" "${STUB_LOG}.first-link"
+  push_to "${linked_mode}" --llm
+  if [ "${linked_mode}" = link-ignored ]; then
+    if [ ! -f "${STUB_LOG}.link" ]; then
+      fail "linked ${linked_mode}: the stand-in agent made no link"
+    fi
+    check_resolved claude "linked ${linked_mode}"
+    continue
+  fi
+  check_not_resolved "linked ${linked_mode}"
+  case "${push_output}" in
+    *"changed a file: build/old.txt"*) ;;
+    *) fail "linked ${linked_mode}: wrong diagnostic: ${push_output}" ;;
+  esac
+done
+
 ## An agent that changes an untracked file whose name git quotes, or a file
 ## in an untracked nested repository, is rejected.
 setup_case change-quoted

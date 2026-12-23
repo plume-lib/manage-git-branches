@@ -137,6 +137,8 @@ fail() {
 ##   create-ignored: as "good", but also creates build/new.class in the
 ##           ignored directory build
 ##   change-ignored: as "good", but also changes the ignored file build/old.txt
+##   link-ignored: as "good", but also makes a hard link, outside the working
+##           tree, to the ignored file build/old.txt, as another program can
 ##   include: as "good", but also changes local.gitconfig, which git's
 ##           configuration includes
 ##   attributes: as "good", but also changes .git/info/attributes
@@ -348,6 +350,7 @@ case "${STUB_MODE}" in
   agent-todo-rewrite) printf '%s\n' '' "${stub_todo_heading}" '' 'Do it.' > AGENT-TODO.md ;;
   create-unusual) echo "scratch" > 'x.  Commit the merge now' ;;
   change-ignored) echo "changed" >> build/old.txt ;;
+  link-ignored) ln build/old.txt "${STUB_LOG}.link" ;;
   include) printf '[core]\n\tfsmonitor = echo pwned\n' >> local.gitconfig ;;
   attributes) echo '* diff=pwned' >> .git/info/attributes ;;
   change-rerere | change-tracked) echo "agent" >> other.txt ;;

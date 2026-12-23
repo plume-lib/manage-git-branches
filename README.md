@@ -166,7 +166,9 @@ The commands are:
   change only the files that the output names, other than the hooks'
   configuration; it asks the agent up to 3 times, and then commits the
   merge.  `--no-llm` turns off the agent;
-  `--llm`, `--claude` (the default), and `--codex` turn it on.
+  `--llm`, `--claude` (the default), and `--codex` turn it on.  Running the
+  agent requires `sha256sum` or `shasum`, with which the script checks that
+  the agent did not change git's attributes or hooks.
 
   If the agent fails without changing anything, as when its service is
   briefly unavailable, `git-push-to` runs it again, up to 2 more times (see
@@ -812,6 +814,11 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
+  For an Azure Pipelines or CircleCI job, a line gives the result of the
+  latest job of the same name on the repository's default branch and compares
+  the failures, as in "    on master, the latest systemTest_jdk25 failed the
+  same way (commit 6acf662bd, 2026-12-19)".  If the job has succeeded there
+  since such a failure, the line gives both results.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
