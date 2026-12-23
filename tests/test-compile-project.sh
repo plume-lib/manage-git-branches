@@ -766,6 +766,21 @@ run --all-files ruff-format
 run --all-files shfmt
 run --all-files shfmt' 'two hooks of prek that each reformat a file'
 
+# If two hooks have the same id, then with `fail_fast = true` each of them can
+# make one run fail.  That is a success, and prints nothing.
+fmtpreksameid="${tmpdir}/format-prek-same-id"
+make_prek_project "${fmtpreksameid}" .:shfmt sub/dir:shfmt
+printf '1\n1\n0\n' > "${fmtpreksameid}/statuses"
+format_output="$(PATH="${fmtpreksameid}/bin:${PATH}" "${COMPILE_PROJECT}" --format "${fmtpreksameid}" 2>&1)"
+if [ "$(cat "${fmtpreksameid}/log")" != 'run --all-files shfmt
+run --all-files shfmt
+run --all-files shfmt' ]; then
+  fail "--format: for two hooks of prek with the same id, unexpected runs: $(cat "${fmtpreksameid}/log")"
+fi
+if [ -n "${format_output}" ]; then
+  fail "--format: for two hooks of prek with the same id, expected no output but got: ${format_output}"
+fi
+
 # Usage: expect_prek_notice DIRECTORY EXPECTED...
 # Runs `compile-project --format DIRECTORY` with DIRECTORY/bin/prek as `prek`,
 # and reports a failure if it fails or if its output lacks any EXPECTED.

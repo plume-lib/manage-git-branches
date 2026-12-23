@@ -505,14 +505,22 @@ run_formatter_hooks() {
     printf '%s\n' "${SCRIPT_NAME}: cannot list the hooks of prek in $toplevel; did not run its formatter hooks" >&2
     return 0
   fi
-  hooks="$(printf '%s\n' "$hooks" | sed 's/.*://' | grep -x -E -e "$formatter_hook_regex" | sort -u)"
+  hooks="$(printf '%s\n' "$hooks" | sed 's/.*://' | grep -x -E -e "$formatter_hook_regex")"
   # Run each hook in its own command, because if the configuration contains
   # `fail_fast = true`, one command stops at the first hook that changes a file.
-  for hook in $hooks; do
+  for hook in $(printf '%s\n' "$hooks" | sort -u); do
     # A hook fails if it changes a file, and then it succeeds when it runs again.
-    # So the first run's output and status do not matter if the second succeeds.
-    (cd "$toplevel" && prek run --all-files "$hook") > /dev/null 2>&1
-    hook_status=$?
+    # So a run's output and status do not matter if a later run succeeds.
+    # Multiple hooks can have the same id, as in nested projects.  With
+    # `fail_fast = true`, each run stops at the first of them that changes a file,
+    # so permit one failing run for each of them.
+    quiet_runs="$(printf '%s\n' "$hooks" | grep -c -x -F -e "$hook")"
+    hook_status=1
+    while [ "$quiet_runs" -gt 0 ] && [ "$hook_status" -ne 0 ] && [ "$hook_status" -le 128 ]; do
+      (cd "$toplevel" && prek run --all-files "$hook") > /dev/null 2>&1
+      hook_status=$?
+      quiet_runs=$((quiet_runs - 1))
+    done
     if [ "$hook_status" -ne 0 ] && [ "$hook_status" -le 128 ]; then
       (cd "$toplevel" && prek run --all-files "$hook")
       hook_status=$?
