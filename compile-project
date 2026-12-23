@@ -46,8 +46,14 @@
 #    mentions "spotless-maven-plugin".
 #  * Make:  `make reformat`, or else `make format`, if the Makefile has a rule
 #    for that target.
-# A project whose buildfile configures none of these is left unchanged, and
-# the exit status is success.  The flag variables below are not passed to the
+# If that succeeds, or if the buildfile configures none of these, and `prek` is
+# on the PATH, then --format also runs the formatter hooks that the project's
+# configuration of prek contains:  those whose id is `ruff-format`, `shfmt`, or
+# `yamlfmt`.  It runs them on every file that git tracks.  The configuration is a
+# file `prek.toml`, `.pre-commit-config.yaml`, or `.pre-commit-config.yml` in the
+# top-level directory.
+# A project that configures no formatter is left unchanged, and
+# the exit status is success.  The flag variables below are not passed to a
 # formatter.
 # If variable GRADLE_ASSEMBLE_FLAGS is defined, it is passed to `gradlew assemble` or `gradle assemble`.
 # If a Gradle command fails, writing "Failed to exec spawn helper" to standard
@@ -467,6 +473,35 @@ has_buildfile() {
     || [ -f "$1/mvnw" ] || [ -f "$1/pom.xml" ] || [ -f "$1/Makefile" ]
 }
 
+# Matches the id of a hook of prek or pre-commit that only reformats files.
+# Other hooks that change files, such as `ruff-check --fix`, can change what the
+# code does, so a person should review their changes.
+formatter_hook_regex='ruff-format|shfmt|yamlfmt'
+
+# Runs, on every tracked file, each hook in $toplevel's configuration of prek
+# whose id matches $formatter_hook_regex.  Does nothing, and returns 0, if there
+# is no such hook, no configuration, or no `prek` on the PATH.  Returns 0 if the
+# hooks succeed, and nonzero if a hook fails for a reason other than that it
+# reformatted a file, or if prek cannot read the configuration.
+run_formatter_hooks() {
+  if ! { [ -f "$toplevel/prek.toml" ] || [ -f "$toplevel/.pre-commit-config.yaml" ] \
+    || [ -f "$toplevel/.pre-commit-config.yml" ]; } \
+    || ! command -v prek > /dev/null; then
+    return 0
+  fi
+  # Each line is a hook's project and id, such as ".:shfmt" or "sub/dir:shfmt".
+  hooks="$(cd "$toplevel" && prek list --hook-stage pre-commit)" || return $?
+  hooks="$(printf '%s\n' "$hooks" | sed 's/.*://' | grep -x -E -e "$formatter_hook_regex" | sort -u)"
+  if [ -z "$hooks" ]; then
+    return 0
+  fi
+  # A hook fails if it changes a file, and then it succeeds when it runs again.
+  # So the first run's output and status do not matter if the second succeeds.
+  # shellcheck disable=SC2086 # Word splitting is desirable here.
+  (cd "$toplevel" && prek run --all-files $hooks) > /dev/null 2>&1 \
+    || (cd "$toplevel" && prek run --all-files $hooks)
+}
+
 # Prints, one per line, the directories in which `compile_project` builds:
 # $toplevel if it has a buildfile, and otherwise each subdirectory of $toplevel
 # that has one.
@@ -521,7 +556,8 @@ fi
 output="$tmpdir/output"
 # The builds' standard error alone.
 errors="$tmpdir/errors"
-# The exit status of compile_project.
+# The exit status of compile_project or, with --format, of the first of
+# compile_project and run_formatter_hooks that fails.
 status_file="$tmpdir/status"
 # The standard error of the last Gradle command that `run_gradle` ran.
 gradle_errors="$tmpdir/gradle-errors"
@@ -870,7 +906,12 @@ printf '%s\n' "$running_message" > "$output"
 # their standard error, so ignoring these signals cannot leave it running.
 {
   compile_project < /dev/null
-  echo "$?" > "$status_file"
+  project_status=$?
+  if [ -n "$FORMAT" ] && [ "$project_status" -eq 0 ]; then
+    run_formatter_hooks < /dev/null
+    project_status=$?
+  fi
+  echo "$project_status" > "$status_file"
 } 2>&1 >> "$output" | (
   trap '' HUP INT TERM
   exec tee "$errors"

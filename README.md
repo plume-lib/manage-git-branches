@@ -93,7 +93,8 @@ The commands are:
 
   Before pushing, it reformats the files that TO_DIR's branch changes, with
   `compile-project --format`, which runs the formatter that the buildfile
-  configures, such as `./gradlew spotlessApply`.  The files that the branch
+  configures, such as `./gradlew spotlessApply`, and the formatter hooks of
+  prek, such as `ruff-format`.  The files that the branch
   changes are those that differ from the merge base of the branch and the
   default branch of the upstream repository, chosen as for
   `git-diff-upstream`.  The formatter's changes to other files are discarded,
@@ -913,7 +914,10 @@ The commands are:
   With `--format`, it instead reformats the project with the formatter that
   the buildfile configures:  Spotless's `spotlessApply` for Gradle or
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
-  Makefile.  It does nothing if the buildfile configures none of these.
+  Makefile.  Then, if `prek` is on the `PATH`, it runs those of the hooks
+  `ruff-format`, `shfmt`, and `yamlfmt` that the project's configuration of
+  prek contains, on every file that git tracks.  It does nothing if the
+  project configures none of these formatters.
   The command-line arguments for the compilation can be customized, using the
   environment variables described below.
   It prints nothing unless the build fails or writes to standard error, or no

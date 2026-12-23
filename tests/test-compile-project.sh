@@ -682,6 +682,111 @@ printf '<project><build><plugins><plugin><artifactId>spotless-maven-plugin</arti
   > "${fmtmaven}/pom.xml"
 expect_format_log "${fmtmaven}" '-q spotless:apply' 'a Maven project with Spotless'
 
+# Usage: make_prek_project DIRECTORY HOOK...
+# Creates DIRECTORY, a project that has a `prek.toml` and an executable
+# DIRECTORY/bin/prek that stands in for prek.  `prek list` prints each HOOK,
+# such as ".:shfmt", on its own line.  `prek run` appends its arguments to
+# DIRECTORY/log.  Its Nth run exits with the status on line N of the file
+# DIRECTORY/statuses, or 0 if there is no such line.
+make_prek_project() {
+  make_prek_dir="$1"
+  shift
+  mkdir -p "${make_prek_dir}/bin"
+  : > "${make_prek_dir}/prek.toml"
+  : > "${make_prek_dir}/statuses"
+  printf '%s\n' "$@" > "${make_prek_dir}/hooks"
+  cat > "${make_prek_dir}/bin/prek" << 'END_OF_PREK'
+#!/bin/sh
+dir="$(dirname -- "$0")/.."
+case " $* " in
+  *" list "*) cat "${dir}/hooks" ;;
+  *" run "*)
+    echo "$*" >> "${dir}/log"
+    echo "prek ran"
+    status="$(sed -n "$(($(wc -l < "${dir}/log")))p" "${dir}/statuses")"
+    exit "${status:-0}"
+    ;;
+esac
+END_OF_PREK
+  chmod +x "${make_prek_dir}/bin/prek"
+}
+
+# Usage: expect_prek_log DIRECTORY EXPECTED DESCRIPTION
+# Like `expect_format_log`, but with DIRECTORY/bin/prek as `prek`.
+expect_prek_log() {
+  saved_path="${PATH}"
+  PATH="$1/bin:${PATH}"
+  expect_format_log "$@"
+  PATH="${saved_path}"
+}
+
+# A project without a buildfile runs the formatter hooks of prek, and no other
+# hook, even one whose id contains the id of a formatter hook.
+fmtprek="${tmpdir}/format-prek"
+make_prek_project "${fmtprek}" .:ruff-check .:ruff-format .:shellcheck .:shfmt .:my-shfmt .:yamlfmt
+expect_prek_log "${fmtprek}" 'run --all-files ruff-format shfmt yamlfmt' \
+  'a project whose only formatters are hooks of prek'
+
+# A hook of a nested project of prek counts, and each id is named once.
+fmtpreknested="${tmpdir}/format-prek-nested"
+make_prek_project "${fmtpreknested}" .:shfmt sub/dir:shfmt sub/dir:ruff-format
+expect_prek_log "${fmtpreknested}" 'run --all-files ruff-format shfmt' \
+  'a project with a nested project of prek'
+
+# A formatter hook fails when it reformats a file, so a hook that fails and then
+# succeeds is a success, and prints nothing.
+fmtprekchanges="${tmpdir}/format-prek-changes"
+make_prek_project "${fmtprekchanges}" .:shfmt
+printf '1\n0\n' > "${fmtprekchanges}/statuses"
+expect_prek_log "${fmtprekchanges}" 'run --all-files shfmt
+run --all-files shfmt' 'a hook of prek that reformats a file'
+printf '1\n0\n' > "${fmtprekchanges}/statuses"
+: > "${fmtprekchanges}/log"
+format_output="$(PATH="${fmtprekchanges}/bin:${PATH}" "${COMPILE_PROJECT}" --format "${fmtprekchanges}" 2>&1)"
+if [ -n "${format_output}" ]; then
+  fail "--format: for a hook of prek that reformats a file, expected no output but got: ${format_output}"
+fi
+
+# A hook that fails twice makes the exit status failure, and prints the output.
+fmtprekfails="${tmpdir}/format-prek-fails"
+make_prek_project "${fmtprekfails}" .:shfmt
+printf '1\n1\n' > "${fmtprekfails}/statuses"
+if format_output="$(PATH="${fmtprekfails}/bin:${PATH}" "${COMPILE_PROJECT}" --format "${fmtprekfails}" 2>&1)"; then
+  fail "--format: zero exit status from a failing hook of prek in ${fmtprekfails}"
+fi
+case "${format_output}" in
+  *"prek ran"*) ;;
+  *) fail "--format: the output omits that of a failing hook of prek: ${format_output}" ;;
+esac
+
+# A project whose configuration has no formatter hook runs no hook.
+fmtpreknone="${tmpdir}/format-prek-none"
+make_prek_project "${fmtpreknone}" .:ruff-check .:shellcheck
+expect_prek_log "${fmtpreknone}" '' 'a project whose hooks of prek include no formatter'
+
+# A project without a configuration file for prek runs no hook.
+fmtprekunconfigured="${tmpdir}/format-prek-unconfigured"
+make_prek_project "${fmtprekunconfigured}" .:shfmt
+rm "${fmtprekunconfigured}/prek.toml"
+expect_prek_log "${fmtprekunconfigured}" '' 'a project without a configuration file for prek'
+
+# The formatter of the buildfile runs first, and then the hooks of prek, whose
+# configuration can also be in `.pre-commit-config.yaml`.
+fmtprekmake="${tmpdir}/format-prek-make"
+make_prek_project "${fmtprekmake}" .:shfmt
+mv "${fmtprekmake}/prek.toml" "${fmtprekmake}/.pre-commit-config.yaml"
+printf 'reformat:\n\t@echo reformat >> log\n' > "${fmtprekmake}/Makefile"
+expect_prek_log "${fmtprekmake}" 'reformat
+run --all-files shfmt' 'a Makefile with a "reformat" rule and a hook of prek'
+
+# Without --format, no hook runs.
+fmtprekbuild="${tmpdir}/format-prek-build"
+make_prek_project "${fmtprekbuild}" .:shfmt
+PATH="${fmtprekbuild}/bin:${PATH}" "${COMPILE_PROJECT}" "${fmtprekbuild}" > /dev/null 2>&1
+if [ -e "${fmtprekbuild}/log" ]; then
+  fail "a build without --format ran a hook of prek"
+fi
+
 # --format and --clean cannot be combined.
 if "${COMPILE_PROJECT}" --format --clean "${fmtreformat}" > /dev/null 2>&1; then
   fail "--format --clean: zero exit status"
