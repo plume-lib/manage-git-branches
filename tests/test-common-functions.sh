@@ -2569,6 +2569,43 @@ if [ "$(id -u)" -ne 0 ]; then
   if (cd "${gcl_dir}" && git_control_files_state > /dev/null 2>&1); then
     fail "git_control_files_state succeeded even though it could not read the file to which a hook leads"
   fi
+  chmod u+r "${gcl_outside}/hook"
+fi
+
+## Usage: check_link_directory DESCRIPTION EXPECTED TARGET
+## Calls `fail`, which exits the test with a diagnostic, unless
+## git_control_files_state, when a hook is a symbolic link to TARGET, does
+## EXPECTED, which is "succeed" or "fail".
+check_link_directory() {
+  ln -s -f "$3" "${gcl_dir}/.git/hooks/post-checkout"
+  cld_actual=succeed
+  (cd "${gcl_dir}" && git_control_files_state > /dev/null 2>&1) || cld_actual=fail
+  [ "${cld_actual}" = "$2" ] \
+    || fail "git_control_files_state, $1: expected it to $2"
+}
+
+# A dangling link is not a failure, whatever makes it dangle.
+ln -s loop "${gcl_outside}/loop"
+ln -s missing-dir "${gcl_outside}/dangling-dir"
+check_link_directory "link into a missing directory" succeed "${gcl_outside}/missing-dir/sub/hook"
+check_link_directory "link through a file" succeed "${gcl_outside}/hook/sub/hook"
+check_link_directory "link through a loop" succeed "${gcl_outside}/loop/hook"
+check_link_directory "link through a dangling link" succeed "${gcl_outside}/dangling-dir/hook"
+
+# It is a failure if the user may not look up the file to which a hook leads.
+# Root can search every directory.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "${gcl_outside}/private/sub"
+  echo "exit 0" > "${gcl_outside}/private/hook"
+  echo "exit 0" > "${gcl_outside}/private/sub/hook"
+  ln -s private/sub "${gcl_outside}/private-link"
+  chmod a-x "${gcl_outside}/private"
+  check_link_directory "link into an unsearchable directory" fail "${gcl_outside}/private/hook"
+  check_link_directory "link below an unsearchable directory" fail "${gcl_outside}/private/sub/hook"
+  check_link_directory "link through a link below an unsearchable directory" fail \
+    "${gcl_outside}/private-link/hook"
+  # So that the test's files can be removed.
+  chmod u+x "${gcl_outside}/private"
 fi
 
 echo "${SCRIPT_NAME}: OK"

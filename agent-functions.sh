@@ -1478,7 +1478,9 @@ git_config_unchanged() {
 ## weaker checksum, such as that of `cksum`.  Returns 1, after printing a
 ## diagnostic, if neither `sha256sum` nor `shasum` is installed; also returns
 ## 1 if it cannot read the attributes file, a hook, or the file to which a
-## hook leads.
+## hook leads, or cannot determine what that file is, as when it is in a
+## directory that the user may not search.  A hook that is a dangling link is
+## not a failure.
 ## The current directory must be the top level of the working tree.
 git_control_files_state() {
   # The positional parameters are the command that prints a digest.
@@ -1526,7 +1528,12 @@ git_control_files_state() {
   printf '%s\n' "${git_control_links}" | sort | while IFS= read -r git_control_link; do
     if [ ! -L "${git_control_link}" ]; then continue; fi
     printf '%s -> %s\n' "${git_control_link}" "$(readlink -- "${git_control_link}")"
-    git_control_target="$(link_pathnames "${git_control_link}" | tail -n 1)"
+    # Do not pipe `link_pathnames` to `tail`, which would hide its failure.
+    if ! git_control_targets="$(link_pathnames "${git_control_link}")"; then
+      echo "${SCRIPT_NAME}: cannot determine the file to which hook ${git_control_link} leads" >&2
+      exit 1
+    fi
+    git_control_target="$(printf '%s\n' "${git_control_targets}" | tail -n 1)"
     printf 'leads to: %s\n' "${git_control_target}"
     case "${git_control_target}" in
       "${git_control_top}/.git/"*) ;;
@@ -1548,22 +1555,51 @@ git_control_files_state() {
 ## directory of each pathname.  Stops before a pathname whose directory does
 ## not exist, and after 40 links, as the kernel's resolution does, in case
 ## the links form a loop.  Prints nothing if LINK is not a symbolic link.
+## Returns 1, after printing the pathnames before the failure, if it cannot
+## read a link or cannot tell whether a directory exists, as when the user
+## may not search the directory or one that contains it.
 link_pathnames() {
   lp_path="$1"
   lp_count=0
   while [ -L "${lp_path}" ] && [ "${lp_count}" -lt 40 ]; do
     lp_count=$((lp_count + 1))
-    lp_target="$(readlink -- "${lp_path}")" || break
+    lp_target="$(readlink -- "${lp_path}")" || return 1
     case "${lp_target}" in
       /*) lp_path="${lp_target}" ;;
       *) lp_path="$(dirname -- "${lp_path}")/${lp_target}" ;;
     esac
     # The directory of the link's target can itself be reached through a
     # link.
-    lp_dir="$(physical_path "$(dirname -- "${lp_path}")" 2> /dev/null)" || break
+    lp_parent="$(dirname -- "${lp_path}")"
+    if ! lp_dir="$(physical_path "${lp_parent}" 2> /dev/null)"; then
+      if directory_is_missing "${lp_parent}"; then
+        return 0
+      fi
+      return 1
+    fi
     lp_path="${lp_dir%/}/$(basename -- "${lp_path}")"
     printf '%s\n' "${lp_path}"
   done
+}
+
+## Usage: directory_is_missing DIRECTORY
+## Returns 0 if the pathname DIRECTORY leads to no directory:  a component of
+## it does not exist or is not a directory, or its symbolic links form a loop.
+## Returns 1 if DIRECTORY exists, or if that cannot be determined, as when the
+## user may not search a directory that contains it.
+directory_is_missing() {
+  # `test -d` and `cd` fail in the same way for a missing directory as for an
+  # inaccessible one, so examine the reason that `ls` gives.  Any reason other
+  # than these counts as "cannot be determined".  The last one is musl's for a
+  # loop.
+  if dim_error="$(LC_ALL=C ls -d -- "$1/." 2>&1 > /dev/null)"; then
+    return 1
+  fi
+  case "${dim_error}" in
+    *": No such file or directory" | *": Not a directory") return 0 ;;
+    *": Too many levels of symbolic links" | *": Symbolic link loop") return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 ## Usage: working_tree_hooks
