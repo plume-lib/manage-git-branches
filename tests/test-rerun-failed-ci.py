@@ -707,6 +707,7 @@ class RerunTestCase(unittest.TestCase):
             ),
             mock.patch.object(rerun_failed_ci.shutil, "which", return_value="/usr/bin/gh"),
             mock.patch.object(rerun_failed_ci, "AZURE_RERUN_CHECK_INTERVAL", 0),
+            mock.patch.object(rerun_failed_ci, "GHA_LOG_RETRY_WAIT", 0),
             mock.patch.object(
                 rerun_failed_ci,
                 "blocked_pr_numbers",
@@ -1020,6 +1021,7 @@ class GhaLogFailedTest(unittest.TestCase):
         for patcher in (
             mock.patch.object(request_util, "run", self.gh),
             mock.patch.object(rerun_failed_ci, "GHA_CACHED_LOGS", set()),
+            mock.patch.object(rerun_failed_ci, "GHA_LOG_RETRY_WAIT", 0),
             mock.patch.object(rerun_failed_ci, "GHA_LOG_DOWNLOAD_LOCKS", self.SignalingLocks(self)),
         ):
             patcher.start()
@@ -1084,7 +1086,7 @@ class GhaLogFailedTest(unittest.TestCase):
         self.callers_to_await = len(jobs) - 1
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             return list(
-                pool.map(lambda job: rerun_failed_ci.gha_log_failed("org/repo", 7, job), jobs)
+                pool.map(lambda job: rerun_failed_ci.gha_log_failed("org/repo", 7, job).text, jobs)
             )
 
     def test_concurrent_download(self) -> None:
@@ -1182,11 +1184,11 @@ class GhaLogFailedTest(unittest.TestCase):
         ):
             # The GitHub API serves the log of the job's failed step.
             self.assertEqual(
-                rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2),
+                rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text,
                 "".join(f"1\tbuild\t{line}\n" for line in log_lines),
             )
             self.assertFalse(cache_file.exists())
-            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), self.log(1))
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, self.log(1))
 
     def test_partial_cache_file(self) -> None:
         """A command that reads a partial cache file removes it."""
@@ -1198,7 +1200,7 @@ class GhaLogFailedTest(unittest.TestCase):
             mock.patch.object(request_util, "run", side_effect=error),
             mock.patch.object(request_util, "gh_api", self.gh_api),
         ):
-            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, "")
         self.assertFalse(cache_file.exists())
 
     def test_failure_keeps_cache_file(self) -> None:
@@ -1210,7 +1212,7 @@ class GhaLogFailedTest(unittest.TestCase):
             mock.patch.object(request_util, "run", side_effect=error),
             mock.patch.object(request_util, "gh_api", self.gh_api),
         ):
-            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, "")
         self.assertTrue(cache_file.exists())
 
     def test_empty_output(self) -> None:
@@ -1232,7 +1234,8 @@ class GhaLogFailedTest(unittest.TestCase):
                 mock.patch.object(request_util, "gh_api", self.gh_api),
             ):
                 self.assertEqual(
-                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), f"1\tbuild\t{log_line}\n"
+                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text,
+                    f"1\tbuild\t{log_line}\n",
                 )
 
     def test_no_failed_step(self) -> None:
@@ -1249,11 +1252,135 @@ class GhaLogFailedTest(unittest.TestCase):
                 request_util, "gh_api", return_value={"conclusion": "failure", "steps": [step]}
             ),
         ):
-            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), "")
+            self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, "")
         self.assertEqual([call.args[0][:3] for call in run.mock_calls], [["gh", "run", "view"]])
 
+    def test_null_step_times(self) -> None:
+        """A failed step whose start or completion time is null does not cause a crash."""
+        first, second = "2026-12-06T01:51:20", "2026-12-06T01:51:21"
+        log_lines = [f"{first}.1Z line 1", f"{second}.1Z line 2"]
+        for started, completed, expected_lines in (
+            # A step that has not completed extends to the end of the log.
+            (f"{second}Z", None, log_lines[1:]),
+            # A step that never started wrote nothing.
+            (None, f"{second}Z", []),
+            (None, None, []),
+        ):
+            step = {
+                "name": "build",
+                "conclusion": "failure",
+                "started_at": started,
+                "completed_at": completed,
+            }
+            job = {"conclusion": "failure", "steps": [step]}
+            with (
+                self.subTest(started=started, completed=completed),
+                mock.patch.object(
+                    request_util, "run", return_value="".join(f"{line}\n" for line in log_lines)
+                ),
+                mock.patch.object(request_util, "gh_api", return_value=job),
+            ):
+                self.assertEqual(
+                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2, completed=False).text,
+                    "".join(f"1\tbuild\t{line}\n" for line in expected_lines),
+                )
+
+    def unserved_log(self, api_errors: list[str | Exception]) -> tuple[Any, list[float]]:
+        """Return the output of gha_log_failed for job 1, whose log `gh run view` cannot read.
+
+        Args:
+            api_errors: the failure of each of the first requests to the GitHub API for the
+                job's log:  the error output of `gh`, or an exception that request_util.run
+                raises.  Each later request serves the log.
+
+        Returns:
+            The output, and the number of seconds of each wait.
+        """
+        errors = iter(api_errors)
+
+        def gh(cmd: list[str]) -> str:
+            """Run `cmd`, a `gh` command, with a fake log.
+
+            If `api_errors` gives an exception for the request, this raises the exception.
+
+            Returns:
+                The log.
+
+            Raises:
+                subprocess.CalledProcessError: if the log is not served.
+            """
+            error = "log not found" if cmd[:3] == ["gh", "run", "view"] else next(errors, None)
+            if isinstance(error, Exception):
+                raise error
+            if error is not None:
+                raise subprocess.CalledProcessError(1, cmd, "", error)
+            return "2026-12-06T01:51:20.1Z line 1\n"
+
+        with (
+            mock.patch.object(request_util, "run", gh),
+            mock.patch.object(request_util, "gh_api", self.gh_api),
+            mock.patch.object(rerun_failed_ci.time, "sleep") as sleep,
+        ):
+            log = rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2)
+        return log, [call.args[0] for call in sleep.mock_calls]
+
+    def test_retry(self) -> None:
+        """A request to the GitHub API that fails is retried once, after a wait."""
+        for error in (
+            "gh: Bad Gateway (HTTP 502)",
+            # The report of `gh` that it could not resolve the host name.
+            "error connecting to api.github.com\ncheck your internet connection",
+        ):
+            with self.subTest(error=error):
+                log, waits = self.unserved_log([error])
+                self.assertEqual(log.text, "1\tbuild\t2026-12-06T01:51:20.1Z line 1\n")
+                self.assertIsNone(log.unread_reason)
+                self.assertEqual(waits, [rerun_failed_ci.GHA_LOG_RETRY_WAIT])
+
+    def test_retry_fails(self) -> None:
+        """If the retry fails too, the reason gives the error of each command."""
+        log, waits = self.unserved_log(["gh: Bad Gateway (HTTP 502)", "connection\nreset"])
+        self.assertEqual(log.text, "")
+        self.assertEqual(
+            log.unread_reason, "gh run view: log not found; GitHub API: connection reset"
+        )
+        self.assertEqual(waits, [rerun_failed_ci.GHA_LOG_RETRY_WAIT])
+
+    def test_no_retry(self) -> None:
+        """A request is not retried if its error would recur or if it timed out."""
+        for error in (
+            "gh: Not Found (HTTP 404)",
+            "gh: Server Error (HTTP 410)",
+            "gh: HTTP 404",
+            "gh: Bad credentials (HTTP 401)",
+            "gh: Resource not accessible by integration (HTTP 403)",
+            "unknown flag: --allow-escape-sequences",
+            subprocess.TimeoutExpired(["gh", "api"], 300),
+            ValueError("Expecting value: line 1 column 1 (char 0)"),
+        ):
+            with self.subTest(error=error):
+                log, waits = self.unserved_log([error])
+                self.assertEqual(
+                    log.unread_reason, f"gh run view: log not found; GitHub API: {error}"
+                )
+                self.assertEqual(waits, [])
+
+    def test_empty_reason(self) -> None:
+        """If no command fails but none serves a log, the reason says so."""
+        with (
+            mock.patch.object(request_util, "run", return_value=""),
+            mock.patch.object(
+                request_util, "gh_api", return_value={"conclusion": "failure", "steps": []}
+            ),
+        ):
+            log = rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2)
+        self.assertEqual(
+            log,
+            ("", "gh run view: no output; GitHub API: no output of a failed step"),
+        )
+
     def test_step_without_times(self) -> None:
-        """A failed step that lacks a time is omitted, as is a null list of steps."""
+        """A failed step that lacks a start time is omitted, as is a null list of steps."""
         log_line = "2026-12-06T01:51:20.1Z line 1"
         second = "2026-12-06T01:51:20Z"
         build = {
@@ -1275,8 +1402,8 @@ class GhaLogFailedTest(unittest.TestCase):
         for steps, expected in [
             (None, ""),
             ([{**build, "started_at": None}], ""),
-            ([{**build, "completed_at": None}], ""),
-            ([{**build, "name": "lost", "completed_at": None}, build], build_log),
+            ([{**build, "completed_at": None}], build_log),
+            ([{**build, "name": "lost", "started_at": None}, build], build_log),
         ]:
             job = {"conclusion": "failure", "steps": steps}
             with (
@@ -1284,7 +1411,7 @@ class GhaLogFailedTest(unittest.TestCase):
                 mock.patch.object(request_util, "run", gh),
                 mock.patch.object(request_util, "gh_api", return_value=job),
             ):
-                self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2), expected)
+                self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, expected)
 
 
 ###########################################################################
@@ -7840,7 +7967,10 @@ class GithubActionsTest(RerunTestCase):
                     ["gh run rerun --repo org/repo --job 101"], self.RUN, status=1
                 )
                 self.assertIn(
-                    "cannot read the log of the failed steps of GitHub Actions job c", output
+                    "cannot read the log of the failed steps of GitHub Actions job c (103):"
+                    f" gh run view: {'log not found' if log is None else 'no output'};"
+                    " GitHub API: ",
+                    output,
                 )
 
     def test_cancelled(self) -> None:
