@@ -1242,12 +1242,42 @@ class GhaLogFailedTest(unittest.TestCase):
             self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, "")
         self.assertEqual([call.args[0][:3] for call in run.mock_calls], [["gh", "run", "view"]])
 
-    def unserved_log(self, api_errors: list[str]) -> tuple[Any, list[float]]:
+    def test_null_step_times(self) -> None:
+        """A failed step whose start or completion time is null does not cause a crash."""
+        first, second = "2026-12-06T01:51:20", "2026-12-06T01:51:21"
+        log_lines = [f"{first}.1Z line 1", f"{second}.1Z line 2"]
+        for started, completed, expected_lines in (
+            # A step that has not completed extends to the end of the log.
+            (f"{second}Z", None, log_lines[1:]),
+            # A step that never started wrote nothing.
+            (None, f"{second}Z", []),
+            (None, None, []),
+        ):
+            step = {
+                "name": "build",
+                "conclusion": "failure",
+                "started_at": started,
+                "completed_at": completed,
+            }
+            with (
+                self.subTest(started=started, completed=completed),
+                mock.patch.object(
+                    request_util, "run", return_value="".join(f"{line}\n" for line in log_lines)
+                ),
+                mock.patch.object(request_util, "gh_api", return_value={"steps": [step]}),
+            ):
+                self.assertEqual(
+                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2, completed=False).text,
+                    "".join(f"1\tbuild\t{line}\n" for line in expected_lines),
+                )
+
+    def unserved_log(self, api_errors: list[str | Exception]) -> tuple[Any, list[float]]:
         """Return the output of gha_log_failed for job 1, whose log `gh run view` cannot read.
 
         Args:
-            api_errors: the error output of each of the first requests to the GitHub API for
-                the job's log.  Each later request serves the log.
+            api_errors: the failure of each of the first requests to the GitHub API for the
+                job's log:  the error output of `gh`, or an exception that request_util.run
+                raises.  Each later request serves the log.
 
         Returns:
             The output, and the number of seconds of each wait.
@@ -1257,15 +1287,19 @@ class GhaLogFailedTest(unittest.TestCase):
         def gh(cmd: list[str]) -> str:
             """Run `cmd`, a `gh` command, with a fake log.
 
+            If `api_errors` gives an exception for the request, this raises the exception.
+
             Returns:
                 The log.
 
             Raises:
                 subprocess.CalledProcessError: if the log is not served.
             """
-            stderr = "log not found" if cmd[:3] == ["gh", "run", "view"] else next(errors, None)
-            if stderr is not None:
-                raise subprocess.CalledProcessError(1, cmd, "", stderr)
+            error = "log not found" if cmd[:3] == ["gh", "run", "view"] else next(errors, None)
+            if isinstance(error, Exception):
+                raise error
+            if error is not None:
+                raise subprocess.CalledProcessError(1, cmd, "", error)
             return "2026-12-06T01:51:20.1Z line 1\n"
 
         with (
@@ -1278,10 +1312,16 @@ class GhaLogFailedTest(unittest.TestCase):
 
     def test_retry(self) -> None:
         """A request to the GitHub API that fails is retried once, after a wait."""
-        log, waits = self.unserved_log(["gh: Bad Gateway (HTTP 502)"])
-        self.assertEqual(log.text, "1\tbuild\t2026-12-06T01:51:20.1Z line 1\n")
-        self.assertIsNone(log.unread_reason)
-        self.assertEqual(waits, [rerun_failed_ci.GHA_LOG_RETRY_WAIT])
+        for error in (
+            "gh: Bad Gateway (HTTP 502)",
+            # The report of `gh` that it could not resolve the host name.
+            "error connecting to api.github.com\ncheck your internet connection",
+        ):
+            with self.subTest(error=error):
+                log, waits = self.unserved_log([error])
+                self.assertEqual(log.text, "1\tbuild\t2026-12-06T01:51:20.1Z line 1\n")
+                self.assertIsNone(log.unread_reason)
+                self.assertEqual(waits, [rerun_failed_ci.GHA_LOG_RETRY_WAIT])
 
     def test_retry_fails(self) -> None:
         """If the retry fails too, the reason gives the error of each command."""
@@ -1292,12 +1332,17 @@ class GhaLogFailedTest(unittest.TestCase):
         )
         self.assertEqual(waits, [rerun_failed_ci.GHA_LOG_RETRY_WAIT])
 
-    def test_no_retry_if_no_log(self) -> None:
-        """A request is not retried if the GitHub API reports that it has no log."""
+    def test_no_retry(self) -> None:
+        """A request is not retried if its error would recur or if it timed out."""
         for error in (
             "gh: Not Found (HTTP 404)",
             "gh: Server Error (HTTP 410)",
             "gh: HTTP 404",
+            "gh: Bad credentials (HTTP 401)",
+            "gh: Resource not accessible by integration (HTTP 403)",
+            "unknown flag: --allow-escape-sequences",
+            subprocess.TimeoutExpired(["gh", "api"], 300),
+            ValueError("Expecting value: line 1 column 1 (char 0)"),
         ):
             with self.subTest(error=error):
                 log, waits = self.unserved_log([error])

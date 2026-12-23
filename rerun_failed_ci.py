@@ -1878,11 +1878,14 @@ GHA_POST_STEP_START_RE = re.compile(r"(?:\S+Z )?Post job cleanup\.$")
 # Actions run is not a valid zip file, such as "failed to get run log: zip: not a valid
 # zip file".
 GHA_INVALID_ZIP_RE = re.compile(r"zip: not a valid zip file")
-# Matches the error that `gh api` reports when GitHub does not have the requested log, such
-# as "gh: Not Found (HTTP 404)" for a job that has no log or "gh: Server Error (HTTP 410)"
-# for a log that GitHub has deleted because it is old.  If the body of the response is not
-# JSON, `gh api` reports only the status, as in "gh: HTTP 404".
-GHA_NO_LOG_RE = re.compile(r"\bHTTP (?:404|410)\b")
+# Matches an error of `gh api` that would recur if the command were retried a few seconds
+# later.  One such error is a 4xx status, such as "gh: Not Found (HTTP 404)" for a job that
+# has no log, "gh: Server Error (HTTP 410)" for a log that GitHub has deleted because it is
+# old, or a 403 status for a request that exceeds a rate limit or that the credentials do
+# not permit.  If the body of the response is not JSON, `gh api` reports only the status, as
+# in "gh: HTTP 404".  Another such error is "unknown flag: --allow-escape-sequences", from a
+# version of `gh` that lacks the option.
+GHA_RECURRING_ERROR_RE = re.compile(r"\bHTTP 4\d\d\b|^unknown flag: ")
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
@@ -9387,8 +9390,10 @@ def gha_log_failed(
     has finished, but `gh run view` prints no log of a run that is still in progress, and it
     can exit with status 0 without printing the log of a job of a run that has finished.
 
-    If gha_api_log_failed fails, this calls it once more, after GHA_LOG_RETRY_WAIT seconds,
-    unless the error shows that GitHub does not have the log.
+    If a `gh` command that gha_api_log_failed runs exits with a nonzero status, this calls
+    gha_api_log_failed once more, after GHA_LOG_RETRY_WAIT seconds, unless the command's
+    error matches GHA_RECURRING_ERROR_RE.  This does not retry after any other failure, such
+    as a command that ran longer than request_util.COMMAND_TIMEOUT seconds.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -9416,8 +9421,8 @@ def gha_log_failed(
     try:
         try:
             log = gha_api_log_failed(repo, job)
-        except request_util.REQUEST_ERRORS as e:
-            if GHA_NO_LOG_RE.search(request_util.failure(e)):
+        except subprocess.CalledProcessError as e:
+            if GHA_RECURRING_ERROR_RE.search(request_util.failure(e)):
                 raise
             time.sleep(GHA_LOG_RETRY_WAIT)
             log = gha_api_log_failed(repo, job)
@@ -9502,7 +9507,9 @@ def gha_api_log_failed(repo: str, job: int) -> str:
     started and the second in which it completed, such as "2026-12-06T06:31:06Z".  The
     result holds each line whose time lies within those seconds of a failed step.  It can
     therefore hold some lines of the step that precedes or follows a failed step, from the
-    second in which the failed step started or completed.
+    second in which the failed step started or completed.  If the API gives no completion
+    time for a failed step, the step extends to the end of the log.  If the API gives no
+    start time for a failed step, the result holds no line for the step.
 
     If the GitHub API does not serve the job or its log, this raises one of
     request_util.REQUEST_ERRORS.
@@ -9517,11 +9524,12 @@ def gha_api_log_failed(repo: str, job: int) -> str:
     """
     steps = request_util.gh_api(f"repos/{repo}/actions/jobs/{job}")["steps"]
     # Each failed step's name, and the seconds in which it started and completed, such as
-    # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings.
+    # "2026-12-06T06:31:06".  Times in that form sort in the order of the strings, and "9999"
+    # sorts after each of them.
     failed = [
-        (step["name"], step["started_at"][:19], step["completed_at"][:19])
+        (step["name"], step["started_at"][:19], (step["completed_at"] or "9999")[:19])
         for step in steps
-        if step["conclusion"] in GITHUB_FAILED
+        if step["conclusion"] in GITHUB_FAILED and step["started_at"]
     ]
     if not failed:
         return ""
