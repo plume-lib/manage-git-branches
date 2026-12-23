@@ -1590,14 +1590,19 @@ link_pathnames() {
 directory_is_missing() {
   # `test -d` and `cd` fail in the same way for a missing directory as for an
   # inaccessible one, so examine the reason that `ls` gives.  Any reason other
-  # than these counts as "cannot be determined".  The last one is musl's for a
-  # loop.
+  # than these counts as "cannot be determined".  "Symbolic link loop" is
+  # musl's reason for a loop.  For a loop, the `ls` of uutils coreutils, which
+  # Ubuntu uses, ends its diagnostic with
+  #   'Os { ..., message: "Too many levels of symbolic links" }'
+  # Each pattern matches the end of the diagnostic, because DIRECTORY, which
+  # the diagnostic contains, could itself contain the text of a reason.
   if dim_error="$(LC_ALL=C ls -d -- "$1/." 2>&1 > /dev/null)"; then
     return 1
   fi
   case "${dim_error}" in
     *": No such file or directory" | *": Not a directory") return 0 ;;
     *": Too many levels of symbolic links" | *": Symbolic link loop") return 0 ;;
+    *", message: \"Too many levels of symbolic links\" }'" | *", message: \"Symbolic link loop\" }'") return 0 ;;
     *) return 1 ;;
   esac
 }
