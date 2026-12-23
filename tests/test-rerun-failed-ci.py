@@ -1411,9 +1411,7 @@ class GhaLogFailedTest(unittest.TestCase):
                 mock.patch.object(request_util, "run", gh),
                 mock.patch.object(request_util, "gh_api", return_value=job),
             ):
-                self.assertEqual(
-                    rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, expected
-                )
+                self.assertEqual(rerun_failed_ci.gha_log_failed("org/repo", 7, 1, 2).text, expected)
 
 
 ###########################################################################
