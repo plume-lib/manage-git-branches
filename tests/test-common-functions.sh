@@ -2509,4 +2509,103 @@ case "${gcc_output}" in
   *) fail "git_control_files_state, no digest program: wrong output: ${gcc_output}" ;;
 esac
 
+## Usage: check_git_control DESCRIPTION EXPECTED COMMAND
+## Calls `fail`, which exits the test with a diagnostic, unless
+## git_control_changed, after the shell command COMMAND runs in ${gcl_dir},
+## answers EXPECTED, which is "yes" or "no".
+check_git_control() {
+  cgc_status=0
+  (
+    cd "${gcl_dir}" && git_control_record || exit 2
+    eval "$3" || exit 2
+    git_control_changed
+  ) || cgc_status=$?
+  case "${cgc_status}" in
+    0) cgc_actual=yes ;;
+    1) cgc_actual=no ;;
+    *) fail "git_control_changed, $1: cannot run the test" ;;
+  esac
+  [ "${cgc_actual}" = "$2" ] \
+    || fail "git_control_changed, $1: answered ${cgc_actual}, not $2"
+}
+
+## Tests that git_control_changed detects a change to whether a hook is
+## executable, and to the file that a hook links to, unless that file is in
+## the working tree, where `resolve_with_agent` checks it.
+gcl_dir="${WORK_DIR}/gcl"
+gcl_outside="${WORK_DIR}/gcl-outside"
+git init -q -b main "${gcl_dir}"
+mkdir -p "${gcl_dir}/.git/hooks" "${gcl_dir}/.git/shared" "${gcl_outside}"
+for gcl_file in "${gcl_dir}/.git/hooks/pre-commit" "${gcl_dir}/.git/shared/hook" \
+  "${gcl_dir}/tracked-hook" "${gcl_dir}/tracked-hook-2" \
+  "${gcl_outside}/hook"; do
+  echo "exit 0" > "${gcl_file}"
+done
+ln -s ../shared/hook "${gcl_dir}/.git/hooks/commit-msg"
+ln -s "${gcl_outside}/link" "${gcl_dir}/.git/hooks/pre-push"
+ln -s hook "${gcl_outside}/link"
+ln -s ../../tracked-hook "${gcl_dir}/.git/hooks/post-commit"
+ln -s "${gcl_outside}/tracked-link" "${gcl_dir}/.git/hooks/post-merge"
+ln -s "${gcl_dir}/tracked-hook" "${gcl_outside}/tracked-link"
+ln -s ../shared/missing "${gcl_dir}/.git/hooks/post-checkout"
+check_git_control "no change" no :
+check_git_control "hook made executable" yes 'chmod +x .git/hooks/pre-commit'
+check_git_control "hook made not executable" yes 'chmod -x .git/hooks/pre-commit'
+check_git_control "link target in .git" yes 'echo "exit 1" > .git/shared/hook'
+check_git_control "link target in .git made executable" yes 'chmod +x .git/shared/hook'
+# shellcheck disable=SC2016 # `check_git_control` expands the variables.
+check_git_control "target of a chain of links" yes 'echo "exit 1" > "${gcl_outside}/hook"'
+check_git_control "link target in the working tree" no 'echo "exit 1" > tracked-hook'
+# shellcheck disable=SC2016 # `check_git_control` expands the variables.
+check_git_control "second link of a chain" yes \
+  'ln -s -f "${gcl_dir}/tracked-hook-2" "${gcl_outside}/tracked-link"'
+check_git_control "dangling link" yes 'ln -s -f ../shared/missing-2 .git/hooks/post-checkout'
+check_git_control "target of a dangling link" yes 'echo "exit 0" > .git/shared/missing-2'
+
+# If the file to which a hook leads cannot be read, git_control_files_state
+# fails.  Root can read every file.
+if [ "$(id -u)" -ne 0 ]; then
+  chmod a-r "${gcl_outside}/hook"
+  if (cd "${gcl_dir}" && git_control_files_state > /dev/null 2>&1); then
+    fail "git_control_files_state succeeded even though it could not read the file to which a hook leads"
+  fi
+  chmod u+r "${gcl_outside}/hook"
+fi
+
+## Usage: check_link_directory DESCRIPTION EXPECTED TARGET
+## Calls `fail`, which exits the test with a diagnostic, unless
+## git_control_files_state, when a hook is a symbolic link to TARGET, does
+## EXPECTED, which is "succeed" or "fail".
+check_link_directory() {
+  ln -s -f "$3" "${gcl_dir}/.git/hooks/post-checkout"
+  cld_actual=succeed
+  (cd "${gcl_dir}" && git_control_files_state > /dev/null 2>&1) || cld_actual=fail
+  [ "${cld_actual}" = "$2" ] \
+    || fail "git_control_files_state, $1: expected it to $2"
+}
+
+# A dangling link is not a failure, whatever makes it dangle.
+ln -s loop "${gcl_outside}/loop"
+ln -s missing-dir "${gcl_outside}/dangling-dir"
+check_link_directory "link into a missing directory" succeed "${gcl_outside}/missing-dir/sub/hook"
+check_link_directory "link through a file" succeed "${gcl_outside}/hook/sub/hook"
+check_link_directory "link through a loop" succeed "${gcl_outside}/loop/hook"
+check_link_directory "link through a dangling link" succeed "${gcl_outside}/dangling-dir/hook"
+
+# It is a failure if the user may not look up the file to which a hook leads.
+# Root can search every directory.
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "${gcl_outside}/private/sub"
+  echo "exit 0" > "${gcl_outside}/private/hook"
+  echo "exit 0" > "${gcl_outside}/private/sub/hook"
+  ln -s private/sub "${gcl_outside}/private-link"
+  chmod a-x "${gcl_outside}/private"
+  check_link_directory "link into an unsearchable directory" fail "${gcl_outside}/private/hook"
+  check_link_directory "link below an unsearchable directory" fail "${gcl_outside}/private/sub/hook"
+  check_link_directory "link through a link below an unsearchable directory" fail \
+    "${gcl_outside}/private-link/hook"
+  # So that the test's files can be removed.
+  chmod u+x "${gcl_outside}/private"
+fi
+
 echo "${SCRIPT_NAME}: OK"
