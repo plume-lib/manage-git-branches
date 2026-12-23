@@ -103,9 +103,10 @@ The commands are:
   compiles TO_DIR again, unless the compilation step is skipped, and commits
   the changes with the message "Reformat".  If that compilation fails, it
   restores the files that the reformatting changed and does not push.  If the
-  formatter fails, as when a tool that it needs is not installed, it restores
-  those files, notes the failure in the summary, and pushes without
-  reformatting.  `--noformat` skips the reformatting.
+  buildfile's formatter fails, as when a tool that it needs is not installed,
+  it restores those files, notes the failure in the summary, and pushes without
+  reformatting.  If a formatter hook of prek fails, it prints a notice and
+  keeps the changes of the other formatters.  `--noformat` skips the reformatting.
 
   Instead of directories, you can pass slugs of the form `ORG:BRANCH`, such
   as `git-push-to upstream:main myname:feature`.  Each slug names the
@@ -916,8 +917,9 @@ The commands are:
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
   Makefile.  Then, if `prek` is on the `PATH`, it runs those of the hooks
   `ruff-format`, `shfmt`, and `yamlfmt` that the project's configuration of
-  prek contains, on every file that git tracks.  It does nothing if the
-  project configures none of these formatters.
+  prek contains, on every file that git tracks.  If one of these hooks fails,
+  it prints a notice, but the exit status is still success.  It does nothing
+  if the project configures none of these formatters.
   The command-line arguments for the compilation can be customized, using the
   environment variables described below.
   It prints nothing unless the build fails or writes to standard error, or no

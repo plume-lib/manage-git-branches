@@ -51,7 +51,9 @@
 # configuration of prek contains:  those whose id is `ruff-format`, `shfmt`, or
 # `yamlfmt`.  It runs them on every file that git tracks.  The configuration is a
 # file `prek.toml`, `.pre-commit-config.yaml`, or `.pre-commit-config.yml` in the
-# top-level directory.
+# top-level directory.  If prek or one of these hooks fails, this command prints a
+# notice and the output to standard error, but the exit status is still success,
+# so that a caller keeps the changes of the formatters that succeeded.
 # A project that configures no formatter is left unchanged, and
 # the exit status is success.  The flag variables below are not passed to a
 # formatter.
@@ -479,27 +481,49 @@ has_buildfile() {
 formatter_hook_regex='ruff-format|shfmt|yamlfmt'
 
 # Runs, on every tracked file, each hook in $toplevel's configuration of prek
-# whose id matches $formatter_hook_regex.  Does nothing, and returns 0, if there
-# is no such hook, no configuration, or no `prek` on the PATH.  Returns 0 if the
-# hooks succeed, and nonzero if a hook fails for a reason other than that it
-# reformatted a file, or if prek cannot read the configuration.
+# whose id matches $formatter_hook_regex.  Does nothing if there is no such hook,
+# no configuration, or no `prek` on the PATH.  If prek cannot list the hooks, or
+# if a hook fails for a reason other than that it reformatted a file, prints a
+# notice to standard error but still returns 0, so that a caller of this script
+# keeps the changes of the formatters that succeeded.  Returns nonzero only if a
+# signal, as from a Ctrl-C, stopped prek; then runs no other hook.
 run_formatter_hooks() {
   if ! { [ -f "$toplevel/prek.toml" ] || [ -f "$toplevel/.pre-commit-config.yaml" ] \
     || [ -f "$toplevel/.pre-commit-config.yml" ]; } \
     || ! command -v prek > /dev/null; then
     return 0
   fi
+  # If PREK_QUIET is set, `prek list` prints nothing.
+  unset PREK_QUIET
   # Each line is a hook's project and id, such as ".:shfmt" or "sub/dir:shfmt".
-  hooks="$(cd "$toplevel" && prek list --hook-stage pre-commit)" || return $?
-  hooks="$(printf '%s\n' "$hooks" | sed 's/.*://' | grep -x -E -e "$formatter_hook_regex" | sort -u)"
-  if [ -z "$hooks" ]; then
+  hooks="$(cd "$toplevel" && prek list --hook-stage pre-commit)"
+  hook_status=$?
+  # A status above 128 means that a signal stopped prek.
+  if [ "$hook_status" -gt 128 ]; then
+    return "$hook_status"
+  elif [ "$hook_status" -ne 0 ]; then
+    printf '%s\n' "${SCRIPT_NAME}: cannot list the hooks of prek in $toplevel; did not run its formatter hooks" >&2
     return 0
   fi
-  # A hook fails if it changes a file, and then it succeeds when it runs again.
-  # So the first run's output and status do not matter if the second succeeds.
-  # shellcheck disable=SC2086 # Word splitting is desirable here.
-  (cd "$toplevel" && prek run --all-files $hooks) > /dev/null 2>&1 \
-    || (cd "$toplevel" && prek run --all-files $hooks)
+  hooks="$(printf '%s\n' "$hooks" | sed 's/.*://' | grep -x -E -e "$formatter_hook_regex" | sort -u)"
+  # Run each hook in its own command, because if the configuration contains
+  # `fail_fast = true`, one command stops at the first hook that changes a file.
+  for hook in $hooks; do
+    # A hook fails if it changes a file, and then it succeeds when it runs again.
+    # So the first run's output and status do not matter if the second succeeds.
+    (cd "$toplevel" && prek run --all-files "$hook") > /dev/null 2>&1
+    hook_status=$?
+    if [ "$hook_status" -ne 0 ] && [ "$hook_status" -le 128 ]; then
+      (cd "$toplevel" && prek run --all-files "$hook")
+      hook_status=$?
+    fi
+    if [ "$hook_status" -gt 128 ]; then
+      return "$hook_status"
+    elif [ "$hook_status" -ne 0 ]; then
+      printf '%s\n' "${SCRIPT_NAME}: the formatter hook $hook of prek failed in $toplevel" >&2
+    fi
+  done
+  return 0
 }
 
 # Prints, one per line, the directories in which `compile_project` builds:

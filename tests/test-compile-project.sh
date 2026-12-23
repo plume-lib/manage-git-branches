@@ -29,6 +29,7 @@ unset MAKE_FLAGS
 unset GRADLE_ASSEMBLE_FLAGS
 unset MVN_COMPILE_FLAGS
 unset ERR_IF_NO_BUILDFILE
+unset PREK_QUIET
 # A `make` that inherits these from a `make` that runs this test prints
 # "Entering directory" lines, which the checks of the output below do not
 # expect.
@@ -685,9 +686,10 @@ expect_format_log "${fmtmaven}" '-q spotless:apply' 'a Maven project with Spotle
 # Usage: make_prek_project DIRECTORY HOOK...
 # Creates DIRECTORY, a project that has a `prek.toml` and an executable
 # DIRECTORY/bin/prek that stands in for prek.  `prek list` prints each HOOK,
-# such as ".:shfmt", on its own line.  `prek run` appends its arguments to
-# DIRECTORY/log.  Its Nth run exits with the status on line N of the file
-# DIRECTORY/statuses, or 0 if there is no such line.
+# such as ".:shfmt", on its own line; it prints nothing if PREK_QUIET is set, and
+# it fails if the file DIRECTORY/hooks does not exist.  `prek run` appends its
+# arguments to DIRECTORY/log.  Its Nth run exits with the status on line N of the
+# file DIRECTORY/statuses, or 0 if there is no such line.
 make_prek_project() {
   make_prek_dir="$1"
   shift
@@ -699,7 +701,11 @@ make_prek_project() {
 #!/bin/sh
 dir="$(dirname -- "$0")/.."
 case " $* " in
-  *" list "*) cat "${dir}/hooks" ;;
+  *" list "*)
+    if [ -z "${PREK_QUIET:-}" ]; then
+      cat "${dir}/hooks"
+    fi
+    ;;
   *" run "*)
     echo "$*" >> "${dir}/log"
     echo "prek ran"
@@ -724,13 +730,16 @@ expect_prek_log() {
 # hook, even one whose id contains the id of a formatter hook.
 fmtprek="${tmpdir}/format-prek"
 make_prek_project "${fmtprek}" .:ruff-check .:ruff-format .:shellcheck .:shfmt .:my-shfmt .:yamlfmt
-expect_prek_log "${fmtprek}" 'run --all-files ruff-format shfmt yamlfmt' \
+expect_prek_log "${fmtprek}" 'run --all-files ruff-format
+run --all-files shfmt
+run --all-files yamlfmt' \
   'a project whose only formatters are hooks of prek'
 
 # A hook of a nested project of prek counts, and each id is named once.
 fmtpreknested="${tmpdir}/format-prek-nested"
 make_prek_project "${fmtpreknested}" .:shfmt sub/dir:shfmt sub/dir:ruff-format
-expect_prek_log "${fmtpreknested}" 'run --all-files ruff-format shfmt' \
+expect_prek_log "${fmtpreknested}" 'run --all-files ruff-format
+run --all-files shfmt' \
   'a project with a nested project of prek'
 
 # A formatter hook fails when it reformats a file, so a hook that fails and then
@@ -747,17 +756,72 @@ if [ -n "${format_output}" ]; then
   fail "--format: for a hook of prek that reformats a file, expected no output but got: ${format_output}"
 fi
 
-# A hook that fails twice makes the exit status failure, and prints the output.
+# Each hook runs again if it fails, even if an earlier hook also failed.  With
+# `fail_fast = true`, prek would not run the later hook in the same command.
+fmtprekchangestwo="${tmpdir}/format-prek-changes-two"
+make_prek_project "${fmtprekchangestwo}" .:ruff-format .:shfmt
+printf '1\n0\n1\n0\n' > "${fmtprekchangestwo}/statuses"
+expect_prek_log "${fmtprekchangestwo}" 'run --all-files ruff-format
+run --all-files ruff-format
+run --all-files shfmt
+run --all-files shfmt' 'two hooks of prek that each reformat a file'
+
+# Usage: expect_prek_notice DIRECTORY EXPECTED...
+# Runs `compile-project --format DIRECTORY` with DIRECTORY/bin/prek as `prek`,
+# and reports a failure if it fails or if its output lacks any EXPECTED.
+expect_prek_notice() {
+  notice_dir="$1"
+  shift
+  if ! format_output="$(PATH="${notice_dir}/bin:${PATH}" "${COMPILE_PROJECT}" --format "${notice_dir}" 2>&1)"; then
+    fail "--format: nonzero exit status from a failure of prek in ${notice_dir}"
+  fi
+  for notice_expected in "$@"; do
+    case "${format_output}" in
+      *"${notice_expected}"*) ;;
+      *) fail "--format: in ${notice_dir}, expected \"${notice_expected}\" in the output but got: ${format_output}" ;;
+    esac
+  done
+}
+
+# A hook that fails twice yields a notice and the hook's output, but not a
+# failure, so that a caller keeps the changes of the formatters that succeeded.
+# Later hooks still run.
 fmtprekfails="${tmpdir}/format-prek-fails"
-make_prek_project "${fmtprekfails}" .:shfmt
-printf '1\n1\n' > "${fmtprekfails}/statuses"
-if format_output="$(PATH="${fmtprekfails}/bin:${PATH}" "${COMPILE_PROJECT}" --format "${fmtprekfails}" 2>&1)"; then
-  fail "--format: zero exit status from a failing hook of prek in ${fmtprekfails}"
+make_prek_project "${fmtprekfails}" .:ruff-format .:shfmt
+printf '1\n1\n0\n' > "${fmtprekfails}/statuses"
+expect_prek_notice "${fmtprekfails}" 'prek ran' 'the formatter hook ruff-format of prek failed'
+if [ "$(tail -n 1 "${fmtprekfails}/log")" != 'run --all-files shfmt' ]; then
+  fail "--format: a failing hook of prek kept a later hook from running"
 fi
-case "${format_output}" in
-  *"prek ran"*) ;;
-  *) fail "--format: the output omits that of a failing hook of prek: ${format_output}" ;;
-esac
+
+# A failure to list the hooks, as when prek cannot clone the repository of an
+# unrelated hook, or outside a git repository, yields only a notice.
+fmtpreklistfails="${tmpdir}/format-prek-list-fails"
+make_prek_project "${fmtpreklistfails}" .:shfmt
+rm "${fmtpreklistfails}/hooks"
+expect_prek_notice "${fmtpreklistfails}" 'cannot list the hooks of prek'
+
+# A hook that is interrupted does not run again, no later hook runs, and the exit
+# status is that of the interrupted hook.  130 is prek's status after a SIGINT.
+fmtprekinterrupted="${tmpdir}/format-prek-interrupted"
+make_prek_project "${fmtprekinterrupted}" .:ruff-format .:shfmt
+printf '130\n' > "${fmtprekinterrupted}/statuses"
+PATH="${fmtprekinterrupted}/bin:${PATH}" "${COMPILE_PROJECT}" --format "${fmtprekinterrupted}" > /dev/null 2>&1
+format_status=$?
+if [ "${format_status}" -ne 130 ]; then
+  fail "--format: expected exit status 130 from an interrupted hook of prek but got ${format_status}"
+fi
+if [ "$(cat "${fmtprekinterrupted}/log")" != 'run --all-files ruff-format' ]; then
+  fail "--format: ran a hook of prek after an interruption: $(cat "${fmtprekinterrupted}/log")"
+fi
+
+# PREK_QUIET, which makes `prek list` print nothing, does not disable the hooks.
+fmtprekquiet="${tmpdir}/format-prek-quiet"
+make_prek_project "${fmtprekquiet}" .:shfmt
+PREK_QUIET=1
+export PREK_QUIET
+expect_prek_log "${fmtprekquiet}" 'run --all-files shfmt' 'a hook of prek when PREK_QUIET is set'
+unset PREK_QUIET
 
 # A project whose configuration has no formatter hook runs no hook.
 fmtpreknone="${tmpdir}/format-prek-none"
