@@ -2433,4 +2433,71 @@ case "${car_output}" in
   *) fail "agent_available, unknown agent: wrong output: ${car_output}" ;;
 esac
 
+## Tests that git_control_changed detects a change to `info/attributes` or to
+## a hook, even if `cksum` prints the same line for the new content as for the
+## old, as it does for "bskwkyvhmy" and "dojeqksyey".
+gcc_dir="${WORK_DIR}/gcc"
+git init -q -b main "${gcc_dir}"
+mkdir -p "${gcc_dir}/.git/info" "${gcc_dir}/.git/hooks"
+for gcc_file in info/attributes hooks/pre-commit; do
+  echo "bskwkyvhmy" > "${gcc_dir}/.git/${gcc_file}"
+  (cd "${gcc_dir}" && git_control_record) \
+    || fail "git_control_record failed when testing ${gcc_file}"
+  if (cd "${gcc_dir}" && git_control_record && git_control_changed); then
+    fail "git_control_changed reported a change when nothing changed, when testing ${gcc_file}"
+  fi
+  if ! (cd "${gcc_dir}" && git_control_record \
+    && echo "dojeqksyey" > ".git/${gcc_file}" && git_control_changed); then
+    fail "git_control_changed did not detect a change to ${gcc_file}"
+  fi
+done
+# If a hook cannot be read, git_control_files_state fails, rather than
+# omitting the hook's digest.  Root can read every file.
+if [ "$(id -u)" -ne 0 ]; then
+  chmod a-r "${gcc_dir}/.git/hooks/pre-commit"
+  if (cd "${gcc_dir}" && git_control_files_state > /dev/null 2>&1); then
+    fail "git_control_files_state succeeded even though it could not read a hook"
+  fi
+  chmod u+r "${gcc_dir}/.git/hooks/pre-commit"
+fi
+# Without `sha256sum`, the function uses `shasum`, whose digests are the same.
+if command -v sha256sum > /dev/null && command -v shasum > /dev/null; then
+  gcc_sha256sum_state="$(cd "${gcc_dir}" && git_control_files_state)" \
+    || fail "git_control_files_state failed with sha256sum"
+  gcc_shasum_state="$(
+    # git_control_files_state calls this function.
+    # shellcheck disable=SC2329
+    command() {
+      [ "$*" != "-v sha256sum" ]
+    }
+    # If git_control_files_state chooses `sha256sum` anyway, this function
+    # makes git_control_files_state fail.
+    # shellcheck disable=SC2329
+    sha256sum() {
+      return 1
+    }
+    cd "${gcc_dir}" && git_control_files_state
+  )" || fail "git_control_files_state failed with shasum"
+  [ "${gcc_shasum_state}" = "${gcc_sha256sum_state}" ] \
+    || fail "git_control_files_state: printed [${gcc_shasum_state}] with shasum, but [${gcc_sha256sum_state}] with sha256sum"
+fi
+# Without a program that computes a digest, the function fails, rather than
+# omitting the digests.
+if gcc_output="$(
+  # shellcheck disable=SC2329 # git_control_files_state calls this function.
+  command() {
+    case "$*" in
+      (*sha256sum* | *shasum*) return 1 ;;
+      (*) return 0 ;;
+    esac
+  }
+  cd "${gcc_dir}" && git_control_files_state 2>&1
+)"; then
+  fail "git_control_files_state succeeded without a program that computes a digest"
+fi
+case "${gcc_output}" in
+  *"neither sha256sum nor shasum is installed") ;;
+  *) fail "git_control_files_state, no digest program: wrong output: ${gcc_output}" ;;
+esac
+
 echo "${SCRIPT_NAME}: OK"
