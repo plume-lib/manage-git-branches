@@ -530,6 +530,24 @@ report_unlanded() {
   fi
 }
 
+# Usage: operation_in_progress DIRECTORY
+# Prints the operation that is in progress in the working tree DIRECTORY,
+# such as "a merge" or "a rebase", which typically explains its uncommitted
+# changes, or nothing if there is none.
+operation_in_progress() {
+  oip_gitdir="$(git -C "$1" rev-parse --path-format=absolute --git-dir \
+    2> /dev/null)" || return 0
+  if [ -d "${oip_gitdir}/rebase-merge" ] || [ -d "${oip_gitdir}/rebase-apply" ]; then
+    echo 'a rebase'
+  elif [ -e "${oip_gitdir}/MERGE_HEAD" ]; then
+    echo 'a merge'
+  elif [ -e "${oip_gitdir}/CHERRY_PICK_HEAD" ]; then
+    echo 'a cherry-pick'
+  elif [ -e "${oip_gitdir}/REVERT_HEAD" ]; then
+    echo 'a revert'
+  fi
+}
+
 # Usage: refuse DIRECTORY REASON [FLAG]
 # Records that DIRECTORY must not be removed, for REASON, such as "2 tracked
 # file(s) have uncommitted changes", and sets ${remove_refusals} to 1.  FLAG,
@@ -2577,8 +2595,9 @@ remove_branch_directory() {
     elif [ "${remove_modified_count}" -gt 0 ]; then
       # shellcheck disable=SC2031 # A subshell sets it only for a call within the subshell.
       if [ "${force_uncommitted}" -eq 0 ]; then
+        remove_operation="$(operation_in_progress "${remove_dir}")"
         refuse "${remove_dir}" \
-          "${remove_modified_count} tracked file(s) have uncommitted changes" \
+          "${remove_modified_count} tracked file(s) have uncommitted changes${remove_operation:+, and ${remove_operation} is in progress}" \
           --force-uncommitted
       else
         echo "${SCRIPT_NAME}: ${remove_dir}: --force-uncommitted: deleting ${remove_modified_count} tracked file(s) with uncommitted changes" >&2

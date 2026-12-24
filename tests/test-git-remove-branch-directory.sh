@@ -105,7 +105,7 @@ echo "first line" > "${work}/seed/file.txt"
 git -C "${work}/seed" add file.txt
 git -C "${work}/seed" commit -q -m "Initial commit"
 git -C "${work}/seed" push -q -u origin main
-for branch in clean dirty unpushed both several1 several2 host inside \
+for branch in clean dirty merging unpushed both several1 several2 host inside \
   stashed detached localtag corrupt stale lockedstale envgitdir indexfile wthost \
   squashed empty landedwaived landedforced savedchange partlysaved deletion \
   chmodded localsaved submodulesaved manytags savedcommit reverted copied \
@@ -241,6 +241,23 @@ run_command 'uncommitted changes' 1 "${dirty}"
 check_present 'uncommitted changes' "${dirty}"
 check_message 'uncommitted changes' \
   "refusing to remove ${dirty}: 1 tracked file(s) have uncommitted changes; re-run with --force-uncommitted"
+
+# A merge that stopped with a conflict explains the uncommitted changes, so
+# the refusal says that it is in progress.
+merging="$(make_clone merging)"
+git -C "${merging}" checkout -q -b side
+echo "the side's change" >> "${merging}/file.txt"
+git -C "${merging}" commit -q -a -m "The side's change"
+git -C "${merging}" checkout -q -
+echo "a conflicting change" >> "${merging}/file.txt"
+git -C "${merging}" commit -q -a -m "A conflicting change"
+if git -C "${merging}" merge -q side > /dev/null 2>&1; then
+  fail "the merge in ${merging} did not stop with a conflict"
+fi
+run_command 'a merge in progress' 1 "${merging}"
+check_present 'a merge in progress' "${merging}"
+check_message 'a merge in progress' \
+  "tracked file(s) have uncommitted changes, and a merge is in progress"
 
 # An untracked file is not a reason to refuse:  a branch directory is full of
 # build output, and refusing on account of it would refuse nearly every
