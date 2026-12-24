@@ -877,7 +877,9 @@ The commands are:
   With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
   it did not rerun some failed or cancelled job because its pull request is
   blocked, and it examined every failed or cancelled check; it cannot examine
-  a check from an unsupported CI service or a job whose log it cannot read.
+  a check from an unsupported CI service, a job whose log it cannot read, or a
+  build that failed though no job of it failed, as when the build's
+  configuration is invalid.
   With `--only-if-all-transient`, any reason to rerun no job, such as a job
   that did not fail transiently, prevents status 5.
   With `--exit-6-if-no-pr`, the exit status is 6 (unless it is 3, 4, or 5)

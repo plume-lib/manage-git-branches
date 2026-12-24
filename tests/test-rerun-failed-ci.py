@@ -10874,6 +10874,16 @@ class BlockedTest(RerunTestCase):
         output = self.assert_reruns([], "--exit-5-if-blocked", "6")
         self.assertIn("other: skipping a check from an unsupported CI service", output)
 
+    def test_blocked_run_failed_without_job(self) -> None:
+        """A blocked pull request with a run that failed without a failed job is not status 5."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.circleci_workflow(1, "failed")
+        s.circleci_jobs(1, [])
+        link = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}"
+        s.pr_checks["6"].append({"name": "build", "bucket": "fail", "link": link})
+        self.assert_reruns([], "--exit-5-if-blocked", "6")
+
     def test_blocked_unreadable_log(self) -> None:
         """A blocked pull request with a job whose log cannot be read is not status 5."""
         s = self.server
@@ -11141,6 +11151,37 @@ class OnlyIfAllTransientTest(RerunTestCase):
         self.assert_reruns(
             [self.AZURE_RETRY, self.GHA_RERUN], "--only-if-all-transient", "--after-outage", "5"
         )
+
+    def test_outage_and_build_failed_without_job(self) -> None:
+        """A build that failed though no job of it failed might need a fix, so prevents status 7."""
+        s = self.server
+        # The outage makes the Azure Pipelines job fail.
+        s.azure_timeline(500, ("s1", 1, "p", "failed", OUTAGE_LOG))
+        for conclusion in ["failure", "startup_failure"]:
+            with self.subTest(service="GitHub Actions", conclusion=conclusion):
+                s.gha_run("completed", conclusion, [])
+                self.assert_outage_without_status_7()
+        # The outage makes a GitHub Actions job fail.
+        s.gha_run("completed", "failure", [(103, "c", "failure")])
+        s.gha_job(103, OUTAGE_LOG)
+        s.azure_timeline(500)
+        for result in ["failed", "none"]:
+            with self.subTest(service="Azure Pipelines", result=result):
+                s.azure_build(500, "completed", result)
+                self.assert_outage_without_status_7()
+        s.azure_build(500, "completed", "succeeded")
+        link = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}"
+        s.pr_checks["5"].append({"name": "build", "bucket": "fail", "link": link})
+        s.circleci_jobs(1, [])
+        for status in ["failed", "unauthorized"]:
+            with self.subTest(service="CircleCI", status=status):
+                s.circleci_workflow(1, status)
+                self.assert_outage_without_status_7()
+
+    def assert_outage_without_status_7(self) -> None:
+        """Check that pull request 5 has a service outage, but that the exit status is 0."""
+        output = self.assert_reruns([], "--only-if-all-transient", "--exit-7-if-outage", "5")
+        self.assertIn("transient, service outage: ", output)
 
     def test_not_transient(self) -> None:
         """If some job did not fail transiently, no job is rerun, even in another build."""

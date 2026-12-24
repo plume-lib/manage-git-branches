@@ -750,8 +750,10 @@ such a line for an Azure Pipelines or CircleCI job.
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
-failed or cancelled check, as when the check is from an unsupported CI service or the
-log of one of its jobs cannot be read.  With `--only-if-all-transient`, this command
+failed or cancelled check, as when the check is from an unsupported CI service, the log
+of one of its jobs cannot be read, or its build, workflow, or workflow run failed but no
+job of it failed (for example, because its configuration is invalid) or has an
+unexpected result.  With `--only-if-all-transient`, this command
 withholds a job because its pull request is blocked only if it would otherwise rerun
 every failed or cancelled job that it examines for the pull request, so any reason that
 that option lists for rerunning no job, such as a job that did not fail transiently,
@@ -6614,8 +6616,8 @@ class Rerunner:
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
-            examined or rerun, as when the check is from an unsupported CI service or the
-            log of a job cannot be read.
+            examined or rerun, as when the check is from an unsupported CI service, the
+            log of a job cannot be read, or a build failed but no job of it failed.
         stopped: True if stop_if_not_transient is True and some job that was examined
             since the previous call to rerun_deferred did not fail transiently, so that
             this examines no more jobs until the next call to rerun_deferred.
@@ -6820,6 +6822,18 @@ class Rerunner:
         """
         if self.not_all_transient is None:
             self.not_all_transient = reason
+
+    def cannot_examine(self, reason: str) -> None:
+        """Record that this cannot tell why some check, build, or job failed.
+
+        This calls not_rerun and sets unexamined, because the failure might need a fix.
+
+        Args:
+            reason: an explanation of why, such as "GitHub Actions workflow run CI failed
+                but no job of it failed".
+        """
+        self.unexamined = True
+        self.not_rerun(reason)
 
     def report_real_failure(
         self,
@@ -7162,8 +7176,8 @@ class Rerunner:
     def warn(self, message: str, in_progress: bool = False) -> None:
         """Print the given warning and, unless in_progress, make the exit status a failure.
 
-        This also calls not_rerun and sets unexamined, because the warning means that
-        some build or job could not be examined or rerun.
+        This also calls cannot_examine, because the warning means that some build or job
+        could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
@@ -7174,8 +7188,7 @@ class Rerunner:
         print(f"{PROGRAM}: {message}", file=sys.stderr)
         if not in_progress:
             self.status = 1
-        self.unexamined = True
-        self.not_rerun("some build or job could not be examined")
+        self.cannot_examine("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
         """Record that the build with the given key is examined, unless it already was.
@@ -7328,7 +7341,7 @@ class Rerunner:
         elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
             if build_json["result"] not in AZURE_BUILD_NOT_FAILED:
-                self.not_rerun(
+                self.cannot_examine(
                     f"Azure Pipelines build {build_name} has result {build_json['result']}"
                 )
             return
@@ -7468,7 +7481,9 @@ class Rerunner:
         if not stage_results:
             print("  It has no failed or cancelled job.")
             if not in_progress and build_json["result"] == "failed":
-                self.not_rerun(f"Azure Pipelines build {build_name} failed but no job of it failed")
+                self.cannot_examine(
+                    f"Azure Pipelines build {build_name} failed but no job of it failed"
+                )
             return
         if in_progress or self.withhold_for_outage():
             return
@@ -7694,7 +7709,7 @@ class Rerunner:
         if wf["status"] in {"success", "unauthorized", "not_run"}:
             print(f"  Its status is {wf['status']}.")
             if wf["status"] == "unauthorized":
-                self.not_rerun(f"CircleCI workflow {wf['name']} is not authorized to run")
+                self.cannot_examine(f"CircleCI workflow {wf['name']} is not authorized to run")
             return
         if wf["status"] == CIRCLECI_ON_HOLD:
             print(f"  Its status is {wf['status']}; it requires action, such as approval.")
@@ -7723,7 +7738,9 @@ class Rerunner:
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if not in_progress and wf["status"] != CIRCLECI_CANCELLED:
-                self.not_rerun(f"CircleCI workflow {wf['name']} failed but no job of it failed")
+                self.cannot_examine(
+                    f"CircleCI workflow {wf['name']} failed but no job of it failed"
+                )
             return
 
         rerun_ids = []
@@ -7919,7 +7936,7 @@ class Rerunner:
         elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
             if run_json["conclusion"] not in GITHUB_RUN_NOT_FAILED:
-                self.not_rerun(
+                self.cannot_examine(
                     f"GitHub Actions workflow run {run_json['name']} has conclusion"
                     f" {run_json['conclusion']}"
                 )
@@ -7983,7 +8000,7 @@ class Rerunner:
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if run_json["conclusion"] == "failure":
-                self.not_rerun(
+                self.cannot_examine(
                     f"GitHub Actions workflow run {run_json['name']} failed but no job of it failed"
                 )
             return
@@ -8632,8 +8649,7 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
-                self.unexamined = True
-                self.not_rerun(f"check {check['name']} is from an unsupported CI service")
+                self.cannot_examine(f"check {check['name']} is from an unsupported CI service")
 
     def is_blocked(self, pr: str | None, description: str) -> bool:
         """Return True if the given pull request is blocked, as cancel-blocked-ci determines it.
