@@ -421,8 +421,12 @@ both="$(make_clone both)"
 add_unpushed_commit "${both}"
 echo "an uncommitted change" >> "${both}/file.txt"
 run_command 'both checks' 1 "${both}"
-check_message 'both checks' "--force-uncommitted"
-check_message 'both checks' "--force-unpushed"
+# One line gives both reasons and both waivers, rather than one line per check.
+check_line 'both checks' \
+  "git-remove-branch-directory: refusing to remove ${both}: 1 tracked file(s) have uncommitted changes; 1 commit(s) are on no remote-tracking ref or tag; re-run with --force-uncommitted --force-unpushed"
+if [ "$(printf '%s\n' "${out}" | grep -c -F -e 'refusing to remove')" -ne 1 ]; then
+  fail "both checks: the output does not have exactly one refusal: ${out}"
+fi
 run_command 'both checks, one waiver' 1 --force-uncommitted "${both}"
 check_present 'both checks, one waiver' "${both}"
 run_command 'both checks, the other waiver' 1 --force-unpushed "${both}"
