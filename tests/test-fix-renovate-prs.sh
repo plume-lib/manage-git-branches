@@ -93,6 +93,7 @@ oid_rewritten="$(renovate_branch rewritten)"
 oid_resumed="$(renovate_branch resumed)"
 oid_untracked="$(renovate_branch untracked)"
 oid_runfix="$(renovate_branch runfix)"
+oid_outage="$(renovate_branch outage)"
 
 scan="${work}/scan"
 mkdir "${scan}"
@@ -193,6 +194,8 @@ pr_list() {
     pr 13 untracked "${oid_untracked}" "${failure}"
     echo ","
     pr 15 runfix "${oid_runfix}" "${failure}, ${running}"
+    echo ","
+    pr 16 outage "${oid_outage}" "${failure}"
     echo "]"
   } > "${work}/pr-list.json"
 }
@@ -224,6 +227,7 @@ pr_view 10 "${failure}"
 pr_view 11 "${failure}"
 pr_view 13 "${failure}"
 pr_view 15 "${failure}, ${running}"
+pr_view 16 "${failure}"
 
 # The fake `gh` appends its arguments to ${work}/gh.log.  `gh pr list` prints
 # ${work}/pr-list.json and `gh pr view URL` prints ${work}/pr/NUMBER.json,
@@ -234,8 +238,9 @@ pr_view 15 "${failure}, ${running}"
 #
 # The rest serves `rerun-failed-ci`.  `gh pr checks URL` prints no checks,
 # except for pull request 6, whose failed check is GitHub Actions workflow
-# run 60, and pull request 15, whose failed check is run 150.  Run 60's one
-# job, 61, failed transiently.  Run 150 is in progress, and its job 151 did
+# run 60, pull request 15, whose failed check is run 150, and pull request 16,
+# whose failed check is run 160.  Run 60's one job, 61, failed transiently.
+# Run 160's one job, 161, failed because of a service outage.  Run 150 is in progress, and its job 151 did
 # not fail transiently.  Like `gh`, `gh run view` prints no log of a job of
 # run 150, because the run is in progress; the GitHub API serves the steps
 # and the whole log of job 151.  `gh run rerun` appends its arguments to
@@ -249,7 +254,9 @@ case "\$1" in
     case "\${path}" in
       */actions/runs/60) echo '{"name": "ci", "status": "completed", "conclusion": "failure"}' ;;
       */actions/runs/60/jobs*) echo '[{"jobs": [{"id": 61, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
-      */check-runs/61/annotations* | */check-runs/151/annotations*) echo '[[]]' ;;
+      */actions/runs/160) echo '{"name": "ci", "status": "completed", "conclusion": "failure"}' ;;
+      */actions/runs/160/jobs*) echo '[{"jobs": [{"id": 161, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
+      */check-runs/61/annotations* | */check-runs/151/annotations* | */check-runs/161/annotations*) echo '[[]]' ;;
       */actions/runs/150) echo '{"name": "ci", "status": "in_progress", "conclusion": null}' ;;
       */actions/runs/150/jobs*) echo '[{"jobs": [{"id": 151, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}, {"id": 152, "name": "test", "status": "in_progress", "conclusion": null}]}]' ;;
       */actions/jobs/151) echo '{"id": 151, "status": "completed", "conclusion": "failure", "steps": [{"name": "compile", "conclusion": "failure", "started_at": "2026-01-01T00:00:01Z", "completed_at": "2026-01-01T00:00:01Z"}]}' ;;
@@ -266,6 +273,7 @@ case "\$1" in
             echo "run 150 is still in progress; logs will be available when it is complete" >&2
             exit 1
             ;;
+          *"--job 161"*) printf 'build\tstep\t<title>Adoptium API temporarily offline</title>\n' ;;
           *) printf 'build\tstep\tConnection reset by peer\n' ;;
         esac
         ;;
@@ -298,6 +306,8 @@ case "\${cmd}" in
       json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/60/job/61"}]'
     elif [ "\${number}" = 15 ]; then
       json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/150/job/151"}]'
+    elif [ "\${number}" = 16 ]; then
+      json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/160/job/161"}]'
     else
       json='[]'
     fi
@@ -463,6 +473,8 @@ esac
 # The report is last, and lists each pull request in its group.
 expected="Reran transiently failed or cancelled CI jobs; run fix-renovate-prs again after CI finishes:
 https://github.com/someone/proj/pull/6  ${scan}/proj-branch-renovate-rerun (not made yet)
+A service outage made CI jobs fail; after the outage ends, run \`rerun-failed-ci --after-outage URL\` for each URL:
+https://github.com/someone/proj/pull/16
 Could not handle; a human must look:
 https://github.com/someone/proj/pull/7  ${scan}/proj-branch-renovate-diverged has diverged from the pull request's head commit ${oid_diverged}, and it has commits that the pull request's branch never had; move them onto ${oid_diverged}, or remove ${scan}/proj-branch-renovate-diverged with git-remove-branch-directory
 https://github.com/someone/proj/pull/8  claude reported a fix but committed nothing in ${scan}/proj-branch-renovate-nocommit
@@ -475,9 +487,9 @@ https://github.com/someone/proj/pull/1  ${scan}/proj-branch-renovate-fixable
 https://github.com/someone/proj/pull/10  ${scan}/proj-branch-renovate-rewritten
 https://github.com/someone/proj/pull/11  ${scan}/proj-branch-renovate-resumed
 https://github.com/someone/proj/pull/15  ${scan}/proj-branch-renovate-runfix"
-if [ "$(printf '%s\n' "${output}" | tail -n 14)" != "${expected}" ]; then
+if [ "$(printf '%s\n' "${output}" | tail -n 16)" != "${expected}" ]; then
   fail "the report is:
-$(printf '%s\n' "${output}" | tail -n 14)
+$(printf '%s\n' "${output}" | tail -n 16)
 not:
 ${expected}"
 fi

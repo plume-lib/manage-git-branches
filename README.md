@@ -527,7 +527,8 @@ The commands are:
 * [`fix-renovate-prs`](fix-renovate-prs) `[--dry-run] [-C DIR]`:
   For each open pull request that Renovate opened and whose CI fails, in a
   repository that a working copy directory is a clone of, runs
-  `rerun-failed-ci` and then, unless that reran a job, runs
+  `rerun-failed-ci` and then, unless that reran a job or reports that a
+  service outage made a job fail and that no job needs a fix, runs
   Claude Code (with every permission) in the directory of the pull
   request's branch, which it makes with `git-checkout-branch --no-pull` if no
   working copy directory has that branch.  Claude either commits a fix, which this
