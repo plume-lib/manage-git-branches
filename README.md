@@ -540,7 +540,9 @@ The commands are:
   current head commit, and one whose directory has an AI agent working in
   it (see `is-agent-working`).  But if some check failed and others are still
   running, Claude runs if `rerun-failed-ci` reports that some job did not
-  fail transiently.  The last thing that this
+  fail transiently.  A pull request whose CI failed because of a service
+  outage, and that needs no fix, is skipped and reported; after the outage
+  ends, run `rerun-failed-ci --after-outage` on it.  The last thing that this
   command prints is a report, which a human should review.  It gives the
   URL and the directory of each pull request that this command acted on,
   and the URL of each pull request that it could not handle, with an

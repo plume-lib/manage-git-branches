@@ -60,6 +60,12 @@
 #     failing-running afterward, the pull request is skipped unless
 #     `rerun-failed-ci --exit-4-if-not-transient` reported that some job did
 #     not fail transiently, even a job of a build that is still running.
+#     The pull request is also skipped, and reported, if
+#     `rerun-failed-ci --exit-7-if-outage` reported that a service outage
+#     made some job fail and that no job needs a fix.  A later run of this
+#     command skips it too, because the job's log does not show whether the
+#     outage has ended, until a human runs `rerun-failed-ci --after-outage`
+#     on it or its CI runs again for another reason.
 #  2. Finds or makes the directory for the pull request's branch.  That is a
 #     working copy directory whose branch `git push` pushes to the pull
 #     request's branch, if there is one, and otherwise a new sibling
@@ -123,8 +129,9 @@
 # to the pull request's branch)" if something exists at that path but it is
 # not a working copy directory from which `git push` pushes to the pull
 # request's branch, so that a later run would not use it.  This command also
-# lists the pull requests that it could not handle, each with an explanation
-# that names its directory if this command found or made one.
+# lists the URL of each pull request that it skipped because of a service
+# outage.  It also lists the pull requests that it could not handle, each with
+# an explanation that names its directory if this command found or made one.
 #
 #   --dry-run  run nothing, push nothing, and post nothing; just print each
 #              failing pull request and the directory where Claude would run.
@@ -289,10 +296,12 @@ failed_checks_jq='.statusCheckRollup[]? | select(check_state == "failing")
 
 # The lists of pull requests for the final report.  Each is a sequence of
 # lines, each of which is a pull request's URL, then two spaces and its
-# directory, or, in ${problems}, an explanation.
+# directory, or, in ${problems}, an explanation.  In ${outage}, each line is
+# only a URL.
 pushed=""
 commented=""
 reran=""
+outage=""
 problems=""
 
 # Usage: problem URL EXPLANATION [DIRECTORY]
@@ -597,10 +606,11 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid listed_ci <&3; do
   # request if a job was rerun, whatever its checks say.  Then skip it if its
   # CI is running, as it might be after a rerun by someone else, unless some
   # check failed and rerun-failed-ci reported that some job did not fail
-  # transiently (exit status 4).
+  # transiently (exit status 4).  Also skip it if a service outage made some
+  # job fail and no job needs a fix (exit status 7).
   not_transient=false
   "${SCRIPT_DIR}/rerun-failed-ci" --only-if-all-transient --exit-3-if-reran --exit-4-if-not-transient \
-    "${url}" < /dev/null
+    --exit-7-if-outage "${url}" < /dev/null
   case "$?" in
     0) ;;
     4) not_transient=true ;;
@@ -612,6 +622,12 @@ while IFS="${tab}" read -r slug clone url head_branch head_oid listed_ci <&3; do
         absent) note=" (not made yet)" ;;
       esac
       reran="${reran}${url}  ${branch_path}${note}
+"
+      continue
+      ;;
+    7)
+      echo "${SCRIPT_NAME}: skipping ${url}, whose CI failed because of a service outage"
+      outage="${outage}${url}
 "
       continue
       ;;
@@ -840,6 +856,10 @@ fi
 if [ -n "${reran}" ]; then
   echo "Reran transiently failed or cancelled CI jobs; run ${SCRIPT_NAME} again after CI finishes:"
   printf '%s' "${reran}"
+fi
+if [ -n "${outage}" ]; then
+  echo "CI failed because of a service outage; after the outage ends, run \`rerun-failed-ci --after-outage URL\` for each:"
+  printf '%s' "${outage}"
 fi
 if [ -n "${problems}" ]; then
   echo "Could not handle; a human must look:"
