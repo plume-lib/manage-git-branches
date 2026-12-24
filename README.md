@@ -604,8 +604,9 @@ The commands are:
   its HEAD is the commit that the remote branch names; the remote branch is
   never deleted.
   If the user wrote each of them, and the branch landed -- one of the pull
-  requests was merged, or was closed and a merged pull request supersedes it
-  (directly or through pull requests that were closed too), or the branch's
+  requests has the commit that the remote branch names as its last commit,
+  and was merged, or was closed and a merged pull request supersedes it
+  (directly or through pull requests that were closed too); or the branch's
   changes landed anyway, as `git-outgoing --omitted` decides -- and the
   directory has no uncommitted changes to tracked files, and its HEAD is the
   commit that the remote branch names, a warning gives the commands that
@@ -614,6 +615,9 @@ The commands are:
   refuses to remove the directory.
   If the user wrote each of them, and the branch did not land, one line of a
   warning names the directory and its pull requests.
+  But if one of the pull requests was merged, or was closed and superseded by
+  a merged one, with some other last commit than the one that the remote
+  branch names, a warning describes the directory instead.
   Otherwise, a warning describes the directory, and if the branch landed, the
   warning gives the commands but `--remove` does not run them.
   The script neither deletes, nor gives the commands that delete, a branch
