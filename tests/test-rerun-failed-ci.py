@@ -747,6 +747,7 @@ class RerunTestCase(unittest.TestCase):
             rerun_failed_ci.azure_build_records,
             rerun_failed_ci.circleci_branch_pipelines,
             rerun_failed_ci.circleci_pipeline_jobs,
+            rerun_failed_ci.newest_contained_commit,
         ]:
             cached.cache_clear()
         output = io.StringIO()
@@ -10470,6 +10471,77 @@ Execution failed for task ':typecheck'.
         del self.server.urls[f"{AZURE}/11/timeline"]
         del self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(11)}/job"]
         self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
+
+    # The commits that build 500 and workflow 4 built.
+    AZURE_COMMIT = "a5" * 20
+    CIRCLECI_COMMIT = "c4" * 20
+
+    def serve_fork_point(self, commit: str) -> None:
+        """Serve the newest commit of main that build 500's and workflow 4's commits contain.
+
+        Args:
+            commit: the full hash of a commit of main.
+        """
+        s = self.server
+        s.urls[f"{AZURE}/500"]["sourceVersion"] = self.AZURE_COMMIT
+        s.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/41"]["vcs_revision"] = self.CIRCLECI_COMMIT
+        for tested in (self.AZURE_COMMIT, self.CIRCLECI_COMMIT):
+            s.gh[f"repos/org/repo/compare/main...{tested}?per_page=1"] = {
+                "merge_base_commit": {"sha": commit}
+            }
+
+    FORK_POINT_LINE = (
+        "    on main, {job} OUTCOME at commit 161616161 (2026-12-14), the newest commit of main"
+        " that the tested commit contains\n"
+    )
+
+    def test_failure_at_fork_point(self) -> None:
+        """A failure on main is reported even if many later builds of main succeeded."""
+        self.serve_main(*[("succeeded", "")] * 6, ("failed", self.ERROR))
+        self.serve_fork_point("16" * 20)
+        self.assert_line(
+            "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n"
+            + self.FORK_POINT_LINE.replace("OUTCOME", "failed the same way")
+        )
+
+    def test_success_at_fork_point(self) -> None:
+        """A success at the fork point shows that a later commit made the job fail."""
+        self.serve_main(*[("failed", self.ERROR)] * 6, ("succeeded", ""))
+        self.serve_fork_point("16" * 20)
+        self.assert_line(self.FORK_POINT_LINE.replace("OUTCOME", "succeeded"))
+
+    def test_fork_point_already_reported(self) -> None:
+        """There is no second line about a commit that the first line names."""
+        self.serve_main(("succeeded", ""), ("failed", self.ERROR))
+        for commit in ("10" * 20, "11" * 20):
+            with self.subTest(commit=commit):
+                self.serve_fork_point(commit)
+                for output in self.outputs().values():
+                    self.assertIn("at commit 111111111 (2026-12-19)\n", output)
+                    self.assertNotIn("the newest commit of main", output)
+
+    def test_fork_point_is_tested_commit(self) -> None:
+        """There is no line about the fork point if the tested commit is on main."""
+        self.serve_main(*[("succeeded", "")] * 6, ("failed", self.ERROR))
+        self.serve_fork_point("16" * 20)
+        s = self.server
+        for tested in (self.AZURE_COMMIT, self.CIRCLECI_COMMIT):
+            s.gh[f"repos/org/repo/compare/main...{tested}?per_page=1"] = {
+                "merge_base_commit": {"sha": tested}
+            }
+        for output in self.outputs().values():
+            self.assertIn("on main, the latest", output)
+            self.assertNotIn("the newest commit of main", output)
+
+    def test_unknown_fork_point(self) -> None:
+        """If GitHub cannot compare the commits, only the latest result is reported."""
+        self.serve_main(("succeeded", ""))
+        self.serve_fork_point("16" * 20)
+        for tested in (self.AZURE_COMMIT, self.CIRCLECI_COMMIT):
+            del self.server.gh[f"repos/org/repo/compare/main...{tested}?per_page=1"]
+        self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
+        for output in self.outputs().values():
+            self.assertNotIn("the newest commit of main", output)
 
     def test_no_result(self) -> None:
         """If main has no build other than the examined one, there is no line."""
