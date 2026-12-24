@@ -7,7 +7,8 @@ Usage:
   rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
-                  [--exit-6-if-no-pr] [--failed-steps-file FILE] [PR | BRANCH | URL]...
+                  [--exit-6-if-no-pr] [--exit-7-if-outage] [--after-outage]
+                  [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -260,6 +261,19 @@ This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
 runs failed in the same way", followed by why each of the two runs failed.
 
+A failure is due to a service outage if it is transient and SERVICE_OUTAGE_PATTERNS below
+lists the message that shows it, such as the web page that Adoptium's API serves while
+it is offline.  A rerun would fail the same way until the outage ends, and the service
+might ask its clients not to retry.  So if some job that this command examines failed
+because of a service outage, this command reruns no job of the same build, workflow, or
+workflow run, because the job's siblings probably need the same service.  For such a
+job, this command prints a line such as "  build: transient, service outage:
+<title>Adoptium API temporarily offline</title>", even without `--verbose`.  The job's
+log does not show whether the outage has ended.  After it ends, use `--after-outage`,
+with which this command treats a failure that is due to a service outage like any other
+transient failure, except that, as for a rate limit, it reruns the job even if the
+job's previous run failed in the same way.
+
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
 For each failed or cancelled job that it would rerun if nothing prevented a rerun, this
@@ -292,7 +306,8 @@ holds:
    cannot be read,
  * some build, workflow, or workflow run that it examines is still in progress,
  * some job that failed transiently has already been run the maximum number of times
-   (see `--max-attempts`), or
+   (see `--max-attempts`),
+ * some job failed because of a service outage, unless `--after-outage` is given, or
  * some failed check of a pull request is from an unsupported CI service.
 A job that is not rerun because a newer run replaces its run, or because its build has
 been rerun since the failure, does not prevent the other reruns, nor does a check,
@@ -750,6 +765,12 @@ not even one in the parent of a fork, unless the exit status is 3, 4, or 5 becau
 the options above.  A caller can use it to tell that there is no CI to examine, as for a
 branch that has not been pushed.
 
+With `--exit-7-if-outage`, the exit status is instead 7 if this command did not rerun
+some job because of a service outage, unless the exit status is 3, 4, 5, or 6 because of
+the options above, or unless this command could not examine some failed or cancelled
+check, as for `--exit-5-if-blocked`.  A caller can use it to tell that the job needs no
+fix, and that a rerun must wait until the outage ends.
+
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
 counts), and the script that each step ran, so that a caller can run the scripts on
@@ -879,11 +900,26 @@ RUNNER_FAILURE_PATTERNS = [
     r"job was not acquired by Runner of type hosted",
 ]
 
+# Regular expressions, each of which matches a line of a log that shows that a service
+# that the job needs is out of service for an extended time, so that a rerun would fail
+# too until the outage ends.  They are matched without regard to case.
+SERVICE_OUTAGE_PATTERNS = [
+    # The title of the web page that Adoptium's API, from which `actions/setup-java`
+    # learns the URL of a Temurin JDK, serves with status 403 while it is offline.  The
+    # page asks its clients to pause automatic retries.  `actions/setup-java` also prints
+    # "HTTP 403: Permission denied or access restricted.", but that line does not show an
+    # outage, because status 403 has other causes, such as wrong credentials.
+    r"<title>Adoptium API temporarily offline</title>",
+]
+# Matches a line of a log that shows a service outage.
+SERVICE_OUTAGE_RE = re.compile("|".join(f"(?:{p})" for p in SERVICE_OUTAGE_PATTERNS), re.IGNORECASE)
+
 # Regular expressions, each of which matches a line of a log that shows a transient
 # failure.  They are matched without regard to case.
 TRANSIENT_PATTERNS = [
     *request_util.TRANSIENT_NETWORK_PATTERNS,
     *RUNNER_FAILURE_PATTERNS,
+    *SERVICE_OUTAGE_PATTERNS,
     # A Java virtual machine that crashed with a segmentation fault, as the JVM reports it
     # in a line such as "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00, pid=10859, tid=...".
     # A rerun often avoids such a crash.  The pattern does not check where the crash
@@ -6168,11 +6204,12 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient, unless RATE_LIMIT_RE matches the line that shows the failure, in which
-    case the conclusion is that the failure is probably transient, because a rate limit
-    lasts only for a while.  If this procedure counts at least two runs and they did not
-    all fail in the same way, then the conclusion is that the job is probably flaky.
-    Otherwise, the conclusion is that too few runs count to tell.
+    transient, unless RATE_LIMIT_RE or SERVICE_OUTAGE_RE matches the line that shows the
+    failure, in which case the conclusion is that the failure is probably transient,
+    because a rate limit or a service outage lasts only for a while.  If this procedure
+    counts at least two runs and they did not all fail in the same way, then the
+    conclusion is that the job is probably flaky.  Otherwise, the conclusion is that too
+    few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6200,10 +6237,15 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
+    temporary_cause = None
     if RATE_LIMIT_RE.search(line):
+        temporary_cause = "server's rate limit"
+    elif SERVICE_OUTAGE_RE.search(line):
+        temporary_cause = "service outage"
+    if temporary_cause is not None:
         lines.append(
             f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
-            " the failure shows a server's rate limit, which lasts only for a while, so the"
+            f" the failure shows a {temporary_cause}, which lasts only for a while, so the"
             " failure is probably transient."
         )
         return lines
@@ -6586,6 +6628,12 @@ class Rerunner:
             reason, if there is any, such as the line of the job's log that shows a
             transient failure, or the failure annotation of a job that its run's
             concurrency group cancelled.
+        after_outage: True if a job that failed because of a service outage should be
+            rerun like any other job that failed transiently, because the outage ended.
+        outage: True if some job was not rerun because of a service outage.
+        build_outage: True if a service outage made some job of the build that is being
+            examined fail, so that no job of the build is to be rerun.  It is always False
+            if after_outage is True.
         lists_commits_since: True while this examines the checks of the current
             branch's pull request, so that begin lists the commits since the commit that
             each build tested.  The current directory's HEAD is not on the branch of
@@ -6600,6 +6648,7 @@ class Rerunner:
         stop_if_not_transient: bool = False,
         records_failed_steps: bool = False,
         verbose: bool = False,
+        after_outage: bool = False,
     ) -> None:
         """Create a Rerunner.
 
@@ -6611,6 +6660,7 @@ class Rerunner:
                 only_if_all_transient is True.
             records_failed_steps: True if this should record failed_steps.
             verbose: as the attribute.
+            after_outage: as the attribute.
         """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
@@ -6637,6 +6687,9 @@ class Rerunner:
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
+        self.after_outage = after_outage
+        self.outage = False
+        self.build_outage = False
         self.lists_commits_since = False
 
     def print_rerun_reason(
@@ -6752,6 +6805,7 @@ class Rerunner:
         print(header)
         self.header = header
         self.commit = commit
+        self.build_outage = False
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
         if commit and self.lists_commits_since:
@@ -7014,6 +7068,48 @@ class Rerunner:
             found = []
         self.failed_steps.extend(JobStep(job, url, step) for step in found or [UNKNOWN_STEP])
 
+    def report_outage(self, job: str, reason: str | Cancelled) -> bool:
+        """Report `job` as not to be rerun if a service outage made it fail.
+
+        If SERVICE_OUTAGE_RE matches `reason` and after_outage is False, then this prints
+        "  JOB: transient, service outage: MESSAGE", where MESSAGE is the text that
+        SERVICE_OUTAGE_RE matches, calls not_rerun, and sets outage and build_outage.
+        Otherwise, this does nothing.
+
+        Args:
+            job: the name of a job, such as "build".
+            reason: why the job would otherwise be rerun, as for rerun_label.
+
+        Returns:
+            True if this reported the job.
+        """
+        if self.after_outage or not isinstance(reason, str):
+            return False
+        match = SERVICE_OUTAGE_RE.search(reason)
+        if match is None:
+            return False
+        print(f"  {job}: transient, service outage: {match[0]}")
+        self.not_rerun(f"a service outage made job {job} fail")
+        self.outage = True
+        self.build_outage = True
+        return True
+
+    def withhold_for_outage(self) -> bool:
+        """Return True if no job of the examined build is to be rerun because of an outage.
+
+        If build_outage is True, this prints that no job of the build is rerun, and how to
+        rerun the jobs after the outage ends.
+
+        Returns:
+            build_outage.
+        """
+        if self.build_outage:
+            print(
+                "  Not rerunning any job:  a service outage made some job fail.  After the"
+                f" outage ends, use `{PROGRAM} --after-outage`."
+            )
+        return self.build_outage
+
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
@@ -7027,11 +7123,11 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, and RATE_LIMIT_RE does not match `reason`
-        (because a rate limit lasts only for a while), then this prints "  JOB: not transient; its
-        last two runs failed in the same way" and the lines of recurrence_diagnosis for
-        the two runs, and it records the job as one that did not fail transiently, as
-        report_real_failure does.
+        way, as same_failure determines it, and neither RATE_LIMIT_RE nor SERVICE_OUTAGE_RE
+        matches `reason` (because a rate limit or a service outage lasts only for a while),
+        then this prints "  JOB: not transient; its last two runs failed in the same way"
+        and the lines of recurrence_diagnosis for the two runs, and it records the job as
+        one that did not fail transiently, as report_real_failure does.
 
         Args:
             job: the name of a job, such as "build".
@@ -7043,10 +7139,14 @@ class Rerunner:
 
         Returns:
             True if the previous run failed in the same way as the latest run, and the
-            failure does not show a rate limit.
+            failure shows neither a rate limit nor a service outage.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if RATE_LIMIT_RE.search(reason) or same_failure(runs) is None:
+        if (
+            RATE_LIMIT_RE.search(reason)
+            or SERVICE_OUTAGE_RE.search(reason)
+            or same_failure(runs) is None
+        ):
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1
@@ -7304,7 +7404,9 @@ class Rerunner:
                 # usually a problem with the code.
                 examination = examine_log(log.text)
                 reason = examination.transient
-            if (
+            if reason is not None and self.report_outage(job["name"], reason):
+                result = "outage"
+            elif (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
                 and self.recurs(
@@ -7368,7 +7470,7 @@ class Rerunner:
             if not in_progress and build_json["result"] == "failed":
                 self.not_rerun(f"Azure Pipelines build {build_name} failed but no job of it failed")
             return
-        if in_progress:
+        if in_progress or self.withhold_for_outage():
             return
 
         # The results of the failed or cancelled jobs whose stage can be rerun.
@@ -7685,6 +7787,9 @@ class Rerunner:
                     all_transient = False
                     real_failure = real_failure or job["name"]
                     continue
+            if self.report_outage(job["name"], reason):
+                all_transient = False
+                continue
             if (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
@@ -7721,6 +7826,8 @@ class Rerunner:
         if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
+        if self.withhold_for_outage():
+            return
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -8164,6 +8271,9 @@ class Rerunner:
             attempts = len(runs_of_job.get(job["name"], ()))
             # The line that shows that the job failed transiently, if its log shows it.
             transient = examination.transient if reason == examination.transient else None
+            if self.report_outage(job["name"], reason):
+                all_transient = False
+                continue
             if (
                 transient is not None
                 and 2 <= attempts < self.max_attempts
@@ -8204,7 +8314,7 @@ class Rerunner:
                 needs_cancelled = needs_cancelled or job["name"]
 
         self.print_omitted_cancellations(examined)
-        if in_progress:
+        if in_progress or self.withhold_for_outage():
             return
         if rerun_ids and (
             superseded or (run_json["conclusion"] == GITHUB_CANCELLED and cancellation() is None)
@@ -10972,6 +11082,17 @@ def main() -> int:
         help="exit with status 6 if a branch has no pull request",
     )
     parser.add_argument(
+        "--exit-7-if-outage",
+        action="store_true",
+        help="exit with status 7 if a job was not rerun because of a service outage",
+    )
+    parser.add_argument(
+        "--after-outage",
+        action="store_true",
+        help="rerun even a job that failed because of a service outage; use this after the"
+        " outage ends",
+    )
+    parser.add_argument(
         "--failed-steps-file",
         metavar="FILE",
         help="write to FILE, as JSON, the failed steps of each job that did not fail"
@@ -11006,6 +11127,7 @@ def main() -> int:
         args.stop_if_not_transient,
         records_failed_steps=args.failed_steps_file is not None,
         verbose=args.verbose,
+        after_outage=args.after_outage,
     )
     try:
         if not args.args:
@@ -11027,6 +11149,8 @@ def main() -> int:
         return 5
     if args.exit_6_if_no_pr and rerunner.no_pr:
         return 6
+    if args.exit_7_if_outage and rerunner.outage and not rerunner.unexamined:
+        return 7
     return rerunner.status
 
 

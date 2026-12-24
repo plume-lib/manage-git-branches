@@ -720,8 +720,8 @@ The commands are:
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
-  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--failed-steps-file FILE]
-  [PR | BRANCH | URL]...`:
+  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--exit-7-if-outage]
+  [--after-outage] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -738,6 +738,10 @@ The commands are:
   failure probably recurs on every run.
   The exception is a job whose runs failed because of a server's rate limit,
   as with HTTP status 429 (Too Many Requests), which lasts only for a while.
+  If a job failed because of a service outage, as when Adoptium's API is
+  offline, it reruns no job of the same build, because a rerun would fail
+  too until the outage ends.  After the outage ends, use `--after-outage`,
+  which reruns such a job.
   A job whose log shows that a formatting check failed or that a compiler
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
@@ -876,6 +880,9 @@ The commands are:
   that did not fail transiently, prevents status 5.
   With `--exit-6-if-no-pr`, the exit status is 6 (unless it is 3, 4, or 5)
   if it found no pull request for some branch.
+  With `--exit-7-if-outage`, the exit status is 7 (unless it is 3, 4, 5, or
+  6) if it did not rerun some job because of a service outage, and it
+  examined every failed or cancelled check.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
