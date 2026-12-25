@@ -6591,6 +6591,8 @@ class Rerunner:
             is examined only once.
         header: the line that names the build, workflow, or workflow run that is being
             examined, or "" before the first one.
+        build_key: `header` without its commit.  It identifies the build even if the
+            commit can be read for only some of the URLs that name the build.
         commit: the SHA of the commit that the build that is being examined tested, as
             for begin, or None if the CI service does not report it or before the first
             build.
@@ -6643,7 +6645,7 @@ class Rerunner:
         after_outage: True if a job that failed because of a service outage should be
             rerun like any other job that failed transiently, because the outage ended.
         outage: True if some job was not rerun because of a service outage.
-        outage_builds: the header of each build of which a service outage made some job
+        outage_builds: the build_key of each build of which a service outage made some job
             fail, so that no job of the build is to be rerun, not even one that a later
             URL names.  It is always empty if after_outage is True.
         lists_commits_since: True while this examines the checks of the current
@@ -6683,6 +6685,7 @@ class Rerunner:
         self.real_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
+        self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
         self.deferred: list[DeferredRerun] = []
@@ -6812,6 +6815,7 @@ class Rerunner:
                 "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None if the CI service
                 does not report it.
         """
+        self.build_key = header
         if commit:
             header += f" (commit {commit[:SHORT_SHA_LENGTH]})"
         print(header)
@@ -7115,7 +7119,7 @@ class Rerunner:
         print(f"  {job}: transient, service outage: {match[0]}")
         self.not_rerun(f"a service outage made job {job} fail")
         self.outage = True
-        self.outage_builds.add(self.header)
+        self.outage_builds.add(self.build_key)
         return True
 
     def withhold_for_outage(self) -> bool:
@@ -7127,7 +7131,7 @@ class Rerunner:
         Returns:
             True if outage_builds contains the build that is being examined.
         """
-        if self.header not in self.outage_builds:
+        if self.build_key not in self.outage_builds:
             return False
         print(
             "  Not rerunning any job:  a service outage made some job fail.  After the"

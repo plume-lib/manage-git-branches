@@ -4263,6 +4263,19 @@ class CircleciTest(RerunTestCase):
             url,
         )
 
+    def test_outage_job_urls(self) -> None:
+        """An outage prevents reruns for a later URL, even if only one URL's commit is read."""
+        self.server.circleci_job(11, OUTAGE_LOG)
+        url = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}/jobs"
+        for commits in (["0123456789abcdef", None], [None, "0123456789abcdef"]):
+            with (
+                self.subTest(commits=commits),
+                mock.patch.object(rerun_failed_ci, "circleci_pipeline_commit", side_effect=commits),
+            ):
+                output = self.assert_reruns([], f"{url}/11", f"{url}/13")
+                self.assertEqual(output.count(" (commit 012345678)\n"), 1)
+                self.assertEqual(output.count("  Not rerunning any job:  a service outage"), 2)
+
     def circleci_two_workflows(self, earlier_log: str) -> None:
         """Serve workflow 2, whose job test failed, and workflow 1, which it reran.
 
