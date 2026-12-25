@@ -1636,6 +1636,10 @@ class ClassifyTest(unittest.TestCase):
         for log, reason in [
             (f"BUILD FAILED\n{GRADLE_429}", GRADLE_429.lstrip()),
             (OUTAGE_LOG, OUTAGE),
+            # An outage takes precedence over an earlier transient failure.
+            (f"Connection reset by peer\n{OUTAGE_LOG}", OUTAGE),
+            # The web page is one long line.
+            (f"<!doctype html>{'<meta>' * 50}{OUTAGE}<main>", OUTAGE),
             (
                 (
                     "2026-10-31T13:39:57.3265176Z fatal: unable to access"
@@ -3748,6 +3752,22 @@ class AzureTest(RerunTestCase):
         self.assertIn(f"  a: transient, service outage: {OUTAGE}\n  b: transient", output)
         self.assertIn("  Not rerunning any job:  a service outage", output)
         self.assert_reruns([self.RETRY], "--after-outage", self.BUILD)
+
+    def test_outage_unreadable_task(self) -> None:
+        """An outage does not yield status 7 if another failed task's log cannot be read."""
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", OUTAGE_LOG))
+        self.server.urls[f"{AZURE}/500/timeline"]["records"].append(
+            {
+                "id": "task-a2",
+                "parentId": "a",
+                "type": "Task",
+                "result": "failed",
+                "log": {"id": 98},
+            }
+        )
+        output = self.assert_reruns([], "--exit-7-if-outage", self.BUILD, status=1)
+        self.assertIn(f"  a: transient, service outage: {OUTAGE}\n", output)
+        self.assertIn("cannot read the whole log of Azure Pipelines job a (a)", output)
 
     def test_outage_recurring(self) -> None:
         """With --after-outage, a job is rerun even if outages failed its last two attempts."""
@@ -7953,6 +7973,29 @@ class GithubActionsTest(RerunTestCase):
             "--exit-7-if-outage",
             self.RUN,
         )
+
+    def test_outage_job_urls(self) -> None:
+        """An outage that one job URL shows prevents reruns for a later URL of the same run."""
+        self.server.gha_job(101, OUTAGE_LOG)
+        output = self.assert_reruns([], f"{self.RUN}/job/101", f"{self.RUN}/job/103")
+        self.assertEqual(output.count("  Not rerunning any job:  a service outage"), 2)
+        # A job of another build is rerun.
+        self.server.azure_build(500, "completed", "failed")
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", "Connection reset"))
+        self.assert_reruns([AzureTest.RETRY], f"{self.RUN}/job/101", AzureTest.BUILD)
+
+    def test_outage_after_other_failure(self) -> None:
+        """An outage is detected even if the log first shows another transient failure."""
+        self.server.gha_job(101, f"Connection reset by peer\n{OUTAGE_LOG}")
+        self.assert_reruns([], "--exit-7-if-outage", self.RUN, status=7)
+
+    def test_outage_unreadable_log(self) -> None:
+        """An outage that only an annotation shows does not yield status 7."""
+        s = self.server
+        s.gha_run("completed", "failure", [(104, "d", "failure")])
+        s.gha_job(104, None, OUTAGE)
+        output = self.assert_reruns([], "--exit-7-if-outage", self.RUN, status=1)
+        self.assertIn(f"  d: transient, service outage: {OUTAGE}\n", output)
 
     def test_outage_cancelled(self) -> None:
         """A job that was cancelled because an outage made another job fail is not rerun."""

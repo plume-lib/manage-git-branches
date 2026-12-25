@@ -3152,7 +3152,9 @@ def transient_reason(lines: list[str]) -> str | None:
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if is_wget_hangup_at_timeout returns
     True for it, or if it matches TRANSIENT_RE, PYTHON_WARNING_RE does not match it, and
-    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    is_recurring_git_refusal and is_class_name_listing return False for it.  A line that
+    shows a service outage takes precedence over an earlier line that shows another
+    transient failure, because a rerun fails until the outage ends.  If no line
     shows a transient failure, the result is as for slow_typechecking_reason or, if that
     is None, as for missing_artifacts_reason or, if that is None, as for
     maven_missing_artifacts_reason.
@@ -3162,12 +3164,15 @@ def transient_reason(lines: list[str]) -> str | None:
             returns them.
 
     Returns:
-        The first of the lines that shows a transient failure, or the line that
-        missing_artifacts_reason or maven_missing_artifacts_reason constructs, without
-        leading whitespace and truncated to 200 characters, or None if the log shows no
-        transient failure.
+        The text that SERVICE_OUTAGE_RE matches in the first of the lines that shows a
+        service outage; or if there is none, the first of the lines that shows a
+        transient failure, or the line that missing_artifacts_reason or
+        maven_missing_artifacts_reason constructs, without leading whitespace and
+        truncated to 200 characters; or None if the log shows no transient failure.
     """
     last_run = last_gradle_run(lines)
+    # The first line that shows a transient failure other than a service outage.
+    first: str | None = None
     for i, line in enumerate(last_run):
         if is_wget_hangup_at_timeout(last_run, i) or (
             TRANSIENT_RE.search(line)
@@ -3175,9 +3180,14 @@ def transient_reason(lines: list[str]) -> str | None:
             and not is_recurring_git_refusal(last_run, i)
             and not is_class_name_listing(last_run, i)
         ):
-            return line.lstrip()[:200]
+            # Truncating the line, which can be a whole web page, could remove the match.
+            if outage := SERVICE_OUTAGE_RE.search(line):
+                return outage[0]
+            if first is None:
+                first = line.lstrip()[:200]
     return (
-        slow_typechecking_reason(last_run)
+        first
+        or slow_typechecking_reason(last_run)
         or missing_artifacts_reason(lines, last_run)
         or maven_missing_artifacts_reason(last_run)
     )
@@ -6633,9 +6643,9 @@ class Rerunner:
         after_outage: True if a job that failed because of a service outage should be
             rerun like any other job that failed transiently, because the outage ended.
         outage: True if some job was not rerun because of a service outage.
-        build_outage: True if a service outage made some job of the build that is being
-            examined fail, so that no job of the build is to be rerun.  It is always False
-            if after_outage is True.
+        outage_builds: the header of each build of which a service outage made some job
+            fail, so that no job of the build is to be rerun, not even one that a later
+            URL names.  It is always empty if after_outage is True.
         lists_commits_since: True while this examines the checks of the current
             branch's pull request, so that begin lists the commits since the commit that
             each build tested.  The current directory's HEAD is not on the branch of
@@ -6691,7 +6701,7 @@ class Rerunner:
         self.verbose = verbose
         self.after_outage = after_outage
         self.outage = False
-        self.build_outage = False
+        self.outage_builds: set[str] = set()
         self.lists_commits_since = False
 
     def print_rerun_reason(
@@ -6807,7 +6817,6 @@ class Rerunner:
         print(header)
         self.header = header
         self.commit = commit
-        self.build_outage = False
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
         if commit and self.lists_commits_since:
@@ -7087,7 +7096,8 @@ class Rerunner:
 
         If SERVICE_OUTAGE_RE matches `reason` and after_outage is False, then this prints
         "  JOB: transient, service outage: MESSAGE", where MESSAGE is the text that
-        SERVICE_OUTAGE_RE matches, calls not_rerun, and sets outage and build_outage.
+        SERVICE_OUTAGE_RE matches, calls not_rerun, sets outage, and adds the build that is
+        being examined to outage_builds.
         Otherwise, this does nothing.
 
         Args:
@@ -7105,24 +7115,25 @@ class Rerunner:
         print(f"  {job}: transient, service outage: {match[0]}")
         self.not_rerun(f"a service outage made job {job} fail")
         self.outage = True
-        self.build_outage = True
+        self.outage_builds.add(self.header)
         return True
 
     def withhold_for_outage(self) -> bool:
         """Return True if no job of the examined build is to be rerun because of an outage.
 
-        If build_outage is True, this prints that no job of the build is rerun, and how to
-        rerun the jobs after the outage ends.
+        If outage_builds contains the build, this prints that no job of the build is rerun,
+        and how to rerun the jobs after the outage ends.
 
         Returns:
-            build_outage.
+            True if outage_builds contains the build that is being examined.
         """
-        if self.build_outage:
-            print(
-                "  Not rerunning any job:  a service outage made some job fail.  After the"
-                f" outage ends, use `{PROGRAM} --after-outage`."
-            )
-        return self.build_outage
+        if self.header not in self.outage_builds:
+            return False
+        print(
+            "  Not rerunning any job:  a service outage made some job fail.  After the"
+            f" outage ends, use `{PROGRAM} --after-outage`."
+        )
+        return True
 
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
@@ -7418,6 +7429,13 @@ class Rerunner:
                 examination = examine_log(log.text)
                 reason = examination.transient
             if reason is not None and self.report_outage(job["name"], reason):
+                if not log.read:
+                    # The log of another failed task might show a failure that needs a fix.
+                    self.warn(
+                        f"cannot read the whole log of Azure Pipelines job {job['name']}"
+                        f" ({job['id']})",
+                        in_progress=in_progress,
+                    )
                 result = "outage"
             elif (
                 isinstance(reason, str)
@@ -8289,6 +8307,14 @@ class Rerunner:
             # The line that shows that the job failed transiently, if its log shows it.
             transient = examination.transient if reason == examination.transient else None
             if self.report_outage(job["name"], reason):
+                if not log.read:
+                    # Only an annotation shows the outage.  The log might show a failure that
+                    # needs a fix.
+                    self.warn(
+                        f"cannot read the log of the failed steps of GitHub Actions job"
+                        f" {job['name']} ({job['id']}): {log_failed.unread_reason}",
+                        in_progress=in_progress,
+                    )
                 all_transient = False
                 continue
             if (
