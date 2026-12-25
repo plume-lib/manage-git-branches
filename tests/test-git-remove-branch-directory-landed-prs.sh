@@ -225,6 +225,28 @@ FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 run_command 'an unpushed commit after a landed pull request' 1 \
   "${work}/proj-branch-unpushed"
 check_kept 'an unpushed commit after a landed pull request' unpushed
+# Only the unpushed commit counts:  the pull request's last commit, which the
+# repository lacks until the command fetches it, holds the commit before it.
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no ' \
+  || ! printf '%s\n' "${out}" | grep -q -F -e 'and 1 more on such a branch'; then
+  fail "an unpushed commit after a landed pull request: the pull request's commit counts: ${out}"
+fi
+
+# The same, for a branch that holds the pull request's last commit, as a
+# branch does when its user commits to it after its pull request lands.
+pr_head="$(make_landed_worktree after)"
+git -C "${work}/proj-branch-after" pull -q --no-rebase --no-edit \
+  'https://github.com/someone/proj' "refs/pull/after/head" 2> /dev/null
+echo "later work" >> "${work}/proj-branch-after/after.txt"
+git -C "${work}/proj-branch-after" commit -q -a -m "Later work"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
+run_command 'a commit after the last commit of a landed pull request' 1 \
+  "${work}/proj-branch-after"
+check_kept 'a commit after the last commit of a landed pull request' after
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no ' \
+  || ! printf '%s\n' "${out}" | grep -q -F -e 'and 2 more on such a branch'; then
+  fail "a commit after the last commit of a landed pull request: the pull request's commits count: ${out}"
+fi
 
 # A pull request from a branch of the same name in another owner's repository
 # is someone else's.
