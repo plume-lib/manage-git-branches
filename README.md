@@ -93,7 +93,8 @@ The commands are:
 
   Before pushing, it reformats the files that TO_DIR's branch changes, with
   `compile-project --format`, which runs the formatter that the buildfile
-  configures, such as `./gradlew spotlessApply`.  The files that the branch
+  configures, such as `./gradlew spotlessApply`, and the formatter hooks of
+  prek, such as `ruff-format`.  The files that the branch
   changes are those that differ from the merge base of the branch and the
   default branch of the upstream repository, chosen as for
   `git-diff-upstream`.  The formatter's changes to other files are discarded,
@@ -102,9 +103,10 @@ The commands are:
   compiles TO_DIR again, unless the compilation step is skipped, and commits
   the changes with the message "Reformat".  If that compilation fails, it
   restores the files that the reformatting changed and does not push.  If the
-  formatter fails, as when a tool that it needs is not installed, it restores
-  those files, notes the failure in the summary, and pushes without
-  reformatting.  `--noformat` skips the reformatting.
+  buildfile's formatter fails, as when a tool that it needs is not installed,
+  it restores those files, notes the failure in the summary, and pushes without
+  reformatting.  If a formatter hook of prek fails, it prints a notice and
+  keeps the changes of the other formatters.  `--noformat` skips the reformatting.
 
   Instead of directories, you can pass slugs of the form `ORG:BRANCH`, such
   as `git-push-to upstream:main myname:feature`.  Each slug names the
@@ -540,7 +542,9 @@ The commands are:
   current head commit, and one whose directory has an AI agent working in
   it (see `is-agent-working`).  But if some check failed and others are still
   running, Claude runs if `rerun-failed-ci` reports that some job did not
-  fail transiently.  The last thing that this
+  fail transiently.  A pull request whose CI failed because of a service
+  outage, and that needs no fix, is skipped and reported; after the outage
+  ends, run `rerun-failed-ci --after-outage` on it.  The last thing that this
   command prints is a report, which a human should review.  It gives the
   URL and the directory of each pull request that this command acted on,
   and the URL of each pull request that it could not handle, with an
@@ -722,8 +726,8 @@ The commands are:
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
-  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--failed-steps-file FILE]
-  [PR | BRANCH | URL]...`:
+  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--exit-7-if-outage]
+  [--after-outage] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -738,8 +742,14 @@ The commands are:
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.
-  The exception is a job whose runs failed because of a server's rate limit,
+  One exception is a job whose runs failed because of a server's rate limit,
   as with HTTP status 429 (Too Many Requests), which lasts only for a while.
+  The other exception is a job whose runs failed because Gradle did not find
+  a snapshot that Maven Central's snapshot repository holds now.
+  If a job failed because of a service outage, as when Adoptium's API is
+  offline, it reruns no job of the same build, because a rerun would fail
+  too until the outage ends.  After the outage ends, use `--after-outage`,
+  which reruns such a job.
   A job whose log shows that a formatting check failed or that a compiler
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
@@ -752,6 +762,9 @@ The commands are:
   If that commit added the line, rather than changing it, the line says
   "added line" instead, as in "; commit 4f1c2a7e90 (Add a test) added line
   12".
+  If the error does not name the file by its path relative to the
+  repository's top-level directory, the line gives that path too, as in
+  "last changed line 12 of src/A.java" for the error "A.java:12: error: ...".
   If that commit is one of the pull request's own commits and its author
   did not write the pull request's first commit, the line names the author
   too, as in "; commit 2273347509 (Add a test), by Jane Doe rather than by
@@ -793,6 +806,13 @@ The commands are:
   the crash report:  the compilation unit, the last visited tree and its
   line of source code, the exception, and the first stack frame in the
   Checker Framework.
+  If a job failed because Gradle did not find a snapshot, such as
+  org.plumelib:plume-util:2.1.0-SNAPSHOT, and Maven Central's snapshot
+  repository, which deletes old snapshots, still does not hold it, a line
+  says so and tells the reader to publish it.  After somebody publishes the
+  snapshot, `rerun-failed-ci` reruns the job, unless Gradle also reported
+  another failure or the job has already been run the maximum number of
+  times (see `--max-attempts`).
   If a job that did not fail transiently has the same name as a job that it
   already reported, of another build for the same commit (as when a
   repository runs the same jobs on GitHub Actions and on CircleCI), then
@@ -820,11 +840,24 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
-  For an Azure Pipelines or CircleCI job, a line gives the result of the
+  If a job failed because Gradle did not find an artifact, then the job's
+  line names the artifact, as in "; Gradle did not find
+  org.plumelib:plume-util:2.1.0-SNAPSHOT".
+  For a job that did not fail transiently, a line gives the result of the
   latest job of the same name on the repository's default branch and compares
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
   same way (commit 6acf662bd, 2026-12-19)".  If the job has succeeded there
-  since such a failure, the line gives both results.
+  since such a failure, the line gives both results.  Another line gives the
+  job's result at the newest commit of the default branch that the tested
+  commit contains, as in "    on master, systemTest_jdk25 failed the same way
+  at commit 6acf662bd (2026-12-19), the newest commit of master that the
+  tested commit contains", so that a reader can tell whether the pull request
+  started from a broken commit.
+  For a CircleCI workflow, it also names each job that did not run because a
+  job that it requires failed, and if the latest job of the same name on the
+  default branch failed, a line says so, as in "    on master, the latest
+  plume_lib_jdk25 failed (commit a9d4aec2b, 2026-12-23)", because such a job
+  can fail even after a correct fix of the failed jobs.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
@@ -838,10 +871,7 @@ The commands are:
   job's error names is in one of those clones, as an absolute file name such
   as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
   a line says so, as in "    error is in a file of plume-lib/plume-util at
-  31627429c, which the job cloned".  For a GitHub Actions
-  job, another line gives the result of the latest job of the same name on
-  the default branch, as in "    on master, the latest plume_lib_jdk25
-  succeeded (commit 57e7305c6, 2026-12-12)".
+  31627429c, which the job cloned".
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
@@ -873,11 +903,16 @@ The commands are:
   With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
   it did not rerun some failed or cancelled job because its pull request is
   blocked, and it examined every failed or cancelled check; it cannot examine
-  a check from an unsupported CI service or a job whose log it cannot read.
+  a check from an unsupported CI service, a job whose log it cannot read, or a
+  build that failed though no job of it failed, as when the build's
+  configuration is invalid.
   With `--only-if-all-transient`, any reason to rerun no job, such as a job
   that did not fail transiently, prevents status 5.
   With `--exit-6-if-no-pr`, the exit status is 6 (unless it is 3, 4, or 5)
   if it found no pull request for some branch.
+  With `--exit-7-if-outage`, the exit status is 7 (unless it is 3, 4, 5, or
+  6) if it did not rerun some job because of a service outage, and it
+  examined every failed or cancelled check.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
@@ -919,7 +954,11 @@ The commands are:
   With `--format`, it instead reformats the project with the formatter that
   the buildfile configures:  Spotless's `spotlessApply` for Gradle or
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
-  Makefile.  It does nothing if the buildfile configures none of these.
+  Makefile.  Then, if `prek` is on the `PATH`, it runs those of the hooks
+  `ruff-format`, `shfmt`, and `yamlfmt` that the project's configuration of
+  prek contains, on every file that git tracks.  If one of these hooks fails,
+  it prints a notice, but the exit status is still success.  It does nothing
+  if the project configures none of these formatters.
   The command-line arguments for the compilation can be customized, using the
   environment variables described below.
   It prints nothing unless the build fails or writes to standard error, or no

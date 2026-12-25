@@ -104,13 +104,16 @@
 #    base with the default branch of the upstream repository (see
 #    `git-diff-upstream`), using `compile-project --format`, which runs the
 #    formatter that the buildfile configures, such as
-#    `./gradlew spotlessApply` (see the documentation of `compile-project`);
+#    `./gradlew spotlessApply`, and the formatter hooks of prek, such as
+#    `ruff-format` (see the documentation of `compile-project`);
 #    discard the formatter's changes to other files; and, if it changed any
 #    file that the branch changes, build TO_DIR again (unless the compilation
 #    step is skipped) and commit the changes with the message "Reformat".  If
 #    that build fails, restore the files that the reformatting changed, and
-#    do not push.  If the formatter fails, restore those files, note the
-#    failure in the summary, and push without reformatting.
+#    do not push.  If the buildfile's formatter fails, restore those files,
+#    note the failure in the summary, and push without reformatting.  If a
+#    formatter hook of prek fails, print a notice and keep the changes of the
+#    other formatters.
 #    (Skips the reformatting step if environment variable
 #    MANAGE_GIT_BRANCHES_SKIP_FORMAT_PROJECT is set.  Does not reformat, but
 #    notes that in the summary, if the build changed tracked files.)
