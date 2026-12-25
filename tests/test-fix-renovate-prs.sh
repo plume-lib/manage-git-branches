@@ -234,9 +234,11 @@ pr_view 15 "${failure}, ${running}"
 #
 # The rest serves `rerun-failed-ci`.  `gh pr checks URL` prints no checks,
 # except for pull request 6, whose failed check is GitHub Actions workflow
-# run 60, and pull request 15, whose failed check is run 150.  Run 60's one
-# job, 61, failed transiently.  Run 150 is in progress, and its job 151 did
-# not fail transiently.  Like `gh`, `gh run view` prints no log of a job of
+# run 60, pull request 15, whose failed check is run 150, and pull request
+# 16, whose failed check is run 160.  Run 60's one job, 61, failed
+# transiently.  Run 150 is in progress, and its job 151 did not fail
+# transiently.  Run 160's one job, 161, failed because of a service outage.
+# Like `gh`, `gh run view` prints no log of a job of
 # run 150, because the run is in progress; the GitHub API serves the steps
 # and the whole log of job 151.  `gh run rerun` appends its arguments to
 # ${work}/reruns.
@@ -249,7 +251,9 @@ case "\$1" in
     case "\${path}" in
       */actions/runs/60) echo '{"name": "ci", "status": "completed", "conclusion": "failure"}' ;;
       */actions/runs/60/jobs*) echo '[{"jobs": [{"id": 61, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
-      */check-runs/61/annotations* | */check-runs/151/annotations*) echo '[[]]' ;;
+      */actions/runs/160) echo '{"name": "ci", "status": "completed", "conclusion": "failure"}' ;;
+      */actions/runs/160/jobs*) echo '[{"jobs": [{"id": 161, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}]}]' ;;
+      */check-runs/61/annotations* | */check-runs/151/annotations* | */check-runs/161/annotations*) echo '[[]]' ;;
       */actions/runs/150) echo '{"name": "ci", "status": "in_progress", "conclusion": null}' ;;
       */actions/runs/150/jobs*) echo '[{"jobs": [{"id": 151, "name": "build", "status": "completed", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z"}, {"id": 152, "name": "test", "status": "in_progress", "conclusion": null}]}]' ;;
       */actions/jobs/151) echo '{"id": 151, "status": "completed", "conclusion": "failure", "steps": [{"name": "compile", "conclusion": "failure", "started_at": "2026-01-01T00:00:01Z", "completed_at": "2026-01-01T00:00:01Z"}]}' ;;
@@ -266,6 +270,7 @@ case "\$1" in
             echo "run 150 is still in progress; logs will be available when it is complete" >&2
             exit 1
             ;;
+          *160* | *161*) printf 'build\tstep\t<title>Adoptium API temporarily offline</title>\n' ;;
           *) printf 'build\tstep\tConnection reset by peer\n' ;;
         esac
         ;;
@@ -298,6 +303,8 @@ case "\${cmd}" in
       json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/60/job/61"}]'
     elif [ "\${number}" = 15 ]; then
       json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/150/job/151"}]'
+    elif [ "\${number}" = 16 ]; then
+      json='[{"name": "build", "bucket": "fail", "state": "FAILURE", "link": "https://github.com/someone/proj/actions/runs/160/job/161"}]'
     else
       json='[]'
     fi
@@ -645,6 +652,35 @@ case "${output}" in
   *"Would not run claude for https://github.com/someone/proj/pull/6, because proj-branch-renovate-rerun exists but does not push to the pull request's branch"*) ;;
   *) fail "--dry-run does not report the directory in the way: ${output}" ;;
 esac
+
+# For a pull request whose CI failed because of a service outage, Claude does
+# not run and no job is rerun, and the report says how to rerun the jobs.
+oid_outage="$(renovate_branch outage)"
+{
+  echo "["
+  pr 16 outage "${oid_outage}" "${failure}"
+  echo "]"
+} > "${work}/pr-list.json"
+pr_view 16 "${failure}"
+: > "${work}/claude.log"
+: > "${work}/reruns"
+if ! output="$("${FIX_RENOVATE_PRS}" -C "${scan}" < /dev/null 2>&1)"; then
+  fail "the exit status for a service outage is not 0: ${output}"
+fi
+if [ -s "${work}/claude.log" ]; then
+  fail "claude ran for a service outage: $(cat "${work}/claude.log")"
+fi
+if [ -s "${work}/reruns" ]; then
+  fail "jobs were rerun during a service outage: $(cat "${work}/reruns")"
+fi
+expected="CI failed because of a service outage; after the outage ends, run \`rerun-failed-ci --after-outage URL\` for each:
+https://github.com/someone/proj/pull/16"
+if [ "$(printf '%s\n' "${output}" | tail -n 2)" != "${expected}" ]; then
+  fail "for a service outage, the report is:
+$(printf '%s\n' "${output}" | tail -n 2)
+not:
+${expected}"
+fi
 
 # Usage errors.
 "${FIX_RENOVATE_PRS}" --bogus -C "${scan}" > /dev/null 2>&1

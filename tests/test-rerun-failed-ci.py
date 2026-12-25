@@ -49,6 +49,16 @@ GRADLE_429 = (
     " from server: Too Many Requests"
 )
 
+# The line, of the web page that Adoptium's API serves while it is offline, that shows a
+# service outage.
+OUTAGE = "<title>Adoptium API temporarily offline</title>"
+# The log of `actions/setup-java` when Adoptium's API is offline.
+OUTAGE_LOG = (
+    "##[error]HTTP 403: Permission denied or access restricted.\n"
+    '##[error]<!doctype html>\n<html lang="en">\n<meta charset="utf-8">\n'
+    f"{OUTAGE}\n<main>\n  <h1>API temporarily offline</h1>\n</main>\n</html>"
+)
+
 # Maven's warning that Maven Central refused to serve metadata.
 MAVEN_CENTRAL_METADATA_403 = (
     "[WARNING] Could not transfer metadata /.meta/prefixes.txt from/to central"
@@ -227,7 +237,7 @@ NEWER_RUNS = (
 )
 # The request for the latest completed runs of GitHub Actions run 100's workflow on main.
 COMPLETED_MAIN_RUNS = (
-    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=5"
+    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=20"
 )
 # The request for the first page of the latest runs of GitHub Actions run 100's workflow and
 # branch that are older than it.
@@ -778,6 +788,7 @@ class RerunTestCase(unittest.TestCase):
             rerun_failed_ci.azure_build_records,
             rerun_failed_ci.circleci_branch_pipelines,
             rerun_failed_ci.circleci_pipeline_jobs,
+            rerun_failed_ci.newest_contained_commit,
         ]:
             cached.cache_clear()
         output = io.StringIO()
@@ -1656,6 +1667,11 @@ class ClassifyTest(unittest.TestCase):
         """A log that shows a transient failure yields the line that shows it."""
         for log, reason in [
             (f"BUILD FAILED\n{GRADLE_429}", GRADLE_429.lstrip()),
+            (OUTAGE_LOG, OUTAGE),
+            # An outage takes precedence over an earlier transient failure.
+            (f"Connection reset by peer\n{OUTAGE_LOG}", OUTAGE),
+            # The web page is one long line.
+            (f"<!doctype html>{'<meta>' * 50}{OUTAGE}<main>", OUTAGE),
             (
                 (
                     "2026-10-31T13:39:57.3265176Z fatal: unable to access"
@@ -3583,6 +3599,16 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             " so the failure is probably transient.",
         )
 
+    def test_same_way_outage(self) -> None:
+        """Runs that a service outage failed in the same way failed transiently."""
+        runs = [rerun_failed_ci.JobRun.transiently_failed(OUTAGE)] * 2
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True)[-1],
+            "  Each of the 2 counted runs of build failed in the same way, but the failure"
+            " shows a service outage, which lasts only for a while, so the failure is"
+            " probably transient.",
+        )
+
     def test_same_way_except_digits(self) -> None:
         """Lines that differ only in their digits show the same failure."""
         for line1, line2 in [
@@ -3846,6 +3872,37 @@ class AzureTest(RerunTestCase):
         rerun_failed_ci.head_status.cache_clear()
         self.server.urls[PLUME_UTIL_METADATA] = ""
         self.assert_reruns([self.RETRY], self.BUILD)
+
+    def test_outage(self) -> None:
+        """No job of a build is rerun if a service outage made some job fail."""
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", OUTAGE_LOG), ("s2", 1, "b", "failed", GRADLE_429)
+        )
+        output = self.assert_reruns([], "--exit-7-if-outage", self.BUILD, status=7)
+        self.assertIn(f"  a: transient, service outage: {OUTAGE}\n  b: transient", output)
+        self.assertIn("  Not rerunning any job:  a service outage", output)
+        self.assert_reruns([self.RETRY], "--after-outage", self.BUILD)
+
+    def test_outage_unreadable_task(self) -> None:
+        """An outage does not yield status 7 if another failed task's log cannot be read."""
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", OUTAGE_LOG))
+        self.server.urls[f"{AZURE}/500/timeline"]["records"].append(
+            {
+                "id": "task-a2",
+                "parentId": "a",
+                "type": "Task",
+                "result": "failed",
+                "log": {"id": 98},
+            }
+        )
+        output = self.assert_reruns([], "--exit-7-if-outage", self.BUILD, status=1)
+        self.assertIn(f"  a: transient, service outage: {OUTAGE}\n", output)
+        self.assertIn("cannot read the whole log of Azure Pipelines job a (a)", output)
+
+    def test_outage_recurring(self) -> None:
+        """With --after-outage, a job is rerun even if outages failed its last two attempts."""
+        self.azure_two_attempts(OUTAGE_LOG, OUTAGE_LOG)
+        self.assert_reruns([self.RETRY], "--after-outage", self.BUILD)
 
     def test_not_recurring(self) -> None:
         """A job whose last two attempts failed in different ways is rerun."""
@@ -4320,6 +4377,34 @@ class CircleciTest(RerunTestCase):
         s.circleci_jobs(3, [(31, "success"), (33, "not_run")])
         output = self.assert_reruns([], url)
         self.assertIn("It has no failed or cancelled job.", output)
+
+    def test_outage(self) -> None:
+        """No job of a workflow is rerun if a service outage made some job fail."""
+        s = self.server
+        s.circleci_jobs(1, [(11, "failed"), (12, "canceled")])
+        s.circleci_job(11, OUTAGE_LOG)
+        url = f"https://app.circleci.com/workflow/{uuid(1)}"
+        output = self.assert_reruns([], "--exit-7-if-outage", url, status=7)
+        self.assertIn(f"  job11: transient, service outage: {OUTAGE}\n", output)
+        self.assertIn("  Not rerunning any job:  a service outage", output)
+        self.assert_reruns(
+            [f'POST {CIRCLECI}/v2/workflow/{uuid(1)}/rerun {{"from_failed": true}}'],
+            "--after-outage",
+            url,
+        )
+
+    def test_outage_job_urls(self) -> None:
+        """An outage prevents reruns for a later URL, even if only one URL's commit is read."""
+        self.server.circleci_job(11, OUTAGE_LOG)
+        url = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}/jobs"
+        for commits in (["0123456789abcdef", None], [None, "0123456789abcdef"]):
+            with (
+                self.subTest(commits=commits),
+                mock.patch.object(rerun_failed_ci, "circleci_pipeline_commit", side_effect=commits),
+            ):
+                output = self.assert_reruns([], f"{url}/11", f"{url}/13")
+                self.assertEqual(output.count(" (commit 012345678)\n"), 1)
+                self.assertEqual(output.count("  Not rerunning any job:  a service outage"), 2)
 
     def circleci_two_workflows(self, earlier_log: str) -> None:
         """Serve workflow 2, whose job test failed, and workflow 1, which it reran.
@@ -8080,6 +8165,71 @@ class GithubActionsTest(RerunTestCase):
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
         self.assertIn("Reran the failed jobs.", output)
 
+    def test_outage(self) -> None:
+        """No job of a run is rerun if a service outage made some job fail."""
+        s = self.server
+        # `gh` labels each line with the names of the job and the step.
+        s.gh_logs[101] = "".join(f"a\tSet up JDK\t{line}\n" for line in OUTAGE_LOG.splitlines())
+        # Even without --verbose, the output gives the line that shows the outage.
+        output = self.assert_reruns([], self.RUN, verbose=False)
+        self.assertIn(f"  a: transient, service outage: {OUTAGE}\n  c: transient\n", output)
+        self.assertIn(
+            "  Not rerunning any job:  a service outage made some job fail.  After the outage"
+            f" ends, use `{PROGRAM} --after-outage`.\n",
+            output,
+        )
+        self.assert_reruns([], "--exit-7-if-outage", self.RUN, status=7)
+        # A URL that names a job that the outage did not affect reruns that job.
+        self.assert_reruns(["gh run rerun --repo org/repo --job 103"], f"{self.RUN}/job/103")
+        self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"],
+            "--after-outage",
+            "--exit-7-if-outage",
+            self.RUN,
+        )
+
+    def test_outage_job_urls(self) -> None:
+        """An outage that one job URL shows prevents reruns for a later URL of the same run."""
+        self.server.gha_job(101, OUTAGE_LOG)
+        output = self.assert_reruns([], f"{self.RUN}/job/101", f"{self.RUN}/job/103")
+        self.assertEqual(output.count("  Not rerunning any job:  a service outage"), 2)
+        # A job of another build is rerun.
+        self.server.azure_build(500, "completed", "failed")
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", "Connection reset"))
+        self.assert_reruns([AzureTest.RETRY], f"{self.RUN}/job/101", AzureTest.BUILD)
+
+    def test_outage_after_other_failure(self) -> None:
+        """An outage is detected even if the log first shows another transient failure."""
+        self.server.gha_job(101, f"Connection reset by peer\n{OUTAGE_LOG}")
+        self.assert_reruns([], "--exit-7-if-outage", self.RUN, status=7)
+
+    def test_outage_unreadable_log(self) -> None:
+        """An outage that only an annotation shows does not yield status 7."""
+        s = self.server
+        s.gha_run("completed", "failure", [(104, "d", "failure")])
+        s.gha_job(104, None, OUTAGE)
+        output = self.assert_reruns([], "--exit-7-if-outage", self.RUN, status=1)
+        self.assertIn(f"  d: transient, service outage: {OUTAGE}\n", output)
+
+    def test_outage_cancelled(self) -> None:
+        """A job that was cancelled because an outage made another job fail is not rerun."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (103, "c", "cancelled")])
+        s.gha_job(101, OUTAGE_LOG)
+        s.gha_job(103, None, "The operation was canceled.")
+        self.assert_reruns([], self.RUN)
+
+    def test_outage_exit_status(self) -> None:
+        """A job that needs a fix, or that cannot be examined, prevents status 7."""
+        s = self.server
+        s.gha_job(101, OUTAGE_LOG)
+        s.gha_job(103, "Test failed")
+        self.assert_reruns(
+            [], "--exit-4-if-not-transient", "--exit-7-if-outage", self.RUN, status=4
+        )
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (104, "d", "failure")])
+        self.assert_reruns([], "--exit-7-if-outage", self.RUN, status=1)
+
     def test_some_transient(self) -> None:
         """If only some failed jobs failed transiently, one of them is rerun."""
         s = self.server
@@ -10783,6 +10933,87 @@ Execution failed for task ':typecheck'.
         del self.server.gh["repos/org/repo/actions/runs/11/jobs?filter=latest&per_page=100"]
         self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
 
+    # The commits that build 500 and workflow 4 built, and the head commit of run 100.
+    AZURE_COMMIT = "a5" * 20
+    CIRCLECI_COMMIT = "c4" * 20
+    GHA_COMMIT = "6a" * 20
+
+    def serve_fork_point(self, commit: str) -> None:
+        """Serve the newest commit of main that each examined job's tested commit contains.
+
+        Workflow run 100 tested a merge of GHA_COMMIT into that commit.
+
+        Args:
+            commit: the full hash of a commit of main.
+        """
+        s = self.server
+        s.urls[f"{AZURE}/500"]["sourceVersion"] = self.AZURE_COMMIT
+        s.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/41"]["vcs_revision"] = self.CIRCLECI_COMMIT
+        s.gh["repos/org/repo/actions/runs/100"]["head_sha"] = self.GHA_COMMIT
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = (
+            "\ufeff2026-12-03T13:36:00.4940402Z HEAD is now at 1234567"
+            f" Merge {self.GHA_COMMIT} into {commit}\r\n"
+        )
+        for tested in (self.AZURE_COMMIT, self.CIRCLECI_COMMIT, commit):
+            s.gh[f"repos/org/repo/compare/main...{tested}?per_page=1"] = {
+                "merge_base_commit": {"sha": commit}
+            }
+
+    FORK_POINT_LINE = (
+        "    on main, {job} OUTCOME at commit 161616161 (2026-12-14), the newest commit of main"
+        " that the tested commit contains\n"
+    )
+
+    def test_failure_at_fork_point(self) -> None:
+        """A failure on main is reported even if many later builds of main succeeded."""
+        self.serve_main(*[("succeeded", "")] * 6, ("failed", self.ERROR))
+        self.serve_fork_point("16" * 20)
+        self.assert_line(
+            "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n"
+            + self.FORK_POINT_LINE.replace("OUTCOME", "failed the same way")
+        )
+
+    def test_success_at_fork_point(self) -> None:
+        """A success at the fork point shows that a later commit made the job fail."""
+        self.serve_main(*[("failed", self.ERROR)] * 6, ("succeeded", ""))
+        self.serve_fork_point("16" * 20)
+        self.assert_line(self.FORK_POINT_LINE.replace("OUTCOME", "succeeded"))
+
+    def test_fork_point_already_reported(self) -> None:
+        """There is no second line about a commit that the first line names."""
+        self.serve_main(("succeeded", ""), ("failed", self.ERROR))
+        for commit in ("10" * 20, "11" * 20):
+            with self.subTest(commit=commit):
+                self.serve_fork_point(commit)
+                for output in self.outputs().values():
+                    self.assertIn("at commit 111111111 (2026-12-19)\n", output)
+                    self.assertNotIn("the newest commit of main", output)
+
+    def test_fork_point_is_tested_commit(self) -> None:
+        """There is no line about the fork point if the tested commit is on main."""
+        self.serve_main(*[("succeeded", "")] * 6, ("failed", self.ERROR))
+        self.serve_fork_point("16" * 20)
+        s = self.server
+        # A run for a "push" event tests its head commit, not a merge.
+        s.gh["repos/org/repo/actions/runs/100"]["event"] = "push"
+        for tested in (self.AZURE_COMMIT, self.CIRCLECI_COMMIT, self.GHA_COMMIT):
+            s.gh[f"repos/org/repo/compare/main...{tested}?per_page=1"] = {
+                "merge_base_commit": {"sha": tested}
+            }
+        for output in self.outputs().values():
+            self.assertIn("on main, the latest", output)
+            self.assertNotIn("the newest commit of main", output)
+
+    def test_unknown_fork_point(self) -> None:
+        """If GitHub cannot compare the commits, only the latest result is reported."""
+        self.serve_main(("succeeded", ""))
+        self.serve_fork_point("16" * 20)
+        for tested in (self.AZURE_COMMIT, self.CIRCLECI_COMMIT, "16" * 20):
+            del self.server.gh[f"repos/org/repo/compare/main...{tested}?per_page=1"]
+        self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
+        for output in self.outputs().values():
+            self.assertNotIn("the newest commit of main", output)
+
     def test_no_result(self) -> None:
         """If main has no build other than the examined one, there is no line."""
         self.serve_main()
@@ -11094,6 +11325,16 @@ class BlockedTest(RerunTestCase):
         output = self.assert_reruns([], "--exit-5-if-blocked", "6")
         self.assertIn("other: skipping a check from an unsupported CI service", output)
 
+    def test_blocked_run_failed_without_job(self) -> None:
+        """A blocked pull request with a run that failed without a failed job is not status 5."""
+        s = self.server
+        s.blocked = {self.URL}
+        s.circleci_workflow(1, "failed")
+        s.circleci_jobs(1, [])
+        link = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}"
+        s.pr_checks["6"].append({"name": "build", "bucket": "fail", "link": link})
+        self.assert_reruns([], "--exit-5-if-blocked", "6")
+
     def test_blocked_unreadable_log(self) -> None:
         """A blocked pull request with a job whose log cannot be read is not status 5."""
         s = self.server
@@ -11348,6 +11589,50 @@ class OnlyIfAllTransientTest(RerunTestCase):
         )
         output = self.assert_reruns([], "--only-if-all-transient", "--dry-run", "5")
         self.assertIn("Would rerun the failed jobs.", output)
+
+    def test_outage(self) -> None:
+        """If a service outage made some job fail, no job is rerun, even in another build."""
+        self.server.gha_job(103, OUTAGE_LOG)
+        output = self.assert_reruns(
+            [], "--only-if-all-transient", "--exit-3-if-reran", "--exit-4-if-not-transient",
+            "--exit-7-if-outage", "5",
+            status=7,
+        )  # fmt: skip
+        self.assertIn(f"{self.NOT_ALL}a service outage made job c fail.", output)
+        self.assert_reruns(
+            [self.AZURE_RETRY, self.GHA_RERUN], "--only-if-all-transient", "--after-outage", "5"
+        )
+
+    def test_outage_and_build_failed_without_job(self) -> None:
+        """A build that failed though no job of it failed might need a fix, so prevents status 7."""
+        s = self.server
+        # The outage makes the Azure Pipelines job fail.
+        s.azure_timeline(500, ("s1", 1, "p", "failed", OUTAGE_LOG))
+        for conclusion in ["failure", "startup_failure"]:
+            with self.subTest(service="GitHub Actions", conclusion=conclusion):
+                s.gha_run("completed", conclusion, [])
+                self.assert_outage_without_status_7()
+        # The outage makes a GitHub Actions job fail.
+        s.gha_run("completed", "failure", [(103, "c", "failure")])
+        s.gha_job(103, OUTAGE_LOG)
+        s.azure_timeline(500)
+        for result in ["failed", "none"]:
+            with self.subTest(service="Azure Pipelines", result=result):
+                s.azure_build(500, "completed", result)
+                self.assert_outage_without_status_7()
+        s.azure_build(500, "completed", "succeeded")
+        link = f"https://app.circleci.com/pipelines/gh/org/repo/7/workflows/{uuid(1)}"
+        s.pr_checks["5"].append({"name": "build", "bucket": "fail", "link": link})
+        s.circleci_jobs(1, [])
+        for status in ["failed", "unauthorized"]:
+            with self.subTest(service="CircleCI", status=status):
+                s.circleci_workflow(1, status)
+                self.assert_outage_without_status_7()
+
+    def assert_outage_without_status_7(self) -> None:
+        """Check that pull request 5 has a service outage, but that the exit status is 0."""
+        output = self.assert_reruns([], "--only-if-all-transient", "--exit-7-if-outage", "5")
+        self.assertIn("transient, service outage: ", output)
 
     def test_not_transient(self) -> None:
         """If some job did not fail transiently, no job is rerun, even in another build."""
