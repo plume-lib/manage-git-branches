@@ -40,7 +40,8 @@
 #                      rerun but reruns nothing
 #   -v, --verbose      passed to `rerun-failed-ci`, which prints the evidence
 #                      for rerunning each job, such as a line of its log
-#   --max-attempts N   passed to `rerun-failed-ci`:  the most runs of a job
+#   --max-attempts N   passed to `rerun-failed-ci`:  the most runs of a job,
+#                      not counting a run whose runner failed
 #   -C DIR             the directory that holds the working copy directories
 #
 # The exit status is 0 if every run of `rerun-failed-ci` succeeded and the
