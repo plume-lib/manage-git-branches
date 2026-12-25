@@ -10593,6 +10593,77 @@ class DefaultBranchTest(RerunTestCase):
         )
         self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
 
+    def serve_not_run(self) -> None:
+        """Serve workflow 4, whose job job40 failed, so that job job41 did not run."""
+        self.server.circleci_jobs(4, [(40, "failed"), (41, "not_run", [40])])
+        self.server.circleci_job(40, "src/C.java:3: error: ';' expected")
+
+    def not_run_output(self) -> str:
+        """Examine workflow 4, without rerunning it, and check that it names job41.
+
+        Returns:
+            The output that follows the line that says that job41 did not run.
+        """
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
+        before, not_run_line, after = output.partition(
+            "  Not run, because job40 did not succeed: job41\n"
+        )
+        self.assertTrue(not_run_line, output)
+        self.assertNotIn("the latest job41", before)
+        return after
+
+    def test_not_run_fails_on_main(self) -> None:
+        """A job that did not run, and whose latest result on main is a failure, is named."""
+        line = "    on main, the latest job41 failed (commit {}, {})" + f"; error: {self.ERROR}\n"
+        for results, commit, date in [
+            ([("failed", self.ERROR), ("succeeded", "")], "101010101", "2026-12-20"),
+            # A job on main that was cancelled, that did not run, or that failed transiently
+            # is ignored.
+            (
+                [
+                    ("canceled", ""),
+                    ("not_run", ""),
+                    ("failed", "Connection reset by peer"),
+                    ("failed", self.ERROR),
+                ],
+                "131313131",
+                "2026-12-17",
+            ),
+        ]:
+            with self.subTest(results=results):
+                self.serve_main(*results)
+                self.serve_not_run()
+                self.assertIn(line.format(commit, date), self.not_run_output())
+
+    def test_not_run_times_out_on_main(self) -> None:
+        """A job that did not run, and that ran longer than its time limit on main, is named."""
+        self.serve_main(("timedout", ""))
+        self.serve_not_run()
+        self.assertIn(
+            "    on main, the latest job41 timed out (commit 101010101, 2026-12-20)\n",
+            self.not_run_output(),
+        )
+
+    def test_not_run_succeeds_on_main(self) -> None:
+        """There is no line for a job that did not run, if its latest result is a success."""
+        for results in ([("succeeded", ""), ("failed", self.ERROR)], [("canceled", "")], []):
+            with self.subTest(results=results):
+                self.serve_main(*results)
+                self.serve_not_run()
+                self.assertNotIn("the latest job41", self.not_run_output())
+
+    def test_not_run_unreadable_on_main(self) -> None:
+        """An unreadable log omits the error, and unreadable pipelines omit the line."""
+        self.serve_main(("failed", self.ERROR))
+        self.serve_not_run()
+        del self.server.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/100"]
+        self.assertIn(
+            "    on main, the latest job41 failed (commit 101010101, 2026-12-20)\n",
+            self.not_run_output(),
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
+        self.assertNotIn("the latest job41", self.not_run_output())
+
     def test_transient_or_cancelled_on_main(self) -> None:
         """A job on main that was cancelled or that failed transiently is ignored."""
         self.serve_main(
