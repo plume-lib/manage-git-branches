@@ -55,12 +55,14 @@ Plugin Portal is the only location that Gradle searched for it, or if javac
 failed only because of -Werror and a Checker Framework warning that type-checking was
 too slow.  A location serves an artifact if the `gradlew-retry` script of
 plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
-as Maven Central, and serves the artifact when this command requests it.  A job's
-failure is also transient if the last run of Maven failed only because it did not find
-some artifacts, and each one is in a public repository where Maven did not find it, and
-that repository serves it when this command requests it, even if Gradle then failed
-only because the process that ran Maven failed, as when a Gradle task runs `make`,
-which runs Maven.  If the log shows that
+as Maven Central, and serves the artifact when this command requests it.  Maven
+Central's snapshot repository serves a snapshot (an artifact such as
+org.plumelib:plume-util:2.1.0-SNAPSHOT) if it serves the snapshot's maven-metadata.xml
+file.  A job's failure is also transient if the last run of Maven failed only because it
+did not find some artifacts, and each one is in a public repository where Maven did not
+find it, and that repository serves it when this command requests it, even if Gradle
+then failed only because the process that ran Maven failed, as when a Gradle task runs
+`make`, which runs Maven.  If the log shows that
 `gradlew-retry` ran Gradle again, then only the output of the last run of Gradle is
 examined, except for the reports of `gradlew-retry` about locations that serve
 artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
@@ -248,7 +250,9 @@ conclusions:
    such a failure at once instead of rerunning the job.  If the failure shows a
    server's rate limit, as in "Received status code 429 from server: Too Many
    Requests", then the failure is probably transient anyway, because a rate limit lasts
-   only for a while.
+   only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
+   repository holds now, because somebody might have published the snapshot after the
+   runs.
  * If this command counts at least two runs and they did not all fail in the same way,
    then the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
@@ -256,10 +260,12 @@ conclusions:
 This command also does not rerun a job that failed transiently, and that has been run
 at least twice but fewer than the maximum number of times, if the job's previous run
 failed transiently in the same way, because such a failure probably recurs on every run.
-The exception is a failure that shows a server's rate limit, which this command reruns.
 This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
-runs failed in the same way", followed by why each of the two runs failed.
+runs failed in the same way", followed by why each of the two runs failed.  The
+exceptions, for which this command reruns the job, are a failure that shows a server's
+rate limit and a failure to find a snapshot that Maven Central's snapshot repository
+holds now.
 
 A failure is due to a service outage if it is transient and SERVICE_OUTAGE_PATTERNS below
 lists the message that shows it, such as the web page that Adoptium's API serves while
@@ -355,6 +361,18 @@ job's line includes "; formatting check failed: hook HOOK-ID modified files", as
 "hook ruff-format modified files".  A caller can use the suffix to tell that some
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
+
+Maven Central's snapshot repository deletes a snapshot some time after its publication
+(after 90 days, in 2026).  Then each job that needs the snapshot fails, whatever change
+it tests, until somebody publishes the snapshot again.  So if the log of a job that did
+not fail transiently shows that Gradle did not find a snapshot there, and the repository
+still lacks the snapshot (it responds with HTTP status 404) when this command requests
+it, then a line after the job's line says so, as in "    Maven Central's snapshot
+repository, which deletes old snapshots, does not hold
+org.plumelib:plume-util:2.1.0-SNAPSHOT; publish it, then rerun the job".  After somebody
+publishes the snapshot, the job's failure is transient, as described above, if Gradle
+reported no other failure.  Then this command reruns the job, unless the job has already
+been run the maximum number of times.
 
 If the log of a job that did not fail transiently shows that a pre-commit or prek hook
 failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
@@ -843,17 +861,17 @@ artifact that it did not find.  It reads each LOG-FILE (or standard input), and 
 one that shows a transient failure, it prints the line that shows it.  For each one that
 shows no transient failure but shows that a formatting check failed, that a pre-commit
 or prek hook failed, that a compiler reported an error, that `ci-lint-diff` printed a
-compiler's warning, that the Checker Framework crashed, or that a Gradle build failed,
-it prints "not transient" and the suffixes "; formatting check failed: ",
-"; failed hooks: ", "; error: ", "; ci-lint-diff reported it, from the diagnostics in ",
-"; Checker Framework crashed: ", "; Gradle task "
-(or "; Gradle build failed: "), and "; failed tests: " that are described above,
-as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
-lines that name the first test failures, which are described above.  It does not
-recognize a run that its concurrency group cancelled, because that requires asking
-GitHub about newer runs.  It omits the "; commit " suffix, because a log file does not
-show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
-transient failure, and 1 otherwise.
+compiler's warning, that the Checker Framework crashed, that a Gradle build failed, or
+that Maven Central's snapshot repository lacks a snapshot, it prints "not transient" and
+the suffixes "; formatting check failed: ", "; failed hooks: ", "; error: ",
+"; ci-lint-diff reported it, from the diagnostics in ", "; Checker Framework crashed: ",
+"; Gradle task " (or "; Gradle build failed: "), and "; failed tests: " that are described
+above, as in "not transient; error: src/A.java:12: error: cannot find symbol", followed
+by the lines that name the missing snapshots and the first test failures, which are
+described above.  It does not recognize a run that its concurrency group cancelled,
+because that requires asking GitHub about newer runs.  It omits the "; commit " suffix,
+because a log file does not show which commit its job built.  The exit status is 0 if
+every LOG-FILE shows a transient failure, and 1 otherwise.
 
 This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an
 Azure Pipelines build or a CircleCI job requires credentials, as described in
@@ -1539,6 +1557,24 @@ PROBED_LOCATION_RE = re.compile(
     r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
     r"/\S+\.(?:jar|module|pom)"
 )
+# Matches the location of the metadata of a snapshot in Maven Central's snapshot
+# repository, such as
+# "https://central.sonatype.com/repository/maven-snapshots/org/example/x/1.0-SNAPSHOT/maven-metadata.xml".
+# The location exists if and only if the repository holds that snapshot.  This command
+# requests such a location, too.  The location "x-1.0-SNAPSHOT.pom" that Gradle also lists
+# does not exist even then, because the names of a snapshot's files in the repository
+# contain a timestamp.
+SNAPSHOT_METADATA_RE = re.compile(
+    r"https://central\.sonatype\.com/repository/maven-snapshots"
+    r"/[\w.+/-]+-SNAPSHOT/maven-metadata\.xml"
+)
+# Matches the line in which Gradle reports a snapshot that it did not find, such as "> Could
+# not find org.example:x:1.0-SNAPSHOT.".  Group 1 is the snapshot, such as
+# "org.example:x:1.0-SNAPSHOT".
+SNAPSHOT_NOT_FOUND_RE = re.compile(r"\s*> Could not find ([\w.-]+:[\w.-]+:[\w.+-]+-SNAPSHOT)\.\s*")
+# Matches the line that starts Gradle's list of what requires an artifact that it did not
+# find.  The list follows the list of the locations where Gradle searched for the artifact.
+REQUIRED_BY_RE = re.compile(r"\s*Required by:\s*")
 # Matches the line that starts Gradle's report of the failures of a run, as in "FAILURE:
 # Build failed with an exception." or "FAILURE: Build completed with 2 failures.".
 GRADLE_REPORT_RE = re.compile(r"FAILURE: Build (?:failed|completed)\b")
@@ -2360,16 +2396,28 @@ def examined_lines(log: str, traces: bool = False) -> list[str]:
 
 
 def searched_locations(lines: list[str]) -> list[str]:
-    """Return the locations that the given lines start with.
+    """Return the locations in the list that the given lines start with.
+
+    Gradle writes the list to standard error, so a line that Gradle writes to standard
+    output, such as "Deprecated Gradle features were used in this build, ...", can
+    interrupt the list in a log that holds both.
 
     Args:
         lines: the lines of a log that follow a "Searched in the following locations:"
             line.
 
     Returns:
-        The locations, each a URL, in the lines before the first line that is not a
-        location.
+        The locations, each a URL.  If a line that matches REQUIRED_BY_RE ends the list,
+        that is, if it precedes every line that matches CAUSE_LINE_RE or
+        GRADLE_SECTION_RE, then they are all the locations before that line.  Otherwise,
+        they are the locations before the first line that is not a location.
     """
+    for i, line in enumerate(lines):
+        if REQUIRED_BY_RE.fullmatch(line):
+            matches = [SEARCHED_LOCATION_RE.match(earlier) for earlier in lines[:i]]
+            return [match[1] or match[2] for match in matches if match]
+        if CAUSE_LINE_RE.match(line) or GRADLE_SECTION_RE.match(line):
+            break
     locations = []
     for line in lines:
         match = SEARCHED_LOCATION_RE.match(line)
@@ -2396,14 +2444,14 @@ def serves_file(url: str) -> bool:
         be reached.
     """
     try:
-        return server_serves_file(url)
+        return head_status(url) < 400
     except request_util.REQUEST_ERRORS:
         return False
 
 
 @functools.cache
-def server_serves_file(url: str) -> bool:
-    """Return True if the server of the given URL serves the file at it.
+def head_status(url: str) -> int:
+    """Return the HTTP status with which the server responds to a HEAD request of `url`.
 
     The result for each URL is computed once per process.  If the server cannot be
     reached, as for a timeout, the exception in request_util.REQUEST_ERRORS that
@@ -2415,15 +2463,54 @@ def server_serves_file(url: str) -> bool:
             "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
 
     Returns:
-        True if the server responds to a HEAD request of the URL with a successful status,
-        after following redirects; False if it responds with an error status.
+        The error status, such as 404, if the server responds with one after redirects are
+        followed; otherwise 200.
     """
     try:
         request_util.head(url)
     except urllib.error.HTTPError as e:
         e.close()
-        return False
-    return True
+        return e.code
+    return 200
+
+
+def missing_snapshots(lines: list[str]) -> tuple[str, ...]:
+    """Return the snapshots that Gradle needed but Maven Central's snapshot repository lacks.
+
+    A snapshot is an artifact whose version ends with "-SNAPSHOT".  The repository deletes a
+    snapshot some time after its publication (after 90 days, in 2026).  Then each job that
+    needs the snapshot fails, whatever change it tests, until somebody publishes the
+    snapshot again.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The snapshots, each once and in the order of the log, such as
+        ("org.plumelib:plume-util:2.1.0-SNAPSHOT",).  Each is a snapshot that a failure in
+        the last run of Gradle, as last_gradle_run returns it, reports that Gradle did not
+        find after it searched Maven Central's snapshot repository, and for which that
+        repository now responds with status 404.  The result omits a snapshot if the
+        repository cannot be reached or responds with another status, such as 429.
+    """
+    # Maps the location of each snapshot's metadata to the snapshot, so that this requests
+    # each location once even if many failures report it and the server cannot be reached.
+    snapshots: dict[str, str] = {}
+    for block in failure_blocks(last_gradle_run(lines)):
+        for i, line in enumerate(block[:-1]):
+            snapshot = SNAPSHOT_NOT_FOUND_RE.fullmatch(line)
+            if snapshot is None or not SEARCHED_LOCATIONS_RE.match(block[i + 1]):
+                continue
+            for location in searched_locations(block[i + 2 :]):
+                if SNAPSHOT_METADATA_RE.fullmatch(location):
+                    snapshots[location] = snapshot[1]
+    result = []
+    for location, name in snapshots.items():
+        with contextlib.suppress(*request_util.REQUEST_ERRORS):
+            if head_status(location) == 404:
+                result.append(name)
+    return tuple(result)
 
 
 def failure_blocks(last_run: list[str]) -> list[list[str]]:
@@ -2579,8 +2666,8 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
     such as "2.+", even if a location that Gradle lists for it, such as maven-metadata.xml
     or the .pom of a version that a rule rejected, exists.  The locations are requested
     only for an artifact for which `gradlew-retry` reported no location, and only those
-    that PROBED_LOCATION_RE matches.  So an artifact that Gradle searched for only in a
-    repository that is not public prevents a transient failure.
+    that PROBED_LOCATION_RE or SNAPSHOT_METADATA_RE matches.  So an artifact that Gradle
+    searched for only in a repository that is not public prevents a transient failure.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job.
@@ -2643,7 +2730,10 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
                     (
                         loc
                         for loc in locations
-                        if PROBED_LOCATION_RE.fullmatch(loc) and serves_file(loc)
+                        if (
+                            PROBED_LOCATION_RE.fullmatch(loc) or SNAPSHOT_METADATA_RE.fullmatch(loc)
+                        )
+                        and serves_file(loc)
                     ),
                     None,
                 )
@@ -4266,6 +4356,9 @@ class LogExamination(NamedTuple):
             checking the files of a test, as javac_error_hiding_diagnostics returns it,
             or None if test_failure is None or if javac_error_hiding_diagnostics returns
             None.
+        missing_snapshots: the snapshots that Maven Central's snapshot repository lacks,
+            as the function missing_snapshots returns them, or () if transient is not
+            None.
     """
 
     transient: str | None
@@ -4284,6 +4377,15 @@ class LogExamination(NamedTuple):
     hidden_failures: str | None = None
     lint_diff_others: tuple[str, ...] = ()
     missing_artifacts: str | None = None
+    missing_snapshots: tuple[str, ...] = ()
+
+    def print_missing_snapshots(self) -> None:
+        """Print a line for each element of missing_snapshots, which says to publish it."""
+        for snapshot in self.missing_snapshots:
+            print(
+                "    Maven Central's snapshot repository, which deletes old snapshots, does not"
+                f" hold {snapshot}; publish it, then rerun the job"
+            )
 
     def print_lint_diff_others(self) -> None:
         """Print each element of lint_diff_others on its own line.
@@ -4530,6 +4632,7 @@ def examine_log(log: str) -> LogExamination:
         lint_diff_others=tuple(lint_diff_others)[:MAX_LINT_DIFF_OTHERS],
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
         missing_artifacts=missing_artifacts(lines),
+        missing_snapshots=missing_snapshots(lines) if transient is None else (),
     )
 
 
@@ -6342,6 +6445,34 @@ def same_failure(runs: list[JobRun]) -> str | None:
     return next(iter(keys))
 
 
+def temporary_cause(line: str) -> str | None:
+    """Return the cause of the transient failure that `line` shows, if the cause is temporary.
+
+    A temporary cause can make several consecutive runs of a job fail in the same way, but
+    it does not make every later run fail.
+
+    Args:
+        line: a line that shows a transient failure, as transient_reason returns it.
+
+    Returns:
+        A description of a server's rate limit if RATE_LIMIT_RE matches `line`; a
+        description of a service outage if SERVICE_OUTAGE_RE matches `line`; a
+        description of a missing snapshot if `line` says that Maven Central's snapshot
+        repository holds a snapshot now, as in
+        "https://central.sonatype.com/.../1.0-SNAPSHOT/maven-metadata.xml exists now.";
+        otherwise None.  The latter line does not show that the repository held the
+        snapshot when the job ran, because missing_artifacts_reason requests the location
+        when this command examines the log.
+    """
+    if RATE_LIMIT_RE.search(line):
+        return "a server's rate limit, which lasts only for a while"
+    if SERVICE_OUTAGE_RE.search(line):
+        return "a service outage, which lasts only for a while"
+    if SNAPSHOT_METADATA_RE.match(line):
+        return "a missing snapshot, which Maven Central's snapshot repository holds now"
+    return None
+
+
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
@@ -6349,12 +6480,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient, unless RATE_LIMIT_RE or SERVICE_OUTAGE_RE matches the line that shows the
-    failure, in which case the conclusion is that the failure is probably transient,
-    because a rate limit or a service outage lasts only for a while.  If this procedure
-    counts at least two runs and they did not all fail in the same way, then the
-    conclusion is that the job is probably flaky.  Otherwise, the conclusion is that too
-    few runs count to tell.
+    transient, unless temporary_cause returns a cause for the line that shows the failure,
+    in which case the conclusion is that the failure is probably transient.  If this
+    procedure counts at least two runs and they did not all fail in the same way, then the
+    conclusion is that the job is probably flaky.
+    Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6382,16 +6512,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
-    temporary_cause = None
-    if RATE_LIMIT_RE.search(line):
-        temporary_cause = "server's rate limit"
-    elif SERVICE_OUTAGE_RE.search(line):
-        temporary_cause = "service outage"
-    if temporary_cause is not None:
+    cause = temporary_cause(line)
+    if cause:
         lines.append(
             f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
-            f" the failure shows a {temporary_cause}, which lasts only for a while, so the"
-            " failure is probably transient."
+            f" the failure shows {cause}, so the failure is probably transient."
         )
         return lines
     pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
@@ -6419,8 +6544,10 @@ def classify(files: list[str]) -> int:
     transient" followed by the suffix that LogExamination.not_transient_suffix returns,
     as in "FILE: not transient; formatting check failed: The following files had format
     violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  Then this prints the lines of LogExamination.print_lint_diff_others and of
-    LogExamination.print_test_failures, if any.
+    symbol".  So is the line, with no suffix, for a log that shows only that Maven
+    Central's snapshot repository lacks a snapshot.  Then this prints the lines of
+    LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others, and
+    of LogExamination.print_test_failures, if any.
     For any other log, this prints nothing.
 
     Args:
@@ -6446,8 +6573,9 @@ def classify(files: list[str]) -> int:
             continue
         status = 1
         suffix = examination.not_transient_suffix()
-        if suffix:
+        if suffix or examination.missing_snapshots:
             print(f"{name}: not transient{suffix}")
+        examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures()
     return status
@@ -7003,8 +7131,8 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  The lines of
-        LogExamination.print_lint_diff_others and of LogExamination.print_test_failures
-        follow, if any; if `commit` is not None and
+        LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others,
+        and of LogExamination.print_test_failures follow, if any; if `commit` is not None and
         test_added_line returns a line for examination.test_failure, `commit`,
         `get_merged_base`, and pr_base, that line follows the line of
         examination.test_failure, after "    ".  If `last_success`
@@ -7101,6 +7229,7 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
+        examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures(
             lambda failure: (
@@ -7273,8 +7402,7 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, and neither RATE_LIMIT_RE nor SERVICE_OUTAGE_RE
-        matches `reason` (because a rate limit or a service outage lasts only for a while),
+        way, as same_failure determines it, and temporary_cause returns None for `reason`,
         then this prints "  JOB: not transient; its last two runs failed in the same way"
         and the lines of recurrence_diagnosis for the two runs, and it records the job as
         one that did not fail transiently, as report_real_failure does.
@@ -7288,15 +7416,11 @@ class Rerunner:
             attempts: how many times the job has been run, including its latest run.
 
         Returns:
-            True if the previous run failed in the same way as the latest run, and the
-            failure shows neither a rate limit nor a service outage.
+            True if the previous run failed in the same way as the latest run, and
+            temporary_cause returns None for `reason`.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if (
-            RATE_LIMIT_RE.search(reason)
-            or SERVICE_OUTAGE_RE.search(reason)
-            or same_failure(runs) is None
-        ):
+        if temporary_cause(reason) or same_failure(runs) is None:
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1
