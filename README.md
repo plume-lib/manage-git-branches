@@ -621,7 +621,9 @@ The commands are:
   warning names the directory and its pull requests.
   But if one of the pull requests was merged, or was closed and superseded by
   a merged one, with some other last commit than the one that the remote
-  branch names, a warning describes the directory instead.
+  branch names, one line of another warning names the directory and that
+  pull request, unless the directory holds untracked files; then a warning
+  describes the directory instead.
   Otherwise, a warning describes the directory, and if the branch landed, the
   warning gives the commands but `--remove` does not run them.
   The script neither deletes, nor gives the commands that delete, a branch
