@@ -647,6 +647,14 @@ if they require no failed or cancelled job.  It prints no such line for a URL of
 CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
 jobs that did not run.
 
+A job that did not run can be broken too, and then a fix of the failed jobs reveals its
+failure.  So, for each job that did not run but that failed when it last completed in an
+earlier pipeline of the same branch, a line follows that gives that failure, as in "
+plume_lib_jdk25 failed when it last completed (commit f123fec00, 2026-12-22); error:
+/tmp/plume-util/src/A.java:512: error: cannot find symbol".  A later commit might have
+fixed the failure.  This command ignores a transient failure, and it searches only the
+latest pipelines of the branch, as many as CircleCI lists in one page (20).
+
 A repository can run the same jobs on several CI services, such as GitHub Actions and
 CircleCI, and a change that breaks the code makes the job of the same name fail on each.
 So, if a job that did not fail transiently has the same name as a job of another build,
@@ -7765,6 +7773,16 @@ class Rerunner:
         if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
+            not_run = [j["name"] for j in jobs if j["status"] == "not_run"]
+            if not_run:
+                try:
+                    for line in circleci_last_failure_lines(wf, not_run):
+                        print(f"    {line}")
+                except request_util.REQUEST_ERRORS as e:
+                    print(
+                        "    cannot read the earlier results of the jobs that did not run:"
+                        f" {request_util.failure(e)}"
+                    )
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -9612,7 +9630,7 @@ def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
 
 @functools.cache
 def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], ...]:
-    """Return the latest CircleCI pipelines of a branch.
+    """Return the latest CircleCI pipelines of a branch, those of the first page (20).
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
 
@@ -9621,11 +9639,10 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
         branch: a branch of the project's repository, such as "master".
 
     Returns:
-        At most DEFAULT_BRANCH_RUNS pipelines, latest first, each as a dict parsed from
-        the CircleCI API's JSON, with keys such as "id", "vcs", and "created_at".  A
-        pipeline of a pull request from a fork is not a pipeline of the pull request's
-        base branch, nor of the branch of the fork, because CircleCI calls its branch
-        "pull/N".
+        The pipelines, latest first, each as a dict parsed from the CircleCI API's JSON,
+        with keys such as "id", "number", "vcs", and "created_at".  A pipeline of a pull
+        request from a fork is not a pipeline of the pull request's base branch, nor of
+        the branch of the fork, because CircleCI calls its branch "pull/N".
     """
     query = urllib.parse.urlencode({"branch": branch})
     page = request_util.request_object(
@@ -9633,7 +9650,7 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
         f"{ci_build.CIRCLECI_API}/v2/project/{slug}/pipeline?{query}",
         ci_build.circleci_headers(),
     )
-    return tuple(page["items"][:DEFAULT_BRANCH_RUNS])
+    return tuple(page["items"])
 
 
 @functools.cache
@@ -9700,10 +9717,10 @@ def circleci_branch_job_results(
 ) -> Iterator[BranchJobResult]:
     """Yield the results of the jobs named `job` in the latest pipelines of `branch`.
 
-    The pipelines are those that circleci_branch_pipelines returns for the project of
-    `workflow_json`, other than the pipeline of `workflow_json` itself.  This omits a job
-    that failed transiently or that neither succeeded nor failed.  This reads a pipeline
-    only when the caller reaches it.
+    The pipelines are the first DEFAULT_BRANCH_RUNS that circleci_branch_pipelines returns
+    for the project of `workflow_json`, other than the pipeline of `workflow_json` itself.
+    This omits a job that failed transiently or that neither succeeded nor failed.  This
+    reads a pipeline only when the caller reaches it.
 
     If the pipelines or their jobs cannot be read, this raises one of
     request_util.REQUEST_ERRORS.
@@ -9719,7 +9736,7 @@ def circleci_branch_job_results(
         `branch` cannot be read.
     """
     slug = workflow_json["project_slug"]
-    for pipeline in circleci_branch_pipelines(slug, branch):
+    for pipeline in circleci_branch_pipelines(slug, branch)[:DEFAULT_BRANCH_RUNS]:
         if pipeline["id"] == workflow_json["pipeline_id"]:
             continue
         for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
@@ -9740,6 +9757,70 @@ def circleci_branch_job_results(
                     outcome,
                     (pipeline.get("vcs") or {}).get("revision") or "",
                     pipeline.get("created_at") or "",
+                )
+
+
+def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
+    """Yield a line about each job of `jobs` that failed when it last completed.
+
+    A job last completed in the latest of the pipelines that circleci_branch_pipelines
+    returns for the branch of `workflow_json`, among those that precede the pipeline of
+    `workflow_json`, in which it succeeded or failed.  This ignores a job that failed
+    transiently.  It reads each pipeline only if some job of `jobs` completed in no later
+    one.
+
+    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_result, but also
+            with the key "pipeline_number".
+        jobs: the names of jobs of the workflow, such as ["systemTest-jdk11"].
+
+    Yields:
+        "JOB failed when it last completed (commit SHA, DATE)" (or "JOB timed out when it
+        ..."), where SHA is the abbreviated commit that the job built and DATE is the day
+        on which the pipeline was created, followed by the suffix that
+        LogExamination.not_transient_suffix returns, or by "; its log cannot be read".  An
+        example is "systemTest-jdk11 failed when it last completed (commit f123fec00,
+        2026-12-22); error: src/A.java:12: error: cannot find symbol".  This yields
+        nothing if the workflow's pipeline has no branch, as when a tag triggered it.
+    """
+    pipeline_json = request_util.request_object(
+        "GET",
+        f"{ci_build.CIRCLECI_API}/v2/pipeline/{workflow_json['pipeline_id']}",
+        ci_build.circleci_headers(),
+    )
+    branch = (pipeline_json.get("vcs") or {}).get("branch")
+    if not branch:
+        return
+    slug = workflow_json["project_slug"]
+    # The jobs that completed in no pipeline that this has read.
+    pending = set(jobs)
+    for pipeline in circleci_branch_pipelines(slug, branch):
+        if pipeline["number"] >= workflow_json["pipeline_number"]:
+            continue
+        if not pending:
+            return
+        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
+            if j["name"] not in pending:
+                continue
+            if j["status"] == "success":
+                pending.remove(j["name"])
+            elif j["status"] in CIRCLECI_FAILED and j["status"] != "infrastructure_fail":
+                try:
+                    examination = examine_log(circleci_job_output(slug, j["job_number"]).log)
+                except request_util.REQUEST_ERRORS:
+                    suffix = "; its log cannot be read"
+                else:
+                    if examination.transient is not None:
+                        continue
+                    suffix = examination.not_transient_suffix()
+                pending.remove(j["name"])
+                outcome = "timed out" if j["status"] == "timedout" else "failed"
+                commit = (pipeline.get("vcs") or {}).get("revision") or "unknown"
+                yield (
+                    f"{j['name']} {outcome} when it last completed (commit"
+                    f" {commit[:SHORT_SHA_LENGTH]}, {pipeline['created_at'][:10]}){suffix}"
                 )
 
 

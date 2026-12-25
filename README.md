@@ -842,6 +842,13 @@ The commands are:
   as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
   a line says so, as in "    error is in a file of plume-lib/plume-util at
   31627429c, which the job cloned".
+  For a finished CircleCI workflow whose failed jobs it does not rerun, it
+  names each job that did not run because a job that it requires did not
+  succeed.  If such a job failed, other than transiently, when it last
+  completed in an earlier pipeline of the branch, then a line says so, as in
+  "    plume_lib_jdk25 failed when it last completed (commit f123fec00,
+  2026-12-22); error: src/A.java:12: error: cannot find symbol", because a
+  fix of the failed jobs would reveal that failure.
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
