@@ -182,6 +182,20 @@ extend_pull 1 > /dev/null
 run_command 'a pull request with later commits' 0 "${work}/stale"
 check_removed 'a pull request with later commits' stale
 
+# The same, in a partial clone.  The command fetches the later commit from
+# GitHub, within a time limit, rather than letting git fetch it from the
+# promisor remote, which could prompt or hang.
+make_pull 8 > /dev/null
+make_clone partial
+fetch_pull partial 8 refs/pr/8
+extend_pull 8 > /dev/null
+add_promisor_remote "${work}/partial" "${work}/promisor.log"
+run_command 'a pull request with later commits, in a partial clone' 0 "${work}/partial"
+check_removed 'a pull request with later commits, in a partial clone' partial
+if [ -e "${work}/promisor.log" ]; then
+  fail "a pull request with later commits, in a partial clone: git contacted the promisor remote"
+fi
+
 # The same, when the clone has the later commit too.
 make_clone stalelocal
 fetch_pull stalelocal 1 refs/pull/1/head

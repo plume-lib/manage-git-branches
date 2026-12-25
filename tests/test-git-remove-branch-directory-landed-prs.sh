@@ -232,6 +232,25 @@ if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no ' \
   fail "an unpushed commit after a landed pull request: the pull request's commit counts: ${out}"
 fi
 
+# The same, in a partial clone.  The command fetches the pull request's last
+# commit from GitHub, within a time limit, rather than letting git fetch it
+# from the promisor remote, which could prompt or hang.
+pr_head="$(make_landed_worktree partial)"
+echo "unpushed work" >> "${work}/proj-branch-partial/partial.txt"
+git -C "${work}/proj-branch-partial" commit -q -a -m "Unpushed work"
+add_promisor_remote "${host}" "${work}/promisor.log"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
+run_command 'an unpushed commit in a partial clone' 1 "${work}/proj-branch-partial"
+git -C "${host}" config --remove-section remote.promisor
+git -C "${host}" config --unset core.sshCommand
+check_kept 'an unpushed commit in a partial clone' partial
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no '; then
+  fail "an unpushed commit in a partial clone: the pull request's commit counts: ${out}"
+fi
+if [ -e "${work}/promisor.log" ]; then
+  fail "an unpushed commit in a partial clone: git contacted the promisor remote"
+fi
+
 # The same, for a branch that holds the pull request's last commit, as a
 # branch does when its user commits to it after its pull request lands.
 pr_head="$(make_landed_worktree after)"

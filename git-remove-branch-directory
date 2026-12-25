@@ -647,9 +647,11 @@ ${count_pr_unlanded_ref}" "$@")"
     # if it landed and "false" if not, and HEAD is its head repository.
     count_pr_unlanded_prs="$(branch_pulls "${pr_base_repo}" "${pr_head_repo}" \
       "${pr_head_branch}" closed '"\(.head.sha) \(.number) \(.merged_at != null)"' 2> /dev/null)" || continue
+    count_pr_unlanded_landed="$(printf '%s\n' "${count_pr_unlanded_prs}" \
+      | awk '$3 == "true" { print $1 }')"
     count_pr_unlanded_held=0
     if pulls_hold "${pr_base_repo}" "${count_pr_unlanded_tip}" \
-      "$(printf '%s\n' "${count_pr_unlanded_prs}" | awk '$3 == "true" { print $1 }')"; then
+      "${count_pr_unlanded_landed}"; then
       count_pr_unlanded_held=1
     else
       count_pr_unlanded_closed="$(printf '%s\n' "${count_pr_unlanded_prs}" | awk '$3 == "false" { print $2 }')"
@@ -669,8 +671,8 @@ ${count_pr_unlanded_ref}" "$@")"
 ${count_pr_unlanded_ref}"
       count_pr_unlanded_result="${count_pr_unlanded_without}"
     else
-      count_pr_unlanded_heads="$(landed_pull_heads "${count_pr_unlanded_dir}" \
-        "${pr_base_repo}" "${count_pr_unlanded_prs}")"
+      count_pr_unlanded_heads="$(fetch_pull_commits "${count_pr_unlanded_dir}" \
+        "${pr_base_repo}" "${count_pr_unlanded_landed}")"
       [ -n "${count_pr_unlanded_heads}" ] || continue
       count_pr_unlanded_partial="$(count_excluding "${count_pr_unlanded_dir}" \
         "${count_pr_unlanded_excluded}
@@ -689,30 +691,37 @@ ${count_pr_unlanded_heads}"
   done
 }
 
-# Usage: landed_pull_heads DIRECTORY BASE PULLS
-# Prints the last commits of the landed pull requests among PULLS, one per
-# line, that the repository of DIRECTORY has, after fetching each that it
-# lacks from BASE, a GitHub repository's slug such as "ORG/REPO", without
-# creating a ref.  Each line of PULLS starts with "COMMIT NUMBER MERGED", as
-# in `count_pr_unlanded`.  Prints nothing if no such commit is
-# present.
-landed_pull_heads() {
-  landed_pull_heads_wanted="$(printf '%s\n' "$3" | awk '$3 == "true" { print $1 }')"
-  [ -n "${landed_pull_heads_wanted}" ] || return 0
-  landed_pull_heads_missing="$(printf '%s\n' "${landed_pull_heads_wanted}" \
-    | git -C "$1" cat-file --batch-check='%(objectname) %(objecttype)' 2> /dev/null \
+# Usage: fetch_pull_commits DIRECTORY REPO COMMITS
+# Prints those of COMMITS, the hashes of the last commits of pull requests of
+# REPO, a GitHub repository's slug such as "ORG/REPO", one per line, that the
+# repository of DIRECTORY has, after fetching from REPO each one that it
+# lacks, with one `git fetch` and without creating or changing a ref.  Prints
+# nothing if COMMITS is empty.  If the fetch fails, prints a diagnostic on
+# standard error.
+#
+# In a partial clone, `git cat-file` would fetch a missing commit from the
+# promisor remote, such as `origin`, with no time limit and possibly with a
+# prompt for credentials.  `GIT_NO_LAZY_FETCH` makes it report the commit as
+# missing instead, so that only `github_git` fetches.  A git older than 2.44
+# ignores the variable.
+fetch_pull_commits() {
+  [ -n "$3" ] || return 0
+  fetch_pull_commits_missing="$(printf '%s\n' "$3" \
+    | GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file \
+      --batch-check='%(objectname) %(objecttype)' 2> /dev/null \
     | awk '$2 == "missing" { print $1 }')"
-  if [ -n "${landed_pull_heads_missing}" ]; then
+  if [ -n "${fetch_pull_commits_missing}" ]; then
     # A hash contains no whitespace and no pattern character, so splitting
     # the list yields each hash intact.
     # shellcheck disable=SC2086 # The hashes are meant to be split.
     github_git "$1" "cannot fetch the last commits of pull requests of $2" \
       fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules \
       --no-auto-gc --no-auto-maintenance \
-      "https://github.com/$2" ${landed_pull_heads_missing} > /dev/null
+      "https://github.com/$2" ${fetch_pull_commits_missing} > /dev/null
   fi
-  printf '%s\n' "${landed_pull_heads_wanted}" \
-    | git -C "$1" cat-file --batch-check='%(objectname) %(objecttype)' 2> /dev/null \
+  printf '%s\n' "$3" \
+    | GIT_NO_LAZY_FETCH=1 git -C "$1" cat-file \
+      --batch-check='%(objectname) %(objecttype)' 2> /dev/null \
     | awk '$2 == "commit" { print $1 }'
 }
 
@@ -836,25 +845,8 @@ ${github_upstream_repo}"
           }
           ($2 in head) && !seen[head[$2]]++ { print head[$2] }')"
     [ -n "${pull_holders_needed}" ] || continue
-    pull_holders_missing="$(printf '%s\n' "${pull_holders_needed}" \
-      | git -C "${pull_holders_dir}" cat-file \
-        --batch-check='%(objectname) %(objecttype)' 2> /dev/null \
-      | awk '$2 == "missing" { print $1 }')"
-    if [ -n "${pull_holders_missing}" ]; then
-      # A hash contains no whitespace and no pattern character, so splitting
-      # the list yields each hash intact.
-      # shellcheck disable=SC2086 # The hashes are meant to be split.
-      github_git "${pull_holders_dir}" \
-        "cannot fetch the last commits of pull requests of ${pull_holders_repo}" \
-        fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules \
-        --no-auto-gc --no-auto-maintenance \
-        "https://github.com/${pull_holders_repo}" ${pull_holders_missing} \
-        > /dev/null
-    fi
-    pull_holders_present="$(printf '%s\n' "${pull_holders_needed}" \
-      | git -C "${pull_holders_dir}" cat-file \
-        --batch-check='%(objectname) %(objecttype)' 2> /dev/null \
-      | awk '$2 == "commit" { print $1 }')"
+    pull_holders_present="$(fetch_pull_commits "${pull_holders_dir}" \
+      "${pull_holders_repo}" "${pull_holders_needed}")"
     [ -n "${pull_holders_present}" ] || continue
     pull_holders_result="${pull_holders_result}
 ${pull_holders_present}"
