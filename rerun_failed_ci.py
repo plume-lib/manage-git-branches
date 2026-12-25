@@ -543,9 +543,10 @@ If the log shows that a build failed because Gradle did not find some artifacts,
 job's line includes, before the suffix about the Gradle task, "; Gradle did not find " and
 the artifacts, as in "; Gradle did not find org.plumelib:plume-util:2.1.0-SNAPSHOT".  This
 suffix appears even if a later build succeeded, as when a script builds several projects
-and fails at its end if some build failed.  However, a later build that succeeded might be
-a retry of the build that failed, so this command then names an artifact only if at least
-2 builds did not find it.
+and fails at its end if some build failed.  However, a later build might be a retry that
+found the artifact, whether that build then succeeded or failed for another reason.  So
+this command names an artifact that the last build did not report only if at least 2 builds
+did not find it.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -3450,8 +3451,9 @@ def missing_artifacts(lines: list[str]) -> str | None:
     as last_gradle_run returns it, not only the last build, because a script, such as one
     that builds several projects and fails at its end if some build failed, can run Gradle
     again after a build fails, and the later build can succeed.  But the later build can
-    also be a retry of the build that failed.  So if a later build succeeded, then the
-    result omits an artifact that only one build did not find.
+    also be a retry that found the artifact, whether that build then succeeded or failed
+    for another reason.  So the result omits an artifact that only one build did not find,
+    unless that build is the last one.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -3466,8 +3468,10 @@ def missing_artifacts(lines: list[str]) -> str | None:
     last_run = last_gradle_run(lines)
     # The indices in last_run of the lines that start the reports of the builds that failed.
     starts = [i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)]
-    last_success = max(
-        (i for i, line in enumerate(last_run) if GRADLE_SUCCESS_RE.match(line)), default=-1
+    # The index in last_run of the line that reports the result of the last build.
+    last_build = max(
+        [*starts, *(i for i, line in enumerate(last_run) if GRADLE_SUCCESS_RE.match(line))],
+        default=-1,
     )
     # Maps each artifact to the starts of the reports that say that Gradle did not find it.
     # The keys are in the order of the log.
@@ -3481,7 +3485,7 @@ def missing_artifacts(lines: list[str]) -> str | None:
                 if CAUSE_LINE_RE.match(line) and (match := COULD_NOT_FIND_RE.search(line)):
                     artifact = line[match.end() :].strip().removesuffix(".")
                     reports.setdefault(artifact, set()).add(start)
-    artifacts = [a for a, found in reports.items() if len(found) > 1 or max(found) > last_success]
+    artifacts = [a for a, found in reports.items() if len(found) > 1 or last_build in found]
     return truncate(f"Gradle did not find {', '.join(artifacts)}", 300) if artifacts else None
 
 
@@ -10351,7 +10355,9 @@ def gha_default_branch_job_results(
     `run_json`, other than `run_json` itself, that tested a commit of the default branch
     of `repo` itself:  each such run is for an event of GITHUB_EVENTS_BUILDING_HEAD, and
     its head repository is `repo`.  This omits a job that failed transiently or that
-    neither succeeded nor failed.  This reads a run only when the caller reaches it.
+    neither succeeded nor failed.  A job that GitHub cancelled because it ran longer than
+    its time limit failed; this omits every other cancelled job, including one whose
+    annotations cannot be read.  This reads a run only when the caller reaches it.
 
     If `gh` cannot read the runs or their jobs, this raises one of
     request_util.REQUEST_ERRORS.
@@ -10379,13 +10385,20 @@ def gha_default_branch_job_results(
             outcome = None
             if j.get("conclusion") == "success":
                 outcome = "succeeded"
-            elif j.get("conclusion") in GITHUB_FAILED:
+            elif j.get("conclusion") in {*GITHUB_FAILED, GITHUB_CANCELLED}:
                 try:
                     annotations = gha_failure_annotations(repo, j["id"])
                 except request_util.REQUEST_ERRORS:
                     annotations = None
+                # As in gha_rerun_failed, GitHub reports a job that ran longer than its time
+                # limit as timed out, or as cancelled with an annotation that says so.
+                timed_out = j["conclusion"] == "timed_out" or (
+                    j["conclusion"] == GITHUB_CANCELLED
+                    and any(JOB_TIMEOUT_RE.search(a) for a in annotations or [])
+                )
+                if j["conclusion"] == GITHUB_CANCELLED and not timed_out:
+                    continue
                 log = gha_job_log(gha_log_failed(repo, run["id"], j["id"]).text, annotations)
-                timed_out = j["conclusion"] == "timed_out"
                 outcome = failure.compared_outcome(log.text, timed_out=timed_out)
                 if outcome is not None and not (log.read or timed_out):
                     outcome = "failed"

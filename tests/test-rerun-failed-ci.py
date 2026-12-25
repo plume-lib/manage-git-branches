@@ -5209,6 +5209,13 @@ class ExamineLogTest(unittest.TestCase):
 
         a = "org.example:a:1.0-SNAPSHOT"
         b = "org.example:b:2.0"
+        compiler_error = (
+            "src/A.java:12: error: cannot find symbol\n\n"
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Execution failed for task ':compileJava'.\n"
+            "> Compilation failed; see the compiler error output for details.\n\n"
+            "* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+        )
         for log, expected in [
             (failed_build(a), a),
             (failed_build(a, b), f"{a}, {b}"),
@@ -5220,6 +5227,11 @@ class ExamineLogTest(unittest.TestCase):
             # The successful build might be a retry of the failed one.
             (failed_build(a) + success, None),
             (failed_build(a) + failed_build(b) + success, None),
+            # The last build might be a retry that found the artifact and then failed for
+            # another reason.
+            (failed_build(a) + compiler_error, None),
+            (failed_build(a) + failed_build(b), b),
+            (failed_build(a) + failed_build(a) + compiler_error, a),
             # One build can report the same artifact for several tasks.
             (failed_build(a, a) + success, None),
             # What Gradle did not find is not an artifact.
@@ -10515,6 +10527,37 @@ Execution failed for task ':typecheck'.
         self.serve_main(("timedout", "Test failed"))
         self.assertIn(
             "    on main, the latest g failed in a different way (commit 101010101, 2026-12-20)\n",
+            self.outputs()["g"],
+        )
+
+    def test_gha_cancelled_timeout_on_main(self) -> None:
+        """A job on main that ran longer than its time limit failed, though GitHub cancels it."""
+        s = self.server
+
+        def serve_timeout_on_main() -> None:
+            """Serve a job on main that timed out, preceded by one that succeeded."""
+            self.serve_main(("canceled", ""), ("succeeded", ""))
+            s.gha_job(1000, None, GHA_TIMEOUT)
+
+        serve_timeout_on_main()
+        self.assertIn(
+            "    on main, the latest g failed in a different way (commit 101010101, 2026-12-20)\n",
+            self.outputs()["g"],
+        )
+        # The examined job timed out too.
+        s.gha_run("completed", "cancelled", [(101, "g", "cancelled")])
+        s.gha_job(101, "", GHA_TIMEOUT)
+        # gha_run replaced the runs of main.
+        serve_timeout_on_main()
+        self.assertIn(
+            "    on main, the latest g failed, possibly in the same way (commit 101010101,"
+            " 2026-12-20)\n",
+            self.outputs()["g"],
+        )
+        # The annotations of the job on main cannot be read, so it might not have timed out.
+        del s.gh["repos/org/repo/check-runs/1000/annotations?per_page=100"]
+        self.assertIn(
+            "    on main, the latest g succeeded (commit 111111111, 2026-12-19)\n",
             self.outputs()["g"],
         )
 
