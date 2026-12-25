@@ -539,6 +539,13 @@ does not, such as a warning that -Werror made an error.  If the report names no 
 is "; Gradle build failed: " and the report's first line.  This suffix follows
 any "; formatting check failed: ", "; error: ", and "; Checker Framework crashed: "
 suffixes.
+If the log shows that a build failed because Gradle did not find some artifacts, then the
+job's line includes, before the suffix about the Gradle task, "; Gradle did not find " and
+the artifacts, as in "; Gradle did not find org.plumelib:plume-util:2.1.0-SNAPSHOT".  This
+suffix appears even if a later build succeeded, as when a script builds several projects
+and fails at its end if some build failed.  However, a later build that succeeded might be
+a retry of the build that failed, so this command then names an artifact only if at least
+2 builds did not find it.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -601,37 +608,33 @@ clones, as an absolute file name such as "/tmp/plume-util/src/A.java" is in a cl
 "/tmp/plume-util", then a line says so, as in "    error is in a file of
 plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
 this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
-only the log of the job's failed steps.  For a
-GitHub Actions job that cloned other repositories, a line then gives the result of the
-latest job of the same name on the repository's default branch, among the latest 5
-completed runs of the same workflow there, as in "    on master, the latest
-plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)".  A job that also fails on the
-default branch probably does not fail because of the change under test.
+only the log of the job's failed steps.
 
 The code on the default branch can be broken, and then a job fails for every pull
-request.  So, for an Azure Pipelines or CircleCI job that did not fail transiently and
-that built a GitHub repository, a line gives the result of the latest job of the same
-name on the repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed
-builds of the same pipeline (for Azure Pipelines) or the latest DEFAULT_BRANCH_RUNS
-pipelines (for CircleCI) there.  The line ignores a job that failed transiently.  If the
-job succeeded there, the line is like "    on master, the latest systemTest_jdk25
-succeeded (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command
-compares the two failures, as for the note "; same failure as JOB in BUILD" below, but
-ignoring line numbers, because the two jobs built different commits.  The line says
-"failed the same way", "failed in a different way", or, if the two failures look the same
-but this command extracted no specific cause (such as a compiler's error or a failed
-test) from the logs, "failed, possibly in the same way", as in "    on master, the latest
-systemTest_jdk25 failed the same way (commit 6acf662bd, 2026-12-19)".  The line says just
-"failed" if the log of the job there cannot be read.  A job that failed the same way on
-the default branch does not show that the change under test is correct:  the comparison
-covers only what this command extracts from each log, such as the first compiler's error,
-so the change can cause another failure of the job; and if the change has landed, then
-the build of the default branch can contain it.  The default branch might have been fixed
-after CI tested the change.  So if the job succeeded there, but the latest failure among
-those builds or pipelines was the same, the line ends with that failure, as in
-"    on master, the latest systemTest_jdk25 succeeded (commit 6b49d9dd6, 2026-12-22), but
-it failed the same way at commit 6acf662bd (2026-12-19)".  For a GitHub Actions job, this
-command does not compare the failures.
+request.  So, for a job that did not fail transiently and that built a GitHub
+repository, a line gives the result of the latest job of the same name on the
+repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed builds of
+the same pipeline (for Azure Pipelines), the latest DEFAULT_BRANCH_RUNS pipelines (for
+CircleCI), or the latest DEFAULT_BRANCH_RUNS completed runs of the same workflow (for
+GitHub Actions) there.  The line ignores a job that failed transiently.  If the job
+succeeded there, the line is like "    on master, the latest systemTest_jdk25 succeeded
+(commit 6acf662bd, 2026-12-19)".  If the job failed there, this command compares the two
+failures, as for the note "; same failure as JOB in BUILD" below, but ignoring line
+numbers, because the two jobs built different commits.  The line says "failed the same
+way", "failed in a different way", or, if the two failures look the same but this
+command extracted no specific cause (such as a compiler's error, a failed test, or an
+artifact that Gradle did not find) from the logs, "failed, possibly in the same way", as
+in "    on master, the latest systemTest_jdk25 failed the same way (commit 6acf662bd,
+2026-12-19)".  The line says just "failed" if the log of the job there cannot be read.
+A job that failed the same way on the default branch does not show that the change under
+test is correct:  the comparison covers only what this command extracts from each log,
+such as the first compiler's error, so the change can cause another failure of the job;
+and if the change has landed, then the build of the default branch can contain it.  The
+default branch might have been fixed after CI tested the change.  So if the job
+succeeded there, but the latest failure among those builds, pipelines, or runs was the
+same, the line ends with that failure, as in "    on master, the latest systemTest_jdk25
+succeeded (commit 6b49d9dd6, 2026-12-22), but it failed the same way at commit 6acf662bd
+(2026-12-19)".
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
@@ -3438,6 +3441,50 @@ def gradle_failure(lines: list[str]) -> str | None:
     return truncate(text, 300 - len(suffix)) + suffix
 
 
+def missing_artifacts(lines: list[str]) -> str | None:
+    """Return the artifacts that Gradle did not find, if that made a build in `lines` fail.
+
+    Gradle did not find an artifact if a block that failure_blocks returns has a line that
+    COULD_NOT_FIND_RE matches after a line that COULD_NOT_RESOLVE_RE matches.  Unlike
+    gradle_failure, this examines every build of the last run of Gradle by `gradlew-retry`,
+    as last_gradle_run returns it, not only the last build, because a script, such as one
+    that builds several projects and fails at its end if some build failed, can run Gradle
+    again after a build fails, and the later build can succeed.  But the later build can
+    also be a retry of the build that failed.  So if a later build succeeded, then the
+    result omits an artifact that only one build did not find.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Gradle did not find " and the artifacts, each once and in the order of the log,
+        separated by ", ", as in "Gradle did not find
+        org.plumelib:plume-util:2.1.0-SNAPSHOT"; truncated to 300 characters by truncate;
+        or None if there is no such artifact.
+    """
+    last_run = last_gradle_run(lines)
+    # The indices in last_run of the lines that start the reports of the builds that failed.
+    starts = [i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)]
+    last_success = max(
+        (i for i, line in enumerate(last_run) if GRADLE_SUCCESS_RE.match(line)), default=-1
+    )
+    # Maps each artifact to the starts of the reports that say that Gradle did not find it.
+    # The keys are in the order of the log.
+    reports: dict[str, set[int]] = {}
+    for start, end in zip(starts, [*starts[1:], len(last_run)]):
+        for block in failure_blocks(last_run[start:end]):
+            resolution = next(
+                (i for i, line in enumerate(block) if COULD_NOT_RESOLVE_RE.search(line)), len(block)
+            )
+            for line in block[resolution + 1 :]:
+                if CAUSE_LINE_RE.match(line) and (match := COULD_NOT_FIND_RE.search(line)):
+                    artifact = line[match.end() :].strip().removesuffix(".")
+                    reports.setdefault(artifact, set()).add(start)
+    artifacts = [a for a, found in reports.items() if len(found) > 1 or max(found) > last_success]
+    return truncate(f"Gradle did not find {', '.join(artifacts)}", 300) if artifacts else None
+
+
 class GradleTest(NamedTuple):
     """A test that a build by Gradle reports in a line that GRADLE_TEST_RESULT_RE matches."""
 
@@ -4127,6 +4174,8 @@ class LogExamination(NamedTuple):
             order of the log, but at most MAX_LINT_DIFF_OTHERS of them, such as
             ("src/A.java:20: warning: [nullness:argument] ...",); or () if lint_diff is
             None.
+        missing_artifacts: the artifacts that Gradle did not find, as the function
+            missing_artifacts returns them, or None if the log shows no such artifact.
         hidden_failures: a report of an error of javac that can have kept a checker from
             checking the files of a test, as javac_error_hiding_diagnostics returns it,
             or None if test_failure is None or if javac_error_hiding_diagnostics returns
@@ -4148,6 +4197,7 @@ class LogExamination(NamedTuple):
     lint_diff_other_warnings: int = 0
     hidden_failures: str | None = None
     lint_diff_others: tuple[str, ...] = ()
+    missing_artifacts: str | None = None
 
     def print_lint_diff_others(self) -> None:
         """Print each element of lint_diff_others on its own line.
@@ -4222,7 +4272,8 @@ class LogExamination(NamedTuple):
             of last_change, if last_change is not None (followed by ", and ci-lint-diff
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
-            crash, if crash is not None, followed by "; " and gradle, if gradle is not
+            crash, if crash is not None, followed by "; " and missing_artifacts, if
+            missing_artifacts is not None, followed by "; " and gradle, if gradle is not
             None, followed by "; " and tests, if tests is not None, as in "; formatting
             check failed: The following files had format violations:; error:
             src/A.java:12: error: cannot find symbol", "; error: src/A.java:12: error:
@@ -4234,8 +4285,8 @@ class LogExamination(NamedTuple):
             task :framework:test failed: There were failing tests. See the report at:
             file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
             check failed: hook gradle-spotless modified files; failed hooks:
-            gradle-spotless"; or "" if formatting, hooks, error, crash, gradle, and tests
-            are None.
+            gradle-spotless"; or "" if formatting, hooks, error, crash,
+            missing_artifacts, gradle, and tests are None.
         """
         if not self.formatting:
             formatting = ""
@@ -4258,9 +4309,12 @@ class LogExamination(NamedTuple):
                 " nearby line"
             )
         crash = f"; {self.crash}" if self.crash else ""
+        missing = f"; {self.missing_artifacts}" if self.missing_artifacts else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + hooks + error + lint_diff + last_change + crash + gradle + tests
+        return (
+            formatting + hooks + error + lint_diff + last_change + crash + missing + gradle + tests
+        )
 
     def shows_cause(self) -> bool:
         """Return True if this shows a specific cause of the job's failure.
@@ -4270,10 +4324,10 @@ class LogExamination(NamedTuple):
         'command 'make'' finished with non-zero exit value 2".
 
         Returns:
-            True if this shows a compiler's error or warning, a failed test, or a crash of
-            the Checker Framework.
+            True if this shows a compiler's error or warning, a failed test, a crash of the
+            Checker Framework, or an artifact that Gradle did not find.
         """
-        if self.error or self.crash or self.tests or self.test_failure:
+        if self.error or self.crash or self.tests or self.test_failure or self.missing_artifacts:
             return True
         gradle = self.gradle or ""
         detail = gradle.partition(" failed: ")[2]
@@ -4389,6 +4443,7 @@ def examine_log(log: str) -> LogExamination:
         lint_diff_other_warnings=len(lint_diff_other_warnings),
         lint_diff_others=tuple(lint_diff_others)[:MAX_LINT_DIFF_OTHERS],
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
+        missing_artifacts=missing_artifacts(lines),
     )
 
 
@@ -6776,7 +6831,6 @@ class Rerunner:
         get_merged_base: Callable[[], str | None] | None = None,
         last_success: Callable[[LineLastChange | None], str | None] | None = None,
         clone_log: str | Callable[[], str | None] | None = None,
-        get_default_branch_result: Callable[[], str | None] | None = None,
         merge_parents: Callable[[], str | None] | None = None,
         compare_default_branch: Callable[[ReportedFailure], str | None] | None = None,
     ) -> None:
@@ -6826,9 +6880,7 @@ class Rerunner:
         in the directory of one of those clones, as clone_containing determines, then a
         line follows that starts with "    error is in a file of " and gives that
         repository's description, followed by ", which the job cloned", as in "    error
-        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  Then,
-        if `get_default_branch_result` is not None and returns a line, that line
-        follows, after "    ".
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -6854,13 +6906,6 @@ class Rerunner:
                 function of no arguments that returns such a log, or None if the log
                 cannot be read; or None if no such log exists.  This calls such a
                 function only here, because it can read a log.
-            get_default_branch_result: a function of no arguments that returns the
-                line that describes the result of the latest run of the job of the same
-                name on the repository's default branch, such as "on master, the latest
-                plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)", or None if it
-                cannot tell; or None if the CI service is not supported.  This calls it
-                only if the job cloned other repositories, because it asks the CI
-                service.
             merge_parents: a function of no arguments that returns the line that says
                 how a job of the same name ended at each parent of the commit that the
                 job built, if that commit is a merge, as gha_merge_parents_line returns
@@ -6938,11 +6983,6 @@ class Rerunner:
             clone = clone_containing(log, location.file) if log and location else None
             if clone:
                 print(f"    error is in a file of {clone.description()}, which the job cloned")
-            default_branch_result = (
-                get_default_branch_result() if get_default_branch_result else None
-            )
-            if default_branch_result:
-                print(f"    {default_branch_result}")
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
@@ -8144,10 +8184,10 @@ class Rerunner:
                         get_merged_base,
                         functools.partial(gha_last_success_line, repo, run_json, job["name"]),
                         functools.partial(gha_whole_job_log, repo, job["id"]),
+                        functools.partial(gha_merge_parents_line, repo, run_json, job["name"]),
                         functools.partial(
                             gha_default_branch_job_result, repo, run_json, job["name"]
                         ),
-                        functools.partial(gha_merge_parents_line, repo, run_json, job["name"]),
                     )
                     record_job_failed_steps()
                     if self.stopped:
@@ -10279,49 +10319,78 @@ def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResu
     return line
 
 
-def gha_default_branch_job_result(repo: str, run_json: dict[str, Any], job: str) -> str | None:
-    """Return the line that describes the latest result of `job` on the default branch.
+def gha_default_branch_job_result(
+    repo: str, run_json: dict[str, Any], job: str, failure: ReportedFailure
+) -> str | None:
+    """Return the line that compares `failure` to the results of `job` on the default branch.
 
-    The result is that of the latest job named `job` that succeeded or failed, in the
-    runs that gha_default_branch_runs returns for the workflow of `run_json`, other than
-    `run_json` itself, that tested a commit of the default branch of `repo` itself:  each
-    such run is for an event of GITHUB_EVENTS_BUILDING_HEAD, and its head repository is
-    `repo`.  A job that also fails on the default branch probably does not fail because
-    of the change that `run_json` tested.
+    The results are those of gha_default_branch_job_results.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
         run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
-        job: the name of a job, of the run, that did not fail transiently, such as
-            "plume_lib_jdk25".
+        job: the name of a job of the run, such as "plume_lib_jdk25".
+        failure: how the job failed in the run.
 
     Returns:
-        "on BRANCH, the latest JOB succeeded (commit SHA, DATE)", or "failed" or "timed
-        out" in place of "succeeded", as in "on master, the latest plume_lib_jdk25
-        succeeded (commit 57e7305c6, 2026-12-12)", where SHA is the abbreviated commit
-        that the job's run tested and DATE is the day on which the run was created;
-        or None if no such job exists or if `gh` fails.
+        The line, as compared_results_line returns it; or None if there is no such result.
     """
-    try:
-        branch = gha_default_branch(repo)
-        for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
-            if (
-                run["id"] == run_json["id"]
-                or run.get("event") not in GITHUB_EVENTS_BUILDING_HEAD
-                or (run.get("head_repository") or {}).get("full_name") != repo
-            ):
+    return compared_results_line(
+        gha_default_branch(repo), job, gha_default_branch_job_results(repo, run_json, job, failure)
+    )
+
+
+def gha_default_branch_job_results(
+    repo: str, run_json: dict[str, Any], job: str, failure: ReportedFailure
+) -> Iterator[BranchJobResult]:
+    """Yield the results of the jobs named `job` in the latest runs of the default branch.
+
+    The runs are those that gha_default_branch_runs returns for the workflow of
+    `run_json`, other than `run_json` itself, that tested a commit of the default branch
+    of `repo` itself:  each such run is for an event of GITHUB_EVENTS_BUILDING_HEAD, and
+    its head repository is `repo`.  This omits a job that failed transiently or that
+    neither succeeded nor failed.  This reads a run only when the caller reaches it.
+
+    If `gh` cannot read the runs or their jobs, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run_json: a workflow run of the repository, as for gha_default_branch_job_result.
+        job: the name of a job of the run, such as "plume_lib_jdk25".
+        failure: how the job failed in the run.
+
+    Yields:
+        The results, latest first.  The outcome is "failed" if the log of the job on the
+        default branch cannot be read and the job did not run longer than its time limit.
+    """
+    for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
+        if (
+            run["id"] == run_json["id"]
+            or run.get("event") not in GITHUB_EVENTS_BUILDING_HEAD
+            or (run.get("head_repository") or {}).get("full_name") != repo
+        ):
+            continue
+        for j in gha_finished_run_jobs(repo, run["id"]):
+            if j["name"] != job:
                 continue
-            for j in gha_finished_run_jobs(repo, run["id"]):
-                if j["name"] == job and j.get("conclusion") in {"success", *GITHUB_FAILED}:
-                    result = {"success": "succeeded", "failure": "failed"}.get(
-                        j["conclusion"], "timed out"
-                    )
-                    return BranchJobResult(
-                        result, run.get("head_sha", ""), run.get("created_at", "")
-                    ).latest_line(branch, job)
-    except request_util.REQUEST_ERRORS:
-        return None
-    return None
+            outcome = None
+            if j.get("conclusion") == "success":
+                outcome = "succeeded"
+            elif j.get("conclusion") in GITHUB_FAILED:
+                try:
+                    annotations = gha_failure_annotations(repo, j["id"])
+                except request_util.REQUEST_ERRORS:
+                    annotations = None
+                log = gha_job_log(gha_log_failed(repo, run["id"], j["id"]).text, annotations)
+                timed_out = j["conclusion"] == "timed_out"
+                outcome = failure.compared_outcome(log.text, timed_out=timed_out)
+                if outcome is not None and not (log.read or timed_out):
+                    outcome = "failed"
+            if outcome is not None:
+                yield BranchJobResult(outcome, run.get("head_sha", ""), run.get("created_at", ""))
 
 
 @functools.cache
