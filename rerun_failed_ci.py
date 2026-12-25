@@ -641,7 +641,13 @@ by the names of the jobs that did not run, as in "  Not run, because systemTest-
 did not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names
 if they require no failed or cancelled job.  It prints no such line for a URL of a
 CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
-jobs that did not run.
+jobs that did not run.  A job that did not run can already fail on the default branch,
+and then it can fail even after a correct fix of the failed jobs.  So, if the project's
+repository is on GitHub, then after those lines, a line follows for each job that did not
+run and whose latest result on the default branch is a failure, among the pipelines
+described above, as in "    on master, the latest plume_lib_jdk25 failed (commit
+a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".  As above, this
+ignores a job that failed transiently.
 
 A repository can run the same jobs on several CI services, such as GitHub Actions and
 CircleCI, and a change that breaks the code makes the job of the same name fail on each.
@@ -1283,7 +1289,8 @@ GITHUB_REPOSITORY_URL_RE = re.compile(
 # How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
 # pipelines on the default branch gha_default_branch_job_result,
 # azure_default_branch_job_result, and circleci_default_branch_job_result search for jobs
-# of the same name as a failed job.
+# of the same name as a failed job.  circleci_latest_failure_line searches the same CircleCI
+# pipelines for jobs of the same name as a job that did not run.
 DEFAULT_BRANCH_RUNS = 5
 # The outcome of a job on the default branch that failed in the same way as the job of the
 # same name that is being examined.
@@ -7721,6 +7728,8 @@ class Rerunner:
         if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
+            for line in circleci_not_run_failure_lines(wf, jobs):
+                print(f"    {line}")
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -9697,6 +9706,87 @@ def circleci_branch_job_results(
                     (pipeline.get("vcs") or {}).get("revision") or "",
                     pipeline.get("created_at") or "",
                 )
+
+
+def circleci_not_run_failure_lines(
+    workflow_json: dict[str, Any], jobs: list[dict[str, Any]]
+) -> list[str]:
+    """Return lines that name the jobs that did not run and that fail on the default branch.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_result.
+        jobs: the jobs of the workflow, as for circleci_not_run_lines.
+
+    Returns:
+        For each job of `jobs` that did not run, in the order of `jobs`, the line that
+        circleci_latest_failure_line returns for the default branch, if any.  Omits each
+        line that needs a request to GitHub or CircleCI that fails.  An empty list if the
+        workflow's repository is not on GitHub.
+    """
+    names = [job["name"] for job in jobs if job["status"] == "not_run"]
+    vcs, _, repo = workflow_json["project_slug"].partition("/")
+    if not names or ci_build.CIRCLECI_VCS_NAMES.get(vcs) != "github":
+        return []
+    lines = []
+    for name in names:
+        try:
+            line = circleci_latest_failure_line(workflow_json, gha_default_branch(repo), name)
+        except request_util.REQUEST_ERRORS:
+            continue
+        if line is not None:
+            lines.append(line)
+    return lines
+
+
+def circleci_latest_failure_line(
+    workflow_json: dict[str, Any], branch: str, job: str
+) -> str | None:
+    """Return the line that says that the latest result of `job` on `branch` is a failure.
+
+    The latest result is that of the latest job named `job` that succeeded, or that failed
+    for a reason that is not transient, in the pipelines that circleci_branch_pipelines
+    returns for the project of `workflow_json`.
+
+    If GitHub or CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS,
+    except that if only the log of the failed job cannot be read, the line omits the
+    error.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_result.
+        branch: a branch of the repository of `workflow_json`, such as "master".
+        job: the name of a job of the workflow, such as "plume_lib_jdk25".
+
+    Returns:
+        The line, as BranchJobResult.latest_line returns it, followed by the error that the
+        job's log shows, if any, as in "on master, the latest plume_lib_jdk25 failed
+        (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol";
+        or None if the latest result is a success or if there is no result.
+    """
+    slug = workflow_json["project_slug"]
+    for pipeline in circleci_branch_pipelines(slug, branch):
+        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
+            if j["name"] != job:
+                continue
+            if j["status"] == "success":
+                return None
+            if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
+                continue
+            suffix = ""
+            try:
+                examination = examine_log(circleci_job_output(slug, j["job_number"]).log)
+            except request_util.REQUEST_ERRORS:
+                pass
+            else:
+                if examination.transient is not None:
+                    continue
+                suffix = examination.not_transient_suffix()
+            result = BranchJobResult(
+                "timed out" if j["status"] == "timedout" else "failed",
+                (pipeline.get("vcs") or {}).get("revision") or "",
+                pipeline.get("created_at") or "",
+            )
+            return result.latest_line(branch, job) + suffix
+    return None
 
 
 def circleci_earlier_runs(

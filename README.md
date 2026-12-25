@@ -825,6 +825,11 @@ The commands are:
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
   same way (commit 6acf662bd, 2026-12-19)".  If the job has succeeded there
   since such a failure, the line gives both results.
+  For a CircleCI workflow, it also names each job that did not run because a
+  job that it requires failed, and if the latest job of the same name on the
+  default branch failed, a line says so, as in "    on master, the latest
+  plume_lib_jdk25 failed (commit a9d4aec2b, 2026-12-23)", because such a job
+  can fail even after a correct fix of the failed jobs.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
