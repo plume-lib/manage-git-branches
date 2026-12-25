@@ -10619,6 +10619,117 @@ Execution failed for task ':typecheck'.
         """If the builds of main cannot be read, a line says so."""
         self.assert_line("    cannot read the job's results on the default branch: ")
 
+    AZURE_URL = "https://dev.azure.com/org/proj/_build/results?buildId=500"
+    CIRCLECI_URL = f"https://app.circleci.com/workflow/{uuid(4)}"
+
+    def assert_status(self, status: int, *urls: str) -> str:
+        """Check the exit status of rerun-failed-ci with the options of statuses 4 and 8.
+
+        Args:
+            status: the expected exit status.
+            urls: the URLs of the builds to examine.
+
+        Returns:
+            The output.
+        """
+        return self.assert_reruns(
+            [],
+            "--only-if-all-transient",
+            "--exit-4-if-not-transient",
+            "--exit-8-if-default-branch-fails",
+            *urls,
+            status=status,
+        )
+
+    def test_status_8(self) -> None:
+        """The status is 8 only if each job failed the same way as its latest run on main."""
+        both = (self.AZURE_URL, self.CIRCLECI_URL)
+        self.serve_main(("failed", self.ERROR))
+        self.assert_status(8, *both)
+        # Without the option, the status is 4.
+        self.assert_reruns([], "--exit-4-if-not-transient", *both, status=4)
+        # The option does not depend on --exit-4-if-not-transient.
+        self.assert_reruns([], "--exit-8-if-default-branch-fails", *both, status=8)
+        # One of the two jobs has another failure.
+        self.server.circleci_job(41, "src/B.java:7: error: ';' expected")
+        self.assert_status(8, self.AZURE_URL)
+        self.assert_status(4, *both)
+
+    def test_status_8_other_results(self) -> None:
+        """The status is 4 if main has another failure, or the failure is not known to recur."""
+        for results in [
+            [],
+            [("failed", "src/B.java:7: error: ';' expected")],
+            [("succeeded", ""), ("failed", self.ERROR)],
+        ]:
+            with self.subTest(results=results):
+                self.serve_main(*results)
+                self.assert_status(4, self.AZURE_URL)
+                self.assert_status(4, self.CIRCLECI_URL)
+        # The logs show no specific cause.
+        self.serve_failure("Test failed")
+        self.serve_main(("failed", "Test failed"))
+        self.assert_status(4, self.AZURE_URL)
+
+    def test_status_8_transient(self) -> None:
+        """The status is not 8 if every job failed transiently."""
+        self.serve_failure("Connection reset by peer")
+        self.server.azure_timeline(500, ("s1", 3, "a", "failed", "Connection reset by peer"))
+        self.assert_status(0, self.AZURE_URL)
+
+    def test_status_8_unexamined(self) -> None:
+        """The status is 4 if some build cannot be examined or failed without a failed job."""
+        self.serve_main(("failed", self.ERROR))
+        self.server.circleci_jobs(4, [])
+        for status in ["failed", "unauthorized"]:
+            with self.subTest(status=status):
+                self.server.circleci_workflow(4, status)
+                self.assert_status(4, self.AZURE_URL, self.CIRCLECI_URL)
+        self.server.circleci_workflow(4, "failed")
+        self.server.circleci_jobs(4, [(41, "failed")])
+        del self.server.urls["https://logs/out-41"]
+        self.assert_status(4, self.AZURE_URL, self.CIRCLECI_URL)
+
+    def test_status_8_recurring(self) -> None:
+        """The status is 4 if a job at the limit failed in the same way in each run."""
+        reset = "Connection reset by peer"
+        self.serve_main(("failed", self.ERROR))
+        for stage in ["s1", "s2"]:
+            for earlier_log, status in [(reset, 4), ("Read timed out", 8)]:
+                with self.subTest(stage=stage, earlier_log=earlier_log):
+                    self.server.azure_timeline(
+                        500, ("s1", 3, "a", "failed", self.ERROR), (stage, 3, "b", "failed", reset)
+                    )
+                    records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+                    job = next(r for r in records if r["id"] == "b")
+                    job["previousAttempts"] = [{"attempt": 2, "timelineId": "t2", "recordId": "b2"}]
+                    self.server.urls[f"{AZURE}/500/timeline/t2"] = {
+                        "records": [
+                            {"id": "b2", "type": "Job", "name": "b", "result": "failed"},
+                            {
+                                "id": "task-b2",
+                                "parentId": "b2",
+                                "type": "Task",
+                                "result": "failed",
+                                "log": {"id": 52},
+                            },
+                        ]
+                    }
+                    self.server.urls[f"{AZURE}/500/logs/52"] = earlier_log
+                    output = self.assert_status(status, self.AZURE_URL)
+                    self.assertIn("  Runs of b:\n", output)
+
+    def test_status_8_and_stop_if_not_transient(self) -> None:
+        """The option is refused with --stop-if-not-transient, which examines only some jobs."""
+        with self.assertRaises(SystemExit) as caught:
+            self.rerun(
+                "--only-if-all-transient",
+                "--stop-if-not-transient",
+                "--exit-8-if-default-branch-fails",
+                self.AZURE_URL,
+            )
+        self.assertEqual(caught.exception.code, 2)
+
 
 class BlockedTest(RerunTestCase):
     """Tests for a blocked pull request, whose jobs cancel-blocked-ci cancels."""
