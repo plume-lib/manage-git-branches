@@ -823,7 +823,10 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
-  For an Azure Pipelines or CircleCI job, a line gives the result of the
+  If a job failed because Gradle did not find an artifact, then the job's
+  line names the artifact, as in "; Gradle did not find
+  org.plumelib:plume-util:2.1.0-SNAPSHOT".
+  For a job that did not fail transiently, a line gives the result of the
   latest job of the same name on the repository's default branch and compares
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
   same way (commit 6acf662bd, 2026-12-19)".  If the job has succeeded there
@@ -841,10 +844,7 @@ The commands are:
   job's error names is in one of those clones, as an absolute file name such
   as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
   a line says so, as in "    error is in a file of plume-lib/plume-util at
-  31627429c, which the job cloned".  For a GitHub Actions
-  job, another line gives the result of the latest job of the same name on
-  the default branch, as in "    on master, the latest plume_lib_jdk25
-  succeeded (commit 57e7305c6, 2026-12-12)".
+  31627429c, which the job cloned".
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
