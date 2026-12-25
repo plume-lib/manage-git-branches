@@ -225,6 +225,10 @@ CONCURRENCY_CANCEL = "Canceling since a higher priority waiting request for CI-5
 NEWER_RUNS = (
     "repos/org/repo/actions/runs?branch=feature&created=%3E%3D2026-11-24T22%3A40%3A03Z&per_page=100"
 )
+# The request for the latest completed runs of GitHub Actions run 100's workflow on main.
+COMPLETED_MAIN_RUNS = (
+    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=5"
+)
 # The request for the first page of the latest runs of GitHub Actions run 100's workflow and
 # branch that are older than it.
 EARLIER_RUNS = (
@@ -609,10 +613,10 @@ class FakeServer:
     ) -> None:
         """Serve GitHub Actions run 100, whose latest attempt has the given jobs.
 
-        This also serves the repository, whose default branch is main, its successful
-        runs of the run's workflow on main, of which there are none, and the runs of the
-        workflow for branch feature that were created before run 100, of which there are
-        none.
+        This also serves the repository, whose default branch is main, its successful runs
+        and its completed runs of the run's workflow on main, of which there are none, and
+        the runs of the workflow for branch feature that were created before run 100, of
+        which there are none.
 
         Args:
             status: the run's status.
@@ -654,6 +658,7 @@ class FakeServer:
         self.gh["repos/org/repo/actions/workflows/7/runs?branch=main&status=success&per_page=5"] = {
             "workflow_runs": []
         }
+        self.gh[COMPLETED_MAIN_RUNS] = {"workflow_runs": []}
         self.gh[EARLIER_RUNS] = {"workflow_runs": []}
 
     def gha_job(
@@ -5266,6 +5271,77 @@ class ExamineLogTest(unittest.TestCase):
             rerun_failed_ci.examined_lines(log), ["##[error]Process completed with exit code 1."]
         )
         self.assertTrue(rerun_failed_ci.gha_only_exit_status(log))
+
+    def test_missing_artifacts(self) -> None:
+        """The artifacts that Gradle did not find are named, unless a retry might find them."""
+        success = "BUILD SUCCESSFUL in 27s\n"
+
+        def failed_build(*artifacts: str) -> str:
+            """Return the output of a build that failed because Gradle did not find artifacts.
+
+            Args:
+                artifacts: the coordinates of each artifact, such as "org.example:a:1.0".
+
+            Returns:
+                The output.
+            """
+            return (
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':compileJava'.\n"
+                "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                + "".join(
+                    f"   > Could not find {artifact}.\n"
+                    "     Searched in the following locations:\n"
+                    f"       - https://repo.example.org/{artifact}.pom\n"
+                    for artifact in artifacts
+                )
+                + "\n* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+            )
+
+        a = "org.example:a:1.0-SNAPSHOT"
+        b = "org.example:b:2.0"
+        compiler_error = (
+            "src/A.java:12: error: cannot find symbol\n\n"
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Execution failed for task ':compileJava'.\n"
+            "> Compilation failed; see the compiler error output for details.\n\n"
+            "* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+        )
+        for log, expected in [
+            (failed_build(a), a),
+            (failed_build(a, b), f"{a}, {b}"),
+            (success + failed_build(a), a),
+            # A script built several projects.  Two attempts to build one of them failed, and
+            # then the build of another one succeeded.
+            (failed_build(a) + failed_build(a) + success, a),
+            (failed_build(a) + failed_build(a) + success + failed_build(b), f"{a}, {b}"),
+            # The successful build might be a retry of the failed one.
+            (failed_build(a) + success, None),
+            (failed_build(a) + failed_build(b) + success, None),
+            # The last build might be a retry that found the artifact and then failed for
+            # another reason.
+            (failed_build(a) + compiler_error, None),
+            (failed_build(a) + failed_build(b), b),
+            (failed_build(a) + failed_build(a) + compiler_error, a),
+            # One build can report the same artifact for several tasks.
+            (failed_build(a, a) + success, None),
+            # What Gradle did not find is not an artifact.
+            (
+                (
+                    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                    "A problem occurred evaluating root project 'x'.\n"
+                    "> Could not find method foo().\n* Try:"
+                ),
+                None,
+            ),
+            # A program other than Gradle printed the line.
+            (f"> Could not find {a}.\nexit status 1", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(
+                    rerun_failed_ci.examine_log(log).missing_artifacts,
+                    expected and f"Gradle did not find {expected}",
+                )
 
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
@@ -10146,8 +10222,6 @@ class ClonedRepositoriesTest(unittest.TestCase):
 class ClonedRerunTest(RerunTestCase):
     """Tests for the lines that name the repositories that a failed job cloned."""
 
-    # The path of the request for the latest completed runs of workflow 7 on main.
-    MAIN_RUNS = "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=5"
     URL = "https://github.com/org/repo/actions/runs/100"
 
     def serve(self, whole_log: list[str]) -> None:
@@ -10171,7 +10245,7 @@ class ClonedRerunTest(RerunTestCase):
                 and the job's conclusion.
         """
         s = self.server
-        s.gh[self.MAIN_RUNS] = {
+        s.gh[COMPLETED_MAIN_RUNS] = {
             "workflow_runs": [
                 {
                     "id": run,
@@ -10212,15 +10286,15 @@ class ClonedRerunTest(RerunTestCase):
         )
         output = self.assert_reruns([], self.URL)
         self.assertIn(
-            "  a: not transient\n"
-            "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n"
-            "    on main, the latest a succeeded (commit b4b4b4b4b, 2026-12-11)\n",
+            "    on main, the latest a succeeded (commit b4b4b4b4b, 2026-12-11)\n"
+            "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n",
             output,
         )
         self.serve_main_runs((150, "schedule", "a", "timed_out"))
         output = self.assert_reruns([], self.URL)
         self.assertIn(
-            "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
+            "    on main, the latest a failed in a different way (commit 969696969, 2026-12-11)\n",
+            output,
         )
 
     def test_missing_snapshot(self) -> None:
@@ -10283,11 +10357,10 @@ class ClonedRerunTest(RerunTestCase):
         self.assertNotIn("on main", output)
 
     def test_not_cloned(self) -> None:
-        """A job that cloned no other repository asks nothing about main."""
+        """A job that cloned no other repository names none."""
         self.serve(["Test failed"])
         output = self.assert_reruns([], self.URL)
         self.assertNotIn("cloned:", output)
-        self.assertNotIn(self.MAIN_RUNS, self.server.gh_requests)
         # The whole log cannot be read.
         del self.server.gh["repos/org/repo/actions/jobs/101/logs"]
         output = self.assert_reruns([], self.URL)
@@ -10320,21 +10393,20 @@ class ClonedRerunTest(RerunTestCase):
 class DefaultBranchTest(RerunTestCase):
     """Tests for the line that compares a failure to the job's results on the default branch.
 
-    Each test examines a job of an Azure Pipelines build and a job of a CircleCI workflow
-    that fail with the same error.
+    Each test examines a job of an Azure Pipelines build, a job of a CircleCI workflow, and a
+    job of a GitHub Actions workflow run that fail with the same error.
     """
 
     ERROR = "src/A.java:12: error: cannot find symbol"
     SAME_WAY = "    on main, the latest {job} failed the same way (commit 101010101, 2026-12-20)\n"
 
     def setUp(self) -> None:
-        """Serve build 500 and workflow 4, in each of which a job failed."""
+        """Serve build 500, workflow 4, and workflow run 100, in each of which a job failed."""
         super().setUp()
-        self.server.gh["repos/org/repo"] = {"default_branch": "main"}
         self.serve_failure(self.ERROR)
 
     def serve_failure(self, log: str) -> None:
-        """Serve build 500 and workflow 4, each with one job, which failed.
+        """Serve build 500, workflow 4, and workflow run 100, each with one job, which failed.
 
         Args:
             log: the log of each job.
@@ -10352,21 +10424,25 @@ class DefaultBranchTest(RerunTestCase):
         s.circleci_workflow(4, "failed")
         s.circleci_jobs(4, [(41, "failed")])
         s.circleci_job(41, log)
+        s.gha_run("completed", "failure", [(101, "g", "failure")])
+        s.gha_job(101, log)
 
     def serve_main(self, *results: tuple[str, str]) -> None:
-        """Serve the latest builds and pipelines of main, each with one job.
+        """Serve the latest builds, pipelines, and workflow runs of main, each with one job.
 
         The first is of commit 101010..., created on 2026-12-20, the second is of commit
-        111111..., created on 2026-12-19, and so on.  Build 500 and the pipeline of
-        workflow 4, which are examined, precede them.
+        111111..., created on 2026-12-19, and so on.  Build 500, the pipeline of workflow
+        4, and workflow run 100, which are examined, precede them.
 
         Args:
             results: for each build, latest first, the result of its job, "failed",
-                "succeeded", or "canceled", and the job's log.
+                "succeeded", "canceled", or "timedout", and the job's log.
         """
         s = self.server
         builds: list[dict[str, Any]] = [{"id": 500}]
         pipelines: list[dict[str, Any]] = [{"id": "pipe-4"}]
+        runs: list[dict[str, Any]] = [{"id": 100}]
+        conclusions = {"succeeded": "success", "canceled": "cancelled", "timedout": "timed_out"}
         for i, (result, log) in enumerate(results):
             n = 10 + i
             commit = str(n) * 20
@@ -10380,11 +10456,34 @@ class DefaultBranchTest(RerunTestCase):
             s.circleci_jobs(n, [(n * 10, "success" if result == "succeeded" else result)])
             s.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"]["items"][0]["name"] = "job41"
             s.circleci_job(n * 10, log)
+            runs.append(
+                {
+                    "id": n,
+                    "event": "push",
+                    "head_repository": {"full_name": "org/repo"},
+                    "head_sha": commit,
+                    "created_at": created,
+                }
+            )
+            s.gh[f"repos/org/repo/actions/runs/{n}/jobs?filter=latest&per_page=100"] = [
+                {
+                    "jobs": [
+                        {
+                            "id": n * 100,
+                            "name": "g",
+                            "status": "completed",
+                            "conclusion": conclusions.get(result, "failure"),
+                        }
+                    ]
+                }
+            ]
+            s.gha_job(n * 100, log)
+        s.gh[COMPLETED_MAIN_RUNS] = {"workflow_runs": runs}
         s.urls[AZURE] = {"value": builds}
         s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": pipelines}
 
     def outputs(self) -> dict[str, str]:
-        """Examine build 500 and workflow 4, without rerunning either.
+        """Examine build 500, workflow 4, and workflow run 100, without rerunning any of them.
 
         Returns:
             A map from the name of the failed job of each to the output about it.
@@ -10394,6 +10493,7 @@ class DefaultBranchTest(RerunTestCase):
                 [], "https://dev.azure.com/org/proj/_build/results?buildId=500"
             ),
             "job41": self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}"),
+            "g": self.assert_reruns([], ClonedRerunTest.URL),
         }
 
     def assert_line(self, line: str) -> None:
@@ -10488,6 +10588,81 @@ Execution failed for task ':typecheck'.
             " 2026-12-20)\n"
         )
 
+    def test_missing_artifact(self) -> None:
+        """If Gradle did not find the same artifact, the failures are the same.
+
+        The job builds two projects, each with one retry.  Gradle does not find a dependency
+        of the first project, and then the build of the second project succeeds.
+        """
+
+        def log(artifact: str) -> str:
+            """Return the log of a job for which Gradle did not find an artifact.
+
+            Args:
+                artifact: the artifact's coordinates, such as "org.example:a:1.0".
+
+            Returns:
+                The log.
+            """
+            failed_build = (
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':compileJava'.\n"
+                "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                f"   > Could not find {artifact}.\n"
+                "     Searched in the following locations:\n"
+                "       - https://repo.example.org/a.pom\n\n* Try:\n> Run with --scan.\n"
+            )
+            return f"{failed_build}{failed_build}BUILD SUCCESSFUL in 27s\nFailing packages: first"
+
+        self.serve_failure(log("org.example:a:1.0-SNAPSHOT"))
+        self.serve_main(("failed", log("org.example:a:1.0-SNAPSHOT")))
+        self.assert_line("  {job}: not transient; Gradle did not find org.example:a:1.0-SNAPSHOT\n")
+        self.assert_line(self.SAME_WAY)
+        self.serve_main(("failed", log("org.example:b:2.0")))
+        self.assert_line(
+            "    on main, the latest {job} failed in a different way (commit 101010101,"
+        )
+
+    def test_gha_timeout_on_main(self) -> None:
+        """A job that ran longer than its time limit failed differently than one that did not."""
+        self.serve_failure("Test failed")
+        self.serve_main(("timedout", "Test failed"))
+        self.assertIn(
+            "    on main, the latest g failed in a different way (commit 101010101, 2026-12-20)\n",
+            self.outputs()["g"],
+        )
+
+    def test_gha_cancelled_timeout_on_main(self) -> None:
+        """A job on main that ran longer than its time limit failed, though GitHub cancels it."""
+        s = self.server
+
+        def serve_timeout_on_main() -> None:
+            """Serve a job on main that timed out, preceded by one that succeeded."""
+            self.serve_main(("canceled", ""), ("succeeded", ""))
+            s.gha_job(1000, None, GHA_TIMEOUT)
+
+        serve_timeout_on_main()
+        self.assertIn(
+            "    on main, the latest g failed in a different way (commit 101010101, 2026-12-20)\n",
+            self.outputs()["g"],
+        )
+        # The examined job timed out too.
+        s.gha_run("completed", "cancelled", [(101, "g", "cancelled")])
+        s.gha_job(101, "", GHA_TIMEOUT)
+        # gha_run replaced the runs of main.
+        serve_timeout_on_main()
+        self.assertIn(
+            "    on main, the latest g failed, possibly in the same way (commit 101010101,"
+            " 2026-12-20)\n",
+            self.outputs()["g"],
+        )
+        # The annotations of the job on main cannot be read, so it might not have timed out.
+        del s.gh["repos/org/repo/check-runs/1000/annotations?per_page=100"]
+        self.assertIn(
+            "    on main, the latest g succeeded (commit 111111111, 2026-12-19)\n",
+            self.outputs()["g"],
+        )
+
     def test_azure_timeout_on_main(self) -> None:
         """A job on main that ran longer than its time limit failed, though Azure cancels it."""
 
@@ -10548,6 +10723,7 @@ Execution failed for task ':typecheck'.
         self.serve_main(("failed", self.ERROR))
         del self.server.urls[f"{AZURE}/10/logs/1"]
         del self.server.urls["https://logs/out-100"]
+        del self.server.gh_logs[1000]
         self.assert_line("    on main, the latest {job} failed (commit 101010101, 2026-12-20)\n")
 
     def test_azure_transient_with_unreadable_log_on_main(self) -> None:
@@ -10571,6 +10747,7 @@ Execution failed for task ':typecheck'.
         self.serve_main(("succeeded", ""), ("failed", self.ERROR))
         del self.server.urls[f"{AZURE}/11/timeline"]
         del self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(11)}/job"]
+        del self.server.gh["repos/org/repo/actions/runs/11/jobs?filter=latest&per_page=100"]
         self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
 
     def test_no_result(self) -> None:
@@ -10583,6 +10760,7 @@ Execution failed for task ':typecheck'.
 
     def test_unreadable(self) -> None:
         """If the builds of main cannot be read, a line says so."""
+        del self.server.gh[COMPLETED_MAIN_RUNS]
         self.assert_line("    cannot read the job's results on the default branch: ")
 
 
