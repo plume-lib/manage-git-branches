@@ -106,3 +106,30 @@ install_git_hook() {
     && chmod +x "${install_git_hook_file}" || return 1
   unset install_git_hook_dir install_git_hook_file
 }
+
+## Usage: add_promisor_remote DIRECTORY LOG
+## Makes the repository of DIRECTORY act as a partial clone whose promisor
+## remote cannot be reached:  adds a promisor remote "promisor", whose URL
+## uses SSH, and makes git run an SSH command that appends a line to the file
+## LOG and then fails.  So LOG exists only if a command contacted the remote,
+## as git does for an object that the repository lacks unless
+## `GIT_NO_LAZY_FETCH` is set.  The remote has no fetch refspec.
+add_promisor_remote() {
+  git -C "$1" config remote.promisor.url 'ssh://promisor.invalid/proj'
+  git -C "$1" config remote.promisor.promisor true
+  git -C "$1" config remote.promisor.partialCloneFilter blob:none
+  git -C "$1" config core.sshCommand "echo contacted >> '$2'; false"
+}
+
+## Usage: make_lazy_fetching_git DIRECTORY
+## Creates, in DIRECTORY, a git wrapper script that ignores
+## `GIT_NO_LAZY_FETCH`, as a git older than 2.44 does.  A test that puts
+## DIRECTORY first on PATH can then simulate such a git.
+make_lazy_fetching_git() {
+  make_lazy_fetching_git_real="$(command -v git)" || return 1
+  mkdir -p "$1" \
+    && printf '%s\n' '#!/bin/sh' 'unset GIT_NO_LAZY_FETCH' \
+      "exec '${make_lazy_fetching_git_real}' \"\$@\"" > "$1/git" \
+    && chmod +x "$1/git" || return 1
+  unset make_lazy_fetching_git_real
+}

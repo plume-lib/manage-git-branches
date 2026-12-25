@@ -840,6 +840,34 @@ case "${err}" in
   git-remove-branch-directory ${bdir}") ;;
   *) fail "no removal commands for a branch whose second pull request landed with its commit: [${err}]" ;;
 esac
+
+# The same, for a closed pull request that a merged pull request supersedes:
+# `git-remove-branch-directory` would refuse to remove the directory once the
+# remote branch was gone, because #32 does not hold the branch's last commit.
+if command -v jq > /dev/null 2>&1; then
+  superseded_pulls_json="$( (pull_json 32 me 'Superseded by #9'; pull_json 33 me 'Superseded by #9') | jq -s -c add)"
+  for remove_option in '' --remove; do
+    superseded_scan="git-orphaned-branches${remove_option:+ ${remove_option}}"
+    scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "CLOSED 32 someone/proj me ${landed_last}")" \
+      FAKE_GH_PULLS_JSON="${superseded_pulls_json}" FAKE_GH_STATES='9 MERGED' ${remove_option:+"${remove_option}"}
+    [ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for ${superseded_scan} of a branch that changed after its superseded pull request: [${err}]"
+    [ -z "${out}" ] || fail "${superseded_scan} listed [${out}], whose branch changed after its superseded pull request"
+    [ -e "${bdir}/advanced.txt" ] || fail "${superseded_scan} removed ${bdir}, whose branch changed after its superseded pull request"
+    [ "$(git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/advanced)" = "${advanced_head}" ] \
+      || fail "${superseded_scan} deleted or changed the branch advanced, which changed after its superseded pull request: [${err}]"
+    [ "${err}" = "git-orphaned-branches: warning: not listing ${bdir}:  every pull request for branch advanced of someone/proj is closed or merged (someone/proj #32 (closed)), but the branch still exists in the remote; #9, which supersedes #32, was merged, but the branch does not end with the last commit of #32" ] \
+      || fail "unexpected warning for ${superseded_scan} of a branch that changed after its superseded pull request: [${err}]"
+  done
+  # Another superseded pull request whose last commit is the one that the
+  # remote branch names makes the branch landed.
+  scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "CLOSED 32 someone/proj me ${landed_last}" 'CLOSED 33 someone/proj')" \
+    FAKE_GH_PULLS_JSON="${superseded_pulls_json}" FAKE_GH_STATES='9 MERGED'
+  case "${err}" in
+    *"; #9, which supersedes #33, was merged; to delete the remote branch and then the directory, run the following"*"
+  git-remove-branch-directory ${bdir}") ;;
+    *) fail "no removal commands for a branch whose second superseded pull request has its last commit: [${err}]" ;;
+  esac
+fi
 rm -rf "${bdir}"
 
 # Deleting a branch would make GitHub close each open pull request whose base

@@ -14,9 +14,9 @@
 #    is the commit that the remote branch names.  The remote branch is never
 #    deleted.
 #  * If the user wrote each of them, and the branch landed -- one of the pull
-#    requests was merged with the commit that the remote branch names as its
-#    last commit, or was closed and superseded by a pull request that was
-#    merged, directly or through pull requests that were closed too, or the
+#    requests has the commit that the remote branch names as its last commit,
+#    and was merged, or was closed and superseded by a pull request that was
+#    merged, directly or through pull requests that were closed too; or the
 #    branch's changes have landed in some remote's default branch anyway, as
 #    `git-outgoing --omitted` decides -- then a warning on standard error
 #    gives the commands that delete the remote branch and then remove the
@@ -25,10 +25,11 @@
 #    --remove, this command runs them instead.
 #  * If the user wrote each of them, and the branch did not land, the
 #    directory is named, in one line, in a warning on standard error.  But if
-#    one of the pull requests was merged with some other last commit than
-#    the one that the remote branch names, as when a commit was pushed to the
-#    branch after the pull request landed, a warning on standard error
-#    describes the directory instead.
+#    one of the pull requests was merged, or was closed and superseded by a
+#    merged one, with some other last commit than the one that the remote
+#    branch names, as when a commit was pushed to the branch after the pull
+#    request landed or was closed, a warning on standard error describes the
+#    directory instead.
 #  * Otherwise, as when the user wrote some of them, a warning on standard
 #    error describes the directory and, if the branch landed, gives the
 #    commands, but --remove does not run them.
@@ -428,9 +429,9 @@ pr_candidates=''
 # top of this file describes.  Such a directory is very likely obsolete.
 # Someone else's branch stays in its remote, so the directory is reported if
 # it holds nothing else.  The user's branch that landed -- one of its pull
-# requests was merged with the commit that the remote branch names as its
-# last commit, or was closed and a merged pull request supersedes it, as
-# `superseded_pulls` decides, or its changes landed anyway, as
+# requests has the commit that the remote branch names as its last commit,
+# and was merged, or was closed and a merged pull request supersedes it, as
+# `superseded_pulls` decides; or its changes landed anyway, as
 # `changes_landed` decides -- gets a warning with the commands that delete
 # the remote branch and remove the directory, when `removal_commands` prints
 # them; with --remove, the directory is reported instead, and the removal
@@ -440,11 +441,11 @@ pr_candidates=''
 # landing, and that no merged pull request supersedes, usually leaves its
 # work in no other ref, so `git-remove-branch-directory` would refuse to
 # remove the directory then; the directory is named in a one-line entry of a
-# warning instead.  A branch that has a merged pull request, but that names
-# a commit other than the last commit of each merged pull request, as when a
-# commit was pushed to the branch after its pull request landed, gets a
-# warning that says so and gives no commands, unless its changes landed
-# anyway.
+# warning instead.  A branch that has a merged or superseded pull request,
+# but that names a commit other than the last commit of each such pull
+# request, as when a commit was pushed to the branch after its pull request
+# landed, gets a warning that says so and gives no commands, unless its
+# changes landed anyway.
 #
 # One GraphQL query asks about up to 50 branches of one base repository, so
 # that a scan of many branch directories costs a few round trips rather than
@@ -599,34 +600,60 @@ warn_about_closed_prs_in() {
     # landed, and deleting the branch would lose them.  When the remote's
     # answer did not say what commit the branch names, `removal_commands`
     # prints nothing, so any merged pull request counts.
+    # Likewise, a superseded pull request counts only if its last commit is
+    # the commit that the remote branch names, because otherwise
+    # `git-remove-branch-directory` would refuse to remove the directory once
+    # the remote branch was gone.
+    # The chain, such as "7 9", from a superseded pull request to the merged
+    # one that supersedes it; if possible, from one that counts.
     wacpi_superseding=''
+    # True if ${wacpi_superseding} starts at a pull request that counts.
+    wacpi_superseding_counts=''
     if [ -z "${wacpi_merged}" ]; then
-      wacpi_superseding="$(printf '%s\n' "${wacpi_superseded}" \
-        | awk -v numbers=" $(printf '%s\n' "${wacpi_states}" | cut -d ' ' -f 2 | tr '\n' ' ')" \
-          'index(numbers, " " $1 " ") { print; exit }')"
+      wacpi_superseding="$( {
+        printf '%s\n' "${wacpi_states}" | sed -e 's/^/S /'
+        printf '%s\n' "${wacpi_superseded}" | sed -e 's/^/X /'
+      } | awk -v commit="${wacpi_commit}" '
+          $1 == "S" { last[$3] = $5; next }
+          !($2 in last) { next }
+          commit == "" || last[$2] == commit { counts = substr($0, 3); exit }
+          other == "" { other = substr($0, 3) }
+          END { if (counts != "") { print "counts " counts } else if (other != "") { print other } }')"
+      case "${wacpi_superseding}" in
+        'counts '*)
+          wacpi_superseding="${wacpi_superseding#counts }"
+          wacpi_superseding_counts=1
+          ;;
+      esac
+    fi
+    if [ -n "${wacpi_superseding}" ]; then
+      # Such as "#9, which supersedes #7, was merged" for "7 9", and "#8
+      # supersedes #7, and #9, which supersedes #8, was merged" for "7 8 9".
+      wacpi_superseding_text="$(printf '%s\n' "${wacpi_superseding}" | awk '{
+          for (i = 2; i < NF; i++) { printf "#%s supersedes #%s, ", $i, $(i - 1) }
+          if (NF > 2) { printf "and " }
+          printf "#%s, which supersedes #%s, was merged", $(NF), $(NF - 1)
+        }')"
     fi
     if [ -n "${wacpi_merged}" ] && { [ -z "${wacpi_commit}" ] \
       || printf '%s\n' "${wacpi_states}" | awk -v commit="${wacpi_commit}" \
         '$1 == "MERGED" && $4 == commit { found = 1 } END { exit !found }'; }; then
       wacpi_landed=1
-    elif [ -n "${wacpi_superseding}" ]; then
+    elif [ -n "${wacpi_superseding_counts}" ]; then
       wacpi_landed=1
-      # Such as "#9, which supersedes #7, was merged" for "7 9", and "#8
-      # supersedes #7, and #9, which supersedes #8, was merged" for "7 8 9".
-      wacpi_warning="${wacpi_warning}; $(printf '%s\n' "${wacpi_superseding}" | awk '{
-          for (i = 2; i < NF; i++) { printf "#%s supersedes #%s, ", $i, $(i - 1) }
-          if (NF > 2) { printf "and " }
-          printf "#%s, which supersedes #%s, was merged", $(NF), $(NF - 1)
-        }')"
+      wacpi_warning="${wacpi_warning}; ${wacpi_superseding_text}"
     elif [ "${wacpi_authors}" = viewer ] \
       && changes_landed "${wacpi_dir}" "${wacpi_remote}" "${wacpi_branch}"; then
       wacpi_landed=1
       wacpi_warning="${wacpi_warning}; the branch's changes have landed"
     elif [ -n "${wacpi_merged}" ]; then
       wacpi_warning="${wacpi_warning}; the branch does not end with the last commit of a merged pull request (${wacpi_merged}), and its changes have not landed"
+    elif [ -n "${wacpi_superseding}" ]; then
+      wacpi_warning="${wacpi_warning}; ${wacpi_superseding_text}, but the branch does not end with the last commit of #${wacpi_superseding%% *}"
     fi
-    if [ -z "${wacpi_landed}" ] && [ -z "${wacpi_merged}" ] && [ "${wacpi_authors}" = viewer ]; then
-      # The user's own work, which no merged pull request holds.
+    if [ -z "${wacpi_landed}" ] && [ -z "${wacpi_merged}" ] && [ -z "${wacpi_superseding}" ] \
+      && [ "${wacpi_authors}" = viewer ]; then
+      # The user's own work, which no merged pull request holds or supersedes.
       closed_unlanded="${closed_unlanded}  ${wacpi_dir}  (${wacpi_base} $(printf '%s\n' "${wacpi_states}" \
         | cut -d ' ' -f 2 | sed -e 's/^/#/' | tr '\n' ' ' | sed -e 's/ $//'))
 "

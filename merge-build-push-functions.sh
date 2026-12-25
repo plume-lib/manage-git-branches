@@ -1585,8 +1585,11 @@ merge_build_push() {
 ##  * the working tree has uncommitted changes to tracked files, as when the
 ##    build changed them, because the commit would include those changes;
 ##  * the upstream repository's default branch cannot be determined; or
-##  * the formatter fails, as when a tool that it needs is not installed.
-##    The tracked files are then restored to their committed contents.
+##  * the buildfile's formatter fails, as when a tool that it needs is not
+##    installed.  The tracked files are then restored to their committed
+##    contents.  (If a formatter hook of prek fails, `compile-project --format`
+##    prints a notice but succeeds, so this function commits the changes of the
+##    other formatters.)
 ## Returns 1, after printing a diagnostic, if the build after reformatting or
 ## the commit fails.  If the build fails, first restores the tracked files to
 ## their committed contents, so that the formatter's changes do not make later

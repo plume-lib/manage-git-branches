@@ -7,7 +7,8 @@ Usage:
   rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
-                  [--exit-6-if-no-pr] [--failed-steps-file FILE] [PR | BRANCH | URL]...
+                  [--exit-6-if-no-pr] [--exit-7-if-outage] [--after-outage]
+                  [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -54,12 +55,14 @@ Plugin Portal is the only location that Gradle searched for it, or if javac
 failed only because of -Werror and a Checker Framework warning that type-checking was
 too slow.  A location serves an artifact if the `gradlew-retry` script of
 plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
-as Maven Central, and serves the artifact when this command requests it.  A job's
-failure is also transient if the last run of Maven failed only because it did not find
-some artifacts, and each one is in a public repository where Maven did not find it, and
-that repository serves it when this command requests it, even if Gradle then failed
-only because the process that ran Maven failed, as when a Gradle task runs `make`,
-which runs Maven.  If the log shows that
+as Maven Central, and serves the artifact when this command requests it.  Maven
+Central's snapshot repository serves a snapshot (an artifact such as
+org.plumelib:plume-util:2.1.0-SNAPSHOT) if it serves the snapshot's maven-metadata.xml
+file.  A job's failure is also transient if the last run of Maven failed only because it
+did not find some artifacts, and each one is in a public repository where Maven did not
+find it, and that repository serves it when this command requests it, even if Gradle
+then failed only because the process that ran Maven failed, as when a Gradle task runs
+`make`, which runs Maven.  If the log shows that
 `gradlew-retry` ran Gradle again, then only the output of the last run of Gradle is
 examined, except for the reports of `gradlew-retry` about locations that serve
 artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
@@ -247,7 +250,9 @@ conclusions:
    such a failure at once instead of rerunning the job.  If the failure shows a
    server's rate limit, as in "Received status code 429 from server: Too Many
    Requests", then the failure is probably transient anyway, because a rate limit lasts
-   only for a while.
+   only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
+   repository holds now, because somebody might have published the snapshot after the
+   runs.
  * If this command counts at least two runs and they did not all fail in the same way,
    then the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
@@ -255,10 +260,25 @@ conclusions:
 This command also does not rerun a job that failed transiently, and that has been run
 at least twice but fewer than the maximum number of times, if the job's previous run
 failed transiently in the same way, because such a failure probably recurs on every run.
-The exception is a failure that shows a server's rate limit, which this command reruns.
 This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
-runs failed in the same way", followed by why each of the two runs failed.
+runs failed in the same way", followed by why each of the two runs failed.  The
+exceptions, for which this command reruns the job, are a failure that shows a server's
+rate limit and a failure to find a snapshot that Maven Central's snapshot repository
+holds now.
+
+A failure is due to a service outage if it is transient and SERVICE_OUTAGE_PATTERNS below
+lists the message that shows it, such as the web page that Adoptium's API serves while
+it is offline.  A rerun would fail the same way until the outage ends, and the service
+might ask its clients not to retry.  So if some job that this command examines failed
+because of a service outage, this command reruns no job of the same build, workflow, or
+workflow run, because the job's siblings probably need the same service.  For such a
+job, this command prints a line such as "  build: transient, service outage:
+<title>Adoptium API temporarily offline</title>", even without `--verbose`.  The job's
+log does not show whether the outage has ended.  After it ends, use `--after-outage`,
+with which this command treats a failure that is due to a service outage like any other
+transient failure, except that, as for a rate limit, it reruns the job even if the
+job's previous run failed in the same way.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
@@ -292,7 +312,8 @@ holds:
    cannot be read,
  * some build, workflow, or workflow run that it examines is still in progress,
  * some job that failed transiently has already been run the maximum number of times
-   (see `--max-attempts`), or
+   (see `--max-attempts`),
+ * some job failed because of a service outage, unless `--after-outage` is given, or
  * some failed check of a pull request is from an unsupported CI service.
 A job that is not rerun because a newer run replaces its run, or because its build has
 been rerun since the failure, does not prevent the other reruns, nor does a check,
@@ -340,6 +361,18 @@ job's line includes "; formatting check failed: hook HOOK-ID modified files", as
 "hook ruff-format modified files".  A caller can use the suffix to tell that some
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
+
+Maven Central's snapshot repository deletes a snapshot some time after its publication
+(after 90 days, in 2026).  Then each job that needs the snapshot fails, whatever change
+it tests, until somebody publishes the snapshot again.  So if the log of a job that did
+not fail transiently shows that Gradle did not find a snapshot there, and the repository
+still lacks the snapshot (it responds with HTTP status 404) when this command requests
+it, then a line after the job's line says so, as in "    Maven Central's snapshot
+repository, which deletes old snapshots, does not hold
+org.plumelib:plume-util:2.1.0-SNAPSHOT; publish it, then rerun the job".  After somebody
+publishes the snapshot, the job's failure is transient, as described above, if Gradle
+reported no other failure.  Then this command reruns the job, unless the job has already
+been run the maximum number of times.
 
 If the log of a job that did not fail transiently shows that a pre-commit or prek hook
 failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
@@ -408,9 +441,13 @@ names, that commit's subject in parentheses, " last changed line ", and the line
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
 d3cf9464bf (Rename foo to bar) last changed line 12".  If that commit added the line,
 rather than changing a line that an earlier commit added, then " added line " replaces "
-last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  This
-command runs `git log -L` on the commit that the job built to learn which commit last
-changed the line, and whether it added the line.  The suffix tells a reader whether the
+last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  If the
+error does not name the file by its path relative to the repository's top-level
+directory, then " of " and that path follow the line number, as in "; error: A.java:12:
+error: [assignment] ...; commit d3cf9464bf (Rename foo to bar) last changed line 12 of
+src/A.java".  This command runs `git log -L` on the commit that the job built to learn
+which commit last changed the line, and whether it added the line.  The suffix tells a
+reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
@@ -439,7 +476,9 @@ request, which also builds a merge commit, unless the clone holds that commit.  
 command also omits the suffix if no file of the built commit's tree has the name; if the
 error names its file by a bare name that more than one file of the tree has; if the
 error names a file in a submodule, or in another repository that a GitHub Actions job
-cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer
+cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the job's log shows
+that the job cloned another repository into an absolute directory that contains the
+file, as "/tmp/plume-util" contains "/tmp/plume-util/src/A.java"; if the file has fewer
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
@@ -539,6 +578,14 @@ does not, such as a warning that -Werror made an error.  If the report names no 
 is "; Gradle build failed: " and the report's first line.  This suffix follows
 any "; formatting check failed: ", "; error: ", and "; Checker Framework crashed: "
 suffixes.
+If the log shows that a build failed because Gradle did not find some artifacts, then the
+job's line includes, before the suffix about the Gradle task, "; Gradle did not find " and
+the artifacts, as in "; Gradle did not find org.plumelib:plume-util:2.1.0-SNAPSHOT".  This
+suffix appears even if a later build succeeded, as when a script builds several projects
+and fails at its end if some build failed.  However, a later build might be a retry that
+found the artifact, whether that build then succeeded or failed for another reason.  So
+this command names an artifact that the last build did not report only if at least 2 builds
+did not find it.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -601,37 +648,49 @@ clones, as an absolute file name such as "/tmp/plume-util/src/A.java" is in a cl
 "/tmp/plume-util", then a line says so, as in "    error is in a file of
 plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
 this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
-only the log of the job's failed steps.  For a
-GitHub Actions job that cloned other repositories, a line then gives the result of the
-latest job of the same name on the repository's default branch, among the latest 5
-completed runs of the same workflow there, as in "    on master, the latest
-plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)".  A job that also fails on the
-default branch probably does not fail because of the change under test.
+only the log of the job's failed steps.
 
 The code on the default branch can be broken, and then a job fails for every pull
-request.  So, for an Azure Pipelines or CircleCI job that did not fail transiently and
-that built a GitHub repository, a line gives the result of the latest job of the same
-name on the repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed
-builds of the same pipeline (for Azure Pipelines) or the latest DEFAULT_BRANCH_RUNS
-pipelines (for CircleCI) there.  The line ignores a job that failed transiently.  If the
-job succeeded there, the line is like "    on master, the latest systemTest_jdk25
-succeeded (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command
-compares the two failures, as for the note "; same failure as JOB in BUILD" below, but
-ignoring line numbers, because the two jobs built different commits.  The line says
-"failed the same way", "failed in a different way", or, if the two failures look the same
-but this command extracted no specific cause (such as a compiler's error or a failed
-test) from the logs, "failed, possibly in the same way", as in "    on master, the latest
-systemTest_jdk25 failed the same way (commit 6acf662bd, 2026-12-19)".  The line says just
-"failed" if the log of the job there cannot be read.  A job that failed the same way on
-the default branch does not show that the change under test is correct:  the comparison
-covers only what this command extracts from each log, such as the first compiler's error,
-so the change can cause another failure of the job; and if the change has landed, then
-the build of the default branch can contain it.  The default branch might have been fixed
-after CI tested the change.  So if the job succeeded there, but the latest failure among
-those builds or pipelines was the same, the line ends with that failure, as in
-"    on master, the latest systemTest_jdk25 succeeded (commit 6b49d9dd6, 2026-12-22), but
-it failed the same way at commit 6acf662bd (2026-12-19)".  For a GitHub Actions job, this
-command does not compare the failures.
+request.  So, for a job that did not fail transiently and that built a GitHub
+repository, a line gives the result of the latest job of the same name on the
+repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed builds of
+the same pipeline (for Azure Pipelines), the latest DEFAULT_BRANCH_RUNS pipelines (for
+CircleCI), or the latest DEFAULT_BRANCH_RUNS completed runs of the same workflow (for
+GitHub Actions) there.  The line ignores a job that failed transiently.  If the job
+succeeded there, the line is like "    on master, the latest systemTest_jdk25 succeeded
+(commit 6acf662bd, 2026-12-19)".  If the job failed there, this command compares the two
+failures, as for the note "; same failure as JOB in BUILD" below, but ignoring line
+numbers, because the two jobs built different commits.  The line says "failed the same
+way", "failed in a different way", or, if the two failures look the same but this
+command extracted no specific cause (such as a compiler's error, a failed test, or an
+artifact that Gradle did not find) from the logs, "failed, possibly in the same way", as
+in "    on master, the latest systemTest_jdk25 failed the same way (commit 6acf662bd,
+2026-12-19)".  The line says just "failed" if the log of the job there cannot be read.
+A job that failed the same way on the default branch does not show that the change under
+test is correct:  the comparison covers only what this command extracts from each log,
+such as the first compiler's error, so the change can cause another failure of the job;
+and if the change has landed, then the build of the default branch can contain it.  The
+default branch might have been fixed after CI tested the change.  So if the job
+succeeded there, but the latest failure among those builds, pipelines, or runs was the
+same, the line ends with that failure, as in "    on master, the latest systemTest_jdk25
+succeeded (commit 6b49d9dd6, 2026-12-22), but it failed the same way at commit 6acf662bd
+(2026-12-19)".
+
+A pull request can lack recent commits of the default branch, so the latest results there
+do not tell whether the pull request started from a broken commit.  So, for the same
+jobs, another line gives the result of the job of the same name at the newest commit of
+the default branch that the tested commit contains, as in "    on master, systemTest_jdk25
+failed the same way at commit 6acf662bd (2026-12-19), the newest commit of master that
+the tested commit contains".  If that job failed the same way but the latest one
+succeeded, then merging the default branch into the pull request probably fixes the
+failure.  If that job succeeded, then the pull request's own changes probably cause the
+failure.  This command prints no such line if the line about the latest job names that
+commit, if the tested commit is itself on the default branch, or if the job did not
+succeed or fail at that commit in any of the latest DEFAULT_BRANCH_SEARCHED_RUNS builds,
+pipelines, or runs of the default branch.  A GitHub Actions run for a "pull_request"
+event tests a merge of the pull request's head into its base, so that commit is the base
+that the job's log names; this command prints no such line if the log names no base or if
+the base is not on the default branch.
 
 A job of a finished CircleCI workflow does not run if a job that it requires failed or
 was cancelled, so the job does not test a fix of the failed jobs.  For each set of
@@ -641,7 +700,13 @@ by the names of the jobs that did not run, as in "  Not run, because systemTest-
 did not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names
 if they require no failed or cancelled job.  It prints no such line for a URL of a
 CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
-jobs that did not run.
+jobs that did not run.  A job that did not run can already fail on the default branch,
+and then it can fail even after a correct fix of the failed jobs.  So, if the project's
+repository is on GitHub, then after those lines, a line follows for each job that did not
+run and whose latest result on the default branch is a failure, among the latest
+DEFAULT_BRANCH_RUNS pipelines there, as in "    on master, the latest plume_lib_jdk25
+failed (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".
+As above, this ignores a job that failed transiently.
 
 A repository can run the same jobs on several CI services, such as GitHub Actions and
 CircleCI, and a change that breaks the code makes the job of the same name fail on each.
@@ -735,8 +800,10 @@ such a line for an Azure Pipelines or CircleCI job.
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
-failed or cancelled check, as when the check is from an unsupported CI service or the
-log of one of its jobs cannot be read.  With `--only-if-all-transient`, this command
+failed or cancelled check, as when the check is from an unsupported CI service, the log
+of one of its jobs cannot be read, or its build, workflow, or workflow run failed but no
+job of it failed (for example, because its configuration is invalid) or has an
+unexpected result.  With `--only-if-all-transient`, this command
 withholds a job because its pull request is blocked only if it would otherwise rerun
 every failed or cancelled job that it examines for the pull request, so any reason that
 that option lists for rerunning no job, such as a job that did not fail transiently,
@@ -749,6 +816,12 @@ request for some BRANCH, or for the current branch when no PR, BRANCH, or URL is
 not even one in the parent of a fork, unless the exit status is 3, 4, or 5 because of
 the options above.  A caller can use it to tell that there is no CI to examine, as for a
 branch that has not been pushed.
+
+With `--exit-7-if-outage`, the exit status is instead 7 if this command did not rerun
+some job because of a service outage, unless the exit status is 3, 4, 5, or 6 because of
+the options above, or unless this command could not examine some failed or cancelled
+check, as for `--exit-5-if-blocked`.  A caller can use it to tell that the job needs no
+fix, and that a rerun must wait until the outage ends.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
@@ -788,17 +861,17 @@ artifact that it did not find.  It reads each LOG-FILE (or standard input), and 
 one that shows a transient failure, it prints the line that shows it.  For each one that
 shows no transient failure but shows that a formatting check failed, that a pre-commit
 or prek hook failed, that a compiler reported an error, that `ci-lint-diff` printed a
-compiler's warning, that the Checker Framework crashed, or that a Gradle build failed,
-it prints "not transient" and the suffixes "; formatting check failed: ",
-"; failed hooks: ", "; error: ", "; ci-lint-diff reported it, from the diagnostics in ",
-"; Checker Framework crashed: ", "; Gradle task "
-(or "; Gradle build failed: "), and "; failed tests: " that are described above,
-as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
-lines that name the first test failures, which are described above.  It does not
-recognize a run that its concurrency group cancelled, because that requires asking
-GitHub about newer runs.  It omits the "; commit " suffix, because a log file does not
-show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
-transient failure, and 1 otherwise.
+compiler's warning, that the Checker Framework crashed, that a Gradle build failed, or
+that Maven Central's snapshot repository lacks a snapshot, it prints "not transient" and
+the suffixes "; formatting check failed: ", "; failed hooks: ", "; error: ",
+"; ci-lint-diff reported it, from the diagnostics in ", "; Checker Framework crashed: ",
+"; Gradle task " (or "; Gradle build failed: "), and "; failed tests: " that are described
+above, as in "not transient; error: src/A.java:12: error: cannot find symbol", followed
+by the lines that name the missing snapshots and the first test failures, which are
+described above.  It does not recognize a run that its concurrency group cancelled,
+because that requires asking GitHub about newer runs.  It omits the "; commit " suffix,
+because a log file does not show which commit its job built.  The exit status is 0 if
+every LOG-FILE shows a transient failure, and 1 otherwise.
 
 This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an
 Azure Pipelines build or a CircleCI job requires credentials, as described in
@@ -879,11 +952,26 @@ RUNNER_FAILURE_PATTERNS = [
     r"job was not acquired by Runner of type hosted",
 ]
 
+# Regular expressions, each of which matches a line of a log that shows that a service
+# that the job needs is out of service for an extended time, so that a rerun would fail
+# too until the outage ends.  They are matched without regard to case.
+SERVICE_OUTAGE_PATTERNS = [
+    # The title of the web page that Adoptium's API, from which `actions/setup-java`
+    # learns the URL of a Temurin JDK, serves with status 403 while it is offline.  The
+    # page asks its clients to pause automatic retries.  `actions/setup-java` also prints
+    # "HTTP 403: Permission denied or access restricted.", but that line does not show an
+    # outage, because status 403 has other causes, such as wrong credentials.
+    r"<title>Adoptium API temporarily offline</title>",
+]
+# Matches a line of a log that shows a service outage.
+SERVICE_OUTAGE_RE = re.compile("|".join(f"(?:{p})" for p in SERVICE_OUTAGE_PATTERNS), re.IGNORECASE)
+
 # Regular expressions, each of which matches a line of a log that shows a transient
 # failure.  They are matched without regard to case.
 TRANSIENT_PATTERNS = [
     *request_util.TRANSIENT_NETWORK_PATTERNS,
     *RUNNER_FAILURE_PATTERNS,
+    *SERVICE_OUTAGE_PATTERNS,
     # A Java virtual machine that crashed with a segmentation fault, as the JVM reports it
     # in a line such as "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00, pid=10859, tid=...".
     # A rerun often avoids such a crash.  The pattern does not check where the crash
@@ -1281,10 +1369,16 @@ GITHUB_REPOSITORY_URL_RE = re.compile(
     r"(?:https?://|ssh://git@|git@)github\.com[/:](?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?"
 )
 # How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
-# pipelines on the default branch gha_default_branch_job_result,
-# azure_default_branch_job_result, and circleci_default_branch_job_result search for jobs
-# of the same name as a failed job.
+# pipelines on the default branch gha_default_branch_job_results,
+# azure_default_branch_job_results, and circleci_default_branch_job_results search for the
+# latest job of the same name as a failed job.  circleci_latest_failure_line searches the
+# same CircleCI pipelines for the latest job of the same name as a job that did not run.
 DEFAULT_BRANCH_RUNS = 5
+# How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
+# pipelines on the default branch gha_default_branch_job_results,
+# azure_default_branch_job_results, and circleci_default_branch_job_results search for one of
+# a particular commit.  This is the number of pipelines in one response of CircleCI.
+DEFAULT_BRANCH_SEARCHED_RUNS = 20
 # The outcome of a job on the default branch that failed in the same way as the job of the
 # same name that is being examined.
 FAILED_THE_SAME_WAY = "failed the same way"
@@ -1463,6 +1557,24 @@ PROBED_LOCATION_RE = re.compile(
     r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
     r"/\S+\.(?:jar|module|pom)"
 )
+# Matches the location of the metadata of a snapshot in Maven Central's snapshot
+# repository, such as
+# "https://central.sonatype.com/repository/maven-snapshots/org/example/x/1.0-SNAPSHOT/maven-metadata.xml".
+# The location exists if and only if the repository holds that snapshot.  This command
+# requests such a location, too.  The location "x-1.0-SNAPSHOT.pom" that Gradle also lists
+# does not exist even then, because the names of a snapshot's files in the repository
+# contain a timestamp.
+SNAPSHOT_METADATA_RE = re.compile(
+    r"https://central\.sonatype\.com/repository/maven-snapshots"
+    r"/[\w.+/-]+-SNAPSHOT/maven-metadata\.xml"
+)
+# Matches the line in which Gradle reports a snapshot that it did not find, such as "> Could
+# not find org.example:x:1.0-SNAPSHOT.".  Group 1 is the snapshot, such as
+# "org.example:x:1.0-SNAPSHOT".
+SNAPSHOT_NOT_FOUND_RE = re.compile(r"\s*> Could not find ([\w.-]+:[\w.-]+:[\w.+-]+-SNAPSHOT)\.\s*")
+# Matches the line that starts Gradle's list of what requires an artifact that it did not
+# find.  The list follows the list of the locations where Gradle searched for the artifact.
+REQUIRED_BY_RE = re.compile(r"\s*Required by:\s*")
 # Matches the line that starts Gradle's report of the failures of a run, as in "FAILURE:
 # Build failed with an exception." or "FAILURE: Build completed with 2 failures.".
 GRADLE_REPORT_RE = re.compile(r"FAILURE: Build (?:failed|completed)\b")
@@ -2284,16 +2396,28 @@ def examined_lines(log: str, traces: bool = False) -> list[str]:
 
 
 def searched_locations(lines: list[str]) -> list[str]:
-    """Return the locations that the given lines start with.
+    """Return the locations in the list that the given lines start with.
+
+    Gradle writes the list to standard error, so a line that Gradle writes to standard
+    output, such as "Deprecated Gradle features were used in this build, ...", can
+    interrupt the list in a log that holds both.
 
     Args:
         lines: the lines of a log that follow a "Searched in the following locations:"
             line.
 
     Returns:
-        The locations, each a URL, in the lines before the first line that is not a
-        location.
+        The locations, each a URL.  If a line that matches REQUIRED_BY_RE ends the list,
+        that is, if it precedes every line that matches CAUSE_LINE_RE or
+        GRADLE_SECTION_RE, then they are all the locations before that line.  Otherwise,
+        they are the locations before the first line that is not a location.
     """
+    for i, line in enumerate(lines):
+        if REQUIRED_BY_RE.fullmatch(line):
+            matches = [SEARCHED_LOCATION_RE.match(earlier) for earlier in lines[:i]]
+            return [match[1] or match[2] for match in matches if match]
+        if CAUSE_LINE_RE.match(line) or GRADLE_SECTION_RE.match(line):
+            break
     locations = []
     for line in lines:
         match = SEARCHED_LOCATION_RE.match(line)
@@ -2320,14 +2444,14 @@ def serves_file(url: str) -> bool:
         be reached.
     """
     try:
-        return server_serves_file(url)
+        return head_status(url) < 400
     except request_util.REQUEST_ERRORS:
         return False
 
 
 @functools.cache
-def server_serves_file(url: str) -> bool:
-    """Return True if the server of the given URL serves the file at it.
+def head_status(url: str) -> int:
+    """Return the HTTP status with which the server responds to a HEAD request of `url`.
 
     The result for each URL is computed once per process.  If the server cannot be
     reached, as for a timeout, the exception in request_util.REQUEST_ERRORS that
@@ -2339,15 +2463,54 @@ def server_serves_file(url: str) -> bool:
             "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
 
     Returns:
-        True if the server responds to a HEAD request of the URL with a successful status,
-        after following redirects; False if it responds with an error status.
+        The error status, such as 404, if the server responds with one after redirects are
+        followed; otherwise 200.
     """
     try:
         request_util.head(url)
     except urllib.error.HTTPError as e:
         e.close()
-        return False
-    return True
+        return e.code
+    return 200
+
+
+def missing_snapshots(lines: list[str]) -> tuple[str, ...]:
+    """Return the snapshots that Gradle needed but Maven Central's snapshot repository lacks.
+
+    A snapshot is an artifact whose version ends with "-SNAPSHOT".  The repository deletes a
+    snapshot some time after its publication (after 90 days, in 2026).  Then each job that
+    needs the snapshot fails, whatever change it tests, until somebody publishes the
+    snapshot again.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The snapshots, each once and in the order of the log, such as
+        ("org.plumelib:plume-util:2.1.0-SNAPSHOT",).  Each is a snapshot that a failure in
+        the last run of Gradle, as last_gradle_run returns it, reports that Gradle did not
+        find after it searched Maven Central's snapshot repository, and for which that
+        repository now responds with status 404.  The result omits a snapshot if the
+        repository cannot be reached or responds with another status, such as 429.
+    """
+    # Maps the location of each snapshot's metadata to the snapshot, so that this requests
+    # each location once even if many failures report it and the server cannot be reached.
+    snapshots: dict[str, str] = {}
+    for block in failure_blocks(last_gradle_run(lines)):
+        for i, line in enumerate(block[:-1]):
+            snapshot = SNAPSHOT_NOT_FOUND_RE.fullmatch(line)
+            if snapshot is None or not SEARCHED_LOCATIONS_RE.match(block[i + 1]):
+                continue
+            for location in searched_locations(block[i + 2 :]):
+                if SNAPSHOT_METADATA_RE.fullmatch(location):
+                    snapshots[location] = snapshot[1]
+    result = []
+    for location, name in snapshots.items():
+        with contextlib.suppress(*request_util.REQUEST_ERRORS):
+            if head_status(location) == 404:
+                result.append(name)
+    return tuple(result)
 
 
 def failure_blocks(last_run: list[str]) -> list[list[str]]:
@@ -2503,8 +2666,8 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
     such as "2.+", even if a location that Gradle lists for it, such as maven-metadata.xml
     or the .pom of a version that a rule rejected, exists.  The locations are requested
     only for an artifact for which `gradlew-retry` reported no location, and only those
-    that PROBED_LOCATION_RE matches.  So an artifact that Gradle searched for only in a
-    repository that is not public prevents a transient failure.
+    that PROBED_LOCATION_RE or SNAPSHOT_METADATA_RE matches.  So an artifact that Gradle
+    searched for only in a repository that is not public prevents a transient failure.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job.
@@ -2567,7 +2730,10 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
                     (
                         loc
                         for loc in locations
-                        if PROBED_LOCATION_RE.fullmatch(loc) and serves_file(loc)
+                        if (
+                            PROBED_LOCATION_RE.fullmatch(loc) or SNAPSHOT_METADATA_RE.fullmatch(loc)
+                        )
+                        and serves_file(loc)
                     ),
                     None,
                 )
@@ -3114,7 +3280,9 @@ def transient_reason(lines: list[str]) -> str | None:
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if is_wget_hangup_at_timeout returns
     True for it, or if it matches TRANSIENT_RE, PYTHON_WARNING_RE does not match it, and
-    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    is_recurring_git_refusal and is_class_name_listing return False for it.  A line that
+    shows a service outage takes precedence over an earlier line that shows another
+    transient failure, because a rerun fails until the outage ends.  If no line
     shows a transient failure, the result is as for slow_typechecking_reason or, if that
     is None, as for missing_artifacts_reason or, if that is None, as for
     maven_missing_artifacts_reason.
@@ -3124,12 +3292,15 @@ def transient_reason(lines: list[str]) -> str | None:
             returns them.
 
     Returns:
-        The first of the lines that shows a transient failure, or the line that
-        missing_artifacts_reason or maven_missing_artifacts_reason constructs, without
-        leading whitespace and truncated to 200 characters, or None if the log shows no
-        transient failure.
+        The text that SERVICE_OUTAGE_RE matches in the first of the lines that shows a
+        service outage; or if there is none, the first of the lines that shows a
+        transient failure, or the line that missing_artifacts_reason or
+        maven_missing_artifacts_reason constructs, without leading whitespace and
+        truncated to 200 characters; or None if the log shows no transient failure.
     """
     last_run = last_gradle_run(lines)
+    # The first line that shows a transient failure other than a service outage.
+    first: str | None = None
     for i, line in enumerate(last_run):
         if is_wget_hangup_at_timeout(last_run, i) or (
             TRANSIENT_RE.search(line)
@@ -3137,9 +3308,14 @@ def transient_reason(lines: list[str]) -> str | None:
             and not is_recurring_git_refusal(last_run, i)
             and not is_class_name_listing(last_run, i)
         ):
-            return line.lstrip()[:200]
+            # Truncating the line, which can be a whole web page, could remove the match.
+            if outage := SERVICE_OUTAGE_RE.search(line):
+                return outage[0]
+            if first is None:
+                first = line.lstrip()[:200]
     return (
-        slow_typechecking_reason(last_run)
+        first
+        or slow_typechecking_reason(last_run)
         or missing_artifacts_reason(lines, last_run)
         or maven_missing_artifacts_reason(last_run)
     )
@@ -3436,6 +3612,53 @@ def gradle_failure(lines: list[str]) -> str | None:
         )
     text = f"{summary.rstrip('.:')}: {detail}"
     return truncate(text, 300 - len(suffix)) + suffix
+
+
+def missing_artifacts(lines: list[str]) -> str | None:
+    """Return the artifacts that Gradle did not find, if that made a build in `lines` fail.
+
+    Gradle did not find an artifact if a block that failure_blocks returns has a line that
+    COULD_NOT_FIND_RE matches after a line that COULD_NOT_RESOLVE_RE matches.  Unlike
+    gradle_failure, this examines every build of the last run of Gradle by `gradlew-retry`,
+    as last_gradle_run returns it, not only the last build, because a script, such as one
+    that builds several projects and fails at its end if some build failed, can run Gradle
+    again after a build fails, and the later build can succeed.  But the later build can
+    also be a retry that found the artifact, whether that build then succeeded or failed
+    for another reason.  So the result omits an artifact that only one build did not find,
+    unless that build is the last one.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Gradle did not find " and the artifacts, each once and in the order of the log,
+        separated by ", ", as in "Gradle did not find
+        org.plumelib:plume-util:2.1.0-SNAPSHOT"; truncated to 300 characters by truncate;
+        or None if there is no such artifact.
+    """
+    last_run = last_gradle_run(lines)
+    # The indices in last_run of the lines that start the reports of the builds that failed.
+    starts = [i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)]
+    # The index in last_run of the line that reports the result of the last build.
+    last_build = max(
+        [*starts, *(i for i, line in enumerate(last_run) if GRADLE_SUCCESS_RE.match(line))],
+        default=-1,
+    )
+    # Maps each artifact to the starts of the reports that say that Gradle did not find it.
+    # The keys are in the order of the log.
+    reports: dict[str, set[int]] = {}
+    for start, end in zip(starts, [*starts[1:], len(last_run)]):
+        for block in failure_blocks(last_run[start:end]):
+            resolution = next(
+                (i for i, line in enumerate(block) if COULD_NOT_RESOLVE_RE.search(line)), len(block)
+            )
+            for line in block[resolution + 1 :]:
+                if CAUSE_LINE_RE.match(line) and (match := COULD_NOT_FIND_RE.search(line)):
+                    artifact = line[match.end() :].strip().removesuffix(".")
+                    reports.setdefault(artifact, set()).add(start)
+    artifacts = [a for a, found in reports.items() if len(found) > 1 or last_build in found]
+    return truncate(f"Gradle did not find {', '.join(artifacts)}", 300) if artifacts else None
 
 
 class GradleTest(NamedTuple):
@@ -4127,9 +4350,14 @@ class LogExamination(NamedTuple):
             order of the log, but at most MAX_LINT_DIFF_OTHERS of them, such as
             ("src/A.java:20: warning: [nullness:argument] ...",); or () if lint_diff is
             None.
+        missing_artifacts: the artifacts that Gradle did not find, as the function
+            missing_artifacts returns them, or None if the log shows no such artifact.
         hidden_failures: a report of an error of javac that can have kept a checker from
             checking the files of a test, as javac_error_hiding_diagnostics returns it,
             or None if test_failure is None or if javac_error_hiding_diagnostics returns
+            None.
+        missing_snapshots: the snapshots that Maven Central's snapshot repository lacks,
+            as the function missing_snapshots returns them, or () if transient is not
             None.
     """
 
@@ -4148,6 +4376,16 @@ class LogExamination(NamedTuple):
     lint_diff_other_warnings: int = 0
     hidden_failures: str | None = None
     lint_diff_others: tuple[str, ...] = ()
+    missing_artifacts: str | None = None
+    missing_snapshots: tuple[str, ...] = ()
+
+    def print_missing_snapshots(self) -> None:
+        """Print a line for each element of missing_snapshots, which says to publish it."""
+        for snapshot in self.missing_snapshots:
+            print(
+                "    Maven Central's snapshot repository, which deletes old snapshots, does not"
+                f" hold {snapshot}; publish it, then rerun the job"
+            )
 
     def print_lint_diff_others(self) -> None:
         """Print each element of lint_diff_others on its own line.
@@ -4222,7 +4460,8 @@ class LogExamination(NamedTuple):
             of last_change, if last_change is not None (followed by ", and ci-lint-diff
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
-            crash, if crash is not None, followed by "; " and gradle, if gradle is not
+            crash, if crash is not None, followed by "; " and missing_artifacts, if
+            missing_artifacts is not None, followed by "; " and gradle, if gradle is not
             None, followed by "; " and tests, if tests is not None, as in "; formatting
             check failed: The following files had format violations:; error:
             src/A.java:12: error: cannot find symbol", "; error: src/A.java:12: error:
@@ -4234,8 +4473,8 @@ class LogExamination(NamedTuple):
             task :framework:test failed: There were failing tests. See the report at:
             file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
             check failed: hook gradle-spotless modified files; failed hooks:
-            gradle-spotless"; or "" if formatting, hooks, error, crash, gradle, and tests
-            are None.
+            gradle-spotless"; or "" if formatting, hooks, error, crash,
+            missing_artifacts, gradle, and tests are None.
         """
         if not self.formatting:
             formatting = ""
@@ -4258,9 +4497,12 @@ class LogExamination(NamedTuple):
                 " nearby line"
             )
         crash = f"; {self.crash}" if self.crash else ""
+        missing = f"; {self.missing_artifacts}" if self.missing_artifacts else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return formatting + hooks + error + lint_diff + last_change + crash + gradle + tests
+        return (
+            formatting + hooks + error + lint_diff + last_change + crash + missing + gradle + tests
+        )
 
     def shows_cause(self) -> bool:
         """Return True if this shows a specific cause of the job's failure.
@@ -4270,10 +4512,10 @@ class LogExamination(NamedTuple):
         'command 'make'' finished with non-zero exit value 2".
 
         Returns:
-            True if this shows a compiler's error or warning, a failed test, or a crash of
-            the Checker Framework.
+            True if this shows a compiler's error or warning, a failed test, a crash of the
+            Checker Framework, or an artifact that Gradle did not find.
         """
-        if self.error or self.crash or self.tests or self.test_failure:
+        if self.error or self.crash or self.tests or self.test_failure or self.missing_artifacts:
             return True
         gradle = self.gradle or ""
         detail = gradle.partition(" failed: ")[2]
@@ -4389,6 +4631,8 @@ def examine_log(log: str) -> LogExamination:
         lint_diff_other_warnings=len(lint_diff_other_warnings),
         lint_diff_others=tuple(lint_diff_others)[:MAX_LINT_DIFF_OTHERS],
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
+        missing_artifacts=missing_artifacts(lines),
+        missing_snapshots=missing_snapshots(lines) if transient is None else (),
     )
 
 
@@ -4570,16 +4814,17 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
         log: a log of a CI job, such as its whole log.
         file: the name of a file, such as
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
-            a compiler's diagnostic.
+            a compiler's diagnostic.  This function ignores a leading "file://".
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
         as `clones` returns it; or None if `file` is not absolute or if no
         clone's absolute directory contains it.
     """
-    if not file.startswith("/"):
+    name = file.removeprefix("file://")
+    if not name.startswith("/"):
         return None
-    name = posixpath.normpath(file)
+    name = posixpath.normpath(name)
     result = None
     for clone in clones(log):
         directory = clone.directory
@@ -4830,6 +5075,25 @@ def unique_tree_path(basename: str, commit: str) -> str | None:
     return paths[0] if len(paths) == 1 else None
 
 
+def printable_path(path: str) -> str:
+    r"""Return `path` with each nonprintable character replaced by an escape sequence.
+
+    A pull request's author chooses the names of its files, and a name can contain
+    characters that control the terminal.  The result is for display only; git does not
+    recognize it as the name of the file.
+
+    Args:
+        path: the path of a file, such as "src/A.java".
+
+    Returns:
+        `path`, with a Python escape sequence, such as \x1b or \n, in place of each
+        character that str.isprintable rejects.
+    """
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in path
+    )
+
+
 class LineLastChange(NamedTuple):
     """The commit that last changed the line of a compiler's diagnostic.
 
@@ -4850,6 +5114,10 @@ class LineLastChange(NamedTuple):
             earlier commit added.  A line that a pull request's own commit added, such as
             a line of a new test, often shows that the pull request, not a commit that it
             merged, caused the diagnostic.
+        path: the path of the file, relative to the repository's top-level directory,
+            such as "src/A.java", if the diagnostic names the file in another way, such
+            as "A.java" or "/checkout/src/A.java"; otherwise None.  It is the name that
+            git uses, so it can contain control characters.
     """
 
     commit: str
@@ -4858,6 +5126,7 @@ class LineLastChange(NamedTuple):
     in_base: bool | None = None
     other_author: str | None = None
     added: bool = False
+    path: str | None = None
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -4875,19 +5144,24 @@ class LineLastChange(NamedTuple):
             other_author is not None, then ", by ", other_author, " rather than by the
             pull request's author," follows the subject, as in "commit d3cf9464bf (Fix a
             bug), by Jane Doe rather than by the pull request's author, last changed line
-            12".
+            12".  If path is not None, then " of " and path, as printable_path returns
+            it, follow the line number, as in "commit d3cf9464bf (Fix a bug) last changed
+            line 12 of src/A.java".
         """
         verb = "added" if self.added else "last changed"
+        line = f"line {self.line}"
+        if self.path is not None:
+            line += f" of {printable_path(self.path)}"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
-                f" than by the pull request's author, {verb} line {self.line}"
+                f" than by the pull request's author, {verb} {line}"
             )
         if not self.in_base:
-            return f"commit {self.commit[:10]} ({self.subject}) {verb} line {self.line}"
+            return f"commit {self.commit[:10]} ({self.subject}) {verb} {line}"
         return (
             f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
-            f" branch holds, {verb} line {self.line}, so the pull request does not"
+            f" branch holds, {verb} {line}, so the pull request does not"
             " change that line"
         )
 
@@ -4943,8 +5217,9 @@ def error_line_last_change(
         the line, and that commit's author differs from the author of the oldest commit
         that `commit` descends from through first parents and that the base commit does
         not hold (the pull request's first commit), comparing email addresses as
-        .mailmap maps them, regardless of case.  None if `commit` is not a full commit
-        hash, if `error` names no line, if tree_path returns None, if the file has fewer
+        .mailmap maps them, regardless of case.  Its path is the path that tree_path
+        returns, if `error` names the file in another way.  None if `commit` is not a
+        full commit hash, if `error` names no line, if tree_path returns None, if the file has fewer
         lines than the line number, if git fails, if the clone is shallow and its
         history ends before the commit that last changed the line, so that git cannot
         name that commit, or if `get_merged_base` is not None and the clone is shallow,
@@ -5017,7 +5292,15 @@ def error_line_last_change(
         )
         if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
             other_author = author
-    return LineLastChange(hash_, summary, line, in_base, other_author, added)
+    return LineLastChange(
+        commit=hash_,
+        subject=summary,
+        line=line,
+        in_base=in_base,
+        other_author=other_author,
+        added=added,
+        path=None if path == location.file else path,
+    )
 
 
 # How many of the pull request's own commits that change the file of a job's error, latest
@@ -5157,7 +5440,8 @@ def undone_change_line(
 
     Returns:
         "commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", where
-        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes, as in
+        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes and
+        FILE is the file's path, as printable_path returns it, as in
         "commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
         Signature Checker errors) to src/A.java"; or None if no commit undid a change, if
         `commit` is not a full commit hash, if `error` names no file, if tree_path returns
@@ -5206,7 +5490,7 @@ def undone_change_line(
                 break
             return (
                 f"commit {later[:10]} ({later_subject}) undid the change of commit"
-                f" {earlier[:10]} ({earlier_subject}) to {path}"
+                f" {earlier[:10]} ({earlier_subject}) to {printable_path(path)}"
             )
     return None
 
@@ -6161,6 +6445,34 @@ def same_failure(runs: list[JobRun]) -> str | None:
     return next(iter(keys))
 
 
+def temporary_cause(line: str) -> str | None:
+    """Return the cause of the transient failure that `line` shows, if the cause is temporary.
+
+    A temporary cause can make several consecutive runs of a job fail in the same way, but
+    it does not make every later run fail.
+
+    Args:
+        line: a line that shows a transient failure, as transient_reason returns it.
+
+    Returns:
+        A description of a server's rate limit if RATE_LIMIT_RE matches `line`; a
+        description of a service outage if SERVICE_OUTAGE_RE matches `line`; a
+        description of a missing snapshot if `line` says that Maven Central's snapshot
+        repository holds a snapshot now, as in
+        "https://central.sonatype.com/.../1.0-SNAPSHOT/maven-metadata.xml exists now.";
+        otherwise None.  The latter line does not show that the repository held the
+        snapshot when the job ran, because missing_artifacts_reason requests the location
+        when this command examines the log.
+    """
+    if RATE_LIMIT_RE.search(line):
+        return "a server's rate limit, which lasts only for a while"
+    if SERVICE_OUTAGE_RE.search(line):
+        return "a service outage, which lasts only for a while"
+    if SNAPSHOT_METADATA_RE.match(line):
+        return "a missing snapshot, which Maven Central's snapshot repository holds now"
+    return None
+
+
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
@@ -6168,10 +6480,10 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient, unless RATE_LIMIT_RE matches the line that shows the failure, in which
-    case the conclusion is that the failure is probably transient, because a rate limit
-    lasts only for a while.  If this procedure counts at least two runs and they did not
-    all fail in the same way, then the conclusion is that the job is probably flaky.
+    transient, unless temporary_cause returns a cause for the line that shows the failure,
+    in which case the conclusion is that the failure is probably transient.  If this
+    procedure counts at least two runs and they did not all fail in the same way, then the
+    conclusion is that the job is probably flaky.
     Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
@@ -6200,11 +6512,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
-    if RATE_LIMIT_RE.search(line):
+    cause = temporary_cause(line)
+    if cause:
         lines.append(
             f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
-            " the failure shows a server's rate limit, which lasts only for a while, so the"
-            " failure is probably transient."
+            f" the failure shows {cause}, so the failure is probably transient."
         )
         return lines
     pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
@@ -6232,8 +6544,10 @@ def classify(files: list[str]) -> int:
     transient" followed by the suffix that LogExamination.not_transient_suffix returns,
     as in "FILE: not transient; formatting check failed: The following files had format
     violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  Then this prints the lines of LogExamination.print_lint_diff_others and of
-    LogExamination.print_test_failures, if any.
+    symbol".  So is the line, with no suffix, for a log that shows only that Maven
+    Central's snapshot repository lacks a snapshot.  Then this prints the lines of
+    LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others, and
+    of LogExamination.print_test_failures, if any.
     For any other log, this prints nothing.
 
     Args:
@@ -6259,8 +6573,9 @@ def classify(files: list[str]) -> int:
             continue
         status = 1
         suffix = examination.not_transient_suffix()
-        if suffix:
+        if suffix or examination.missing_snapshots:
             print(f"{name}: not transient{suffix}")
+        examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures()
     return status
@@ -6537,6 +6852,8 @@ class Rerunner:
             is examined only once.
         header: the line that names the build, workflow, or workflow run that is being
             examined, or "" before the first one.
+        build_key: `header` without its commit.  It identifies the build even if the
+            commit can be read for only some of the URLs that name the build.
         commit: the SHA of the commit that the build that is being examined tested, as
             for begin, or None if the CI service does not report it or before the first
             build.
@@ -6572,8 +6889,8 @@ class Rerunner:
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
-            examined or rerun, as when the check is from an unsupported CI service or the
-            log of a job cannot be read.
+            examined or rerun, as when the check is from an unsupported CI service, the
+            log of a job cannot be read, or a build failed but no job of it failed.
         stopped: True if stop_if_not_transient is True and some job that was examined
             since the previous call to rerun_deferred did not fail transiently, so that
             this examines no more jobs until the next call to rerun_deferred.
@@ -6586,6 +6903,12 @@ class Rerunner:
             reason, if there is any, such as the line of the job's log that shows a
             transient failure, or the failure annotation of a job that its run's
             concurrency group cancelled.
+        after_outage: True if a job that failed because of a service outage should be
+            rerun like any other job that failed transiently, because the outage ended.
+        outage: True if some job was not rerun because of a service outage.
+        outage_builds: the build_key of each build of which a service outage made some job
+            fail, so that no job of the build is to be rerun, not even one that a later
+            URL names.  It is always empty if after_outage is True.
         lists_commits_since: True while this examines the checks of the current
             branch's pull request, so that begin lists the commits since the commit that
             each build tested.  The current directory's HEAD is not on the branch of
@@ -6600,6 +6923,7 @@ class Rerunner:
         stop_if_not_transient: bool = False,
         records_failed_steps: bool = False,
         verbose: bool = False,
+        after_outage: bool = False,
     ) -> None:
         """Create a Rerunner.
 
@@ -6611,6 +6935,7 @@ class Rerunner:
                 only_if_all_transient is True.
             records_failed_steps: True if this should record failed_steps.
             verbose: as the attribute.
+            after_outage: as the attribute.
         """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
@@ -6621,6 +6946,7 @@ class Rerunner:
         self.real_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
+        self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
         self.deferred: list[DeferredRerun] = []
@@ -6637,6 +6963,9 @@ class Rerunner:
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
+        self.after_outage = after_outage
+        self.outage = False
+        self.outage_builds: set[str] = set()
         self.lists_commits_since = False
 
     def print_rerun_reason(
@@ -6747,6 +7076,7 @@ class Rerunner:
                 "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None if the CI service
                 does not report it.
         """
+        self.build_key = header
         if commit:
             header += f" (commit {commit[:SHORT_SHA_LENGTH]})"
         print(header)
@@ -6767,6 +7097,18 @@ class Rerunner:
         if self.not_all_transient is None:
             self.not_all_transient = reason
 
+    def cannot_examine(self, reason: str) -> None:
+        """Record that this cannot tell why some check, build, or job failed.
+
+        This calls not_rerun and sets unexamined, because the failure might need a fix.
+
+        Args:
+            reason: an explanation of why, such as "GitHub Actions workflow run CI failed
+                but no job of it failed".
+        """
+        self.unexamined = True
+        self.not_rerun(reason)
+
     def report_real_failure(
         self,
         job: str,
@@ -6776,9 +7118,8 @@ class Rerunner:
         get_merged_base: Callable[[], str | None] | None = None,
         last_success: Callable[[LineLastChange | None], str | None] | None = None,
         clone_log: str | Callable[[], str | None] | None = None,
-        get_default_branch_result: Callable[[], str | None] | None = None,
         merge_parents: Callable[[], str | None] | None = None,
-        compare_default_branch: Callable[[ReportedFailure], str | None] | None = None,
+        compare_default_branch: Callable[[ReportedFailure], list[str]] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -6790,8 +7131,8 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  The lines of
-        LogExamination.print_lint_diff_others and of LogExamination.print_test_failures
-        follow, if any; if `commit` is not None and
+        LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others,
+        and of LogExamination.print_test_failures follow, if any; if `commit` is not None and
         test_added_line returns a line for examination.test_failure, `commit`,
         `get_merged_base`, and pr_base, that line follows the line of
         examination.test_failure, after "    ".  If `last_success`
@@ -6803,11 +7144,11 @@ class Rerunner:
         tested commit 8a51f5a23 is a merge; the job has no result at its first parent
         5045bb8e4 and succeeded at its merged parent 4a27e3efb".  If `merge_parents`
         raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
-        runs of the merge's parents: " and the failure.  If `compare_default_branch` returns
-        a line, it follows, after "    ", as in "    on master, the latest systemTest_jdk25
-        failed the same way (commit 6acf662bd, 2026-12-19)".  If `compare_default_branch`
-        raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
-        job's results on the default branch: " and the failure.
+        runs of the merge's parents: " and the failure.  Each line that
+        `compare_default_branch` returns follows, after "    ", as in "    on master, the
+        latest systemTest_jdk25 failed the same way (commit 6acf662bd, 2026-12-19)".  If
+        `compare_default_branch` raises one of request_util.REQUEST_ERRORS, the line is
+        instead "    cannot read the job's results on the default branch: " and the failure.
 
         If `commit` is not None and undone_change_line returns a line for
         examination.error, `commit`, and the base commit (the commit that
@@ -6826,9 +7167,10 @@ class Rerunner:
         in the directory of one of those clones, as clone_containing determines, then a
         line follows that starts with "    error is in a file of " and gives that
         repository's description, followed by ", which the job cloned", as in "    error
-        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  Then,
-        if `get_default_branch_result` is not None and returns a line, that line
-        follows, after "    ".
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  In that
+        case, this prints neither the commit that last changed the error's line nor the
+        line of undone_change_line, because the file is not in the repository that the job
+        built.
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -6854,27 +7196,28 @@ class Rerunner:
                 function of no arguments that returns such a log, or None if the log
                 cannot be read; or None if no such log exists.  This calls such a
                 function only here, because it can read a log.
-            get_default_branch_result: a function of no arguments that returns the
-                line that describes the result of the latest run of the job of the same
-                name on the repository's default branch, such as "on master, the latest
-                plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)", or None if it
-                cannot tell; or None if the CI service is not supported.  This calls it
-                only if the job cloned other repositories, because it asks the CI
-                service.
             merge_parents: a function of no arguments that returns the line that says
                 how a job of the same name ended at each parent of the commit that the
                 job built, if that commit is a merge, as gha_merge_parents_line returns
                 it, or None for no line; or None if the CI service is not supported.
-            compare_default_branch: a function that returns the line that says how the
-                latest job of the same name on the repository's default branch ended, and
-                whether it failed in the same way as its argument, the failure of the
-                given job, as azure_default_branch_job_result returns it, or None for no
-                line; or None if the CI service is not supported.
+            compare_default_branch: a function that returns the lines that say how jobs
+                of the same name on the repository's default branch ended, and whether
+                they failed in the same way as its argument, the failure of the given
+                job, as azure_default_branch_job_results returns them; or None if the CI
+                service is not supported.
         """
         if get_merged_base is not None:
             # Both error_line_last_change and test_added_line can call it.
             get_merged_base = functools.cache(get_merged_base)
-        if commit and examination.error:
+        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        # Normalizing the log removes its terminal escape sequences, which could otherwise
+        # reach the terminal through a clone's description.
+        log = normalize_log(log) if log else log
+        location = SourceLocation.from_diagnostic(examination.error) if examination.error else None
+        error_clone = clone_containing(log, location.file) if log and location else None
+        # An error in a clone is not in this repository, even if this repository has a file
+        # to which tree_path would resolve the error's file name.
+        if commit and examination.error and not error_clone:
             examination = examination._replace(
                 last_change=error_line_last_change(
                     examination.error,
@@ -6886,13 +7229,14 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
+        examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures(
             lambda failure: (
                 test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
             )
         )
-        if commit and examination.error:
+        if commit and examination.error and not error_clone:
             undone = undone_change_line(
                 examination.error,
                 commit,
@@ -6917,32 +7261,19 @@ class Rerunner:
         if compare_default_branch is not None:
             failure = ReportedFailure.from_examination(self.header, timed_out, examination)
             try:
-                line = compare_default_branch(failure)
+                lines = compare_default_branch(failure)
             except request_util.REQUEST_ERRORS as e:
-                line = (
-                    "cannot read the job's results on the default branch:"
-                    f" {request_util.failure(e)}"
-                )
-            if line is not None:
+                error = request_util.failure(e)
+                lines = [f"cannot read the job's results on the default branch: {error}"]
+            for line in lines:
                 print(f"    {line}")
-        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
-        # Normalizing the log removes its terminal escape sequences, which could otherwise
-        # reach the terminal through a clone's description.
-        log = normalize_log(log) if log else log
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
-            location = (
-                SourceLocation.from_diagnostic(examination.error) if examination.error else None
-            )
-            clone = clone_containing(log, location.file) if log and location else None
-            if clone:
-                print(f"    error is in a file of {clone.description()}, which the job cloned")
-            default_branch_result = (
-                get_default_branch_result() if get_default_branch_result else None
-            )
-            if default_branch_result:
-                print(f"    {default_branch_result}")
+            if error_clone:
+                print(
+                    f"    error is in a file of {error_clone.description()}, which the job cloned"
+                )
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
@@ -7014,6 +7345,50 @@ class Rerunner:
             found = []
         self.failed_steps.extend(JobStep(job, url, step) for step in found or [UNKNOWN_STEP])
 
+    def report_outage(self, job: str, reason: str | Cancelled) -> bool:
+        """Report `job` as not to be rerun if a service outage made it fail.
+
+        If SERVICE_OUTAGE_RE matches `reason` and after_outage is False, then this prints
+        "  JOB: transient, service outage: MESSAGE", where MESSAGE is the text that
+        SERVICE_OUTAGE_RE matches, calls not_rerun, sets outage, and adds the build that is
+        being examined to outage_builds.
+        Otherwise, this does nothing.
+
+        Args:
+            job: the name of a job, such as "build".
+            reason: why the job would otherwise be rerun, as for rerun_label.
+
+        Returns:
+            True if this reported the job.
+        """
+        if self.after_outage or not isinstance(reason, str):
+            return False
+        match = SERVICE_OUTAGE_RE.search(reason)
+        if match is None:
+            return False
+        print(f"  {job}: transient, service outage: {match[0]}")
+        self.not_rerun(f"a service outage made job {job} fail")
+        self.outage = True
+        self.outage_builds.add(self.build_key)
+        return True
+
+    def withhold_for_outage(self) -> bool:
+        """Return True if no job of the examined build is to be rerun because of an outage.
+
+        If outage_builds contains the build, this prints that no job of the build is rerun,
+        and how to rerun the jobs after the outage ends.
+
+        Returns:
+            True if outage_builds contains the build that is being examined.
+        """
+        if self.build_key not in self.outage_builds:
+            return False
+        print(
+            "  Not rerunning any job:  a service outage made some job fail.  After the"
+            f" outage ends, use `{PROGRAM} --after-outage`."
+        )
+        return True
+
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
@@ -7027,11 +7402,10 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, and RATE_LIMIT_RE does not match `reason`
-        (because a rate limit lasts only for a while), then this prints "  JOB: not transient; its
-        last two runs failed in the same way" and the lines of recurrence_diagnosis for
-        the two runs, and it records the job as one that did not fail transiently, as
-        report_real_failure does.
+        way, as same_failure determines it, and temporary_cause returns None for `reason`,
+        then this prints "  JOB: not transient; its last two runs failed in the same way"
+        and the lines of recurrence_diagnosis for the two runs, and it records the job as
+        one that did not fail transiently, as report_real_failure does.
 
         Args:
             job: the name of a job, such as "build".
@@ -7042,11 +7416,11 @@ class Rerunner:
             attempts: how many times the job has been run, including its latest run.
 
         Returns:
-            True if the previous run failed in the same way as the latest run, and the
-            failure does not show a rate limit.
+            True if the previous run failed in the same way as the latest run, and
+            temporary_cause returns None for `reason`.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if RATE_LIMIT_RE.search(reason) or same_failure(runs) is None:
+        if temporary_cause(reason) or same_failure(runs) is None:
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1
@@ -7062,8 +7436,8 @@ class Rerunner:
     def warn(self, message: str, in_progress: bool = False) -> None:
         """Print the given warning and, unless in_progress, make the exit status a failure.
 
-        This also calls not_rerun and sets unexamined, because the warning means that
-        some build or job could not be examined or rerun.
+        This also calls cannot_examine, because the warning means that some build or job
+        could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
@@ -7074,8 +7448,7 @@ class Rerunner:
         print(f"{PROGRAM}: {message}", file=sys.stderr)
         if not in_progress:
             self.status = 1
-        self.unexamined = True
-        self.not_rerun("some build or job could not be examined")
+        self.cannot_examine("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
         """Record that the build with the given key is examined, unless it already was.
@@ -7228,7 +7601,7 @@ class Rerunner:
         elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
             if build_json["result"] not in AZURE_BUILD_NOT_FAILED:
-                self.not_rerun(
+                self.cannot_examine(
                     f"Azure Pipelines build {build_name} has result {build_json['result']}"
                 )
             return
@@ -7304,7 +7677,16 @@ class Rerunner:
                 # usually a problem with the code.
                 examination = examine_log(log.text)
                 reason = examination.transient
-            if (
+            if reason is not None and self.report_outage(job["name"], reason):
+                if not log.read:
+                    # The log of another failed task might show a failure that needs a fix.
+                    self.warn(
+                        f"cannot read the whole log of Azure Pipelines job {job['name']}"
+                        f" ({job['id']})",
+                        in_progress=in_progress,
+                    )
+                result = "outage"
+            elif (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
                 and self.recurs(
@@ -7341,7 +7723,7 @@ class Rerunner:
                     commit=commit,
                     clone_log=log.text,
                     compare_default_branch=functools.partial(
-                        azure_default_branch_job_result,
+                        azure_default_branch_job_results,
                         ci_build.azure_api(org, project),
                         build_json,
                         job["name"],
@@ -7366,9 +7748,11 @@ class Rerunner:
         if not stage_results:
             print("  It has no failed or cancelled job.")
             if not in_progress and build_json["result"] == "failed":
-                self.not_rerun(f"Azure Pipelines build {build_name} failed but no job of it failed")
+                self.cannot_examine(
+                    f"Azure Pipelines build {build_name} failed but no job of it failed"
+                )
             return
-        if in_progress:
+        if in_progress or self.withhold_for_outage():
             return
 
         # The results of the failed or cancelled jobs whose stage can be rerun.
@@ -7592,7 +7976,7 @@ class Rerunner:
         if wf["status"] in {"success", "unauthorized", "not_run"}:
             print(f"  Its status is {wf['status']}.")
             if wf["status"] == "unauthorized":
-                self.not_rerun(f"CircleCI workflow {wf['name']} is not authorized to run")
+                self.cannot_examine(f"CircleCI workflow {wf['name']} is not authorized to run")
             return
         if wf["status"] == CIRCLECI_ON_HOLD:
             print(f"  Its status is {wf['status']}; it requires action, such as approval.")
@@ -7621,7 +8005,9 @@ class Rerunner:
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if not in_progress and wf["status"] != CIRCLECI_CANCELLED:
-                self.not_rerun(f"CircleCI workflow {wf['name']} failed but no job of it failed")
+                self.cannot_examine(
+                    f"CircleCI workflow {wf['name']} failed but no job of it failed"
+                )
             return
 
         rerun_ids = []
@@ -7670,7 +8056,10 @@ class Rerunner:
                         commit=details.get("vcs_revision"),
                         clone_log=log,
                         compare_default_branch=functools.partial(
-                            circleci_default_branch_job_result, wf, job["name"]
+                            circleci_default_branch_job_results,
+                            wf,
+                            job["name"],
+                            details.get("vcs_revision"),
                         ),
                     )
                     self.record_failed_steps(
@@ -7685,6 +8074,9 @@ class Rerunner:
                     all_transient = False
                     real_failure = real_failure or job["name"]
                     continue
+            if self.report_outage(job["name"], reason):
+                all_transient = False
+                continue
             if (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
@@ -7721,6 +8113,10 @@ class Rerunner:
         if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
+            for line in circleci_not_run_failure_lines(wf, jobs):
+                print(f"    {line}")
+        if self.withhold_for_outage():
+            return
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -7812,7 +8208,7 @@ class Rerunner:
         elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
             if run_json["conclusion"] not in GITHUB_RUN_NOT_FAILED:
-                self.not_rerun(
+                self.cannot_examine(
                     f"GitHub Actions workflow run {run_json['name']} has conclusion"
                     f" {run_json['conclusion']}"
                 )
@@ -7876,7 +8272,7 @@ class Rerunner:
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if run_json["conclusion"] == "failure":
-                self.not_rerun(
+                self.cannot_examine(
                     f"GitHub Actions workflow run {run_json['name']} failed but no job of it failed"
                 )
             return
@@ -8144,10 +8540,15 @@ class Rerunner:
                         get_merged_base,
                         functools.partial(gha_last_success_line, repo, run_json, job["name"]),
                         functools.partial(gha_whole_job_log, repo, job["id"]),
-                        functools.partial(
-                            gha_default_branch_job_result, repo, run_json, job["name"]
-                        ),
                         functools.partial(gha_merge_parents_line, repo, run_json, job["name"]),
+                        functools.partial(
+                            gha_default_branch_job_results,
+                            repo,
+                            run_json,
+                            job["name"],
+                            commit,
+                            get_merged_base,
+                        ),
                     )
                     record_job_failed_steps()
                     if self.stopped:
@@ -8164,6 +8565,17 @@ class Rerunner:
             attempts = len(runs_of_job.get(job["name"], ()))
             # The line that shows that the job failed transiently, if its log shows it.
             transient = examination.transient if reason == examination.transient else None
+            if self.report_outage(job["name"], reason):
+                if not log.read:
+                    # Only an annotation shows the outage.  The log might show a failure that
+                    # needs a fix.
+                    self.warn(
+                        f"cannot read the log of the failed steps of GitHub Actions job"
+                        f" {job['name']} ({job['id']}): {log_failed.unread_reason}",
+                        in_progress=in_progress,
+                    )
+                all_transient = False
+                continue
             if (
                 transient is not None
                 and 2 <= attempts < self.max_attempts
@@ -8204,7 +8616,7 @@ class Rerunner:
                 needs_cancelled = needs_cancelled or job["name"]
 
         self.print_omitted_cancellations(examined)
-        if in_progress:
+        if in_progress or self.withhold_for_outage():
             return
         if rerun_ids and (
             superseded or (run_json["conclusion"] == GITHUB_CANCELLED and cancellation() is None)
@@ -8522,8 +8934,7 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
-                self.unexamined = True
-                self.not_rerun(f"check {check['name']} is from an unsupported CI service")
+                self.cannot_examine(f"check {check['name']} is from an unsupported CI service")
 
     def is_blocked(self, pr: str | None, description: str) -> bool:
         """Return True if the given pull request is blocked, as cancel-blocked-ci determines it.
@@ -9122,7 +9533,7 @@ def azure_branch_builds(builds: str, definition: int, branch: str) -> tuple[dict
         branch: a branch of the repository that the pipeline builds, such as "master".
 
     Returns:
-        At most DEFAULT_BRANCH_RUNS builds, latest first, each as a dict parsed from the
+        At most DEFAULT_BRANCH_SEARCHED_RUNS builds, latest first, each as a dict parsed from the
         Azure DevOps API's JSON, with keys such as "id", "sourceVersion", and "queueTime".
         A build of a pull request is not a build of the pull request's base branch.
     """
@@ -9132,7 +9543,7 @@ def azure_branch_builds(builds: str, definition: int, branch: str) -> tuple[dict
             "branchName": f"refs/heads/{branch}",
             "statusFilter": "completed",
             "queryOrder": "queueTimeDescending",
-            "$top": DEFAULT_BRANCH_RUNS,
+            "$top": DEFAULT_BRANCH_SEARCHED_RUNS,
             "api-version": "7.1",
         }
     )
@@ -9156,10 +9567,10 @@ def azure_build_records(api: str) -> list[dict[str, Any]]:
     return timeline.get("records") or []
 
 
-def azure_default_branch_job_result(
+def azure_default_branch_job_results(
     builds: str, build_json: dict[str, Any], job: str, failure: ReportedFailure
-) -> str | None:
-    """Return the line that compares `failure` to the results of `job` on the default branch.
+) -> list[str]:
+    """Return the lines that compare `failure` to the results of `job` on the default branch.
 
     The results are those of azure_branch_job_results for the default branch of the
     repository of `build_json`.
@@ -9176,26 +9587,36 @@ def azure_default_branch_job_result(
         failure: how the job failed in the build.
 
     Returns:
-        The line, as compared_results_line returns it; or None if there is no such result
-        or if the build's repository is not on GitHub.
+        The lines, as compared_results_lines returns them; or an empty list if the
+        build's repository is not on GitHub.
     """
     repository = build_json.get("repository") or {}
     definition = build_json["definition"].get("id")
     if repository.get("type") != "GitHub" or definition is None:
-        return None
+        return []
     branch = gha_default_branch(repository["id"])
-    return compared_results_line(
-        branch, job, azure_branch_job_results(builds, build_json, branch, job, failure)
+    return compared_results_lines(
+        repository["id"],
+        branch,
+        job,
+        build_json.get("sourceVersion"),
+        functools.partial(azure_branch_job_results, builds, build_json, branch, job, failure),
     )
 
 
 def azure_branch_job_results(
-    builds: str, build_json: dict[str, Any], branch: str, job: str, failure: ReportedFailure
+    builds: str,
+    build_json: dict[str, Any],
+    branch: str,
+    job: str,
+    failure: ReportedFailure,
+    commit: str | None = None,
 ) -> Iterator[BranchJobResult]:
-    """Yield the results of the jobs named `job` in the latest builds of `branch`.
+    """Yield the results of the jobs named `job` in builds of `branch`.
 
     The builds are those that azure_branch_builds returns for the pipeline of
-    `build_json`, other than `build_json` itself.  This omits a job that failed
+    `build_json`, other than `build_json` itself:  the ones of `commit`, or if `commit` is
+    None, the latest DEFAULT_BRANCH_RUNS ones.  This omits a job that failed
     transiently or that neither succeeded nor failed, as azure_job_failed determines.
     This reads a build only when the caller reaches it.
 
@@ -9204,17 +9625,19 @@ def azure_branch_job_results(
     Args:
         builds: the URL of the builds of the project of `build_json`, as for
             azure_branch_builds.
-        build_json: a build, as for azure_default_branch_job_result.
+        build_json: a build, as for azure_default_branch_job_results.
         branch: a branch of the repository of `build_json`, such as "master".
         job: the name of a job of the build, such as "systemTest_jdk25".
         failure: how the job failed in the build.
+        commit: the full hash of a commit of `branch`, or None.
 
     Yields:
         The results, latest first.  The outcome is "failed" if the log of the job on
         `branch` cannot be read and the errors that the job reports are not transient.
     """
-    for build in azure_branch_builds(builds, build_json["definition"]["id"], branch):
-        if build["id"] == build_json["id"]:
+    branch_builds = azure_branch_builds(builds, build_json["definition"]["id"], branch)
+    for build in branch_builds[:DEFAULT_BRANCH_RUNS] if commit is None else branch_builds:
+        if build["id"] == build_json["id"] or commit not in {None, build.get("sourceVersion")}:
             continue
         api = f"{builds}/{build['id']}"
         records = azure_build_records(api)
@@ -9577,7 +10000,7 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
         branch: a branch of the project's repository, such as "master".
 
     Returns:
-        At most DEFAULT_BRANCH_RUNS pipelines, latest first, each as a dict parsed from
+        At most DEFAULT_BRANCH_SEARCHED_RUNS pipelines, latest first, each as a dict parsed from
         the CircleCI API's JSON, with keys such as "id", "vcs", and "created_at".  A
         pipeline of a pull request from a fork is not a pipeline of the pull request's
         base branch, nor of the branch of the fork, because CircleCI calls its branch
@@ -9589,7 +10012,7 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
         f"{ci_build.CIRCLECI_API}/v2/project/{slug}/pipeline?{query}",
         ci_build.circleci_headers(),
     )
-    return tuple(page["items"][:DEFAULT_BRANCH_RUNS])
+    return tuple(page["items"][:DEFAULT_BRANCH_SEARCHED_RUNS])
 
 
 @functools.cache
@@ -9622,10 +10045,10 @@ def circleci_pipeline_jobs(pipeline: str, workflow_name: str) -> list[dict[str, 
     return list(ci_build.circleci_items(f"/v2/workflow/{workflow['id']}/job"))
 
 
-def circleci_default_branch_job_result(
-    workflow_json: dict[str, Any], job: str, failure: ReportedFailure
-) -> str | None:
-    """Return the line that compares `failure` to the results of `job` on the default branch.
+def circleci_default_branch_job_results(
+    workflow_json: dict[str, Any], job: str, tested: str | None, failure: ReportedFailure
+) -> list[str]:
+    """Return the lines that compare `failure` to the results of `job` on the default branch.
 
     The results are those of circleci_branch_job_results for the default branch of the
     repository of `workflow_json`.
@@ -9636,28 +10059,39 @@ def circleci_default_branch_job_result(
         workflow_json: a workflow, as a dict parsed from the CircleCI API's JSON, with
             keys such as "name", "project_slug", and "pipeline_id".
         job: the name of a job of the workflow, such as "systemTest-jdk25".
+        tested: the full hash of the commit that the workflow tested, or None if it is
+            unknown.
         failure: how the job failed in the workflow.
 
     Returns:
-        The line, as compared_results_line returns it; or None if there is no such result
-        or if the workflow's repository is not on GitHub.
+        The lines, as compared_results_lines returns them; or an empty list if the
+        workflow's repository is not on GitHub.
     """
     vcs, _, repo = workflow_json["project_slug"].partition("/")
     if ci_build.CIRCLECI_VCS_NAMES.get(vcs) != "github":
-        return None
+        return []
     branch = gha_default_branch(repo)
-    return compared_results_line(
-        branch, job, circleci_branch_job_results(workflow_json, branch, job, failure)
+    return compared_results_lines(
+        repo,
+        branch,
+        job,
+        tested,
+        functools.partial(circleci_branch_job_results, workflow_json, branch, job, failure),
     )
 
 
 def circleci_branch_job_results(
-    workflow_json: dict[str, Any], branch: str, job: str, failure: ReportedFailure
+    workflow_json: dict[str, Any],
+    branch: str,
+    job: str,
+    failure: ReportedFailure,
+    commit: str | None = None,
 ) -> Iterator[BranchJobResult]:
-    """Yield the results of the jobs named `job` in the latest pipelines of `branch`.
+    """Yield the results of the jobs named `job` in pipelines of `branch`.
 
     The pipelines are those that circleci_branch_pipelines returns for the project of
-    `workflow_json`, other than the pipeline of `workflow_json` itself.  This omits a job
+    `workflow_json`, other than the pipeline of `workflow_json` itself:  the ones of
+    `commit`, or if `commit` is None, the latest DEFAULT_BRANCH_RUNS ones.  This omits a job
     that failed transiently or that neither succeeded nor failed.  This reads a pipeline
     only when the caller reaches it.
 
@@ -9665,18 +10099,21 @@ def circleci_branch_job_results(
     request_util.REQUEST_ERRORS.
 
     Args:
-        workflow_json: a workflow, as for circleci_default_branch_job_result.
+        workflow_json: a workflow, as for circleci_default_branch_job_results.
         branch: a branch of the repository of `workflow_json`, such as "master".
         job: the name of a job of the workflow, such as "systemTest-jdk25".
         failure: how the job failed in the workflow.
+        commit: the full hash of a commit of `branch`, or None.
 
     Yields:
         The results, latest first.  The outcome is "failed" if the log of the job on
         `branch` cannot be read.
     """
     slug = workflow_json["project_slug"]
-    for pipeline in circleci_branch_pipelines(slug, branch):
-        if pipeline["id"] == workflow_json["pipeline_id"]:
+    pipelines = circleci_branch_pipelines(slug, branch)
+    for pipeline in pipelines[:DEFAULT_BRANCH_RUNS] if commit is None else pipelines:
+        revision = (pipeline.get("vcs") or {}).get("revision")
+        if pipeline["id"] == workflow_json["pipeline_id"] or commit not in {None, revision}:
             continue
         for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
             if j["name"] != job:
@@ -9692,11 +10129,88 @@ def circleci_branch_job_results(
                 else:
                     outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
             if outcome is not None:
-                yield BranchJobResult(
-                    outcome,
-                    (pipeline.get("vcs") or {}).get("revision") or "",
-                    pipeline.get("created_at") or "",
-                )
+                yield BranchJobResult(outcome, revision or "", pipeline.get("created_at") or "")
+
+
+def circleci_not_run_failure_lines(
+    workflow_json: dict[str, Any], jobs: list[dict[str, Any]]
+) -> list[str]:
+    """Return lines that name the jobs that did not run and that fail on the default branch.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_results.
+        jobs: the jobs of the workflow, as for circleci_not_run_lines.
+
+    Returns:
+        For each job of `jobs` that did not run, in the order of `jobs`, the line that
+        circleci_latest_failure_line returns for the default branch, if any.  Omits each
+        line that needs a request to GitHub or CircleCI that fails.  An empty list if the
+        workflow's repository is not on GitHub.
+    """
+    names = [job["name"] for job in jobs if job["status"] == "not_run"]
+    vcs, _, repo = workflow_json["project_slug"].partition("/")
+    if not names or ci_build.CIRCLECI_VCS_NAMES.get(vcs) != "github":
+        return []
+    lines = []
+    for name in names:
+        try:
+            line = circleci_latest_failure_line(workflow_json, gha_default_branch(repo), name)
+        except request_util.REQUEST_ERRORS:
+            continue
+        if line is not None:
+            lines.append(line)
+    return lines
+
+
+def circleci_latest_failure_line(
+    workflow_json: dict[str, Any], branch: str, job: str
+) -> str | None:
+    """Return the line that says that the latest result of `job` on `branch` is a failure.
+
+    The latest result is that of the latest job named `job` that succeeded, or that failed
+    for a reason that is not transient, in the latest DEFAULT_BRANCH_RUNS pipelines that
+    circleci_branch_pipelines returns for the project of `workflow_json`.
+
+    If GitHub or CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS,
+    except that if only the log of the failed job cannot be read, the line omits the
+    error.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_results.
+        branch: a branch of the repository of `workflow_json`, such as "master".
+        job: the name of a job of the workflow, such as "plume_lib_jdk25".
+
+    Returns:
+        The line, as BranchJobResult.latest_line returns it, followed by the error that the
+        job's log shows, if any, as in "on master, the latest plume_lib_jdk25 failed
+        (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol";
+        or None if the latest result is a success or if there is no result.
+    """
+    slug = workflow_json["project_slug"]
+    for pipeline in circleci_branch_pipelines(slug, branch)[:DEFAULT_BRANCH_RUNS]:
+        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
+            if j["name"] != job:
+                continue
+            if j["status"] == "success":
+                return None
+            if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
+                continue
+            suffix = ""
+            try:
+                examination = examine_log(circleci_job_output(slug, j["job_number"]).log)
+            except request_util.REQUEST_ERRORS:
+                pass
+            else:
+                if examination.transient is not None:
+                    continue
+                suffix = examination.not_transient_suffix()
+            result = BranchJobResult(
+                "timed out" if j["status"] == "timedout" else "failed",
+                (pipeline.get("vcs") or {}).get("revision") or "",
+                pipeline.get("created_at") or "",
+            )
+            return result.latest_line(branch, job) + suffix
+    return None
 
 
 def circleci_earlier_runs(
@@ -10195,13 +10709,17 @@ def gha_default_branch_runs(repo: str, workflow: int) -> tuple[dict[str, Any], .
         workflow: the id of a workflow of the repository, as for gha_reference_runs.
 
     Returns:
-        At most DEFAULT_BRANCH_RUNS runs, latest first, each as a dict parsed from the
-        GitHub API's JSON, with keys such as "id", "event", "head_sha", and
+        At most DEFAULT_BRANCH_SEARCHED_RUNS runs, latest first, each as a dict parsed from
+        the GitHub API's JSON, with keys such as "id", "event", "head_sha", and
         "created_at".  A run can be of a pull request whose head branch, in a fork, has
         the name of the default branch.
     """
     query = urllib.parse.urlencode(
-        {"branch": gha_default_branch(repo), "status": "completed", "per_page": DEFAULT_BRANCH_RUNS}
+        {
+            "branch": gha_default_branch(repo),
+            "status": "completed",
+            "per_page": DEFAULT_BRANCH_SEARCHED_RUNS,
+        }
     )
     runs = request_util.gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?{query}")
     return tuple(runs["workflow_runs"])
@@ -10279,49 +10797,198 @@ def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResu
     return line
 
 
-def gha_default_branch_job_result(repo: str, run_json: dict[str, Any], job: str) -> str | None:
-    """Return the line that describes the latest result of `job` on the default branch.
+@functools.cache
+def newest_contained_commit(repo: str, branch: str, commit: str) -> str:
+    """Return the newest commit of `branch` that `commit` contains.
 
-    The result is that of the latest job named `job` that succeeded or failed, in the
-    runs that gha_default_branch_runs returns for the workflow of `run_json`, other than
-    `run_json` itself, that tested a commit of the default branch of `repo` itself:  each
-    such run is for an event of GITHUB_EVENTS_BUILDING_HEAD, and its head repository is
-    `repo`.  A job that also fails on the default branch probably does not fail because
-    of the change that `run_json` tested.
+    If `gh` fails, as when `commit` and `branch` have no common commit, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        branch: a branch of the repository, such as "master".
+        commit: the full hash of a commit of the repository or of a fork of it.  It can be
+            the merge commit that GitHub makes for a pull request.
+
+    Returns:
+        The full hash of the commit, which is the merge base of `branch` and `commit`.
+    """
+    # The response also lists the commits of `commit` that `branch` lacks, one per page.
+    path = f"repos/{repo}/compare/{urllib.parse.quote(branch)}...{commit}?per_page=1"
+    return request_util.gh_api(path)["merge_base_commit"]["sha"]
+
+
+def compared_results_lines(
+    repo: str,
+    branch: str,
+    job: str,
+    tested: str | None,
+    get_results: Callable[[str | None], Iterator[BranchJobResult]],
+    get_merged_base: Callable[[], str | None] | None = None,
+) -> list[str]:
+    """Return the lines that say whether a failure of `job` also occurs on `branch`.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        branch: the default branch of the repository, such as "master".
+        job: the name of a job that failed in a build of another commit, such as
+            "systemTest_jdk25".
+        tested: the full hash of the commit that the failed job tested, or of the head
+            commit that the job merged into the commit that `get_merged_base` returns, or
+            None if it is unknown.
+        get_results: a function that returns the results of the jobs named `job` on
+            `branch`, latest first, as for compared_results_line.  If its argument is a
+            commit, they are the results at that commit; if it is None, they are the
+            latest results.
+        get_merged_base: a function of no arguments that returns the full hash of the
+            commit into which the job merged `tested`, or None if it cannot tell which
+            commit; or None if the job tested `tested` itself.
+
+    Returns:
+        The line that compared_results_line returns for the latest results, if any.  Then,
+        if `job` succeeded or failed at the newest commit of `branch` that the tested
+        commit contains, and the first line does not name that commit, and that commit is
+        not the tested commit, a line that gives the latest such result, as in "on master,
+        systemTest_jdk25 failed the same way at commit 6acf662bd (2026-12-19), the newest
+        commit of master that the tested commit contains".  This omits the latter line if
+        it cannot read that commit or its results, or if the job merged `tested` into a
+        commit that is unknown or that is not on `branch`.
+    """
+    latest_line = compared_results_line(branch, job, get_results(None))
+    lines = [] if latest_line is None else [latest_line]
+    if tested is None:
+        return lines
+    merged_base = None
+    if get_merged_base is not None:
+        merged_base = get_merged_base()
+        if merged_base is None:
+            return lines
+    try:
+        commit = newest_contained_commit(repo, branch, merged_base or tested)
+        # If the job merged `tested` into a commit of `branch`, then that commit is the
+        # newest one of `branch` that the merge contains.  If it merged `tested` into a
+        # commit of another branch, then `tested` might contain a newer commit of `branch`.
+        eligible = commit != tested if merged_base is None else commit == merged_base
+        short_commit = commit[:SHORT_SHA_LENGTH]
+        if eligible and not any(f"commit {short_commit}" in line for line in lines):
+            result = next(get_results(commit), None)
+            if result is not None:
+                lines.append(
+                    f"on {branch}, {job} {result.outcome} at commit {short_commit}"
+                    f" ({result.created[:10]}), the newest commit of {branch} that the tested"
+                    " commit contains"
+                )
+    except request_util.REQUEST_ERRORS:
+        # The latest result is still known.
+        pass
+    return lines
+
+
+def gha_default_branch_job_results(
+    repo: str,
+    run_json: dict[str, Any],
+    job: str,
+    tested: str | None,
+    get_merged_base: Callable[[], str | None] | None,
+    failure: ReportedFailure,
+) -> list[str]:
+    """Return the lines that compare `failure` to the results of `job` on the default branch.
+
+    The results are those of gha_branch_job_results.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
         run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
-        job: the name of a job, of the run, that did not fail transiently, such as
-            "plume_lib_jdk25".
+        job: the name of a job of the run, such as "plume_lib_jdk25".
+        tested: the full hash of the commit that the run tested, or of the head commit
+            that the run merged into the commit that `get_merged_base` returns, or None if
+            it is unknown.
+        get_merged_base: a function that returns the commit into which the run merged
+            `tested`, or None, as for compared_results_lines.
+        failure: how the job failed in the run.
 
     Returns:
-        "on BRANCH, the latest JOB succeeded (commit SHA, DATE)", or "failed" or "timed
-        out" in place of "succeeded", as in "on master, the latest plume_lib_jdk25
-        succeeded (commit 57e7305c6, 2026-12-12)", where SHA is the abbreviated commit
-        that the job's run tested and DATE is the day on which the run was created;
-        or None if no such job exists or if `gh` fails.
+        The lines, as compared_results_lines returns them.
     """
-    try:
-        branch = gha_default_branch(repo)
-        for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
-            if (
-                run["id"] == run_json["id"]
-                or run.get("event") not in GITHUB_EVENTS_BUILDING_HEAD
-                or (run.get("head_repository") or {}).get("full_name") != repo
-            ):
+    return compared_results_lines(
+        repo,
+        gha_default_branch(repo),
+        job,
+        tested,
+        functools.partial(gha_branch_job_results, repo, run_json, job, failure),
+        get_merged_base,
+    )
+
+
+def gha_branch_job_results(
+    repo: str,
+    run_json: dict[str, Any],
+    job: str,
+    failure: ReportedFailure,
+    commit: str | None = None,
+) -> Iterator[BranchJobResult]:
+    """Yield the results of the jobs named `job` in runs of the default branch.
+
+    The runs are those that gha_default_branch_runs returns for the workflow of
+    `run_json`:  the ones of `commit`, or if `commit` is None, the latest
+    DEFAULT_BRANCH_RUNS ones.  This omits `run_json` itself and each run that did not test
+    a commit of the default branch of `repo` itself:  a run that did is for an event of
+    GITHUB_EVENTS_BUILDING_HEAD, and its head repository is `repo`.  This also omits a job
+    that failed transiently or that neither succeeded nor failed.  A job that GitHub
+    cancelled because it ran longer than its time limit failed; this omits every other
+    cancelled job, including one whose annotations cannot be read.  This reads a run only
+    when the caller reaches it.
+
+    If `gh` cannot read the runs or their jobs, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run_json: a workflow run of the repository, as for gha_default_branch_job_results.
+        job: the name of a job of the run, such as "plume_lib_jdk25".
+        failure: how the job failed in the run.
+        commit: the full hash of a commit of the default branch, or None.
+
+    Yields:
+        The results, latest first.  The outcome is "failed" if the log of the job on the
+        default branch cannot be read and the job did not run longer than its time limit.
+    """
+    runs = gha_default_branch_runs(repo, run_json["workflow_id"])
+    for run in runs[:DEFAULT_BRANCH_RUNS] if commit is None else runs:
+        if (
+            run["id"] == run_json["id"]
+            or commit not in {None, run.get("head_sha")}
+            or run.get("event") not in GITHUB_EVENTS_BUILDING_HEAD
+            or (run.get("head_repository") or {}).get("full_name") != repo
+        ):
+            continue
+        for j in gha_finished_run_jobs(repo, run["id"]):
+            if j["name"] != job:
                 continue
-            for j in gha_finished_run_jobs(repo, run["id"]):
-                if j["name"] == job and j.get("conclusion") in {"success", *GITHUB_FAILED}:
-                    result = {"success": "succeeded", "failure": "failed"}.get(
-                        j["conclusion"], "timed out"
-                    )
-                    return BranchJobResult(
-                        result, run.get("head_sha", ""), run.get("created_at", "")
-                    ).latest_line(branch, job)
-    except request_util.REQUEST_ERRORS:
-        return None
-    return None
+            outcome = None
+            if j.get("conclusion") == "success":
+                outcome = "succeeded"
+            elif j.get("conclusion") in {*GITHUB_FAILED, GITHUB_CANCELLED}:
+                try:
+                    annotations = gha_failure_annotations(repo, j["id"])
+                except request_util.REQUEST_ERRORS:
+                    annotations = None
+                # As in gha_rerun_failed, GitHub reports a job that ran longer than its time
+                # limit as timed out, or as cancelled with an annotation that says so.
+                timed_out = j["conclusion"] == "timed_out" or (
+                    j["conclusion"] == GITHUB_CANCELLED
+                    and any(JOB_TIMEOUT_RE.search(a) for a in annotations or [])
+                )
+                if j["conclusion"] == GITHUB_CANCELLED and not timed_out:
+                    continue
+                log = gha_job_log(gha_log_failed(repo, run["id"], j["id"]).text, annotations)
+                outcome = failure.compared_outcome(log.text, timed_out=timed_out)
+                if outcome is not None and not (log.read or timed_out):
+                    outcome = "failed"
+            if outcome is not None:
+                yield BranchJobResult(outcome, run.get("head_sha", ""), run.get("created_at", ""))
 
 
 @functools.cache
@@ -10972,6 +11639,17 @@ def main() -> int:
         help="exit with status 6 if a branch has no pull request",
     )
     parser.add_argument(
+        "--exit-7-if-outage",
+        action="store_true",
+        help="exit with status 7 if a job was not rerun because of a service outage",
+    )
+    parser.add_argument(
+        "--after-outage",
+        action="store_true",
+        help="rerun even a job that failed because of a service outage; use this after the"
+        " outage ends",
+    )
+    parser.add_argument(
         "--failed-steps-file",
         metavar="FILE",
         help="write to FILE, as JSON, the failed steps of each job that did not fail"
@@ -11006,6 +11684,7 @@ def main() -> int:
         args.stop_if_not_transient,
         records_failed_steps=args.failed_steps_file is not None,
         verbose=args.verbose,
+        after_outage=args.after_outage,
     )
     try:
         if not args.args:
@@ -11027,6 +11706,8 @@ def main() -> int:
         return 5
     if args.exit_6_if_no_pr and rerunner.no_pr:
         return 6
+    if args.exit_7_if_outage and rerunner.outage and not rerunner.unexamined:
+        return 7
     return rerunner.status
 
 
