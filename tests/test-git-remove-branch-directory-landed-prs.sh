@@ -225,6 +225,69 @@ FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
 run_command 'an unpushed commit after a landed pull request' 1 \
   "${work}/proj-branch-unpushed"
 check_kept 'an unpushed commit after a landed pull request' unpushed
+# Only the unpushed commit counts:  the pull request's last commit, which the
+# repository lacks until the command fetches it, holds the commit before it.
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no ' \
+  || ! printf '%s\n' "${out}" | grep -q -F -e 'and 1 more on such a branch'; then
+  fail "an unpushed commit after a landed pull request: the pull request's commit counts: ${out}"
+fi
+
+# The same, in a partial clone.  The command fetches the pull request's last
+# commit from GitHub, within a time limit, rather than letting git fetch it
+# from the promisor remote, which could prompt or hang.
+pr_head="$(make_landed_worktree partial)"
+echo "unpushed work" >> "${work}/proj-branch-partial/partial.txt"
+git -C "${work}/proj-branch-partial" commit -q -a -m "Unpushed work"
+add_promisor_remote "${host}" "${work}/promisor.log"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
+run_command 'an unpushed commit in a partial clone' 1 "${work}/proj-branch-partial"
+git -C "${host}" config --remove-section remote.promisor
+git -C "${host}" config --unset core.sshCommand
+check_kept 'an unpushed commit in a partial clone' partial
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no '; then
+  fail "an unpushed commit in a partial clone: the pull request's commit counts: ${out}"
+fi
+if [ -e "${work}/promisor.log" ]; then
+  fail "an unpushed commit in a partial clone: git contacted the promisor remote"
+fi
+
+# The same, with a git that ignores `GIT_NO_LAZY_FETCH`.
+pr_head="$(make_landed_worktree partialold)"
+echo "unpushed work" >> "${work}/proj-branch-partialold/partialold.txt"
+git -C "${work}/proj-branch-partialold" commit -q -a -m "Unpushed work"
+make_lazy_fetching_git "${work}/lazygit"
+add_promisor_remote "${host}" "${work}/promisor-old.log"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
+saved_path="${PATH}"
+PATH="${work}/lazygit:${PATH}"
+run_command 'an unpushed commit in a partial clone, old git' 1 \
+  "${work}/proj-branch-partialold"
+PATH="${saved_path}"
+git -C "${host}" config --remove-section remote.promisor
+git -C "${host}" config --unset core.sshCommand
+check_kept 'an unpushed commit in a partial clone, old git' partialold
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no '; then
+  fail "an unpushed commit in a partial clone, old git: the pull request's commit counts: ${out}"
+fi
+if [ -e "${work}/promisor-old.log" ]; then
+  fail "an unpushed commit in a partial clone, old git: git contacted the promisor remote"
+fi
+
+# The same, for a branch that holds the pull request's last commit, as a
+# branch does when its user commits to it after its pull request lands.
+pr_head="$(make_landed_worktree after)"
+git -C "${work}/proj-branch-after" pull -q --no-rebase --no-edit \
+  'https://github.com/someone/proj' "refs/pull/after/head" 2> /dev/null
+echo "later work" >> "${work}/proj-branch-after/after.txt"
+git -C "${work}/proj-branch-after" commit -q -a -m "Later work"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
+run_command 'a commit after the last commit of a landed pull request' 1 \
+  "${work}/proj-branch-after"
+check_kept 'a commit after the last commit of a landed pull request' after
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no ' \
+  || ! printf '%s\n' "${out}" | grep -q -F -e 'and 2 more on such a branch'; then
+  fail "a commit after the last commit of a landed pull request: the pull request's commits count: ${out}"
+fi
 
 # A pull request from a branch of the same name in another owner's repository
 # is someone else's.
