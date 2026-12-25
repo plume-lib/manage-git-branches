@@ -758,6 +758,9 @@ The commands are:
   If that commit added the line, rather than changing it, the line says
   "added line" instead, as in "; commit 4f1c2a7e90 (Add a test) added line
   12".
+  If the error does not name the file by its path relative to the
+  repository's top-level directory, the line gives that path too, as in
+  "last changed line 12 of src/A.java" for the error "A.java:12: error: ...".
   If that commit is one of the pull request's own commits and its author
   did not write the pull request's first commit, the line names the author
   too, as in "; commit 2273347509 (Add a test), by Jane Doe rather than by
@@ -839,6 +842,11 @@ The commands are:
   at commit 6acf662bd (2026-12-19), the newest commit of master that the
   tested commit contains", so that a reader can tell whether the pull request
   started from a broken commit.
+  For a CircleCI workflow, it also names each job that did not run because a
+  job that it requires failed, and if the latest job of the same name on the
+  default branch failed, a line says so, as in "    on master, the latest
+  plume_lib_jdk25 failed (commit a9d4aec2b, 2026-12-23)", because such a job
+  can fail even after a correct fix of the failed jobs.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
