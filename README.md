@@ -93,7 +93,8 @@ The commands are:
 
   Before pushing, it reformats the files that TO_DIR's branch changes, with
   `compile-project --format`, which runs the formatter that the buildfile
-  configures, such as `./gradlew spotlessApply`.  The files that the branch
+  configures, such as `./gradlew spotlessApply`, and the formatter hooks of
+  prek, such as `ruff-format`.  The files that the branch
   changes are those that differ from the merge base of the branch and the
   default branch of the upstream repository, chosen as for
   `git-diff-upstream`.  The formatter's changes to other files are discarded,
@@ -102,9 +103,10 @@ The commands are:
   compiles TO_DIR again, unless the compilation step is skipped, and commits
   the changes with the message "Reformat".  If that compilation fails, it
   restores the files that the reformatting changed and does not push.  If the
-  formatter fails, as when a tool that it needs is not installed, it restores
-  those files, notes the failure in the summary, and pushes without
-  reformatting.  `--noformat` skips the reformatting.
+  buildfile's formatter fails, as when a tool that it needs is not installed,
+  it restores those files, notes the failure in the summary, and pushes without
+  reformatting.  If a formatter hook of prek fails, it prints a notice and
+  keeps the changes of the other formatters.  `--noformat` skips the reformatting.
 
   Instead of directories, you can pass slugs of the form `ORG:BRANCH`, such
   as `git-push-to upstream:main myname:feature`.  Each slug names the
@@ -604,8 +606,9 @@ The commands are:
   its HEAD is the commit that the remote branch names; the remote branch is
   never deleted.
   If the user wrote each of them, and the branch landed -- one of the pull
-  requests was merged, or was closed and a merged pull request supersedes it
-  (directly or through pull requests that were closed too), or the branch's
+  requests has the commit that the remote branch names as its last commit,
+  and was merged, or was closed and a merged pull request supersedes it
+  (directly or through pull requests that were closed too); or the branch's
   changes landed anyway, as `git-outgoing --omitted` decides -- and the
   directory has no uncommitted changes to tracked files, and its HEAD is the
   commit that the remote branch names, a warning gives the commands that
@@ -614,6 +617,9 @@ The commands are:
   refuses to remove the directory.
   If the user wrote each of them, and the branch did not land, one line of a
   warning names the directory and its pull requests.
+  But if one of the pull requests was merged, or was closed and superseded by
+  a merged one, with some other last commit than the one that the remote
+  branch names, a warning describes the directory instead.
   Otherwise, a warning describes the directory, and if the branch landed, the
   warning gives the commands but `--remove` does not run them.
   The script neither deletes, nor gives the commands that delete, a branch
@@ -814,7 +820,10 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
-  For an Azure Pipelines or CircleCI job, a line gives the result of the
+  If a job failed because Gradle did not find an artifact, then the job's
+  line names the artifact, as in "; Gradle did not find
+  org.plumelib:plume-util:2.1.0-SNAPSHOT".
+  For a job that did not fail transiently, a line gives the result of the
   latest job of the same name on the repository's default branch and compares
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
   same way (commit 6acf662bd, 2026-12-19)".  If the job has succeeded there
@@ -837,10 +846,7 @@ The commands are:
   job's error names is in one of those clones, as an absolute file name such
   as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
   a line says so, as in "    error is in a file of plume-lib/plume-util at
-  31627429c, which the job cloned".  For a GitHub Actions
-  job, another line gives the result of the latest job of the same name on
-  the default branch, as in "    on master, the latest plume_lib_jdk25
-  succeeded (commit 57e7305c6, 2026-12-12)".
+  31627429c, which the job cloned".
   With `--only-if-all-transient`, it reruns nothing for a PR, BRANCH, or
   URL if some failed job of it did not fail transiently, has already been
   run the maximum number of times, or could not be examined, or if some
@@ -918,7 +924,11 @@ The commands are:
   With `--format`, it instead reformats the project with the formatter that
   the buildfile configures:  Spotless's `spotlessApply` for Gradle or
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
-  Makefile.  It does nothing if the buildfile configures none of these.
+  Makefile.  Then, if `prek` is on the `PATH`, it runs those of the hooks
+  `ruff-format`, `shfmt`, and `yamlfmt` that the project's configuration of
+  prek contains, on every file that git tracks.  If one of these hooks fails,
+  it prints a notice, but the exit status is still success.  It does nothing
+  if the project configures none of these formatters.
   The command-line arguments for the compilation can be customized, using the
   environment variables described below.
   It prints nothing unless the build fails or writes to standard error, or no
