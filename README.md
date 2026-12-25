@@ -738,8 +738,10 @@ The commands are:
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.
-  The exception is a job whose runs failed because of a server's rate limit,
+  One exception is a job whose runs failed because of a server's rate limit,
   as with HTTP status 429 (Too Many Requests), which lasts only for a while.
+  The other exception is a job whose runs failed because Gradle did not find
+  a snapshot that Maven Central's snapshot repository holds now.
   A job whose log shows that a formatting check failed or that a compiler
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
@@ -797,7 +799,9 @@ The commands are:
   org.plumelib:plume-util:2.1.0-SNAPSHOT, and Maven Central's snapshot
   repository, which deletes old snapshots, still does not hold it, a line
   says so and tells the reader to publish it.  After somebody publishes the
-  snapshot, `rerun-failed-ci` reruns the job.
+  snapshot, `rerun-failed-ci` reruns the job, unless Gradle also reported
+  another failure or the job has already been run the maximum number of
+  times (see `--max-attempts`).
   If a job that did not fail transiently has the same name as a job that it
   already reported, of another build for the same commit (as when a
   repository runs the same jobs on GitHub Actions and on CircleCI), then

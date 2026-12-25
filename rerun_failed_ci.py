@@ -249,7 +249,9 @@ conclusions:
    such a failure at once instead of rerunning the job.  If the failure shows a
    server's rate limit, as in "Received status code 429 from server: Too Many
    Requests", then the failure is probably transient anyway, because a rate limit lasts
-   only for a while.
+   only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
+   repository holds now, because somebody might have published the snapshot after the
+   runs.
  * If this command counts at least two runs and they did not all fail in the same way,
    then the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
@@ -257,10 +259,12 @@ conclusions:
 This command also does not rerun a job that failed transiently, and that has been run
 at least twice but fewer than the maximum number of times, if the job's previous run
 failed transiently in the same way, because such a failure probably recurs on every run.
-The exception is a failure that shows a server's rate limit, which this command reruns.
 This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
-runs failed in the same way", followed by why each of the two runs failed.
+runs failed in the same way", followed by why each of the two runs failed.  The
+exceptions, for which this command reruns the job, are a failure that shows a server's
+rate limit and a failure to find a snapshot that Maven Central's snapshot repository
+holds now.
 
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
@@ -351,8 +355,9 @@ still lacks the snapshot (it responds with HTTP status 404) when this command re
 it, then a line after the job's line says so, as in "    Maven Central's snapshot
 repository, which deletes old snapshots, does not hold
 org.plumelib:plume-util:2.1.0-SNAPSHOT; publish it, then rerun the job".  After somebody
-publishes the snapshot, this command reruns the job, because its failure is then
-transient, as described above.
+publishes the snapshot, the job's failure is transient, as described above, if Gradle
+reported no other failure.  Then this command reruns the job, unless the job has already
+been run the maximum number of times.
 
 If the log of a job that did not fail transiently shows that a pre-commit or prek hook
 failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
@@ -2417,18 +2422,22 @@ def missing_snapshots(lines: list[str]) -> tuple[str, ...]:
         repository now responds with status 404.  The result omits a snapshot if the
         repository cannot be reached or responds with another status, such as 429.
     """
-    result: dict[str, None] = {}
+    # Maps the location of each snapshot's metadata to the snapshot, so that this requests
+    # each location once even if many failures report it and the server cannot be reached.
+    snapshots: dict[str, str] = {}
     for block in failure_blocks(last_gradle_run(lines)):
         for i, line in enumerate(block[:-1]):
             snapshot = SNAPSHOT_NOT_FOUND_RE.fullmatch(line)
             if snapshot is None or not SEARCHED_LOCATIONS_RE.match(block[i + 1]):
                 continue
             for location in searched_locations(block[i + 2 :]):
-                if not SNAPSHOT_METADATA_RE.fullmatch(location):
-                    continue
-                with contextlib.suppress(*request_util.REQUEST_ERRORS):
-                    if head_status(location) == 404:
-                        result[snapshot[1]] = None
+                if SNAPSHOT_METADATA_RE.fullmatch(location):
+                    snapshots[location] = snapshot[1]
+    result = []
+    for location, name in snapshots.items():
+        with contextlib.suppress(*request_util.REQUEST_ERRORS):
+            if head_status(location) == 404:
+                result.append(name)
     return tuple(result)
 
 
@@ -6314,6 +6323,31 @@ def same_failure(runs: list[JobRun]) -> str | None:
     return next(iter(keys))
 
 
+def temporary_cause(line: str) -> str | None:
+    """Return the cause of the transient failure that `line` shows, if the cause is temporary.
+
+    A temporary cause can make several consecutive runs of a job fail in the same way, but
+    it does not make every later run fail.
+
+    Args:
+        line: a line that shows a transient failure, as transient_reason returns it.
+
+    Returns:
+        A description of a server's rate limit if RATE_LIMIT_RE matches `line`; a
+        description of a missing snapshot if `line` says that Maven Central's snapshot
+        repository holds a snapshot now, as in
+        "https://central.sonatype.com/.../1.0-SNAPSHOT/maven-metadata.xml exists now.";
+        otherwise None.  The latter line does not show that the repository held the
+        snapshot when the job ran, because missing_artifacts_reason requests the location
+        when this command examines the log.
+    """
+    if RATE_LIMIT_RE.search(line):
+        return "a server's rate limit, which lasts only for a while"
+    if SNAPSHOT_METADATA_RE.match(line):
+        return "a missing snapshot, which Maven Central's snapshot repository holds now"
+    return None
+
+
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
@@ -6321,10 +6355,10 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient, unless RATE_LIMIT_RE matches the line that shows the failure, in which
-    case the conclusion is that the failure is probably transient, because a rate limit
-    lasts only for a while.  If this procedure counts at least two runs and they did not
-    all fail in the same way, then the conclusion is that the job is probably flaky.
+    transient, unless temporary_cause returns a cause for the line that shows the failure,
+    in which case the conclusion is that the failure is probably transient.  If this
+    procedure counts at least two runs and they did not all fail in the same way, then the
+    conclusion is that the job is probably flaky.
     Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
@@ -6353,11 +6387,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
-    if RATE_LIMIT_RE.search(line):
+    cause = temporary_cause(line)
+    if cause:
         lines.append(
             f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
-            " the failure shows a server's rate limit, which lasts only for a while, so the"
-            " failure is probably transient."
+            f" the failure shows {cause}, so the failure is probably transient."
         )
         return lines
     pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
@@ -7169,11 +7203,10 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, and RATE_LIMIT_RE does not match `reason`
-        (because a rate limit lasts only for a while), then this prints "  JOB: not transient; its
-        last two runs failed in the same way" and the lines of recurrence_diagnosis for
-        the two runs, and it records the job as one that did not fail transiently, as
-        report_real_failure does.
+        way, as same_failure determines it, and temporary_cause returns None for `reason`,
+        then this prints "  JOB: not transient; its last two runs failed in the same way"
+        and the lines of recurrence_diagnosis for the two runs, and it records the job as
+        one that did not fail transiently, as report_real_failure does.
 
         Args:
             job: the name of a job, such as "build".
@@ -7184,11 +7217,11 @@ class Rerunner:
             attempts: how many times the job has been run, including its latest run.
 
         Returns:
-            True if the previous run failed in the same way as the latest run, and the
-            failure does not show a rate limit.
+            True if the previous run failed in the same way as the latest run, and
+            temporary_cause returns None for `reason`.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if RATE_LIMIT_RE.search(reason) or same_failure(runs) is None:
+        if temporary_cause(reason) or same_failure(runs) is None:
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1

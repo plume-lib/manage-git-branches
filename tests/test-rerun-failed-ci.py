@@ -2686,6 +2686,21 @@ class ClassifyTest(unittest.TestCase):
                 with mock.patch.object(request_util, "head", side_effect=response):
                     self.assertEqual(rerun_failed_ci.missing_snapshots(lines), expected)
 
+    def test_missing_snapshot_unreachable(self) -> None:
+        """A server that cannot be reached is asked once about a snapshot, not once per failure."""
+        lines = "\n".join([PLUME_UTIL_NOT_FOUND] * 3).splitlines()
+        rerun_failed_ci.head_status.cache_clear()
+        requested: list[str] = []
+
+        def head(url: str) -> None:
+            requested.append(url)
+            message = "timed out"
+            raise TimeoutError(message)
+
+        with mock.patch.object(request_util, "head", head):
+            self.assertEqual(rerun_failed_ci.missing_snapshots(lines), ())
+        self.assertEqual(requested, [PLUME_UTIL_METADATA])
+
     def test_missing_plugin_exists(self) -> None:
         """A log in which Gradle did not find a plugin that exists now is transient."""
         plugin_pom = (
@@ -3558,6 +3573,16 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             " probably transient.",
         )
 
+    def test_same_way_snapshot(self) -> None:
+        """Runs that failed for lack of a snapshot that exists now failed transiently."""
+        run = rerun_failed_ci.JobRun.transiently_failed(f"{PLUME_UTIL_METADATA} exists now.")
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", [run, run], first=1, suggest=True)[-1],
+            "  Each of the 2 counted runs of build failed in the same way, but the failure"
+            " shows a missing snapshot, which Maven Central's snapshot repository holds now,"
+            " so the failure is probably transient.",
+        )
+
     def test_same_way_except_digits(self) -> None:
         """Lines that differ only in their digits show the same failure."""
         for line1, line2 in [
@@ -3812,6 +3837,14 @@ class AzureTest(RerunTestCase):
         """A job whose last two attempts failed because of the same rate limit is rerun."""
         line = "Received status code 429 from server: Too Many Requests"
         self.azure_two_attempts(line, line)
+        self.assert_reruns([self.RETRY], self.BUILD)
+
+    def test_snapshot_recurring(self) -> None:
+        """A job whose last two attempts lacked the same snapshot is rerun once it exists."""
+        self.azure_two_attempts(PLUME_UTIL_NOT_FOUND, PLUME_UTIL_NOT_FOUND)
+        self.assertIn(f"\n{PLUME_UTIL_MISSING}\n", self.assert_reruns([], self.BUILD))
+        rerun_failed_ci.head_status.cache_clear()
+        self.server.urls[PLUME_UTIL_METADATA] = ""
         self.assert_reruns([self.RETRY], self.BUILD)
 
     def test_not_recurring(self) -> None:
