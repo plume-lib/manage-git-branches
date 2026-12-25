@@ -89,6 +89,32 @@ GUAVA_NOT_FOUND = (
     "     Required by:\n"
     "         project :"
 )
+# The metadata of a snapshot in Maven Central's snapshot repository, which exists while the
+# repository holds the snapshot.
+PLUME_UTIL_METADATA = (
+    "https://central.sonatype.com/repository/maven-snapshots/org/plumelib/plume-util/"
+    "2.1.0-SNAPSHOT/maven-metadata.xml"
+)
+# Gradle's report that it did not find the snapshot at PLUME_UTIL_METADATA, as in a log of a
+# Checker Framework CI job.
+PLUME_UTIL_NOT_FOUND = (
+    f"{RESOLUTION_FAILED}\n"
+    "   > Could not find org.plumelib:plume-util:2.1.0-SNAPSHOT.\n"
+    "     Searched in the following locations:\n"
+    "       - file:/root/.m2/repository/org/plumelib/plume-util/2.1.0-SNAPSHOT/maven-metadata.xml\n"
+    f"       - {PLUME_UTIL_METADATA}\n"
+    "       - https://central.sonatype.com/repository/maven-snapshots/org/plumelib/plume-util/"
+    "2.1.0-SNAPSHOT/plume-util-2.1.0-SNAPSHOT.pom\n"
+    "     Required by:\n"
+    "         root project 'merging'\n"
+    "\n"
+    "* Try:"
+)
+# The line that says that Maven Central's snapshot repository lacks that snapshot.
+PLUME_UTIL_MISSING = (
+    "    Maven Central's snapshot repository, which deletes old snapshots, does not hold"
+    " org.plumelib:plume-util:2.1.0-SNAPSHOT; publish it, then rerun the job"
+)
 # The location in Maven Central of a Maven plugin that Maven did not find.
 CLEAN_PLUGIN_JAR = (
     "https://repo.maven.apache.org/maven2/org/apache/maven/plugins/maven-clean-plugin/3.4.0/"
@@ -690,7 +716,7 @@ class RerunTestCase(unittest.TestCase):
     def setUp(self) -> None:
         """Create the FakeServer and install it in place of the real servers."""
         self.server = FakeServer()
-        rerun_failed_ci.server_serves_file.cache_clear()
+        rerun_failed_ci.head_status.cache_clear()
         # The directory in which `gh` caches logs, so that no test removes a file from the
         # real one.
         cache_dir = tempfile.mkdtemp()
@@ -1441,7 +1467,7 @@ class ClassifyTest(unittest.TestCase):
         self.addCleanup(Path(f.name).unlink)
         server = FakeServer()
         server.urls = dict.fromkeys(existing, "")
-        rerun_failed_ci.server_serves_file.cache_clear()
+        rerun_failed_ci.head_status.cache_clear()
         output = io.StringIO()
         with (
             mock.patch.object(request_util, "head", server.head),
@@ -2568,6 +2594,23 @@ class ClassifyTest(unittest.TestCase):
                 ("https://repo.maven.apache.org/maven2/com/example/foo/maven-metadata.xml",),
                 (1, ""),
             ),
+            # Maven Central's snapshot repository serves a snapshot now.
+            (
+                PLUME_UTIL_NOT_FOUND,
+                (PLUME_UTIL_METADATA,),
+                (0, f"{PLUME_UTIL_METADATA} exists now."),
+            ),
+            # Likewise, and a line that Gradle wrote to standard output interrupts the list
+            # of locations, which Gradle wrote to standard error.
+            (
+                PLUME_UTIL_NOT_FOUND.replace(
+                    f"       - {PLUME_UTIL_METADATA}\n",
+                    "\nDeprecated Gradle features were used in this build.\n"
+                    f"       - {PLUME_UTIL_METADATA}\n",
+                ),
+                (PLUME_UTIL_METADATA,),
+                (0, f"{PLUME_UTIL_METADATA} exists now."),
+            ),
             # A location that is not an http or https URL is not requested.
             (
                 (
@@ -2589,6 +2632,54 @@ class ClassifyTest(unittest.TestCase):
         ]:
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify_transience(log, existing), expected)
+
+    def test_missing_snapshot(self) -> None:
+        """A log yields each snapshot that Maven Central's snapshot repository lacks."""
+        interrupted = PLUME_UTIL_NOT_FOUND.replace(
+            f"       - {PLUME_UTIL_METADATA}\n",
+            "\nDeprecated Gradle features were used in this build.\n"
+            f"       - {PLUME_UTIL_METADATA}\n",
+        )
+        for log, missing in [
+            (PLUME_UTIL_NOT_FOUND, True),
+            (interrupted, True),
+            # Each of two builds did not find the snapshot.
+            (f"{PLUME_UTIL_NOT_FOUND}\n{PLUME_UTIL_NOT_FOUND}", True),
+            # A later build, of another project, succeeded.
+            (f"{PLUME_UTIL_NOT_FOUND}\nBUILD FAILED in 6s\nBUILD SUCCESSFUL in 43s", True),
+            # A release, rather than a snapshot, is missing.
+            (OPTIONS_NOT_FOUND, False),
+            # Gradle searched for the snapshot only in repositories that are not requested.
+            (
+                PLUME_UTIL_NOT_FOUND.replace(
+                    "https://central.sonatype.com/", "https://repo.example.com/"
+                ),
+                False,
+            ),
+        ]:
+            with self.subTest(log=log):
+                status, output = self.classify(log)
+                self.assertEqual(status, 1)
+                self.assertEqual(output.count(PLUME_UTIL_MISSING), 1 if missing else 0, output)
+
+    def test_missing_snapshot_unknown(self) -> None:
+        """No line says that a snapshot is missing if the server's answer does not show that."""
+        lines = PLUME_UTIL_NOT_FOUND.splitlines()
+        for error, expected in [
+            (404, ("org.plumelib:plume-util:2.1.0-SNAPSHOT",)),
+            (429, ()),
+            (503, ()),
+            (None, ()),
+        ]:
+            with self.subTest(error=error):
+                rerun_failed_ci.head_status.cache_clear()
+                response = (
+                    TimeoutError("timed out")
+                    if error is None
+                    else urllib.error.HTTPError(PLUME_UTIL_METADATA, error, "", Message(), None)
+                )
+                with mock.patch.object(request_util, "head", side_effect=response):
+                    self.assertEqual(rerun_failed_ci.missing_snapshots(lines), expected)
 
     def test_missing_plugin_exists(self) -> None:
         """A log in which Gradle did not find a plugin that exists now is transient."""
@@ -3065,7 +3156,7 @@ class ClassifyTest(unittest.TestCase):
 
     def test_serves_file_unreachable(self) -> None:
         """A server that could not be reached is asked again the next time."""
-        rerun_failed_ci.server_serves_file.cache_clear()
+        rerun_failed_ci.head_status.cache_clear()
         responses: list[Any] = [TimeoutError("timed out"), b""]
 
         def head(*_args: Any, **_kwargs: Any) -> None:
@@ -10131,6 +10222,17 @@ class ClonedRerunTest(RerunTestCase):
         self.assertIn(
             "    on main, the latest a timed out (commit 969696969, 2026-12-11)\n", output
         )
+
+    def test_missing_snapshot(self) -> None:
+        """A job that needs a snapshot says that it is missing, and is rerun once it exists."""
+        self.serve([])
+        self.server.gha_job(101, PLUME_UTIL_NOT_FOUND)
+        self.assertIn(f"\n{PLUME_UTIL_MISSING}\n", self.assert_reruns([], self.URL))
+        rerun_failed_ci.head_status.cache_clear()
+        self.server.urls[PLUME_UTIL_METADATA] = ""
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.URL)
+        self.assertIn(f"{PLUME_UTIL_METADATA} exists now.", output)
+        self.assertNotIn(PLUME_UTIL_MISSING, output)
 
     def test_cloned_escape_sequences(self) -> None:
         """A clone's description omits the terminal escape sequences in the job's log."""

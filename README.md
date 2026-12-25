@@ -793,6 +793,11 @@ The commands are:
   the crash report:  the compilation unit, the last visited tree and its
   line of source code, the exception, and the first stack frame in the
   Checker Framework.
+  If a job failed because Gradle did not find a snapshot, such as
+  org.plumelib:plume-util:2.1.0-SNAPSHOT, and Maven Central's snapshot
+  repository, which deletes old snapshots, still does not hold it, a line
+  says so and tells the reader to publish it.  After somebody publishes the
+  snapshot, `rerun-failed-ci` reruns the job.
   If a job that did not fail transiently has the same name as a job that it
   already reported, of another build for the same commit (as when a
   repository runs the same jobs on GitHub Actions and on CircleCI), then
