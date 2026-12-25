@@ -4837,6 +4837,25 @@ def unique_tree_path(basename: str, commit: str) -> str | None:
     return paths[0] if len(paths) == 1 else None
 
 
+def printable_path(path: str) -> str:
+    r"""Return `path` with each nonprintable character replaced by an escape sequence.
+
+    A pull request's author chooses the names of its files, and a name can contain
+    characters that control the terminal.  The result is for display only; git does not
+    recognize it as the name of the file.
+
+    Args:
+        path: the path of a file, such as "src/A.java".
+
+    Returns:
+        `path`, with a Python escape sequence, such as \x1b or \n, in place of each
+        character that str.isprintable rejects.
+    """
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in path
+    )
+
+
 class LineLastChange(NamedTuple):
     """The commit that last changed the line of a compiler's diagnostic.
 
@@ -4859,7 +4878,8 @@ class LineLastChange(NamedTuple):
             merged, caused the diagnostic.
         path: the path of the file, relative to the repository's top-level directory,
             such as "src/A.java", if the diagnostic names the file in another way, such
-            as "A.java" or "/checkout/src/A.java"; otherwise None.
+            as "A.java" or "/checkout/src/A.java"; otherwise None.  It is the name that
+            git uses, so it can contain control characters.
     """
 
     commit: str
@@ -4886,11 +4906,14 @@ class LineLastChange(NamedTuple):
             other_author is not None, then ", by ", other_author, " rather than by the
             pull request's author," follows the subject, as in "commit d3cf9464bf (Fix a
             bug), by Jane Doe rather than by the pull request's author, last changed line
-            12".  If path is not None, then " of " and path follow the line number, as in
-            "commit d3cf9464bf (Fix a bug) last changed line 12 of src/A.java".
+            12".  If path is not None, then " of " and path, as printable_path returns
+            it, follow the line number, as in "commit d3cf9464bf (Fix a bug) last changed
+            line 12 of src/A.java".
         """
         verb = "added" if self.added else "last changed"
-        line = f"line {self.line}" if self.path is None else f"line {self.line} of {self.path}"
+        line = f"line {self.line}"
+        if self.path is not None:
+            line += f" of {printable_path(self.path)}"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
@@ -5179,7 +5202,8 @@ def undone_change_line(
 
     Returns:
         "commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", where
-        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes, as in
+        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes and
+        FILE is the file's path, as printable_path returns it, as in
         "commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
         Signature Checker errors) to src/A.java"; or None if no commit undid a change, if
         `commit` is not a full commit hash, if `error` names no file, if tree_path returns
@@ -5228,7 +5252,7 @@ def undone_change_line(
                 break
             return (
                 f"commit {later[:10]} ({later_subject}) undid the change of commit"
-                f" {earlier[:10]} ({earlier_subject}) to {path}"
+                f" {earlier[:10]} ({earlier_subject}) to {printable_path(path)}"
             )
     return None
 

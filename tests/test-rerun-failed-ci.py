@@ -7456,6 +7456,29 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         with_mod = self.repo.commit("Add mod")
         self.assertIsNone(self.last_change("A.java:2: error: x", with_mod))
 
+    def test_control_characters_in_path(self) -> None:
+        """A report escapes the control characters of a path, which git uses unescaped."""
+        directory = self.repo.directory / "\x1b[2J\u00e9 \u009b"
+        directory.mkdir()
+        file = directory / "C.java"
+        file.write_text("c1\nc2\n")
+        self.repo.commit("Add C")
+        file.write_text("c1\nc2 changed\n")
+        change = self.repo.commit("Change c2")
+        error = "C.java:2: error: x"
+        escaped = "\\x1b[2J\u00e9 \\x9b/C.java"
+        self.assertEqual(
+            self.last_change(error, change),
+            f"commit {change[:10]} (Change c2) last changed line 2 of {escaped}",
+        )
+        file.write_text("c1\nc2\n")
+        undo = self.repo.commit("Undo c2")
+        self.assertEqual(
+            rerun_failed_ci.undone_change_line(error, undo, lambda: self.repo.root),
+            f"commit {undo[:10]} (Undo c2) undid the change of commit {change[:10]}"
+            f" (Change c2) to {escaped}",
+        )
+
     def test_description_with_path(self) -> None:
         """The path follows the line number, whatever else the description says."""
         change = rerun_failed_ci.LineLastChange("0" * 40, "S", 2, path="src/A.java")
