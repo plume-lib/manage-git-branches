@@ -55,7 +55,8 @@ Plugin Portal is the only location that Gradle searched for it, or if javac
 failed only because of -Werror and a Checker Framework warning that type-checking was
 too slow.  A location serves an artifact if the `gradlew-retry` script of
 plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
-as Maven Central, and serves the artifact when this command requests it.  A job's
+as Maven Central or Maven Central's snapshot repository, and serves the artifact when
+this command requests it.  A job's
 failure is also transient if the last run of Maven failed only because it did not find
 some artifacts, and each one is in a public repository where Maven did not find it, and
 that repository serves it when this command requests it, even if Gradle then failed
@@ -1514,7 +1515,15 @@ PLUGIN_PORTAL_NAME = "Gradle Central Plugin Repository"
 # Matches a location that this command requests:  one that holds one file of an artifact
 # in a public repository (Maven Central, the Gradle Plugin Portal, or Google's Maven
 # repository), such as
-# "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
+# "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom",
+# or one that holds the metadata of one snapshot version in Maven Central's snapshot
+# repository, such as
+# "https://central.sonatype.com/repository/maven-snapshots/org/plumelib/plume-util/2.1.0-SNAPSHOT/maven-metadata.xml".
+# That metadata exists if the repository holds a snapshot of that version.  The regular
+# expression does not match the other location that Gradle lists for a snapshot, such as
+# ".../2.1.0-SNAPSHOT/plume-util-2.1.0-SNAPSHOT.pom", because the repository serves no
+# file there even when it holds the snapshot:  the name of a snapshot's file contains a
+# timestamp, as in "plume-util-2.1.0-20261225.071810-1.pom".
 # It does not match a location in another repository, because the build of a pull
 # request can make Gradle list any URL, such as one of a host in the private network of
 # whoever runs this command.  Nor does it match a location of another scheme, such as
@@ -1525,6 +1534,7 @@ PLUGIN_PORTAL_NAME = "Gradle Central Plugin Repository"
 PROBED_LOCATION_RE = re.compile(
     r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
     r"/\S+\.(?:jar|module|pom)"
+    r"|https://central\.sonatype\.com/repository/maven-snapshots/\S+-SNAPSHOT/maven-metadata\.xml"
 )
 # Matches the line that starts Gradle's report of the failures of a run, as in "FAILURE:
 # Build failed with an exception." or "FAILURE: Build completed with 2 failures.".
@@ -2553,7 +2563,9 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
     artifact if `gradlew-retry` reported that it does, in a line that matches
     GRADLEW_RETRY_EXISTS_RE, or if serves_file returns True for it.  A repository such as
     Maven Central sometimes fails, for a minute or more, to serve an artifact that it
-    holds.  A plugin or an artifact that no location serves, such as a misspelled one,
+    holds.  Maven Central's snapshot repository holds no snapshot of a version between the
+    time that it deletes an old snapshot and the time that a developer publishes a new
+    one.  A plugin or an artifact that no location serves, such as a misspelled one,
     prevents a transient failure.  So does a run for which only_missing_artifacts returns
     False, such as one in which Gradle did not report that it searched the Gradle Plugin
     Portal for a plugin, or one in which Gradle also reported another failure.  Gradle
@@ -2952,7 +2964,8 @@ def maven_missing_artifacts_reason(lines: list[str]) -> str | None:
     because then Gradle failed only because a process that Gradle ran failed, and that
     process ran Maven, as when a task of type Exec runs `make`, which runs Maven.  Only a
     file that PROBED_LOCATION_RE matches is requested, so an artifact in a repository
-    that is not public prevents a transient failure.
+    that is not public prevents a transient failure.  So does a snapshot, because the
+    location that this function constructs for a snapshot is not that of its metadata.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job.

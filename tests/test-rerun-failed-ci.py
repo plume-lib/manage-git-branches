@@ -2393,7 +2393,40 @@ class ClassifyTest(unittest.TestCase):
             "     Required by:"
         )
         foo_jar = "https://repo.maven.apache.org/maven2/com/example/foo/1.0/foo-1.0.jar"
+        snapshots = "https://central.sonatype.com/repository/maven-snapshots"
+        plume_util = "org/plumelib/plume-util"
+        plume_util_metadata = f"{snapshots}/{plume_util}/2.1.0-SNAPSHOT/maven-metadata.xml"
+        plume_util_not_found = (
+            f"{RESOLUTION_FAILED}\n"
+            "   > Could not find org.plumelib:plume-util:2.1.0-SNAPSHOT.\n"
+            "     Searched in the following locations:\n"
+            f"       - file:/root/.m2/repository/{plume_util}/2.1.0-SNAPSHOT/maven-metadata.xml\n"
+            f"       - file:/root/.m2/repository/{plume_util}/2.1.0-SNAPSHOT/"
+            "plume-util-2.1.0-SNAPSHOT.pom\n"
+            f"       - {plume_util_metadata}\n"
+            f"       - {snapshots}/{plume_util}/2.1.0-SNAPSHOT/plume-util-2.1.0-SNAPSHOT.pom\n"
+            "     Required by:\n"
+            "         root project 'merging'"
+        )
         for log, existing, expected in [
+            # Maven Central's snapshot repository holds a snapshot now that it did not hold
+            # when Gradle searched for the snapshot.
+            (
+                plume_util_not_found,
+                (plume_util_metadata,),
+                (0, f"{plume_util_metadata} exists now."),
+            ),
+            # The snapshot repository still does not hold the snapshot.
+            (plume_util_not_found, (), (1, "")),
+            # The snapshot repository holds a snapshot of only another version, so the
+            # artifact's list of versions exists.
+            (
+                plume_util_not_found.replace(
+                    plume_util_metadata, f"{snapshots}/{plume_util}/maven-metadata.xml"
+                ),
+                (f"{snapshots}/{plume_util}/maven-metadata.xml",),
+                (1, ""),
+            ),
             # Maven Central serves an artifact now that it did not serve to Gradle.
             (
                 f"{RESOLUTION_FAILED}\n{spotless_not_found}",
