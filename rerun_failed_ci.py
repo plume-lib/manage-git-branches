@@ -443,7 +443,9 @@ request, which also builds a merge commit, unless the clone holds that commit.  
 command also omits the suffix if no file of the built commit's tree has the name; if the
 error names its file by a bare name that more than one file of the tree has; if the
 error names a file in a submodule, or in another repository that a GitHub Actions job
-cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer
+cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the job's log shows
+that the job cloned another repository into an absolute directory that contains the
+file, as "/tmp/plume-util" contains "/tmp/plume-util/src/A.java"; if the file has fewer
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
@@ -4574,16 +4576,17 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
         log: a log of a CI job, such as its whole log.
         file: the name of a file, such as
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
-            a compiler's diagnostic.
+            a compiler's diagnostic.  This function ignores a leading "file://".
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
         as `clones` returns it; or None if `file` is not absolute or if no
         clone's absolute directory contains it.
     """
-    if not file.startswith("/"):
+    name = file.removeprefix("file://")
+    if not name.startswith("/"):
         return None
-    name = posixpath.normpath(file)
+    name = posixpath.normpath(name)
     result = None
     for clone in clones(log):
         directory = clone.directory
@@ -6845,9 +6848,11 @@ class Rerunner:
         in the directory of one of those clones, as clone_containing determines, then a
         line follows that starts with "    error is in a file of " and gives that
         repository's description, followed by ", which the job cloned", as in "    error
-        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  Then,
-        if `get_default_branch_result` is not None and returns a line, that line
-        follows, after "    ".
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  In that
+        case, this prints neither the commit that last changed the error's line nor the
+        line of undone_change_line, because the file is not in the repository that the job
+        built.  Then, if `get_default_branch_result` is not None and returns a line, that
+        line follows, after "    ".
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -6893,7 +6898,15 @@ class Rerunner:
         if get_merged_base is not None:
             # Both error_line_last_change and test_added_line can call it.
             get_merged_base = functools.cache(get_merged_base)
-        if commit and examination.error:
+        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        # Normalizing the log removes its terminal escape sequences, which could otherwise
+        # reach the terminal through a clone's description.
+        log = normalize_log(log) if log else log
+        location = SourceLocation.from_diagnostic(examination.error) if examination.error else None
+        error_clone = clone_containing(log, location.file) if log and location else None
+        # An error in a clone is not in this repository, even if this repository has a file
+        # to which tree_path would resolve the error's file name.
+        if commit and examination.error and not error_clone:
             examination = examination._replace(
                 last_change=error_line_last_change(
                     examination.error,
@@ -6911,7 +6924,7 @@ class Rerunner:
                 test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
             )
         )
-        if commit and examination.error:
+        if commit and examination.error and not error_clone:
             undone = undone_change_line(
                 examination.error,
                 commit,
@@ -6944,19 +6957,13 @@ class Rerunner:
                 )
             if line is not None:
                 print(f"    {line}")
-        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
-        # Normalizing the log removes its terminal escape sequences, which could otherwise
-        # reach the terminal through a clone's description.
-        log = normalize_log(log) if log else log
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
-            location = (
-                SourceLocation.from_diagnostic(examination.error) if examination.error else None
-            )
-            clone = clone_containing(log, location.file) if log and location else None
-            if clone:
-                print(f"    error is in a file of {clone.description()}, which the job cloned")
+            if error_clone:
+                print(
+                    f"    error is in a file of {error_clone.description()}, which the job cloned"
+                )
             default_branch_result = (
                 get_default_branch_result() if get_default_branch_result else None
             )

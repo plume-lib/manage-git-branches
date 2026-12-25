@@ -7880,6 +7880,41 @@ class LastChangeRerunTest(RerunTestCase):
         output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
         self.assertIn(f"  a: {self.expected}", output)
 
+    def test_error_in_clone(self) -> None:
+        """A job's report names no commit or path of this repository for an error in a clone."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed\na3\n")
+        run["head_sha"] = self.repo.commit("Revert")
+        run["event"] = "push"
+        s.pr_checks["6"] = [
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+        ]  # fmt: skip
+        s.pr_bases["6"] = self.repo.root
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = "\n".join(CLONE_LINES)
+        # This repository contains src/A.java, and the job did not clone a repository into
+        # /checkout.
+        s.gha_job(101, "/checkout/src/A.java:2: error: cannot find symbol")
+        output = self.assert_reruns([], "6")
+        self.assertIn(" line 2 of src/A.java\n", output)
+        self.assertIn(" undid the change of commit ", output)
+        self.assertNotIn("error is in a file of", output)
+        for error in [
+            "/tmp/plume-util/src/A.java:2: error: cannot find symbol",
+            "e: file:///tmp/plume-util/src/A.java:2:5 Unresolved reference: foo",
+        ]:
+            with self.subTest(error=error):
+                s.gha_job(101, error)
+                output = self.assert_reruns([], "6")
+                self.assertIn(f"  a: not transient; error: {error}\n", output)
+                self.assertNotIn(" undid the change of commit ", output)
+                self.assertIn(
+                    "    error is in a file of plume-lib/plume-util at 31627429c, which the job"
+                    " cloned\n",
+                    output,
+                )
+
 
 ###########################################################################
 ### GitHub Actions
@@ -10059,6 +10094,7 @@ class ClonedRepositoriesTest(unittest.TestCase):
         for file, expected in [
             ("/tmp/plume-util/src/A.java", self.PLUME_UTIL),
             ("/tmp/plume-util/../plume-util/src/A.java", self.PLUME_UTIL),
+            ("file:///tmp/plume-util/src/A.kt", self.PLUME_UTIL),
             ("/tmp/plume-util-2/src/A.java", None),
             ("/tmp/plume-util", None),
             # The directory of the clone of typetools/jdk, "../jdk", is relative.
