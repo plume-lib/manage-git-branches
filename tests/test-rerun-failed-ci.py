@@ -99,6 +99,32 @@ GUAVA_NOT_FOUND = (
     "     Required by:\n"
     "         project :"
 )
+# The metadata of a snapshot in Maven Central's snapshot repository, which exists while the
+# repository holds the snapshot.
+PLUME_UTIL_METADATA = (
+    "https://central.sonatype.com/repository/maven-snapshots/org/plumelib/plume-util/"
+    "2.1.0-SNAPSHOT/maven-metadata.xml"
+)
+# Gradle's report that it did not find the snapshot at PLUME_UTIL_METADATA, as in a log of a
+# Checker Framework CI job.
+PLUME_UTIL_NOT_FOUND = (
+    f"{RESOLUTION_FAILED}\n"
+    "   > Could not find org.plumelib:plume-util:2.1.0-SNAPSHOT.\n"
+    "     Searched in the following locations:\n"
+    "       - file:/root/.m2/repository/org/plumelib/plume-util/2.1.0-SNAPSHOT/maven-metadata.xml\n"
+    f"       - {PLUME_UTIL_METADATA}\n"
+    "       - https://central.sonatype.com/repository/maven-snapshots/org/plumelib/plume-util/"
+    "2.1.0-SNAPSHOT/plume-util-2.1.0-SNAPSHOT.pom\n"
+    "     Required by:\n"
+    "         root project 'merging'\n"
+    "\n"
+    "* Try:"
+)
+# The line that says that Maven Central's snapshot repository lacks that snapshot.
+PLUME_UTIL_MISSING = (
+    "    Maven Central's snapshot repository, which deletes old snapshots, does not hold"
+    " org.plumelib:plume-util:2.1.0-SNAPSHOT; publish it, then rerun the job"
+)
 # The location in Maven Central of a Maven plugin that Maven did not find.
 CLEAN_PLUGIN_JAR = (
     "https://repo.maven.apache.org/maven2/org/apache/maven/plugins/maven-clean-plugin/3.4.0/"
@@ -705,7 +731,7 @@ class RerunTestCase(unittest.TestCase):
     def setUp(self) -> None:
         """Create the FakeServer and install it in place of the real servers."""
         self.server = FakeServer()
-        rerun_failed_ci.server_serves_file.cache_clear()
+        rerun_failed_ci.head_status.cache_clear()
         # The directory in which `gh` caches logs, so that no test removes a file from the
         # real one.
         cache_dir = tempfile.mkdtemp()
@@ -1457,7 +1483,7 @@ class ClassifyTest(unittest.TestCase):
         self.addCleanup(Path(f.name).unlink)
         server = FakeServer()
         server.urls = dict.fromkeys(existing, "")
-        rerun_failed_ci.server_serves_file.cache_clear()
+        rerun_failed_ci.head_status.cache_clear()
         output = io.StringIO()
         with (
             mock.patch.object(request_util, "head", server.head),
@@ -2589,6 +2615,23 @@ class ClassifyTest(unittest.TestCase):
                 ("https://repo.maven.apache.org/maven2/com/example/foo/maven-metadata.xml",),
                 (1, ""),
             ),
+            # Maven Central's snapshot repository serves a snapshot now.
+            (
+                PLUME_UTIL_NOT_FOUND,
+                (PLUME_UTIL_METADATA,),
+                (0, f"{PLUME_UTIL_METADATA} exists now."),
+            ),
+            # Likewise, and a line that Gradle wrote to standard output interrupts the list
+            # of locations, which Gradle wrote to standard error.
+            (
+                PLUME_UTIL_NOT_FOUND.replace(
+                    f"       - {PLUME_UTIL_METADATA}\n",
+                    "\nDeprecated Gradle features were used in this build.\n"
+                    f"       - {PLUME_UTIL_METADATA}\n",
+                ),
+                (PLUME_UTIL_METADATA,),
+                (0, f"{PLUME_UTIL_METADATA} exists now."),
+            ),
             # A location that is not an http or https URL is not requested.
             (
                 (
@@ -2610,6 +2653,69 @@ class ClassifyTest(unittest.TestCase):
         ]:
             with self.subTest(log=log, existing=existing):
                 self.assertEqual(self.classify_transience(log, existing), expected)
+
+    def test_missing_snapshot(self) -> None:
+        """A log yields each snapshot that Maven Central's snapshot repository lacks."""
+        interrupted = PLUME_UTIL_NOT_FOUND.replace(
+            f"       - {PLUME_UTIL_METADATA}\n",
+            "\nDeprecated Gradle features were used in this build.\n"
+            f"       - {PLUME_UTIL_METADATA}\n",
+        )
+        for log, missing in [
+            (PLUME_UTIL_NOT_FOUND, True),
+            (interrupted, True),
+            # Each of two builds did not find the snapshot.
+            (f"{PLUME_UTIL_NOT_FOUND}\n{PLUME_UTIL_NOT_FOUND}", True),
+            # A later build, of another project, succeeded.
+            (f"{PLUME_UTIL_NOT_FOUND}\nBUILD FAILED in 6s\nBUILD SUCCESSFUL in 43s", True),
+            # A release, rather than a snapshot, is missing.
+            (OPTIONS_NOT_FOUND, False),
+            # Gradle searched for the snapshot only in repositories that are not requested.
+            (
+                PLUME_UTIL_NOT_FOUND.replace(
+                    "https://central.sonatype.com/", "https://repo.example.com/"
+                ),
+                False,
+            ),
+        ]:
+            with self.subTest(log=log):
+                status, output = self.classify(log)
+                self.assertEqual(status, 1)
+                self.assertEqual(output.count(PLUME_UTIL_MISSING), 1 if missing else 0, output)
+
+    def test_missing_snapshot_unknown(self) -> None:
+        """No line says that a snapshot is missing if the server's answer does not show that."""
+        lines = PLUME_UTIL_NOT_FOUND.splitlines()
+        for error, expected in [
+            (404, ("org.plumelib:plume-util:2.1.0-SNAPSHOT",)),
+            (429, ()),
+            (503, ()),
+            (None, ()),
+        ]:
+            with self.subTest(error=error):
+                rerun_failed_ci.head_status.cache_clear()
+                response = (
+                    TimeoutError("timed out")
+                    if error is None
+                    else urllib.error.HTTPError(PLUME_UTIL_METADATA, error, "", Message(), None)
+                )
+                with mock.patch.object(request_util, "head", side_effect=response):
+                    self.assertEqual(rerun_failed_ci.missing_snapshots(lines), expected)
+
+    def test_missing_snapshot_unreachable(self) -> None:
+        """A server that cannot be reached is asked once about a snapshot, not once per failure."""
+        lines = "\n".join([PLUME_UTIL_NOT_FOUND] * 3).splitlines()
+        rerun_failed_ci.head_status.cache_clear()
+        requested: list[str] = []
+
+        def head(url: str) -> None:
+            requested.append(url)
+            message = "timed out"
+            raise TimeoutError(message)
+
+        with mock.patch.object(request_util, "head", head):
+            self.assertEqual(rerun_failed_ci.missing_snapshots(lines), ())
+        self.assertEqual(requested, [PLUME_UTIL_METADATA])
 
     def test_missing_plugin_exists(self) -> None:
         """A log in which Gradle did not find a plugin that exists now is transient."""
@@ -3086,7 +3192,7 @@ class ClassifyTest(unittest.TestCase):
 
     def test_serves_file_unreachable(self) -> None:
         """A server that could not be reached is asked again the next time."""
-        rerun_failed_ci.server_serves_file.cache_clear()
+        rerun_failed_ci.head_status.cache_clear()
         responses: list[Any] = [TimeoutError("timed out"), b""]
 
         def head(*_args: Any, **_kwargs: Any) -> None:
@@ -3483,6 +3589,16 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             " probably transient.",
         )
 
+    def test_same_way_snapshot(self) -> None:
+        """Runs that failed for lack of a snapshot that exists now failed transiently."""
+        run = rerun_failed_ci.JobRun.transiently_failed(f"{PLUME_UTIL_METADATA} exists now.")
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", [run, run], first=1, suggest=True)[-1],
+            "  Each of the 2 counted runs of build failed in the same way, but the failure"
+            " shows a missing snapshot, which Maven Central's snapshot repository holds now,"
+            " so the failure is probably transient.",
+        )
+
     def test_same_way_outage(self) -> None:
         """Runs that a service outage failed in the same way failed transiently."""
         runs = [rerun_failed_ci.JobRun.transiently_failed(OUTAGE)] * 2
@@ -3747,6 +3863,14 @@ class AzureTest(RerunTestCase):
         """A job whose last two attempts failed because of the same rate limit is rerun."""
         line = "Received status code 429 from server: Too Many Requests"
         self.azure_two_attempts(line, line)
+        self.assert_reruns([self.RETRY], self.BUILD)
+
+    def test_snapshot_recurring(self) -> None:
+        """A job whose last two attempts lacked the same snapshot is rerun once it exists."""
+        self.azure_two_attempts(PLUME_UTIL_NOT_FOUND, PLUME_UTIL_NOT_FOUND)
+        self.assertIn(f"\n{PLUME_UTIL_MISSING}\n", self.assert_reruns([], self.BUILD))
+        rerun_failed_ci.head_status.cache_clear()
+        self.server.urls[PLUME_UTIL_METADATA] = ""
         self.assert_reruns([self.RETRY], self.BUILD)
 
     def test_outage(self) -> None:
@@ -7406,6 +7530,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "e: src/A.java:2:5 Unresolved reference: foo",
             "e: src/A.java: (2, 5): Unresolved reference: foo",
             "[ERROR] src/A.java:[2,5] cannot find symbol",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
+        # If the error names the file by another name, the description gives its path.
+        for error in [
             "./src/A.java:2: error: cannot find symbol",
             "src\\A.java:2: error: cannot find symbol",
             # An absolute name whose prefix CI_WORKSPACE_RE does not match.
@@ -7423,7 +7552,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "/checkout/src/sub/../A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
-                self.assertEqual(self.last_change(error), expected)
+                self.assertEqual(self.last_change(error), f"{expected} of src/A.java")
         # A ".." component resolves to the file in "mod", not to the file of the same name
         # outside "mod".
         (self.repo.directory / "mod" / "src").mkdir(parents=True)
@@ -7436,7 +7565,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertEqual(
                     self.last_change(error, with_mod),
-                    f"commit {with_mod[:10]} (Add mod) added line 2",
+                    f"commit {with_mod[:10]} (Add mod) added line 2 of mod/src/A.java",
                 )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
@@ -7591,11 +7720,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         # The Checker Framework's tests of diagnostics name a file by its bare name.
         self.assertEqual(
             self.last_change("A.java:2: error: [assignment] x"),
-            f"commit {self.repo.change[:10]} (Change a2) last changed line 2",
+            f"commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java",
         )
         self.assertEqual(
             self.last_change("B.java:1: error: x"),
-            f"commit {self.repo.built[:10]} (Add B) added line 1",
+            f"commit {self.repo.built[:10]} (Add B) added line 1 of src/B.java",
         )
         for error in [
             # No file of the tree has the name.
@@ -7611,6 +7740,53 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         (self.repo.directory / "mod" / "A.java").write_text("m1\nm2\n")
         with_mod = self.repo.commit("Add mod")
         self.assertIsNone(self.last_change("A.java:2: error: x", with_mod))
+
+    def test_control_characters_in_path(self) -> None:
+        """A report escapes the control characters of a path, which git uses unescaped."""
+        directory = self.repo.directory / "\x1b[2J\u00e9 \u009b"
+        directory.mkdir()
+        file = directory / "C.java"
+        file.write_text("c1\nc2\n")
+        self.repo.commit("Add C")
+        file.write_text("c1\nc2 changed\n")
+        change = self.repo.commit("Change c2")
+        error = "C.java:2: error: x"
+        escaped = "\\x1b[2J\u00e9 \\x9b/C.java"
+        self.assertEqual(
+            self.last_change(error, change),
+            f"commit {change[:10]} (Change c2) last changed line 2 of {escaped}",
+        )
+        file.write_text("c1\nc2\n")
+        undo = self.repo.commit("Undo c2")
+        self.assertEqual(
+            rerun_failed_ci.undone_change_line(error, undo, lambda: self.repo.root),
+            f"commit {undo[:10]} (Undo c2) undid the change of commit {change[:10]}"
+            f" (Change c2) to {escaped}",
+        )
+
+    def test_description_with_path(self) -> None:
+        """The path follows the line number, whatever else the description says."""
+        change = rerun_failed_ci.LineLastChange("0" * 40, "S", 2, path="src/A.java")
+        for replacements, expected in [
+            ({}, "commit 0000000000 (S) last changed line 2 of src/A.java"),
+            ({"added": True}, "commit 0000000000 (S) added line 2 of src/A.java"),
+            (
+                {"in_base": False, "other_author": "Jane Doe"},
+                (
+                    "commit 0000000000 (S), by Jane Doe rather than by the pull request's author,"
+                    " last changed line 2 of src/A.java"
+                ),
+            ),
+            (
+                {"in_base": True},
+                (
+                    "commit 0000000000 (S), which the pull request's base branch holds, last"
+                    " changed line 2 of src/A.java, so the pull request does not change that line"
+                ),
+            ),
+        ]:
+            with self.subTest(replacements=replacements):
+                self.assertEqual(change._replace(**replacements).description(), expected)
 
     def test_merged_base(self) -> None:
         """For a merge, the description names the commit only if the merge kept the file."""
@@ -7748,7 +7924,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
 
     def test_other_repository(self) -> None:
         """The description is None if the error is in a submodule or another repository."""
-        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java"
         for error in [
             "/__w/repo/other/src/A.java:2: error: x",
             "/home/runner/work/repo/other/src/A.java:2: error: x",
@@ -8011,6 +8187,41 @@ class LastChangeRerunTest(RerunTestCase):
         s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
         output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
         self.assertIn(f"  a: {self.expected}", output)
+
+    def test_error_in_clone(self) -> None:
+        """A job's report names no commit or path of this repository for an error in a clone."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed\na3\n")
+        run["head_sha"] = self.repo.commit("Revert")
+        run["event"] = "push"
+        s.pr_checks["6"] = [
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+        ]  # fmt: skip
+        s.pr_bases["6"] = self.repo.root
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = "\n".join(CLONE_LINES)
+        # This repository contains src/A.java, and the job did not clone a repository into
+        # /checkout.
+        s.gha_job(101, "/checkout/src/A.java:2: error: cannot find symbol")
+        output = self.assert_reruns([], "6")
+        self.assertIn(" line 2 of src/A.java\n", output)
+        self.assertIn(" undid the change of commit ", output)
+        self.assertNotIn("error is in a file of", output)
+        for error in [
+            "/tmp/plume-util/src/A.java:2: error: cannot find symbol",
+            "e: file:///tmp/plume-util/src/A.java:2:5 Unresolved reference: foo",
+        ]:
+            with self.subTest(error=error):
+                s.gha_job(101, error)
+                output = self.assert_reruns([], "6")
+                self.assertIn(f"  a: not transient; error: {error}\n", output)
+                self.assertNotIn(" undid the change of commit ", output)
+                self.assertIn(
+                    "    error is in a file of plume-lib/plume-util at 31627429c, which the job"
+                    " cloned\n",
+                    output,
+                )
 
 
 ###########################################################################
@@ -10256,6 +10467,7 @@ class ClonedRepositoriesTest(unittest.TestCase):
         for file, expected in [
             ("/tmp/plume-util/src/A.java", self.PLUME_UTIL),
             ("/tmp/plume-util/../plume-util/src/A.java", self.PLUME_UTIL),
+            ("file:///tmp/plume-util/src/A.kt", self.PLUME_UTIL),
             ("/tmp/plume-util-2/src/A.java", None),
             ("/tmp/plume-util", None),
             # The directory of the clone of typetools/jdk, "../jdk", is relative.
@@ -10355,6 +10567,17 @@ class ClonedRerunTest(RerunTestCase):
             "    on main, the latest a failed in a different way (commit 969696969, 2026-12-11)\n",
             output,
         )
+
+    def test_missing_snapshot(self) -> None:
+        """A job that needs a snapshot says that it is missing, and is rerun once it exists."""
+        self.serve([])
+        self.server.gha_job(101, PLUME_UTIL_NOT_FOUND)
+        self.assertIn(f"\n{PLUME_UTIL_MISSING}\n", self.assert_reruns([], self.URL))
+        rerun_failed_ci.head_status.cache_clear()
+        self.server.urls[PLUME_UTIL_METADATA] = ""
+        output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.URL)
+        self.assertIn(f"{PLUME_UTIL_METADATA} exists now.", output)
+        self.assertNotIn(PLUME_UTIL_MISSING, output)
 
     def test_cloned_escape_sequences(self) -> None:
         """A clone's description omits the terminal escape sequences in the job's log."""
@@ -10592,6 +10815,77 @@ class DefaultBranchTest(RerunTestCase):
             ("failed", self.ERROR),
         )
         self.assert_line("    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n")
+
+    def serve_not_run(self) -> None:
+        """Serve workflow 4, whose job job40 failed, so that job job41 did not run."""
+        self.server.circleci_jobs(4, [(40, "failed"), (41, "not_run", [40])])
+        self.server.circleci_job(40, "src/C.java:3: error: ';' expected")
+
+    def not_run_output(self) -> str:
+        """Examine workflow 4, without rerunning it, and check that it names job41.
+
+        Returns:
+            The output that follows the line that says that job41 did not run.
+        """
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
+        before, not_run_line, after = output.partition(
+            "  Not run, because job40 did not succeed: job41\n"
+        )
+        self.assertTrue(not_run_line, output)
+        self.assertNotIn("the latest job41", before)
+        return after
+
+    def test_not_run_fails_on_main(self) -> None:
+        """A job that did not run, and whose latest result on main is a failure, is named."""
+        line = "    on main, the latest job41 failed (commit {}, {})" + f"; error: {self.ERROR}\n"
+        for results, commit, date in [
+            ([("failed", self.ERROR), ("succeeded", "")], "101010101", "2026-12-20"),
+            # A job on main that was cancelled, that did not run, or that failed transiently
+            # is ignored.
+            (
+                [
+                    ("canceled", ""),
+                    ("not_run", ""),
+                    ("failed", "Connection reset by peer"),
+                    ("failed", self.ERROR),
+                ],
+                "131313131",
+                "2026-12-17",
+            ),
+        ]:
+            with self.subTest(results=results):
+                self.serve_main(*results)
+                self.serve_not_run()
+                self.assertIn(line.format(commit, date), self.not_run_output())
+
+    def test_not_run_times_out_on_main(self) -> None:
+        """A job that did not run, and that ran longer than its time limit on main, is named."""
+        self.serve_main(("timedout", ""))
+        self.serve_not_run()
+        self.assertIn(
+            "    on main, the latest job41 timed out (commit 101010101, 2026-12-20)\n",
+            self.not_run_output(),
+        )
+
+    def test_not_run_succeeds_on_main(self) -> None:
+        """There is no line for a job that did not run, if its latest result is a success."""
+        for results in ([("succeeded", ""), ("failed", self.ERROR)], [("canceled", "")], []):
+            with self.subTest(results=results):
+                self.serve_main(*results)
+                self.serve_not_run()
+                self.assertNotIn("the latest job41", self.not_run_output())
+
+    def test_not_run_unreadable_on_main(self) -> None:
+        """An unreadable log omits the error, and unreadable pipelines omit the line."""
+        self.serve_main(("failed", self.ERROR))
+        self.serve_not_run()
+        del self.server.urls[f"{CIRCLECI}/v1.1/project/github/org/repo/100"]
+        self.assertIn(
+            "    on main, the latest job41 failed (commit 101010101, 2026-12-20)\n",
+            self.not_run_output(),
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
+        self.assertNotIn("the latest job41", self.not_run_output())
 
     def test_transient_or_cancelled_on_main(self) -> None:
         """A job on main that was cancelled or that failed transiently is ignored."""

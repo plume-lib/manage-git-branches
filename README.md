@@ -741,8 +741,10 @@ The commands are:
   A job whose last two runs failed transiently in the same way, such as with
   the same kind of network error, did not fail transiently, because such a
   failure probably recurs on every run.
-  The exception is a job whose runs failed because of a server's rate limit,
+  One exception is a job whose runs failed because of a server's rate limit,
   as with HTTP status 429 (Too Many Requests), which lasts only for a while.
+  The other exception is a job whose runs failed because Gradle did not find
+  a snapshot that Maven Central's snapshot repository holds now.
   If a job failed because of a service outage, as when Adoptium's API is
   offline, it reruns no job of the same build, because a rerun would fail
   too until the outage ends.  After the outage ends, use `--after-outage`,
@@ -759,6 +761,9 @@ The commands are:
   If that commit added the line, rather than changing it, the line says
   "added line" instead, as in "; commit 4f1c2a7e90 (Add a test) added line
   12".
+  If the error does not name the file by its path relative to the
+  repository's top-level directory, the line gives that path too, as in
+  "last changed line 12 of src/A.java" for the error "A.java:12: error: ...".
   If that commit is one of the pull request's own commits and its author
   did not write the pull request's first commit, the line names the author
   too, as in "; commit 2273347509 (Add a test), by Jane Doe rather than by
@@ -800,6 +805,13 @@ The commands are:
   the crash report:  the compilation unit, the last visited tree and its
   line of source code, the exception, and the first stack frame in the
   Checker Framework.
+  If a job failed because Gradle did not find a snapshot, such as
+  org.plumelib:plume-util:2.1.0-SNAPSHOT, and Maven Central's snapshot
+  repository, which deletes old snapshots, still does not hold it, a line
+  says so and tells the reader to publish it.  After somebody publishes the
+  snapshot, `rerun-failed-ci` reruns the job, unless Gradle also reported
+  another failure or the job has already been run the maximum number of
+  times (see `--max-attempts`).
   If a job that did not fail transiently has the same name as a job that it
   already reported, of another build for the same commit (as when a
   repository runs the same jobs on GitHub Actions and on CircleCI), then
@@ -840,6 +852,11 @@ The commands are:
   at commit 6acf662bd (2026-12-19), the newest commit of master that the
   tested commit contains", so that a reader can tell whether the pull request
   started from a broken commit.
+  For a CircleCI workflow, it also names each job that did not run because a
+  job that it requires failed, and if the latest job of the same name on the
+  default branch failed, a line says so, as in "    on master, the latest
+  plume_lib_jdk25 failed (commit a9d4aec2b, 2026-12-23)", because such a job
+  can fail even after a correct fix of the failed jobs.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit

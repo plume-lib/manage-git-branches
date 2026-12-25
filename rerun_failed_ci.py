@@ -56,12 +56,14 @@ Plugin Portal is the only location that Gradle searched for it, or if javac
 failed only because of -Werror and a Checker Framework warning that type-checking was
 too slow.  A location serves an artifact if the `gradlew-retry` script of
 plume-lib/plume-scripts reported that it does, or if it is in a public repository, such
-as Maven Central, and serves the artifact when this command requests it.  A job's
-failure is also transient if the last run of Maven failed only because it did not find
-some artifacts, and each one is in a public repository where Maven did not find it, and
-that repository serves it when this command requests it, even if Gradle then failed
-only because the process that ran Maven failed, as when a Gradle task runs `make`,
-which runs Maven.  If the log shows that
+as Maven Central, and serves the artifact when this command requests it.  Maven
+Central's snapshot repository serves a snapshot (an artifact such as
+org.plumelib:plume-util:2.1.0-SNAPSHOT) if it serves the snapshot's maven-metadata.xml
+file.  A job's failure is also transient if the last run of Maven failed only because it
+did not find some artifacts, and each one is in a public repository where Maven did not
+find it, and that repository serves it when this command requests it, even if Gradle
+then failed only because the process that ran Maven failed, as when a Gradle task runs
+`make`, which runs Maven.  If the log shows that
 `gradlew-retry` ran Gradle again, then only the output of the last run of Gradle is
 examined, except for the reports of `gradlew-retry` about locations that serve
 artifacts.  The log of an Azure Pipelines or GitHub Actions job also contains the errors
@@ -249,7 +251,9 @@ conclusions:
    such a failure at once instead of rerunning the job.  If the failure shows a
    server's rate limit, as in "Received status code 429 from server: Too Many
    Requests", then the failure is probably transient anyway, because a rate limit lasts
-   only for a while.
+   only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
+   repository holds now, because somebody might have published the snapshot after the
+   runs.
  * If this command counts at least two runs and they did not all fail in the same way,
    then the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
@@ -257,10 +261,12 @@ conclusions:
 This command also does not rerun a job that failed transiently, and that has been run
 at least twice but fewer than the maximum number of times, if the job's previous run
 failed transiently in the same way, because such a failure probably recurs on every run.
-The exception is a failure that shows a server's rate limit, which this command reruns.
 This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
-runs failed in the same way", followed by why each of the two runs failed.
+runs failed in the same way", followed by why each of the two runs failed.  The
+exceptions, for which this command reruns the job, are a failure that shows a server's
+rate limit and a failure to find a snapshot that Maven Central's snapshot repository
+holds now.
 
 A failure is due to a service outage if it is transient and SERVICE_OUTAGE_PATTERNS below
 lists the message that shows it, such as the web page that Adoptium's API serves while
@@ -357,6 +363,18 @@ job's line includes "; formatting check failed: hook HOOK-ID modified files", as
 failure of the job is a formatting violation, which reformatting the code fixes; the job
 can also have failed for other reasons.
 
+Maven Central's snapshot repository deletes a snapshot some time after its publication
+(after 90 days, in 2026).  Then each job that needs the snapshot fails, whatever change
+it tests, until somebody publishes the snapshot again.  So if the log of a job that did
+not fail transiently shows that Gradle did not find a snapshot there, and the repository
+still lacks the snapshot (it responds with HTTP status 404) when this command requests
+it, then a line after the job's line says so, as in "    Maven Central's snapshot
+repository, which deletes old snapshots, does not hold
+org.plumelib:plume-util:2.1.0-SNAPSHOT; publish it, then rerun the job".  After somebody
+publishes the snapshot, the job's failure is transient, as described above, if Gradle
+reported no other failure.  Then this command reruns the job, unless the job has already
+been run the maximum number of times.
+
 If the log of a job that did not fail transiently shows that a pre-commit or prek hook
 failed, in lines such as "ruff..............Failed" followed by "- hook id: ruff", then
 the job's line includes "; failed hooks: " and the id of each hook that failed, each
@@ -424,9 +442,13 @@ names, that commit's subject in parentheses, " last changed line ", and the line
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
 d3cf9464bf (Rename foo to bar) last changed line 12".  If that commit added the line,
 rather than changing a line that an earlier commit added, then " added line " replaces "
-last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  This
-command runs `git log -L` on the commit that the job built to learn which commit last
-changed the line, and whether it added the line.  The suffix tells a reader whether the
+last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  If the
+error does not name the file by its path relative to the repository's top-level
+directory, then " of " and that path follow the line number, as in "; error: A.java:12:
+error: [assignment] ...; commit d3cf9464bf (Rename foo to bar) last changed line 12 of
+src/A.java".  This command runs `git log -L` on the commit that the job built to learn
+which commit last changed the line, and whether it added the line.  The suffix tells a
+reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
@@ -455,7 +477,9 @@ request, which also builds a merge commit, unless the clone holds that commit.  
 command also omits the suffix if no file of the built commit's tree has the name; if the
 error names its file by a bare name that more than one file of the tree has; if the
 error names a file in a submodule, or in another repository that a GitHub Actions job
-cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer
+cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the job's log shows
+that the job cloned another repository into an absolute directory that contains the
+file, as "/tmp/plume-util" contains "/tmp/plume-util/src/A.java"; if the file has fewer
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
@@ -677,7 +701,13 @@ by the names of the jobs that did not run, as in "  Not run, because systemTest-
 did not succeed: systemTest-jdk11, systemTest-jdk17", or "  Not run: " and their names
 if they require no failed or cancelled job.  It prints no such line for a URL of a
 CircleCI job, nor when it reruns the workflow from its failed jobs, which also runs the
-jobs that did not run.
+jobs that did not run.  A job that did not run can already fail on the default branch,
+and then it can fail even after a correct fix of the failed jobs.  So, if the project's
+repository is on GitHub, then after those lines, a line follows for each job that did not
+run and whose latest result on the default branch is a failure, among the latest
+DEFAULT_BRANCH_RUNS pipelines there, as in "    on master, the latest plume_lib_jdk25
+failed (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".
+As above, this ignores a job that failed transiently.
 
 A repository can run the same jobs on several CI services, such as GitHub Actions and
 CircleCI, and a change that breaks the code makes the job of the same name fail on each.
@@ -844,17 +874,17 @@ artifact that it did not find.  It reads each LOG-FILE (or standard input), and 
 one that shows a transient failure, it prints the line that shows it.  For each one that
 shows no transient failure but shows that a formatting check failed, that a pre-commit
 or prek hook failed, that a compiler reported an error, that `ci-lint-diff` printed a
-compiler's warning, that the Checker Framework crashed, or that a Gradle build failed,
-it prints "not transient" and the suffixes "; formatting check failed: ",
-"; failed hooks: ", "; error: ", "; ci-lint-diff reported it, from the diagnostics in ",
-"; Checker Framework crashed: ", "; Gradle task "
-(or "; Gradle build failed: "), and "; failed tests: " that are described above,
-as in "not transient; error: src/A.java:12: error: cannot find symbol", followed by the
-lines that name the first test failures, which are described above.  It does not
-recognize a run that its concurrency group cancelled, because that requires asking
-GitHub about newer runs.  It omits the "; commit " suffix, because a log file does not
-show which commit its job built.  The exit status is 0 if every LOG-FILE shows a
-transient failure, and 1 otherwise.
+compiler's warning, that the Checker Framework crashed, that a Gradle build failed, or
+that Maven Central's snapshot repository lacks a snapshot, it prints "not transient" and
+the suffixes "; formatting check failed: ", "; failed hooks: ", "; error: ",
+"; ci-lint-diff reported it, from the diagnostics in ", "; Checker Framework crashed: ",
+"; Gradle task " (or "; Gradle build failed: "), and "; failed tests: " that are described
+above, as in "not transient; error: src/A.java:12: error: cannot find symbol", followed
+by the lines that name the missing snapshots and the first test failures, which are
+described above.  It does not recognize a run that its concurrency group cancelled,
+because that requires asking GitHub about newer runs.  It omits the "; commit " suffix,
+because a log file does not show which commit its job built.  The exit status is 0 if
+every LOG-FILE shows a transient failure, and 1 otherwise.
 
 This command requires `gh` 2.97.0 or later, authenticated to GitHub.  Rerunning an
 Azure Pipelines build or a CircleCI job requires credentials, as described in
@@ -1354,7 +1384,8 @@ GITHUB_REPOSITORY_URL_RE = re.compile(
 # How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
 # pipelines on the default branch gha_default_branch_job_results,
 # azure_default_branch_job_results, and circleci_default_branch_job_results search for the
-# latest job of the same name as a failed job.
+# latest job of the same name as a failed job.  circleci_latest_failure_line searches the
+# same CircleCI pipelines for the latest job of the same name as a job that did not run.
 DEFAULT_BRANCH_RUNS = 5
 # How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
 # pipelines on the default branch gha_default_branch_job_results,
@@ -1539,6 +1570,24 @@ PROBED_LOCATION_RE = re.compile(
     r"https://(?:dl\.google\.com|plugins\.gradle\.org|repo\.maven\.apache\.org|repo1\.maven\.org)"
     r"/\S+\.(?:jar|module|pom)"
 )
+# Matches the location of the metadata of a snapshot in Maven Central's snapshot
+# repository, such as
+# "https://central.sonatype.com/repository/maven-snapshots/org/example/x/1.0-SNAPSHOT/maven-metadata.xml".
+# The location exists if and only if the repository holds that snapshot.  This command
+# requests such a location, too.  The location "x-1.0-SNAPSHOT.pom" that Gradle also lists
+# does not exist even then, because the names of a snapshot's files in the repository
+# contain a timestamp.
+SNAPSHOT_METADATA_RE = re.compile(
+    r"https://central\.sonatype\.com/repository/maven-snapshots"
+    r"/[\w.+/-]+-SNAPSHOT/maven-metadata\.xml"
+)
+# Matches the line in which Gradle reports a snapshot that it did not find, such as "> Could
+# not find org.example:x:1.0-SNAPSHOT.".  Group 1 is the snapshot, such as
+# "org.example:x:1.0-SNAPSHOT".
+SNAPSHOT_NOT_FOUND_RE = re.compile(r"\s*> Could not find ([\w.-]+:[\w.-]+:[\w.+-]+-SNAPSHOT)\.\s*")
+# Matches the line that starts Gradle's list of what requires an artifact that it did not
+# find.  The list follows the list of the locations where Gradle searched for the artifact.
+REQUIRED_BY_RE = re.compile(r"\s*Required by:\s*")
 # Matches the line that starts Gradle's report of the failures of a run, as in "FAILURE:
 # Build failed with an exception." or "FAILURE: Build completed with 2 failures.".
 GRADLE_REPORT_RE = re.compile(r"FAILURE: Build (?:failed|completed)\b")
@@ -2360,16 +2409,28 @@ def examined_lines(log: str, traces: bool = False) -> list[str]:
 
 
 def searched_locations(lines: list[str]) -> list[str]:
-    """Return the locations that the given lines start with.
+    """Return the locations in the list that the given lines start with.
+
+    Gradle writes the list to standard error, so a line that Gradle writes to standard
+    output, such as "Deprecated Gradle features were used in this build, ...", can
+    interrupt the list in a log that holds both.
 
     Args:
         lines: the lines of a log that follow a "Searched in the following locations:"
             line.
 
     Returns:
-        The locations, each a URL, in the lines before the first line that is not a
-        location.
+        The locations, each a URL.  If a line that matches REQUIRED_BY_RE ends the list,
+        that is, if it precedes every line that matches CAUSE_LINE_RE or
+        GRADLE_SECTION_RE, then they are all the locations before that line.  Otherwise,
+        they are the locations before the first line that is not a location.
     """
+    for i, line in enumerate(lines):
+        if REQUIRED_BY_RE.fullmatch(line):
+            matches = [SEARCHED_LOCATION_RE.match(earlier) for earlier in lines[:i]]
+            return [match[1] or match[2] for match in matches if match]
+        if CAUSE_LINE_RE.match(line) or GRADLE_SECTION_RE.match(line):
+            break
     locations = []
     for line in lines:
         match = SEARCHED_LOCATION_RE.match(line)
@@ -2396,14 +2457,14 @@ def serves_file(url: str) -> bool:
         be reached.
     """
     try:
-        return server_serves_file(url)
+        return head_status(url) < 400
     except request_util.REQUEST_ERRORS:
         return False
 
 
 @functools.cache
-def server_serves_file(url: str) -> bool:
-    """Return True if the server of the given URL serves the file at it.
+def head_status(url: str) -> int:
+    """Return the HTTP status with which the server responds to a HEAD request of `url`.
 
     The result for each URL is computed once per process.  If the server cannot be
     reached, as for a timeout, the exception in request_util.REQUEST_ERRORS that
@@ -2415,15 +2476,54 @@ def server_serves_file(url: str) -> bool:
             "https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/1.7.36/slf4j-api-1.7.36.pom".
 
     Returns:
-        True if the server responds to a HEAD request of the URL with a successful status,
-        after following redirects; False if it responds with an error status.
+        The error status, such as 404, if the server responds with one after redirects are
+        followed; otherwise 200.
     """
     try:
         request_util.head(url)
     except urllib.error.HTTPError as e:
         e.close()
-        return False
-    return True
+        return e.code
+    return 200
+
+
+def missing_snapshots(lines: list[str]) -> tuple[str, ...]:
+    """Return the snapshots that Gradle needed but Maven Central's snapshot repository lacks.
+
+    A snapshot is an artifact whose version ends with "-SNAPSHOT".  The repository deletes a
+    snapshot some time after its publication (after 90 days, in 2026).  Then each job that
+    needs the snapshot fails, whatever change it tests, until somebody publishes the
+    snapshot again.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The snapshots, each once and in the order of the log, such as
+        ("org.plumelib:plume-util:2.1.0-SNAPSHOT",).  Each is a snapshot that a failure in
+        the last run of Gradle, as last_gradle_run returns it, reports that Gradle did not
+        find after it searched Maven Central's snapshot repository, and for which that
+        repository now responds with status 404.  The result omits a snapshot if the
+        repository cannot be reached or responds with another status, such as 429.
+    """
+    # Maps the location of each snapshot's metadata to the snapshot, so that this requests
+    # each location once even if many failures report it and the server cannot be reached.
+    snapshots: dict[str, str] = {}
+    for block in failure_blocks(last_gradle_run(lines)):
+        for i, line in enumerate(block[:-1]):
+            snapshot = SNAPSHOT_NOT_FOUND_RE.fullmatch(line)
+            if snapshot is None or not SEARCHED_LOCATIONS_RE.match(block[i + 1]):
+                continue
+            for location in searched_locations(block[i + 2 :]):
+                if SNAPSHOT_METADATA_RE.fullmatch(location):
+                    snapshots[location] = snapshot[1]
+    result = []
+    for location, name in snapshots.items():
+        with contextlib.suppress(*request_util.REQUEST_ERRORS):
+            if head_status(location) == 404:
+                result.append(name)
+    return tuple(result)
 
 
 def failure_blocks(last_run: list[str]) -> list[list[str]]:
@@ -2579,8 +2679,8 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
     such as "2.+", even if a location that Gradle lists for it, such as maven-metadata.xml
     or the .pom of a version that a rule rejected, exists.  The locations are requested
     only for an artifact for which `gradlew-retry` reported no location, and only those
-    that PROBED_LOCATION_RE matches.  So an artifact that Gradle searched for only in a
-    repository that is not public prevents a transient failure.
+    that PROBED_LOCATION_RE or SNAPSHOT_METADATA_RE matches.  So an artifact that Gradle
+    searched for only in a repository that is not public prevents a transient failure.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job.
@@ -2643,7 +2743,10 @@ def missing_artifacts_reason(lines: list[str], last_run: list[str]) -> str | Non
                     (
                         loc
                         for loc in locations
-                        if PROBED_LOCATION_RE.fullmatch(loc) and serves_file(loc)
+                        if (
+                            PROBED_LOCATION_RE.fullmatch(loc) or SNAPSHOT_METADATA_RE.fullmatch(loc)
+                        )
+                        and serves_file(loc)
                     ),
                     None,
                 )
@@ -4266,6 +4369,9 @@ class LogExamination(NamedTuple):
             checking the files of a test, as javac_error_hiding_diagnostics returns it,
             or None if test_failure is None or if javac_error_hiding_diagnostics returns
             None.
+        missing_snapshots: the snapshots that Maven Central's snapshot repository lacks,
+            as the function missing_snapshots returns them, or () if transient is not
+            None.
     """
 
     transient: str | None
@@ -4284,6 +4390,15 @@ class LogExamination(NamedTuple):
     hidden_failures: str | None = None
     lint_diff_others: tuple[str, ...] = ()
     missing_artifacts: str | None = None
+    missing_snapshots: tuple[str, ...] = ()
+
+    def print_missing_snapshots(self) -> None:
+        """Print a line for each element of missing_snapshots, which says to publish it."""
+        for snapshot in self.missing_snapshots:
+            print(
+                "    Maven Central's snapshot repository, which deletes old snapshots, does not"
+                f" hold {snapshot}; publish it, then rerun the job"
+            )
 
     def print_lint_diff_others(self) -> None:
         """Print each element of lint_diff_others on its own line.
@@ -4530,6 +4645,7 @@ def examine_log(log: str) -> LogExamination:
         lint_diff_others=tuple(lint_diff_others)[:MAX_LINT_DIFF_OTHERS],
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
         missing_artifacts=missing_artifacts(lines),
+        missing_snapshots=missing_snapshots(lines) if transient is None else (),
     )
 
 
@@ -4711,16 +4827,17 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
         log: a log of a CI job, such as its whole log.
         file: the name of a file, such as
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
-            a compiler's diagnostic.
+            a compiler's diagnostic.  This function ignores a leading "file://".
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
         as `clones` returns it; or None if `file` is not absolute or if no
         clone's absolute directory contains it.
     """
-    if not file.startswith("/"):
+    name = file.removeprefix("file://")
+    if not name.startswith("/"):
         return None
-    name = posixpath.normpath(file)
+    name = posixpath.normpath(name)
     result = None
     for clone in clones(log):
         directory = clone.directory
@@ -4971,6 +5088,25 @@ def unique_tree_path(basename: str, commit: str) -> str | None:
     return paths[0] if len(paths) == 1 else None
 
 
+def printable_path(path: str) -> str:
+    r"""Return `path` with each nonprintable character replaced by an escape sequence.
+
+    A pull request's author chooses the names of its files, and a name can contain
+    characters that control the terminal.  The result is for display only; git does not
+    recognize it as the name of the file.
+
+    Args:
+        path: the path of a file, such as "src/A.java".
+
+    Returns:
+        `path`, with a Python escape sequence, such as \x1b or \n, in place of each
+        character that str.isprintable rejects.
+    """
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in path
+    )
+
+
 class LineLastChange(NamedTuple):
     """The commit that last changed the line of a compiler's diagnostic.
 
@@ -4991,6 +5127,10 @@ class LineLastChange(NamedTuple):
             earlier commit added.  A line that a pull request's own commit added, such as
             a line of a new test, often shows that the pull request, not a commit that it
             merged, caused the diagnostic.
+        path: the path of the file, relative to the repository's top-level directory,
+            such as "src/A.java", if the diagnostic names the file in another way, such
+            as "A.java" or "/checkout/src/A.java"; otherwise None.  It is the name that
+            git uses, so it can contain control characters.
     """
 
     commit: str
@@ -4999,6 +5139,7 @@ class LineLastChange(NamedTuple):
     in_base: bool | None = None
     other_author: str | None = None
     added: bool = False
+    path: str | None = None
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -5016,19 +5157,24 @@ class LineLastChange(NamedTuple):
             other_author is not None, then ", by ", other_author, " rather than by the
             pull request's author," follows the subject, as in "commit d3cf9464bf (Fix a
             bug), by Jane Doe rather than by the pull request's author, last changed line
-            12".
+            12".  If path is not None, then " of " and path, as printable_path returns
+            it, follow the line number, as in "commit d3cf9464bf (Fix a bug) last changed
+            line 12 of src/A.java".
         """
         verb = "added" if self.added else "last changed"
+        line = f"line {self.line}"
+        if self.path is not None:
+            line += f" of {printable_path(self.path)}"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
-                f" than by the pull request's author, {verb} line {self.line}"
+                f" than by the pull request's author, {verb} {line}"
             )
         if not self.in_base:
-            return f"commit {self.commit[:10]} ({self.subject}) {verb} line {self.line}"
+            return f"commit {self.commit[:10]} ({self.subject}) {verb} {line}"
         return (
             f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
-            f" branch holds, {verb} line {self.line}, so the pull request does not"
+            f" branch holds, {verb} {line}, so the pull request does not"
             " change that line"
         )
 
@@ -5084,8 +5230,9 @@ def error_line_last_change(
         the line, and that commit's author differs from the author of the oldest commit
         that `commit` descends from through first parents and that the base commit does
         not hold (the pull request's first commit), comparing email addresses as
-        .mailmap maps them, regardless of case.  None if `commit` is not a full commit
-        hash, if `error` names no line, if tree_path returns None, if the file has fewer
+        .mailmap maps them, regardless of case.  Its path is the path that tree_path
+        returns, if `error` names the file in another way.  None if `commit` is not a
+        full commit hash, if `error` names no line, if tree_path returns None, if the file has fewer
         lines than the line number, if git fails, if the clone is shallow and its
         history ends before the commit that last changed the line, so that git cannot
         name that commit, or if `get_merged_base` is not None and the clone is shallow,
@@ -5158,7 +5305,15 @@ def error_line_last_change(
         )
         if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
             other_author = author
-    return LineLastChange(hash_, summary, line, in_base, other_author, added)
+    return LineLastChange(
+        commit=hash_,
+        subject=summary,
+        line=line,
+        in_base=in_base,
+        other_author=other_author,
+        added=added,
+        path=None if path == location.file else path,
+    )
 
 
 # How many of the pull request's own commits that change the file of a job's error, latest
@@ -5298,7 +5453,8 @@ def undone_change_line(
 
     Returns:
         "commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", where
-        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes, as in
+        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes and
+        FILE is the file's path, as printable_path returns it, as in
         "commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
         Signature Checker errors) to src/A.java"; or None if no commit undid a change, if
         `commit` is not a full commit hash, if `error` names no file, if tree_path returns
@@ -5347,7 +5503,7 @@ def undone_change_line(
                 break
             return (
                 f"commit {later[:10]} ({later_subject}) undid the change of commit"
-                f" {earlier[:10]} ({earlier_subject}) to {path}"
+                f" {earlier[:10]} ({earlier_subject}) to {printable_path(path)}"
             )
     return None
 
@@ -6302,6 +6458,34 @@ def same_failure(runs: list[JobRun]) -> str | None:
     return next(iter(keys))
 
 
+def temporary_cause(line: str) -> str | None:
+    """Return the cause of the transient failure that `line` shows, if the cause is temporary.
+
+    A temporary cause can make several consecutive runs of a job fail in the same way, but
+    it does not make every later run fail.
+
+    Args:
+        line: a line that shows a transient failure, as transient_reason returns it.
+
+    Returns:
+        A description of a server's rate limit if RATE_LIMIT_RE matches `line`; a
+        description of a service outage if SERVICE_OUTAGE_RE matches `line`; a
+        description of a missing snapshot if `line` says that Maven Central's snapshot
+        repository holds a snapshot now, as in
+        "https://central.sonatype.com/.../1.0-SNAPSHOT/maven-metadata.xml exists now.";
+        otherwise None.  The latter line does not show that the repository held the
+        snapshot when the job ran, because missing_artifacts_reason requests the location
+        when this command examines the log.
+    """
+    if RATE_LIMIT_RE.search(line):
+        return "a server's rate limit, which lasts only for a while"
+    if SERVICE_OUTAGE_RE.search(line):
+        return "a service outage, which lasts only for a while"
+    if SNAPSHOT_METADATA_RE.match(line):
+        return "a missing snapshot, which Maven Central's snapshot repository holds now"
+    return None
+
+
 def probably_recurs(runs: list[JobRun]) -> bool:
     """Return True if the transient failure of `runs` probably recurs on every run.
 
@@ -6311,14 +6495,13 @@ def probably_recurs(runs: list[JobRun]) -> bool:
 
     Returns:
         True if recurrence_diagnosis concludes that the failure probably recurs on every
-        run and is not transient:  if same_failure returns a kind of failure, and neither
-        RATE_LIMIT_RE nor SERVICE_OUTAGE_RE matches the line that shows the failure of the
-        latest run that counted_runs returns.
+        run and is not transient:  if same_failure returns a kind of failure, and
+        temporary_cause returns None for the line that shows the failure of the latest run
+        that counted_runs returns.
     """
     if same_failure(runs) is None:
         return False
-    line = counted_runs(runs)[-1].transient or ""
-    return not (RATE_LIMIT_RE.search(line) or SERVICE_OUTAGE_RE.search(line))
+    return temporary_cause(counted_runs(runs)[-1].transient or "") is None
 
 
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
@@ -6328,12 +6511,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient, unless RATE_LIMIT_RE or SERVICE_OUTAGE_RE matches the line that shows the
-    failure, in which case the conclusion is that the failure is probably transient,
-    because a rate limit or a service outage lasts only for a while.  If this procedure
-    counts at least two runs and they did not all fail in the same way, then the
-    conclusion is that the job is probably flaky.  Otherwise, the conclusion is that too
-    few runs count to tell.
+    transient, unless temporary_cause returns a cause for the line that shows the failure,
+    in which case the conclusion is that the failure is probably transient.  If this
+    procedure counts at least two runs and they did not all fail in the same way, then the
+    conclusion is that the job is probably flaky.
+    Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6361,16 +6543,11 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
-    temporary_cause = None
-    if RATE_LIMIT_RE.search(line):
-        temporary_cause = "server's rate limit"
-    elif SERVICE_OUTAGE_RE.search(line):
-        temporary_cause = "service outage"
-    if temporary_cause is not None:
+    cause = temporary_cause(line)
+    if cause:
         lines.append(
             f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
-            f" the failure shows a {temporary_cause}, which lasts only for a while, so the"
-            " failure is probably transient."
+            f" the failure shows {cause}, so the failure is probably transient."
         )
         return lines
     pattern = next((p for p in TRANSIENT_PATTERNS if re.search(p, line, re.IGNORECASE)), None)
@@ -6398,8 +6575,10 @@ def classify(files: list[str]) -> int:
     transient" followed by the suffix that LogExamination.not_transient_suffix returns,
     as in "FILE: not transient; formatting check failed: The following files had format
     violations:" or "FILE: not transient; error: src/A.java:12: error: cannot find
-    symbol".  Then this prints the lines of LogExamination.print_lint_diff_others and of
-    LogExamination.print_test_failures, if any.
+    symbol".  So is the line, with no suffix, for a log that shows only that Maven
+    Central's snapshot repository lacks a snapshot.  Then this prints the lines of
+    LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others, and
+    of LogExamination.print_test_failures, if any.
     For any other log, this prints nothing.
 
     Args:
@@ -6425,8 +6604,9 @@ def classify(files: list[str]) -> int:
             continue
         status = 1
         suffix = examination.not_transient_suffix()
-        if suffix:
+        if suffix or examination.missing_snapshots:
             print(f"{name}: not transient{suffix}")
+        examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures()
     return status
@@ -6987,8 +7167,8 @@ class Rerunner:
         the line of examination.error, as error_line_last_change returns it for `commit`,
         `get_merged_base`, and pr_base.  The line ends with the note that
         same_failure_note returns, if any.  The lines of
-        LogExamination.print_lint_diff_others and of LogExamination.print_test_failures
-        follow, if any; if `commit` is not None and
+        LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others,
+        and of LogExamination.print_test_failures follow, if any; if `commit` is not None and
         test_added_line returns a line for examination.test_failure, `commit`,
         `get_merged_base`, and pr_base, that line follows the line of
         examination.test_failure, after "    ".  If `last_success`
@@ -7023,7 +7203,10 @@ class Rerunner:
         in the directory of one of those clones, as clone_containing determines, then a
         line follows that starts with "    error is in a file of " and gives that
         repository's description, followed by ", which the job cloned", as in "    error
-        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  In that
+        case, this prints neither the commit that last changed the error's line nor the
+        line of undone_change_line, because the file is not in the repository that the job
+        built.
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -7062,7 +7245,15 @@ class Rerunner:
         if get_merged_base is not None:
             # Both error_line_last_change and test_added_line can call it.
             get_merged_base = functools.cache(get_merged_base)
-        if commit and examination.error:
+        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        # Normalizing the log removes its terminal escape sequences, which could otherwise
+        # reach the terminal through a clone's description.
+        log = normalize_log(log) if log else log
+        location = SourceLocation.from_diagnostic(examination.error) if examination.error else None
+        error_clone = clone_containing(log, location.file) if log and location else None
+        # An error in a clone is not in this repository, even if this repository has a file
+        # to which tree_path would resolve the error's file name.
+        if commit and examination.error and not error_clone:
             examination = examination._replace(
                 last_change=error_line_last_change(
                     examination.error,
@@ -7074,13 +7265,14 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
+        examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures(
             lambda failure: (
                 test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
             )
         )
-        if commit and examination.error:
+        if commit and examination.error and not error_clone:
             undone = undone_change_line(
                 examination.error,
                 commit,
@@ -7115,19 +7307,13 @@ class Rerunner:
             fails_on_default_branch = any(is_same_failure_line(line, job) for line in lines)
         if not fails_on_default_branch:
             self.other_real_failure = True
-        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
-        # Normalizing the log removes its terminal escape sequences, which could otherwise
-        # reach the terminal through a clone's description.
-        log = normalize_log(log) if log else log
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
-            location = (
-                SourceLocation.from_diagnostic(examination.error) if examination.error else None
-            )
-            clone = clone_containing(log, location.file) if log and location else None
-            if clone:
-                print(f"    error is in a file of {clone.description()}, which the job cloned")
+            if error_clone:
+                print(
+                    f"    error is in a file of {error_clone.description()}, which the job cloned"
+                )
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
@@ -7260,8 +7446,7 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, and neither RATE_LIMIT_RE nor SERVICE_OUTAGE_RE
-        matches `reason` (because a rate limit or a service outage lasts only for a while),
+        way, as same_failure determines it, and temporary_cause returns None for `reason`,
         then this prints "  JOB: not transient; its last two runs failed in the same way"
         and the lines of recurrence_diagnosis for the two runs, and it records the job as
         one that did not fail transiently, as report_real_failure does.
@@ -7275,8 +7460,8 @@ class Rerunner:
             attempts: how many times the job has been run, including its latest run.
 
         Returns:
-            True if the previous run failed in the same way as the latest run, and the
-            failure shows neither a rate limit nor a service outage.
+            True if the previous run failed in the same way as the latest run, and
+            temporary_cause returns None for `reason`.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
         if not probably_recurs(runs):
@@ -7975,6 +8160,8 @@ class Rerunner:
         if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
+            for line in circleci_not_run_failure_lines(wf, jobs):
+                print(f"    {line}")
         if self.withhold_for_outage():
             return
         if real_failure is not None and cancelled_ids:
@@ -9990,6 +10177,87 @@ def circleci_branch_job_results(
                     outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
             if outcome is not None:
                 yield BranchJobResult(outcome, revision or "", pipeline.get("created_at") or "")
+
+
+def circleci_not_run_failure_lines(
+    workflow_json: dict[str, Any], jobs: list[dict[str, Any]]
+) -> list[str]:
+    """Return lines that name the jobs that did not run and that fail on the default branch.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_results.
+        jobs: the jobs of the workflow, as for circleci_not_run_lines.
+
+    Returns:
+        For each job of `jobs` that did not run, in the order of `jobs`, the line that
+        circleci_latest_failure_line returns for the default branch, if any.  Omits each
+        line that needs a request to GitHub or CircleCI that fails.  An empty list if the
+        workflow's repository is not on GitHub.
+    """
+    names = [job["name"] for job in jobs if job["status"] == "not_run"]
+    vcs, _, repo = workflow_json["project_slug"].partition("/")
+    if not names or ci_build.CIRCLECI_VCS_NAMES.get(vcs) != "github":
+        return []
+    lines = []
+    for name in names:
+        try:
+            line = circleci_latest_failure_line(workflow_json, gha_default_branch(repo), name)
+        except request_util.REQUEST_ERRORS:
+            continue
+        if line is not None:
+            lines.append(line)
+    return lines
+
+
+def circleci_latest_failure_line(
+    workflow_json: dict[str, Any], branch: str, job: str
+) -> str | None:
+    """Return the line that says that the latest result of `job` on `branch` is a failure.
+
+    The latest result is that of the latest job named `job` that succeeded, or that failed
+    for a reason that is not transient, in the latest DEFAULT_BRANCH_RUNS pipelines that
+    circleci_branch_pipelines returns for the project of `workflow_json`.
+
+    If GitHub or CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS,
+    except that if only the log of the failed job cannot be read, the line omits the
+    error.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_results.
+        branch: a branch of the repository of `workflow_json`, such as "master".
+        job: the name of a job of the workflow, such as "plume_lib_jdk25".
+
+    Returns:
+        The line, as BranchJobResult.latest_line returns it, followed by the error that the
+        job's log shows, if any, as in "on master, the latest plume_lib_jdk25 failed
+        (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol";
+        or None if the latest result is a success or if there is no result.
+    """
+    slug = workflow_json["project_slug"]
+    for pipeline in circleci_branch_pipelines(slug, branch)[:DEFAULT_BRANCH_RUNS]:
+        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
+            if j["name"] != job:
+                continue
+            if j["status"] == "success":
+                return None
+            if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
+                continue
+            suffix = ""
+            try:
+                examination = examine_log(circleci_job_output(slug, j["job_number"]).log)
+            except request_util.REQUEST_ERRORS:
+                pass
+            else:
+                if examination.transient is not None:
+                    continue
+                suffix = examination.not_transient_suffix()
+            result = BranchJobResult(
+                "timed out" if j["status"] == "timedout" else "failed",
+                (pipeline.get("vcs") or {}).get("revision") or "",
+                pipeline.get("created_at") or "",
+            )
+            return result.latest_line(branch, job) + suffix
+    return None
 
 
 def circleci_earlier_runs(
