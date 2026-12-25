@@ -7406,6 +7406,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "e: src/A.java:2:5 Unresolved reference: foo",
             "e: src/A.java: (2, 5): Unresolved reference: foo",
             "[ERROR] src/A.java:[2,5] cannot find symbol",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
+        # If the error names the file by another name, the description gives its path.
+        for error in [
             "./src/A.java:2: error: cannot find symbol",
             "src\\A.java:2: error: cannot find symbol",
             # An absolute name whose prefix CI_WORKSPACE_RE does not match.
@@ -7423,7 +7428,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "/checkout/src/sub/../A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
-                self.assertEqual(self.last_change(error), expected)
+                self.assertEqual(self.last_change(error), f"{expected} of src/A.java")
         # A ".." component resolves to the file in "mod", not to the file of the same name
         # outside "mod".
         (self.repo.directory / "mod" / "src").mkdir(parents=True)
@@ -7436,7 +7441,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertEqual(
                     self.last_change(error, with_mod),
-                    f"commit {with_mod[:10]} (Add mod) added line 2",
+                    f"commit {with_mod[:10]} (Add mod) added line 2 of mod/src/A.java",
                 )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
@@ -7591,11 +7596,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         # The Checker Framework's tests of diagnostics name a file by its bare name.
         self.assertEqual(
             self.last_change("A.java:2: error: [assignment] x"),
-            f"commit {self.repo.change[:10]} (Change a2) last changed line 2",
+            f"commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java",
         )
         self.assertEqual(
             self.last_change("B.java:1: error: x"),
-            f"commit {self.repo.built[:10]} (Add B) added line 1",
+            f"commit {self.repo.built[:10]} (Add B) added line 1 of src/B.java",
         )
         for error in [
             # No file of the tree has the name.
@@ -7611,6 +7616,53 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         (self.repo.directory / "mod" / "A.java").write_text("m1\nm2\n")
         with_mod = self.repo.commit("Add mod")
         self.assertIsNone(self.last_change("A.java:2: error: x", with_mod))
+
+    def test_control_characters_in_path(self) -> None:
+        """A report escapes the control characters of a path, which git uses unescaped."""
+        directory = self.repo.directory / "\x1b[2J\u00e9 \u009b"
+        directory.mkdir()
+        file = directory / "C.java"
+        file.write_text("c1\nc2\n")
+        self.repo.commit("Add C")
+        file.write_text("c1\nc2 changed\n")
+        change = self.repo.commit("Change c2")
+        error = "C.java:2: error: x"
+        escaped = "\\x1b[2J\u00e9 \\x9b/C.java"
+        self.assertEqual(
+            self.last_change(error, change),
+            f"commit {change[:10]} (Change c2) last changed line 2 of {escaped}",
+        )
+        file.write_text("c1\nc2\n")
+        undo = self.repo.commit("Undo c2")
+        self.assertEqual(
+            rerun_failed_ci.undone_change_line(error, undo, lambda: self.repo.root),
+            f"commit {undo[:10]} (Undo c2) undid the change of commit {change[:10]}"
+            f" (Change c2) to {escaped}",
+        )
+
+    def test_description_with_path(self) -> None:
+        """The path follows the line number, whatever else the description says."""
+        change = rerun_failed_ci.LineLastChange("0" * 40, "S", 2, path="src/A.java")
+        for replacements, expected in [
+            ({}, "commit 0000000000 (S) last changed line 2 of src/A.java"),
+            ({"added": True}, "commit 0000000000 (S) added line 2 of src/A.java"),
+            (
+                {"in_base": False, "other_author": "Jane Doe"},
+                (
+                    "commit 0000000000 (S), by Jane Doe rather than by the pull request's author,"
+                    " last changed line 2 of src/A.java"
+                ),
+            ),
+            (
+                {"in_base": True},
+                (
+                    "commit 0000000000 (S), which the pull request's base branch holds, last"
+                    " changed line 2 of src/A.java, so the pull request does not change that line"
+                ),
+            ),
+        ]:
+            with self.subTest(replacements=replacements):
+                self.assertEqual(change._replace(**replacements).description(), expected)
 
     def test_merged_base(self) -> None:
         """For a merge, the description names the commit only if the merge kept the file."""
@@ -7748,7 +7800,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
 
     def test_other_repository(self) -> None:
         """The description is None if the error is in a submodule or another repository."""
-        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java"
         for error in [
             "/__w/repo/other/src/A.java:2: error: x",
             "/home/runner/work/repo/other/src/A.java:2: error: x",
@@ -8011,6 +8063,41 @@ class LastChangeRerunTest(RerunTestCase):
         s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
         output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
         self.assertIn(f"  a: {self.expected}", output)
+
+    def test_error_in_clone(self) -> None:
+        """A job's report names no commit or path of this repository for an error in a clone."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed\na3\n")
+        run["head_sha"] = self.repo.commit("Revert")
+        run["event"] = "push"
+        s.pr_checks["6"] = [
+            {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
+        ]  # fmt: skip
+        s.pr_bases["6"] = self.repo.root
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = "\n".join(CLONE_LINES)
+        # This repository contains src/A.java, and the job did not clone a repository into
+        # /checkout.
+        s.gha_job(101, "/checkout/src/A.java:2: error: cannot find symbol")
+        output = self.assert_reruns([], "6")
+        self.assertIn(" line 2 of src/A.java\n", output)
+        self.assertIn(" undid the change of commit ", output)
+        self.assertNotIn("error is in a file of", output)
+        for error in [
+            "/tmp/plume-util/src/A.java:2: error: cannot find symbol",
+            "e: file:///tmp/plume-util/src/A.java:2:5 Unresolved reference: foo",
+        ]:
+            with self.subTest(error=error):
+                s.gha_job(101, error)
+                output = self.assert_reruns([], "6")
+                self.assertIn(f"  a: not transient; error: {error}\n", output)
+                self.assertNotIn(" undid the change of commit ", output)
+                self.assertIn(
+                    "    error is in a file of plume-lib/plume-util at 31627429c, which the job"
+                    " cloned\n",
+                    output,
+                )
 
 
 ###########################################################################
@@ -10256,6 +10343,7 @@ class ClonedRepositoriesTest(unittest.TestCase):
         for file, expected in [
             ("/tmp/plume-util/src/A.java", self.PLUME_UTIL),
             ("/tmp/plume-util/../plume-util/src/A.java", self.PLUME_UTIL),
+            ("file:///tmp/plume-util/src/A.kt", self.PLUME_UTIL),
             ("/tmp/plume-util-2/src/A.java", None),
             ("/tmp/plume-util", None),
             # The directory of the clone of typetools/jdk, "../jdk", is relative.

@@ -423,9 +423,13 @@ names, that commit's subject in parentheses, " last changed line ", and the line
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
 d3cf9464bf (Rename foo to bar) last changed line 12".  If that commit added the line,
 rather than changing a line that an earlier commit added, then " added line " replaces "
-last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  This
-command runs `git log -L` on the commit that the job built to learn which commit last
-changed the line, and whether it added the line.  The suffix tells a reader whether the
+last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  If the
+error does not name the file by its path relative to the repository's top-level
+directory, then " of " and that path follow the line number, as in "; error: A.java:12:
+error: [assignment] ...; commit d3cf9464bf (Rename foo to bar) last changed line 12 of
+src/A.java".  This command runs `git log -L` on the commit that the job built to learn
+which commit last changed the line, and whether it added the line.  The suffix tells a
+reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
@@ -454,7 +458,9 @@ request, which also builds a merge commit, unless the clone holds that commit.  
 command also omits the suffix if no file of the built commit's tree has the name; if the
 error names its file by a bare name that more than one file of the tree has; if the
 error names a file in a submodule, or in another repository that a GitHub Actions job
-cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the file has fewer
+cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the job's log shows
+that the job cloned another repository into an absolute directory that contains the
+file, as "/tmp/plume-util" contains "/tmp/plume-util/src/A.java"; if the file has fewer
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
@@ -4705,16 +4711,17 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
         log: a log of a CI job, such as its whole log.
         file: the name of a file, such as
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
-            a compiler's diagnostic.
+            a compiler's diagnostic.  This function ignores a leading "file://".
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
         as `clones` returns it; or None if `file` is not absolute or if no
         clone's absolute directory contains it.
     """
-    if not file.startswith("/"):
+    name = file.removeprefix("file://")
+    if not name.startswith("/"):
         return None
-    name = posixpath.normpath(file)
+    name = posixpath.normpath(name)
     result = None
     for clone in clones(log):
         directory = clone.directory
@@ -4965,6 +4972,25 @@ def unique_tree_path(basename: str, commit: str) -> str | None:
     return paths[0] if len(paths) == 1 else None
 
 
+def printable_path(path: str) -> str:
+    r"""Return `path` with each nonprintable character replaced by an escape sequence.
+
+    A pull request's author chooses the names of its files, and a name can contain
+    characters that control the terminal.  The result is for display only; git does not
+    recognize it as the name of the file.
+
+    Args:
+        path: the path of a file, such as "src/A.java".
+
+    Returns:
+        `path`, with a Python escape sequence, such as \x1b or \n, in place of each
+        character that str.isprintable rejects.
+    """
+    return "".join(
+        c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in path
+    )
+
+
 class LineLastChange(NamedTuple):
     """The commit that last changed the line of a compiler's diagnostic.
 
@@ -4985,6 +5011,10 @@ class LineLastChange(NamedTuple):
             earlier commit added.  A line that a pull request's own commit added, such as
             a line of a new test, often shows that the pull request, not a commit that it
             merged, caused the diagnostic.
+        path: the path of the file, relative to the repository's top-level directory,
+            such as "src/A.java", if the diagnostic names the file in another way, such
+            as "A.java" or "/checkout/src/A.java"; otherwise None.  It is the name that
+            git uses, so it can contain control characters.
     """
 
     commit: str
@@ -4993,6 +5023,7 @@ class LineLastChange(NamedTuple):
     in_base: bool | None = None
     other_author: str | None = None
     added: bool = False
+    path: str | None = None
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -5010,19 +5041,24 @@ class LineLastChange(NamedTuple):
             other_author is not None, then ", by ", other_author, " rather than by the
             pull request's author," follows the subject, as in "commit d3cf9464bf (Fix a
             bug), by Jane Doe rather than by the pull request's author, last changed line
-            12".
+            12".  If path is not None, then " of " and path, as printable_path returns
+            it, follow the line number, as in "commit d3cf9464bf (Fix a bug) last changed
+            line 12 of src/A.java".
         """
         verb = "added" if self.added else "last changed"
+        line = f"line {self.line}"
+        if self.path is not None:
+            line += f" of {printable_path(self.path)}"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
-                f" than by the pull request's author, {verb} line {self.line}"
+                f" than by the pull request's author, {verb} {line}"
             )
         if not self.in_base:
-            return f"commit {self.commit[:10]} ({self.subject}) {verb} line {self.line}"
+            return f"commit {self.commit[:10]} ({self.subject}) {verb} {line}"
         return (
             f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
-            f" branch holds, {verb} line {self.line}, so the pull request does not"
+            f" branch holds, {verb} {line}, so the pull request does not"
             " change that line"
         )
 
@@ -5078,8 +5114,9 @@ def error_line_last_change(
         the line, and that commit's author differs from the author of the oldest commit
         that `commit` descends from through first parents and that the base commit does
         not hold (the pull request's first commit), comparing email addresses as
-        .mailmap maps them, regardless of case.  None if `commit` is not a full commit
-        hash, if `error` names no line, if tree_path returns None, if the file has fewer
+        .mailmap maps them, regardless of case.  Its path is the path that tree_path
+        returns, if `error` names the file in another way.  None if `commit` is not a
+        full commit hash, if `error` names no line, if tree_path returns None, if the file has fewer
         lines than the line number, if git fails, if the clone is shallow and its
         history ends before the commit that last changed the line, so that git cannot
         name that commit, or if `get_merged_base` is not None and the clone is shallow,
@@ -5152,7 +5189,15 @@ def error_line_last_change(
         )
         if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
             other_author = author
-    return LineLastChange(hash_, summary, line, in_base, other_author, added)
+    return LineLastChange(
+        commit=hash_,
+        subject=summary,
+        line=line,
+        in_base=in_base,
+        other_author=other_author,
+        added=added,
+        path=None if path == location.file else path,
+    )
 
 
 # How many of the pull request's own commits that change the file of a job's error, latest
@@ -5292,7 +5337,8 @@ def undone_change_line(
 
     Returns:
         "commit LATER (SUBJECT) undid the change of commit EARLIER (SUBJECT) to FILE", where
-        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes, as in
+        LATER and EARLIER are the first 10 hexadecimal digits of the commits' hashes and
+        FILE is the file's path, as printable_path returns it, as in
         "commit b432cc3ef3 (Widen a parameter) undid the change of commit 1738469743 (Fix
         Signature Checker errors) to src/A.java"; or None if no commit undid a change, if
         `commit` is not a full commit hash, if `error` names no file, if tree_path returns
@@ -5341,7 +5387,7 @@ def undone_change_line(
                 break
             return (
                 f"commit {later[:10]} ({later_subject}) undid the change of commit"
-                f" {earlier[:10]} ({earlier_subject}) to {path}"
+                f" {earlier[:10]} ({earlier_subject}) to {printable_path(path)}"
             )
     return None
 
@@ -6993,7 +7039,10 @@ class Rerunner:
         in the directory of one of those clones, as clone_containing determines, then a
         line follows that starts with "    error is in a file of " and gives that
         repository's description, followed by ", which the job cloned", as in "    error
-        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".
+        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  In that
+        case, this prints neither the commit that last changed the error's line nor the
+        line of undone_change_line, because the file is not in the repository that the job
+        built.
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -7032,7 +7081,15 @@ class Rerunner:
         if get_merged_base is not None:
             # Both error_line_last_change and test_added_line can call it.
             get_merged_base = functools.cache(get_merged_base)
-        if commit and examination.error:
+        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
+        # Normalizing the log removes its terminal escape sequences, which could otherwise
+        # reach the terminal through a clone's description.
+        log = normalize_log(log) if log else log
+        location = SourceLocation.from_diagnostic(examination.error) if examination.error else None
+        error_clone = clone_containing(log, location.file) if log and location else None
+        # An error in a clone is not in this repository, even if this repository has a file
+        # to which tree_path would resolve the error's file name.
+        if commit and examination.error and not error_clone:
             examination = examination._replace(
                 last_change=error_line_last_change(
                     examination.error,
@@ -7050,7 +7107,7 @@ class Rerunner:
                 test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
             )
         )
-        if commit and examination.error:
+        if commit and examination.error and not error_clone:
             undone = undone_change_line(
                 examination.error,
                 commit,
@@ -7081,19 +7138,13 @@ class Rerunner:
                 lines = [f"cannot read the job's results on the default branch: {error}"]
             for line in lines:
                 print(f"    {line}")
-        log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
-        # Normalizing the log removes its terminal escape sequences, which could otherwise
-        # reach the terminal through a clone's description.
-        log = normalize_log(log) if log else log
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
-            location = (
-                SourceLocation.from_diagnostic(examination.error) if examination.error else None
-            )
-            clone = clone_containing(log, location.file) if log and location else None
-            if clone:
-                print(f"    error is in a file of {clone.description()}, which the job cloned")
+            if error_clone:
+                print(
+                    f"    error is in a file of {error_clone.description()}, which the job cloned"
+                )
         self.not_rerun(f"job {job} {'timed out' if timed_out else 'did not fail transiently'}")
         self.real_failure = True
         if self.stop_if_not_transient:
