@@ -408,9 +408,13 @@ names, that commit's subject in parentheses, " last changed line ", and the line
 as in "  build: not transient; error: src/A.java:12: error: cannot find symbol; commit
 d3cf9464bf (Rename foo to bar) last changed line 12".  If that commit added the line,
 rather than changing a line that an earlier commit added, then " added line " replaces "
-last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  This
-command runs `git log -L` on the commit that the job built to learn which commit last
-changed the line, and whether it added the line.  The suffix tells a reader whether the
+last changed line ", as in "; commit 4f1c2a7e90 (Add a test) added line 12".  If the
+error does not name the file by its path relative to the repository's top-level
+directory, then " of " and that path follow the line number, as in "; error: A.java:12:
+error: [assignment] ...; commit d3cf9464bf (Rename foo to bar) last changed line 12 of
+src/A.java".  This command runs `git log -L` on the commit that the job built to learn
+which commit last changed the line, and whether it added the line.  The suffix tells a
+reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
@@ -4850,6 +4854,9 @@ class LineLastChange(NamedTuple):
             earlier commit added.  A line that a pull request's own commit added, such as
             a line of a new test, often shows that the pull request, not a commit that it
             merged, caused the diagnostic.
+        path: the path of the file, relative to the repository's top-level directory,
+            such as "src/A.java", if the diagnostic names the file in another way, such
+            as "A.java" or "/checkout/src/A.java"; otherwise None.
     """
 
     commit: str
@@ -4858,6 +4865,7 @@ class LineLastChange(NamedTuple):
     in_base: bool | None = None
     other_author: str | None = None
     added: bool = False
+    path: str | None = None
 
     def description(self) -> str:
         """Return the description of this change, for a report of a job's failure.
@@ -4875,19 +4883,21 @@ class LineLastChange(NamedTuple):
             other_author is not None, then ", by ", other_author, " rather than by the
             pull request's author," follows the subject, as in "commit d3cf9464bf (Fix a
             bug), by Jane Doe rather than by the pull request's author, last changed line
-            12".
+            12".  If path is not None, then " of " and path follow the line number, as in
+            "commit d3cf9464bf (Fix a bug) last changed line 12 of src/A.java".
         """
         verb = "added" if self.added else "last changed"
+        line = f"line {self.line}" if self.path is None else f"line {self.line} of {self.path}"
         if self.other_author is not None:
             return (
                 f"commit {self.commit[:10]} ({self.subject}), by {self.other_author} rather"
-                f" than by the pull request's author, {verb} line {self.line}"
+                f" than by the pull request's author, {verb} {line}"
             )
         if not self.in_base:
-            return f"commit {self.commit[:10]} ({self.subject}) {verb} line {self.line}"
+            return f"commit {self.commit[:10]} ({self.subject}) {verb} {line}"
         return (
             f"commit {self.commit[:10]} ({self.subject}), which the pull request's base"
-            f" branch holds, {verb} line {self.line}, so the pull request does not"
+            f" branch holds, {verb} {line}, so the pull request does not"
             " change that line"
         )
 
@@ -4943,8 +4953,9 @@ def error_line_last_change(
         the line, and that commit's author differs from the author of the oldest commit
         that `commit` descends from through first parents and that the base commit does
         not hold (the pull request's first commit), comparing email addresses as
-        .mailmap maps them, regardless of case.  None if `commit` is not a full commit
-        hash, if `error` names no line, if tree_path returns None, if the file has fewer
+        .mailmap maps them, regardless of case.  Its path is the path that tree_path
+        returns, if `error` names the file in another way.  None if `commit` is not a
+        full commit hash, if `error` names no line, if tree_path returns None, if the file has fewer
         lines than the line number, if git fails, if the clone is shallow and its
         history ends before the commit that last changed the line, so that git cannot
         name that commit, or if `get_merged_base` is not None and the clone is shallow,
@@ -5017,7 +5028,15 @@ def error_line_last_change(
         )
         if emails and emails.split("\n", 1)[0].casefold() != email.casefold():
             other_author = author
-    return LineLastChange(hash_, summary, line, in_base, other_author, added)
+    return LineLastChange(
+        commit=hash_,
+        subject=summary,
+        line=line,
+        in_base=in_base,
+        other_author=other_author,
+        added=added,
+        path=None if path == location.file else path,
+    )
 
 
 # How many of the pull request's own commits that change the file of a job's error, latest

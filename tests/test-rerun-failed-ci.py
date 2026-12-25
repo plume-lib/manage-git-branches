@@ -7245,6 +7245,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "e: src/A.java:2:5 Unresolved reference: foo",
             "e: src/A.java: (2, 5): Unresolved reference: foo",
             "[ERROR] src/A.java:[2,5] cannot find symbol",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
+        # If the error names the file by another name, the description gives its path.
+        for error in [
             "./src/A.java:2: error: cannot find symbol",
             "src\\A.java:2: error: cannot find symbol",
             # An absolute name whose prefix CI_WORKSPACE_RE does not match.
@@ -7262,7 +7267,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "/checkout/src/sub/../A.java:2: error: cannot find symbol",
         ]:
             with self.subTest(error=error):
-                self.assertEqual(self.last_change(error), expected)
+                self.assertEqual(self.last_change(error), f"{expected} of src/A.java")
         # A ".." component resolves to the file in "mod", not to the file of the same name
         # outside "mod".
         (self.repo.directory / "mod" / "src").mkdir(parents=True)
@@ -7275,7 +7280,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             with self.subTest(error=error):
                 self.assertEqual(
                     self.last_change(error, with_mod),
-                    f"commit {with_mod[:10]} (Add mod) added line 2",
+                    f"commit {with_mod[:10]} (Add mod) added line 2 of mod/src/A.java",
                 )
         # A later commit changed the line, but the job built an earlier commit.
         self.assertEqual(
@@ -7430,11 +7435,11 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         # The Checker Framework's tests of diagnostics name a file by its bare name.
         self.assertEqual(
             self.last_change("A.java:2: error: [assignment] x"),
-            f"commit {self.repo.change[:10]} (Change a2) last changed line 2",
+            f"commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java",
         )
         self.assertEqual(
             self.last_change("B.java:1: error: x"),
-            f"commit {self.repo.built[:10]} (Add B) added line 1",
+            f"commit {self.repo.built[:10]} (Add B) added line 1 of src/B.java",
         )
         for error in [
             # No file of the tree has the name.
@@ -7450,6 +7455,30 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         (self.repo.directory / "mod" / "A.java").write_text("m1\nm2\n")
         with_mod = self.repo.commit("Add mod")
         self.assertIsNone(self.last_change("A.java:2: error: x", with_mod))
+
+    def test_description_with_path(self) -> None:
+        """The path follows the line number, whatever else the description says."""
+        change = rerun_failed_ci.LineLastChange("0" * 40, "S", 2, path="src/A.java")
+        for replacements, expected in [
+            ({}, "commit 0000000000 (S) last changed line 2 of src/A.java"),
+            ({"added": True}, "commit 0000000000 (S) added line 2 of src/A.java"),
+            (
+                {"in_base": False, "other_author": "Jane Doe"},
+                (
+                    "commit 0000000000 (S), by Jane Doe rather than by the pull request's author,"
+                    " last changed line 2 of src/A.java"
+                ),
+            ),
+            (
+                {"in_base": True},
+                (
+                    "commit 0000000000 (S), which the pull request's base branch holds, last"
+                    " changed line 2 of src/A.java, so the pull request does not change that line"
+                ),
+            ),
+        ]:
+            with self.subTest(replacements=replacements):
+                self.assertEqual(change._replace(**replacements).description(), expected)
 
     def test_merged_base(self) -> None:
         """For a merge, the description names the commit only if the merge kept the file."""
@@ -7587,7 +7616,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
 
     def test_other_repository(self) -> None:
         """The description is None if the error is in a submodule or another repository."""
-        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java"
         for error in [
             "/__w/repo/other/src/A.java:2: error: x",
             "/home/runner/work/repo/other/src/A.java:2: error: x",
