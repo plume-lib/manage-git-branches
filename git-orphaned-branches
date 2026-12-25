@@ -493,10 +493,11 @@ closed_unlanded=
 # that do not end with the last commit of a pull request that landed, or of
 # one that a landed pull request supersedes, as when a commit was pushed to
 # the branch after the pull request landed, and whose changes have not
-# landed.  Each line is "  DIRECTORY  (BASE #N (merged))", such as
-# "  /home/me/proj-branch-x  (ORG/proj #7 (merged))", or
-# "  DIRECTORY  (BASE #N, which #M supersedes, was merged)", and ends with a
-# newline.
+# landed.  Each line names every pull request from the branch, with its state,
+# as in "  /home/me/proj-branch-x  (ORG/proj #7 (merged) #12 (closed))".  If
+# none of them was merged, the line also says what supersedes one of them, as
+# in "  /home/me/proj-branch-x  (ORG/proj #7 (closed); #9, which supersedes
+# #7, was merged)".  Each line ends with a newline.
 advanced_unlanded=
 
 # Usage: warn_about_closed_prs_in BASE ENTRIES
@@ -667,10 +668,10 @@ warn_about_closed_prs_in() {
       wacpi_warning="${wacpi_warning}; the branch's changes have landed"
     elif [ -n "${wacpi_merged}" ]; then
       wacpi_warning="${wacpi_warning}; the branch does not end with the last commit of a merged pull request (${wacpi_merged}), and its changes have not landed"
-      wacpi_advanced="${wacpi_base} $(printf '%s\n' "${wacpi_merged}" | sed -e 's/\(#[0-9]*\)/\1 (merged)/g')"
+      wacpi_advanced="${wacpi_base} ${wacpi_numbers% }"
     elif [ -n "${wacpi_superseding}" ]; then
       wacpi_warning="${wacpi_warning}; ${wacpi_superseding_text}, but the branch does not end with the last commit of #${wacpi_superseding%% *}"
-      wacpi_advanced="${wacpi_base} ${wacpi_superseding_text}"
+      wacpi_advanced="${wacpi_base} ${wacpi_numbers% }; ${wacpi_superseding_text}"
     fi
     if [ -n "${wacpi_advanced}" ] && [ "${wacpi_authors}" = viewer ] \
       && [ -z "${wacpi_untracked}" ]; then

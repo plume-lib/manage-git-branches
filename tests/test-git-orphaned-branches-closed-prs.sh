@@ -837,6 +837,14 @@ expect_advanced_kept() {
 }
 expect_advanced_kept
 expect_advanced_kept --remove
+# The entry also names a pull request that was closed without landing, such as
+# one that proposed the commits after the last commit of the landed one.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "MERGED 30 someone/proj me ${landed_last}" 'CLOSED 40 someone/proj')"
+[ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for a branch with a landed pull request and a later closed one: [${err}]"
+[ -z "${out}" ] || fail "listed [${out}], whose branch has a landed pull request and a later closed one"
+[ "${err}" = "${advanced_header}
+  ${bdir}  (someone/proj #30 (merged) #40 (closed))" ] \
+  || fail "unexpected warning for a branch with a landed pull request and a later closed one: [${err}]"
 # Another merged pull request whose last commit is the one that the remote
 # branch names makes the branch landed.
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "MERGED 30 someone/proj me ${landed_last}" 'MERGED 31 someone/proj')"
@@ -862,7 +870,7 @@ if command -v jq > /dev/null 2>&1; then
     [ "$(git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/advanced)" = "${advanced_head}" ] \
       || fail "${superseded_scan} deleted or changed the branch advanced, which changed after its superseded pull request: [${err}]"
     [ "${err}" = "${advanced_header}
-  ${bdir}  (someone/proj #9, which supersedes #32, was merged)" ] \
+  ${bdir}  (someone/proj #32 (closed); #9, which supersedes #32, was merged)" ] \
       || fail "unexpected warning for ${superseded_scan} of a branch that changed after its superseded pull request: [${err}]"
   done
   # Another superseded pull request whose last commit is the one that the
