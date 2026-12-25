@@ -551,50 +551,55 @@ operation_in_progress() {
 # Usage: refuse DIRECTORY REASON [FLAG]
 # Records that DIRECTORY must not be removed, for REASON, such as "2 tracked
 # file(s) have uncommitted changes", and sets ${remove_refusals} to 1.  FLAG,
-# such as "--force-uncommitted", is the option that waives the refusal.
-# `report_refusals` prints what this records, so that a directory that fails
-# several checks gets one message, which names every option that the removal
-# needs, rather than one message per check.
+# such as "--force-uncommitted", is the option that waives the refusal; it is
+# omitted if no option does.  `report_refusals` prints what this function
+# records, so that a directory that fails several checks gets one message
+# rather than one message per check.  Every call between two calls of
+# `report_refusals` must have the same DIRECTORY.
 refuse() {
-  pending_refusals="${pending_refusals}$1	${3:-}	$2
-"
+  refusal_directory="$1"
+  refusal_reasons="${refusal_reasons}${refusal_reasons:+; }$2"
+  if [ -z "${3:-}" ]; then
+    refusal_unwaivable=1
+  else
+    case " ${refusal_flags} " in
+      *" $3 "*) ;;
+      *) refusal_flags="${refusal_flags}${refusal_flags:+ }$3" ;;
+    esac
+  fi
   remove_refusals=1
 }
 
+# Usage: forget_refusals
+# Discards what `refuse` and `report_stale_tracking_refs` have recorded.
+forget_refusals() {
+  refusal_directory=''
+  refusal_reasons=''
+  refusal_flags=''
+  refusal_unwaivable=0
+  refusal_note=''
+}
+
 # Usage: report_refusals
-# Prints on standard error, for each directory that `refuse` recorded since
-# the last call, one line that gives each reason and each option that waives
-# one, such as "refusing to remove DIR: 2 tracked file(s) have uncommitted
-# changes; 1 commit(s) are on no remote-tracking ref or tag; re-run with
-# --force-uncommitted --force-unpushed", and then forgets the refusals.
-# `--force` waives every refusal, so when it is among the options, the line
-# names it alone.
+# If `refuse` has recorded a refusal since the last call, prints on standard
+# error one line that gives each reason and each option that waives one, such
+# as "refusing to remove DIR: 2 tracked file(s) have uncommitted changes; 1
+# commit(s) are on no remote-tracking ref or tag; re-run with
+# --force-uncommitted --force-unpushed", then prints ${refusal_note} if it is
+# not empty, and then forgets the refusals.  If no option waives one of the
+# reasons, the line names no option, because a removal with the options that
+# waive the other reasons would be refused too.
 report_refusals() {
-  if [ -n "${pending_refusals}" ]; then
-    printf '%s' "${pending_refusals}" | awk -F '\t' -v script="${SCRIPT_NAME}" '
-      !(($1, $3) in seen) {
-        seen[$1, $3] = 1
-        if ($1 in reasons) {
-          reasons[$1] = reasons[$1] "; " $3
-        } else {
-          order[++n] = $1
-          reasons[$1] = $3
-        }
-      }
-      $2 != "" && !(($1, $2) in flagged) {
-        flagged[$1, $2] = 1
-        flags[$1] = flags[$1] (flags[$1] == "" ? "" : " ") $2
-      }
-      END {
-        for (i = 1; i <= n; i++) {
-          d = order[i]
-          f = ((d, "--force") in flagged) ? "--force" : flags[d]
-          printf "%s: refusing to remove %s: %s%s\n", script, d, reasons[d], \
-            (f == "" ? "" : "; re-run with " f)
-        }
-      }' >&2
+  if [ -n "${refusal_reasons}" ]; then
+    if [ "${refusal_unwaivable}" -eq 1 ]; then
+      refusal_flags=''
+    fi
+    echo "${SCRIPT_NAME}: refusing to remove ${refusal_directory}: ${refusal_reasons}${refusal_flags:+; re-run with ${refusal_flags}}" >&2
+    if [ -n "${refusal_note}" ]; then
+      echo "${refusal_note}" >&2
+    fi
   fi
-  pending_refusals=''
+  forget_refusals
 }
 
 # Usage: count_excluding DIRECTORY REFS REV-LIST-ARGS...
@@ -1191,7 +1196,10 @@ held_by_default_branches() {
 # Prints on standard error a note that names each ref of
 # ${stale_tracking_refs} that holds some of the commits that the last call of
 # `count_unlanded`, for the repository of a directory DIRECTORY, counted as
-# lost, and that says that the ref does not count as holding them.
+# lost, and that says that the ref does not count as holding them.  If
+# --force-unpushed does not waive the refusal that concerns those commits,
+# instead sets ${refusal_note} to the note, so that `report_refusals` prints
+# the note after the refusal that mentions the commits.
 # DIRECTORY is used for diagnostics too.
 #
 # The commits that `count_unlanded` counted are those of
@@ -1235,7 +1243,12 @@ report_stale_tracking_refs() {
       sep = ", "
     }')"
   if [ -n "${report_stale_held}" ]; then
-    echo "${SCRIPT_NAME}: $1: remote-tracking ref(s) ${report_stale_held} hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs" >&2
+    report_stale_note="${SCRIPT_NAME}: $1: remote-tracking ref(s) ${report_stale_held} hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+    if [ "${force_unpushed}" -eq 0 ]; then
+      refusal_note="${report_stale_note}"
+    else
+      echo "${report_stale_note}" >&2
+    fi
   fi
 }
 
@@ -1779,8 +1792,7 @@ check_module_repositories() {
     return 0
   fi
   if ! check_modules_heads="$(find "$1/modules" -type f -name HEAD)"; then
-    echo "${SCRIPT_NAME}: refusing to clean up after $2: cannot tell whether its submodules hold commits that no other ref holds" >&2
-    remove_refusals=1
+    refuse "$2" 'cannot tell whether its submodules hold commits that no other ref holds'
     return
   fi
   # The loop runs in a subshell, so it reports a failure through its output,
@@ -1805,8 +1817,7 @@ check_module_repositories() {
       printf '%s %s\n' "${check_modules_count}" "${check_modules_repo#"$1"/modules/}"
     done)"
   if printf '%s\n' "${check_modules_counts}" | grep -q -x -e '-'; then
-    echo "${SCRIPT_NAME}: refusing to clean up after $2: cannot tell whether its submodules hold commits that no other ref holds" >&2
-    remove_refusals=1
+    refuse "$2" 'cannot tell whether its submodules hold commits that no other ref holds'
     return
   fi
   report_submodule_counts "$2" "${check_modules_counts}"
@@ -1948,7 +1959,7 @@ remove_missing_worktree() {
   # There is no working tree to hold uncommitted changes, but the branch is
   # about to go.
   remove_refusals=0
-  pending_refusals=''
+  forget_refusals
   if [ -z "${missing_head}" ]; then
     echo "${SCRIPT_NAME}: refusing to clean up after ${missing_dir}: cannot determine its HEAD" >&2
     return 1
@@ -2294,9 +2305,14 @@ check_only=0
 search_nested=1
 
 # The refusals that `refuse` has recorded and `report_refusals` has not yet
-# printed, one per line, each a directory, a tab, the option that waives the
-# refusal (or nothing), a tab, and the reason.
-pending_refusals=''
+# printed:
+#  * ${refusal_directory} is the directory that must not be removed.
+#  * ${refusal_reasons} is the reasons, separated by "; ".
+#  * ${refusal_flags} is the options that waive them, separated by spaces.
+#  * ${refusal_unwaivable} is 1 if no option waives one of the reasons, and 0
+#    otherwise.
+#  * ${refusal_note} is a line to print after the refusal, or empty.
+forget_refusals
 
 # Removes directory $1, unless one of the checks refuses.  Prints a diagnostic
 # and returns 1 if it does not remove the directory.  If ${check_only} is 1,
@@ -2522,7 +2538,7 @@ remove_branch_directory() {
   # The checks.  Both are gathered before anything is removed, because
   # afterward the information is gone.
   remove_refusals=0
-  pending_refusals=''
+  forget_refusals
 
   # The branch that removing a linked worktree deletes, if any.
   remove_doomed=''
@@ -2668,6 +2684,12 @@ remove_branch_directory() {
     || [ "${remove_kind}" = 'linked-worktree' ]; then
     check_submodules_unpushed "${remove_dir}"
   fi
+
+  # `check_nested_repositories` prints the refusals of the nested repositories
+  # itself, so print this directory's own refusal first.  In the opposite
+  # order, the options that this refusal names would look like all that the
+  # removal needs.
+  report_refusals
 
   # A bare repository holds no working tree, so nothing in it is another
   # repository's.

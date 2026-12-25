@@ -94,6 +94,14 @@ check_line() {
   fi
 }
 
+## Usage: check_last_line DESCRIPTION LINE
+## Checks that the last line of the last command's output is exactly LINE.
+check_last_line() {
+  if [ "$(printf '%s\n' "${out}" | tail -n 1)" != "$2" ]; then
+    fail "$1: the last line of the output is not [$2]: ${out}"
+  fi
+}
+
 ## Create a remote with one commit on "main" and a branch for each test to
 ## clone.
 remote="${work}/myrepo.git"
@@ -451,6 +459,14 @@ check_present 'both checks, the other waiver' "${both}"
 run_command 'both checks, --force' 0 --force "${both}"
 check_gone 'both checks, --force' "${both}"
 
+# A tab in the directory's name does not garble the refusal.
+tabbed="${work}/myrepo-branch-tab$(printf '\t')bed"
+git clone -q -b main "${remote}" "${tabbed}"
+echo "an uncommitted change" >> "${tabbed}/file.txt"
+run_command 'a tab in the directory name' 1 "${tabbed}"
+check_last_line 'a tab in the directory name' \
+  "git-remove-branch-directory: refusing to remove ${tabbed}: 1 tracked file(s) have uncommitted changes; re-run with --force-uncommitted"
+
 # A squash-merge puts a branch's changes in the remote's default branch, but
 # not its commits, which no remote holds.  Removing them loses nothing.
 squashed="$(make_clone squashed)"
@@ -488,7 +504,8 @@ run_command 'a stale remote-tracking ref' 1 "${deletedunlanded}"
 check_present 'a stale remote-tracking ref' "${deletedunlanded}"
 check_message 'a stale remote-tracking ref' \
   "refusing to remove ${deletedunlanded}: 1 commit(s) are on no remote-tracking ref or tag; re-run with --force-unpushed"
-check_line 'a stale remote-tracking ref' \
+# The note about the ref follows the refusal, whose commits it mentions.
+check_last_line 'a stale remote-tracking ref' \
   "git-remove-branch-directory: ${deletedunlanded}: remote-tracking ref(s) origin/deletedunlanded hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
 run_command 'a stale remote-tracking ref, waived' 0 --force-unpushed \
   "${deletedunlanded}"
@@ -843,6 +860,19 @@ check_message 'a corrupt index' \
 # command has measured and named, and this one it could not measure.
 run_command 'a corrupt index, with --force' 1 --force "${corrupt}"
 check_present 'a corrupt index, with --force' "${corrupt}"
+
+# When no flag waives one of the reasons, the refusal suggests no flag, not
+# even one that waives another of the reasons, because the removal would be
+# refused again.
+corruptunpushed="${work}/myrepo-branch-corruptunpushed"
+git clone -q -b main "${remote}" "${corruptunpushed}"
+add_unpushed_commit "${corruptunpushed}"
+echo "not an index" > "${corruptunpushed}/.git/index"
+run_command 'a corrupt index and an unpushed commit' 1 "${corruptunpushed}"
+check_present 'a corrupt index and an unpushed commit' "${corruptunpushed}"
+check_message 'a corrupt index and an unpushed commit' \
+  "refusing to remove ${corruptunpushed}: cannot tell whether it holds uncommitted changes to tracked files; 1 commit(s) are on no remote-tracking ref or tag"
+check_no_message 'a corrupt index and an unpushed commit' "re-run with"
 
 # For a directory within a working tree this is the only check there is, so
 # failing open there removed tracked files with nothing asked at all.
@@ -1221,6 +1251,24 @@ run_command 'a linked worktree whose nested worktree is gone' 0 \
 check_gone 'a linked worktree whose nested worktree is gone' \
   "${work}/myrepo-branch-wtouter"
 
+# A linked worktree whose directory is missing, whose branch holds an unpushed
+# commit, and whose submodule's repository git cannot read gets one refusal.
+# No flag waives the reason that concerns the submodule, so the refusal
+# suggests none.
+wtmissing="${work}/myrepo-branch-wtmissing"
+git -C "${wthost}" worktree add -q -b wtmissing "${wtmissing}"
+mark_created wtmissing
+git -C "${wtmissing}" commit -q --allow-empty -m "An unpushed commit"
+wtmissing_module="$(git -C "${wtmissing}" rev-parse --path-format=absolute \
+  --git-dir)/modules/sub"
+mkdir -p "${wtmissing_module}/objects"
+echo "not a HEAD" > "${wtmissing_module}/HEAD"
+rm -rf "${wtmissing}"
+run_command 'a missing worktree with an unreadable submodule repository' 1 \
+  --repository "${wthost}" "${wtmissing}"
+check_line 'a missing worktree with an unreadable submodule repository' \
+  "git-remove-branch-directory: refusing to remove ${wtmissing}: 1 commit(s) are on no other branch, remote-tracking ref, or tag; cannot tell whether its submodules hold commits that no other ref holds"
+
 # A linked worktree that contains worktrees in an ignored build directory, as
 # a build that checks out other commits makes:  each nested worktree with a
 # detached HEAD on a commit that a branch holds is removed, and then the outer
@@ -1329,6 +1377,20 @@ check_gone 'a clone that contains a clone, with --force-unpushed' \
   "${nestedclone}"
 check_message 'a clone that contains a clone, with --force-unpushed' \
   "${nestedclone_inner}: --force-unpushed"
+
+# The refusal that concerns the outer directory's own repository, whose flags
+# do not waive the refusal of the nested clone, comes before the latter.
+nestedboth="${work}/myrepo-branch-nestedboth"
+git clone -q -b main "${remote}" "${nestedboth}"
+nestedboth_inner="$(make_nested_clone "${nestedboth}")"
+add_unpushed_commit "${nestedboth_inner}"
+echo "an uncommitted change" >> "${nestedboth}/file.txt"
+run_command 'a clone with changes that contains a clone' 1 "${nestedboth}"
+check_present 'a clone with changes that contains a clone' "${nestedboth_inner}"
+check_line 'a clone with changes that contains a clone' \
+  "git-remove-branch-directory: refusing to remove ${nestedboth}: 1 tracked file(s) have uncommitted changes; re-run with --force-uncommitted"
+check_last_line 'a clone with changes that contains a clone' \
+  "git-remove-branch-directory: refusing to remove ${nestedboth}: it contains the repository ${nestedboth_inner}, which the check above refuses to remove"
 
 # A nested clone that holds no work of its own does not stop the removal.
 git -C "${work}/seed" push -q origin main:refs/heads/nestedpushed
