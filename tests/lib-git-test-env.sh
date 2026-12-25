@@ -120,3 +120,16 @@ add_promisor_remote() {
   git -C "$1" config remote.promisor.partialCloneFilter blob:none
   git -C "$1" config core.sshCommand "echo contacted >> '$2'; false"
 }
+
+## Usage: make_lazy_fetching_git DIRECTORY
+## Creates, in DIRECTORY, a git wrapper script that ignores
+## `GIT_NO_LAZY_FETCH`, as a git older than 2.44 does.  A test that puts
+## DIRECTORY first on PATH can then simulate such a git.
+make_lazy_fetching_git() {
+  make_lazy_fetching_git_real="$(command -v git)" || return 1
+  mkdir -p "$1" \
+    && printf '%s\n' '#!/bin/sh' 'unset GIT_NO_LAZY_FETCH' \
+      "exec '${make_lazy_fetching_git_real}' \"\$@\"" > "$1/git" \
+    && chmod +x "$1/git" || return 1
+  unset make_lazy_fetching_git_real
+}

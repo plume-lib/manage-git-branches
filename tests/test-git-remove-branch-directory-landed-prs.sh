@@ -251,6 +251,28 @@ if [ -e "${work}/promisor.log" ]; then
   fail "an unpushed commit in a partial clone: git contacted the promisor remote"
 fi
 
+# The same, with a git that ignores `GIT_NO_LAZY_FETCH`.
+pr_head="$(make_landed_worktree partialold)"
+echo "unpushed work" >> "${work}/proj-branch-partialold/partialold.txt"
+git -C "${work}/proj-branch-partialold" commit -q -a -m "Unpushed work"
+make_lazy_fetching_git "${work}/lazygit"
+add_promisor_remote "${host}" "${work}/promisor-old.log"
+FAKE_GH_PULLS="${pr_head} 1 true someone/proj"
+saved_path="${PATH}"
+PATH="${work}/lazygit:${PATH}"
+run_command 'an unpushed commit in a partial clone, old git' 1 \
+  "${work}/proj-branch-partialold"
+PATH="${saved_path}"
+git -C "${host}" config --remove-section remote.promisor
+git -C "${host}" config --unset core.sshCommand
+check_kept 'an unpushed commit in a partial clone, old git' partialold
+if ! printf '%s\n' "${out}" | grep -q -F -e ': 1 commit(s) are on no '; then
+  fail "an unpushed commit in a partial clone, old git: the pull request's commit counts: ${out}"
+fi
+if [ -e "${work}/promisor-old.log" ]; then
+  fail "an unpushed commit in a partial clone, old git: git contacted the promisor remote"
+fi
+
 # The same, for a branch that holds the pull request's last commit, as a
 # branch does when its user commits to it after its pull request lands.
 pr_head="$(make_landed_worktree after)"

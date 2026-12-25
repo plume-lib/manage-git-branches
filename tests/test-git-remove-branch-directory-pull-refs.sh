@@ -196,6 +196,23 @@ if [ -e "${work}/promisor.log" ]; then
   fail "a pull request with later commits, in a partial clone: git contacted the promisor remote"
 fi
 
+# The same, with a git that ignores `GIT_NO_LAZY_FETCH`.
+make_pull 18 > /dev/null
+make_clone partialold
+fetch_pull partialold 18 refs/pr/18
+extend_pull 18 > /dev/null
+make_lazy_fetching_git "${work}/lazygit"
+add_promisor_remote "${work}/partialold" "${work}/promisor-old.log"
+saved_path="${PATH}"
+PATH="${work}/lazygit:${PATH}"
+run_command 'a pull request with later commits, in a partial clone, old git' 0 \
+  "${work}/partialold"
+PATH="${saved_path}"
+check_removed 'a pull request with later commits, in a partial clone, old git' partialold
+if [ -e "${work}/promisor-old.log" ]; then
+  fail "a pull request with later commits, in a partial clone, old git: git contacted the promisor remote"
+fi
+
 # The same, when the clone has the later commit too.
 make_clone stalelocal
 fetch_pull stalelocal 1 refs/pull/1/head
