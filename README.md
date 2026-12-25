@@ -542,7 +542,9 @@ The commands are:
   current head commit, and one whose directory has an AI agent working in
   it (see `is-agent-working`).  But if some check failed and others are still
   running, Claude runs if `rerun-failed-ci` reports that some job did not
-  fail transiently.  The last thing that this
+  fail transiently.  A pull request whose CI failed because of a service
+  outage, and that needs no fix, is skipped and reported; after the outage
+  ends, run `rerun-failed-ci --after-outage` on it.  The last thing that this
   command prints is a report, which a human should review.  It gives the
   URL and the directory of each pull request that this command acted on,
   and the URL of each pull request that it could not handle, with an
@@ -722,8 +724,8 @@ The commands are:
 * [`rerun-failed-ci`](rerun-failed-ci)
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
-  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--failed-steps-file FILE]
-  [PR | BRANCH | URL]...`:
+  [--exit-5-if-blocked] [--exit-6-if-no-pr] [--exit-7-if-outage]
+  [--after-outage] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
   current branch).  In a clone of a fork, the pull request for a branch can
@@ -740,6 +742,10 @@ The commands are:
   failure probably recurs on every run.
   The exception is a job whose runs failed because of a server's rate limit,
   as with HTTP status 429 (Too Many Requests), which lasts only for a while.
+  If a job failed because of a service outage, as when Adoptium's API is
+  offline, it reruns no job of the same build, because a rerun would fail
+  too until the outage ends.  After the outage ends, use `--after-outage`,
+  which reruns such a job.
   A job whose log shows that a formatting check failed or that a compiler
   reported an error did not fail transiently, even if its log also shows a
   transient failure, because a rerun would fail the same way; fixing the
@@ -873,11 +879,16 @@ The commands are:
   With `--exit-5-if-blocked`, the exit status is 5 (unless it is 3 or 4) if
   it did not rerun some failed or cancelled job because its pull request is
   blocked, and it examined every failed or cancelled check; it cannot examine
-  a check from an unsupported CI service or a job whose log it cannot read.
+  a check from an unsupported CI service, a job whose log it cannot read, or a
+  build that failed though no job of it failed, as when the build's
+  configuration is invalid.
   With `--only-if-all-transient`, any reason to rerun no job, such as a job
   that did not fail transiently, prevents status 5.
   With `--exit-6-if-no-pr`, the exit status is 6 (unless it is 3, 4, or 5)
   if it found no pull request for some branch.
+  With `--exit-7-if-outage`, the exit status is 7 (unless it is 3, 4, 5, or
+  6) if it did not rerun some job because of a service outage, and it
+  examined every failed or cancelled check.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service

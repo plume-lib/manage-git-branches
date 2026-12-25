@@ -7,7 +7,8 @@ Usage:
   rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
-                  [--exit-6-if-no-pr] [--failed-steps-file FILE] [PR | BRANCH | URL]...
+                  [--exit-6-if-no-pr] [--exit-7-if-outage] [--after-outage]
+                  [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
 With no PR, BRANCH, or URL, this command examines the GitHub pull request for the
@@ -260,6 +261,19 @@ This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
 runs failed in the same way", followed by why each of the two runs failed.
 
+A failure is due to a service outage if it is transient and SERVICE_OUTAGE_PATTERNS below
+lists the message that shows it, such as the web page that Adoptium's API serves while
+it is offline.  A rerun would fail the same way until the outage ends, and the service
+might ask its clients not to retry.  So if some job that this command examines failed
+because of a service outage, this command reruns no job of the same build, workflow, or
+workflow run, because the job's siblings probably need the same service.  For such a
+job, this command prints a line such as "  build: transient, service outage:
+<title>Adoptium API temporarily offline</title>", even without `--verbose`.  The job's
+log does not show whether the outage has ended.  After it ends, use `--after-outage`,
+with which this command treats a failure that is due to a service outage like any other
+transient failure, except that, as for a rate limit, it reruns the job even if the
+job's previous run failed in the same way.
+
 With `--dry-run`, this command reports what it would rerun but does not rerun anything.
 
 For each failed or cancelled job that it would rerun if nothing prevented a rerun, this
@@ -292,7 +306,8 @@ holds:
    cannot be read,
  * some build, workflow, or workflow run that it examines is still in progress,
  * some job that failed transiently has already been run the maximum number of times
-   (see `--max-attempts`), or
+   (see `--max-attempts`),
+ * some job failed because of a service outage, unless `--after-outage` is given, or
  * some failed check of a pull request is from an unsupported CI service.
 A job that is not rerun because a newer run replaces its run, or because its build has
 been rerun since the failure, does not prevent the other reruns, nor does a check,
@@ -739,8 +754,10 @@ such a line for an Azure Pipelines or CircleCI job.
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
-failed or cancelled check, as when the check is from an unsupported CI service or the
-log of one of its jobs cannot be read.  With `--only-if-all-transient`, this command
+failed or cancelled check, as when the check is from an unsupported CI service, the log
+of one of its jobs cannot be read, or its build, workflow, or workflow run failed but no
+job of it failed (for example, because its configuration is invalid) or has an
+unexpected result.  With `--only-if-all-transient`, this command
 withholds a job because its pull request is blocked only if it would otherwise rerun
 every failed or cancelled job that it examines for the pull request, so any reason that
 that option lists for rerunning no job, such as a job that did not fail transiently,
@@ -753,6 +770,12 @@ request for some BRANCH, or for the current branch when no PR, BRANCH, or URL is
 not even one in the parent of a fork, unless the exit status is 3, 4, or 5 because of
 the options above.  A caller can use it to tell that there is no CI to examine, as for a
 branch that has not been pushed.
+
+With `--exit-7-if-outage`, the exit status is instead 7 if this command did not rerun
+some job because of a service outage, unless the exit status is 3, 4, 5, or 6 because of
+the options above, or unless this command could not examine some failed or cancelled
+check, as for `--exit-5-if-blocked`.  A caller can use it to tell that the job needs no
+fix, and that a rerun must wait until the outage ends.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
@@ -883,11 +906,26 @@ RUNNER_FAILURE_PATTERNS = [
     r"job was not acquired by Runner of type hosted",
 ]
 
+# Regular expressions, each of which matches a line of a log that shows that a service
+# that the job needs is out of service for an extended time, so that a rerun would fail
+# too until the outage ends.  They are matched without regard to case.
+SERVICE_OUTAGE_PATTERNS = [
+    # The title of the web page that Adoptium's API, from which `actions/setup-java`
+    # learns the URL of a Temurin JDK, serves with status 403 while it is offline.  The
+    # page asks its clients to pause automatic retries.  `actions/setup-java` also prints
+    # "HTTP 403: Permission denied or access restricted.", but that line does not show an
+    # outage, because status 403 has other causes, such as wrong credentials.
+    r"<title>Adoptium API temporarily offline</title>",
+]
+# Matches a line of a log that shows a service outage.
+SERVICE_OUTAGE_RE = re.compile("|".join(f"(?:{p})" for p in SERVICE_OUTAGE_PATTERNS), re.IGNORECASE)
+
 # Regular expressions, each of which matches a line of a log that shows a transient
 # failure.  They are matched without regard to case.
 TRANSIENT_PATTERNS = [
     *request_util.TRANSIENT_NETWORK_PATTERNS,
     *RUNNER_FAILURE_PATTERNS,
+    *SERVICE_OUTAGE_PATTERNS,
     # A Java virtual machine that crashed with a segmentation fault, as the JVM reports it
     # in a line such as "#  SIGSEGV (0xb) at pc=0x000074a6b3df9d00, pid=10859, tid=...".
     # A rerun often avoids such a crash.  The pattern does not check where the crash
@@ -3118,7 +3156,9 @@ def transient_reason(lines: list[str]) -> str | None:
     the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
     Of those lines, one shows a transient failure if is_wget_hangup_at_timeout returns
     True for it, or if it matches TRANSIENT_RE, PYTHON_WARNING_RE does not match it, and
-    is_recurring_git_refusal and is_class_name_listing return False for it.  If no line
+    is_recurring_git_refusal and is_class_name_listing return False for it.  A line that
+    shows a service outage takes precedence over an earlier line that shows another
+    transient failure, because a rerun fails until the outage ends.  If no line
     shows a transient failure, the result is as for slow_typechecking_reason or, if that
     is None, as for missing_artifacts_reason or, if that is None, as for
     maven_missing_artifacts_reason.
@@ -3128,12 +3168,15 @@ def transient_reason(lines: list[str]) -> str | None:
             returns them.
 
     Returns:
-        The first of the lines that shows a transient failure, or the line that
-        missing_artifacts_reason or maven_missing_artifacts_reason constructs, without
-        leading whitespace and truncated to 200 characters, or None if the log shows no
-        transient failure.
+        The text that SERVICE_OUTAGE_RE matches in the first of the lines that shows a
+        service outage; or if there is none, the first of the lines that shows a
+        transient failure, or the line that missing_artifacts_reason or
+        maven_missing_artifacts_reason constructs, without leading whitespace and
+        truncated to 200 characters; or None if the log shows no transient failure.
     """
     last_run = last_gradle_run(lines)
+    # The first line that shows a transient failure other than a service outage.
+    first: str | None = None
     for i, line in enumerate(last_run):
         if is_wget_hangup_at_timeout(last_run, i) or (
             TRANSIENT_RE.search(line)
@@ -3141,9 +3184,14 @@ def transient_reason(lines: list[str]) -> str | None:
             and not is_recurring_git_refusal(last_run, i)
             and not is_class_name_listing(last_run, i)
         ):
-            return line.lstrip()[:200]
+            # Truncating the line, which can be a whole web page, could remove the match.
+            if outage := SERVICE_OUTAGE_RE.search(line):
+                return outage[0]
+            if first is None:
+                first = line.lstrip()[:200]
     return (
-        slow_typechecking_reason(last_run)
+        first
+        or slow_typechecking_reason(last_run)
         or missing_artifacts_reason(lines, last_run)
         or maven_missing_artifacts_reason(last_run)
     )
@@ -6227,11 +6275,12 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     counts the runs that counted_runs returns.  If this procedure counts at least two
     runs and each of them failed transiently in the same way (as same_failure determines
     it), then the conclusion is that the failure probably recurs on every run and is not
-    transient, unless RATE_LIMIT_RE matches the line that shows the failure, in which
-    case the conclusion is that the failure is probably transient, because a rate limit
-    lasts only for a while.  If this procedure counts at least two runs and they did not
-    all fail in the same way, then the conclusion is that the job is probably flaky.
-    Otherwise, the conclusion is that too few runs count to tell.
+    transient, unless RATE_LIMIT_RE or SERVICE_OUTAGE_RE matches the line that shows the
+    failure, in which case the conclusion is that the failure is probably transient,
+    because a rate limit or a service outage lasts only for a while.  If this procedure
+    counts at least two runs and they did not all fail in the same way, then the
+    conclusion is that the job is probably flaky.  Otherwise, the conclusion is that too
+    few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6259,10 +6308,15 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         )
         return lines
     line = counted[-1].transient or ""
+    temporary_cause = None
     if RATE_LIMIT_RE.search(line):
+        temporary_cause = "server's rate limit"
+    elif SERVICE_OUTAGE_RE.search(line):
+        temporary_cause = "service outage"
+    if temporary_cause is not None:
         lines.append(
             f"  Each of the {len(counted)} counted runs of {job} failed in the same way, but"
-            " the failure shows a server's rate limit, which lasts only for a while, so the"
+            f" the failure shows a {temporary_cause}, which lasts only for a while, so the"
             " failure is probably transient."
         )
         return lines
@@ -6596,6 +6650,8 @@ class Rerunner:
             is examined only once.
         header: the line that names the build, workflow, or workflow run that is being
             examined, or "" before the first one.
+        build_key: `header` without its commit.  It identifies the build even if the
+            commit can be read for only some of the URLs that name the build.
         commit: the SHA of the commit that the build that is being examined tested, as
             for begin, or None if the CI service does not report it or before the first
             build.
@@ -6631,8 +6687,8 @@ class Rerunner:
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
-            examined or rerun, as when the check is from an unsupported CI service or the
-            log of a job cannot be read.
+            examined or rerun, as when the check is from an unsupported CI service, the
+            log of a job cannot be read, or a build failed but no job of it failed.
         stopped: True if stop_if_not_transient is True and some job that was examined
             since the previous call to rerun_deferred did not fail transiently, so that
             this examines no more jobs until the next call to rerun_deferred.
@@ -6645,6 +6701,12 @@ class Rerunner:
             reason, if there is any, such as the line of the job's log that shows a
             transient failure, or the failure annotation of a job that its run's
             concurrency group cancelled.
+        after_outage: True if a job that failed because of a service outage should be
+            rerun like any other job that failed transiently, because the outage ended.
+        outage: True if some job was not rerun because of a service outage.
+        outage_builds: the build_key of each build of which a service outage made some job
+            fail, so that no job of the build is to be rerun, not even one that a later
+            URL names.  It is always empty if after_outage is True.
         lists_commits_since: True while this examines the checks of the current
             branch's pull request, so that begin lists the commits since the commit that
             each build tested.  The current directory's HEAD is not on the branch of
@@ -6659,6 +6721,7 @@ class Rerunner:
         stop_if_not_transient: bool = False,
         records_failed_steps: bool = False,
         verbose: bool = False,
+        after_outage: bool = False,
     ) -> None:
         """Create a Rerunner.
 
@@ -6670,6 +6733,7 @@ class Rerunner:
                 only_if_all_transient is True.
             records_failed_steps: True if this should record failed_steps.
             verbose: as the attribute.
+            after_outage: as the attribute.
         """
         self.dry_run = dry_run
         self.max_attempts = max_attempts
@@ -6680,6 +6744,7 @@ class Rerunner:
         self.real_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
+        self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
         self.deferred: list[DeferredRerun] = []
@@ -6696,6 +6761,9 @@ class Rerunner:
         self.prefetcher = Prefetcher()
         self.failed_steps: list[JobStep] | None = [] if records_failed_steps else None
         self.verbose = verbose
+        self.after_outage = after_outage
+        self.outage = False
+        self.outage_builds: set[str] = set()
         self.lists_commits_since = False
 
     def print_rerun_reason(
@@ -6806,6 +6874,7 @@ class Rerunner:
                 "02722dbcdf060eabed8ae179ffdf0b1be62073c3", or None if the CI service
                 does not report it.
         """
+        self.build_key = header
         if commit:
             header += f" (commit {commit[:SHORT_SHA_LENGTH]})"
         print(header)
@@ -6825,6 +6894,18 @@ class Rerunner:
         """
         if self.not_all_transient is None:
             self.not_all_transient = reason
+
+    def cannot_examine(self, reason: str) -> None:
+        """Record that this cannot tell why some check, build, or job failed.
+
+        This calls not_rerun and sets unexamined, because the failure might need a fix.
+
+        Args:
+            reason: an explanation of why, such as "GitHub Actions workflow run CI failed
+                but no job of it failed".
+        """
+        self.unexamined = True
+        self.not_rerun(reason)
 
     def report_real_failure(
         self,
@@ -7058,6 +7139,50 @@ class Rerunner:
             found = []
         self.failed_steps.extend(JobStep(job, url, step) for step in found or [UNKNOWN_STEP])
 
+    def report_outage(self, job: str, reason: str | Cancelled) -> bool:
+        """Report `job` as not to be rerun if a service outage made it fail.
+
+        If SERVICE_OUTAGE_RE matches `reason` and after_outage is False, then this prints
+        "  JOB: transient, service outage: MESSAGE", where MESSAGE is the text that
+        SERVICE_OUTAGE_RE matches, calls not_rerun, sets outage, and adds the build that is
+        being examined to outage_builds.
+        Otherwise, this does nothing.
+
+        Args:
+            job: the name of a job, such as "build".
+            reason: why the job would otherwise be rerun, as for rerun_label.
+
+        Returns:
+            True if this reported the job.
+        """
+        if self.after_outage or not isinstance(reason, str):
+            return False
+        match = SERVICE_OUTAGE_RE.search(reason)
+        if match is None:
+            return False
+        print(f"  {job}: transient, service outage: {match[0]}")
+        self.not_rerun(f"a service outage made job {job} fail")
+        self.outage = True
+        self.outage_builds.add(self.build_key)
+        return True
+
+    def withhold_for_outage(self) -> bool:
+        """Return True if no job of the examined build is to be rerun because of an outage.
+
+        If outage_builds contains the build, this prints that no job of the build is rerun,
+        and how to rerun the jobs after the outage ends.
+
+        Returns:
+            True if outage_builds contains the build that is being examined.
+        """
+        if self.build_key not in self.outage_builds:
+            return False
+        print(
+            "  Not rerunning any job:  a service outage made some job fail.  After the"
+            f" outage ends, use `{PROGRAM} --after-outage`."
+        )
+        return True
+
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
@@ -7071,11 +7196,11 @@ class Rerunner:
         """Report `job` as not transient if its previous run failed as its latest run did.
 
         If the previous run and the latest run of the job failed transiently in the same
-        way, as same_failure determines it, and RATE_LIMIT_RE does not match `reason`
-        (because a rate limit lasts only for a while), then this prints "  JOB: not transient; its
-        last two runs failed in the same way" and the lines of recurrence_diagnosis for
-        the two runs, and it records the job as one that did not fail transiently, as
-        report_real_failure does.
+        way, as same_failure determines it, and neither RATE_LIMIT_RE nor SERVICE_OUTAGE_RE
+        matches `reason` (because a rate limit or a service outage lasts only for a while),
+        then this prints "  JOB: not transient; its last two runs failed in the same way"
+        and the lines of recurrence_diagnosis for the two runs, and it records the job as
+        one that did not fail transiently, as report_real_failure does.
 
         Args:
             job: the name of a job, such as "build".
@@ -7087,10 +7212,14 @@ class Rerunner:
 
         Returns:
             True if the previous run failed in the same way as the latest run, and the
-            failure does not show a rate limit.
+            failure shows neither a rate limit nor a service outage.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if RATE_LIMIT_RE.search(reason) or same_failure(runs) is None:
+        if (
+            RATE_LIMIT_RE.search(reason)
+            or SERVICE_OUTAGE_RE.search(reason)
+            or same_failure(runs) is None
+        ):
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1
@@ -7106,8 +7235,8 @@ class Rerunner:
     def warn(self, message: str, in_progress: bool = False) -> None:
         """Print the given warning and, unless in_progress, make the exit status a failure.
 
-        This also calls not_rerun and sets unexamined, because the warning means that
-        some build or job could not be examined or rerun.
+        This also calls cannot_examine, because the warning means that some build or job
+        could not be examined or rerun.
 
         Args:
             message: a warning, without the name of this program.
@@ -7118,8 +7247,7 @@ class Rerunner:
         print(f"{PROGRAM}: {message}", file=sys.stderr)
         if not in_progress:
             self.status = 1
-        self.unexamined = True
-        self.not_rerun("some build or job could not be examined")
+        self.cannot_examine("some build or job could not be examined")
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
         """Record that the build with the given key is examined, unless it already was.
@@ -7272,7 +7400,7 @@ class Rerunner:
         elif build_json["result"] not in {"failed", AZURE_CANCELLED}:
             print(f"  Its result is {build_json['result']}.")
             if build_json["result"] not in AZURE_BUILD_NOT_FAILED:
-                self.not_rerun(
+                self.cannot_examine(
                     f"Azure Pipelines build {build_name} has result {build_json['result']}"
                 )
             return
@@ -7348,7 +7476,16 @@ class Rerunner:
                 # usually a problem with the code.
                 examination = examine_log(log.text)
                 reason = examination.transient
-            if (
+            if reason is not None and self.report_outage(job["name"], reason):
+                if not log.read:
+                    # The log of another failed task might show a failure that needs a fix.
+                    self.warn(
+                        f"cannot read the whole log of Azure Pipelines job {job['name']}"
+                        f" ({job['id']})",
+                        in_progress=in_progress,
+                    )
+                result = "outage"
+            elif (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
                 and self.recurs(
@@ -7410,9 +7547,11 @@ class Rerunner:
         if not stage_results:
             print("  It has no failed or cancelled job.")
             if not in_progress and build_json["result"] == "failed":
-                self.not_rerun(f"Azure Pipelines build {build_name} failed but no job of it failed")
+                self.cannot_examine(
+                    f"Azure Pipelines build {build_name} failed but no job of it failed"
+                )
             return
-        if in_progress:
+        if in_progress or self.withhold_for_outage():
             return
 
         # The results of the failed or cancelled jobs whose stage can be rerun.
@@ -7636,7 +7775,7 @@ class Rerunner:
         if wf["status"] in {"success", "unauthorized", "not_run"}:
             print(f"  Its status is {wf['status']}.")
             if wf["status"] == "unauthorized":
-                self.not_rerun(f"CircleCI workflow {wf['name']} is not authorized to run")
+                self.cannot_examine(f"CircleCI workflow {wf['name']} is not authorized to run")
             return
         if wf["status"] == CIRCLECI_ON_HOLD:
             print(f"  Its status is {wf['status']}; it requires action, such as approval.")
@@ -7665,7 +7804,9 @@ class Rerunner:
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if not in_progress and wf["status"] != CIRCLECI_CANCELLED:
-                self.not_rerun(f"CircleCI workflow {wf['name']} failed but no job of it failed")
+                self.cannot_examine(
+                    f"CircleCI workflow {wf['name']} failed but no job of it failed"
+                )
             return
 
         rerun_ids = []
@@ -7729,6 +7870,9 @@ class Rerunner:
                     all_transient = False
                     real_failure = real_failure or job["name"]
                     continue
+            if self.report_outage(job["name"], reason):
+                all_transient = False
+                continue
             if (
                 isinstance(reason, str)
                 and 2 <= attempts < self.max_attempts
@@ -7765,6 +7909,8 @@ class Rerunner:
         if only_job is None and (not all_transient or attempts >= self.max_attempts):
             for line in circleci_not_run_lines(jobs):
                 print(line)
+        if self.withhold_for_outage():
+            return
         if real_failure is not None and cancelled_ids:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
@@ -7856,7 +8002,7 @@ class Rerunner:
         elif run_json["conclusion"] not in {"failure", GITHUB_CANCELLED}:
             print(f"  Its conclusion is {run_json['conclusion']}.")
             if run_json["conclusion"] not in GITHUB_RUN_NOT_FAILED:
-                self.not_rerun(
+                self.cannot_examine(
                     f"GitHub Actions workflow run {run_json['name']} has conclusion"
                     f" {run_json['conclusion']}"
                 )
@@ -7920,7 +8066,7 @@ class Rerunner:
         if not failed_jobs:
             print("  It has no failed or cancelled job.")
             if run_json["conclusion"] == "failure":
-                self.not_rerun(
+                self.cannot_examine(
                     f"GitHub Actions workflow run {run_json['name']} failed but no job of it failed"
                 )
             return
@@ -8208,6 +8354,17 @@ class Rerunner:
             attempts = len(runs_of_job.get(job["name"], ()))
             # The line that shows that the job failed transiently, if its log shows it.
             transient = examination.transient if reason == examination.transient else None
+            if self.report_outage(job["name"], reason):
+                if not log.read:
+                    # Only an annotation shows the outage.  The log might show a failure that
+                    # needs a fix.
+                    self.warn(
+                        f"cannot read the log of the failed steps of GitHub Actions job"
+                        f" {job['name']} ({job['id']}): {log_failed.unread_reason}",
+                        in_progress=in_progress,
+                    )
+                all_transient = False
+                continue
             if (
                 transient is not None
                 and 2 <= attempts < self.max_attempts
@@ -8248,7 +8405,7 @@ class Rerunner:
                 needs_cancelled = needs_cancelled or job["name"]
 
         self.print_omitted_cancellations(examined)
-        if in_progress:
+        if in_progress or self.withhold_for_outage():
             return
         if rerun_ids and (
             superseded or (run_json["conclusion"] == GITHUB_CANCELLED and cancellation() is None)
@@ -8566,8 +8723,7 @@ class Rerunner:
                     f"{check['name']}: skipping a check from an unsupported CI service:"
                     f" {check['link']}"
                 )
-                self.unexamined = True
-                self.not_rerun(f"check {check['name']} is from an unsupported CI service")
+                self.cannot_examine(f"check {check['name']} is from an unsupported CI service")
 
     def is_blocked(self, pr: str | None, description: str) -> bool:
         """Return True if the given pull request is blocked, as cancel-blocked-ci determines it.
@@ -11054,6 +11210,17 @@ def main() -> int:
         help="exit with status 6 if a branch has no pull request",
     )
     parser.add_argument(
+        "--exit-7-if-outage",
+        action="store_true",
+        help="exit with status 7 if a job was not rerun because of a service outage",
+    )
+    parser.add_argument(
+        "--after-outage",
+        action="store_true",
+        help="rerun even a job that failed because of a service outage; use this after the"
+        " outage ends",
+    )
+    parser.add_argument(
         "--failed-steps-file",
         metavar="FILE",
         help="write to FILE, as JSON, the failed steps of each job that did not fail"
@@ -11088,6 +11255,7 @@ def main() -> int:
         args.stop_if_not_transient,
         records_failed_steps=args.failed_steps_file is not None,
         verbose=args.verbose,
+        after_outage=args.after_outage,
     )
     try:
         if not args.args:
@@ -11109,6 +11277,8 @@ def main() -> int:
         return 5
     if args.exit_6_if_no_pr and rerunner.no_pr:
         return 6
+    if args.exit_7_if_outage and rerunner.outage and not rerunner.unexamined:
+        return 7
     return rerunner.status
 
 
