@@ -4541,8 +4541,7 @@ class CircleciTest(RerunTestCase):
         del self.server.urls["https://logs/out-100"]
         output = self.assert_reruns([], url)
         self.assertIn(
-            "    needed_a failed when it last completed (commit 101010101, 2025-12-20); its log"
-            " cannot be read\n",
+            "    needed_a failed when it last completed (commit 101010101, 2025-12-20)\n",
             output,
         )
         del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
