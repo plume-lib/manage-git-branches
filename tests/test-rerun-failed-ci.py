@@ -3691,6 +3691,29 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
                 "  The runs of build did not all fail in the same way, so build is probably flaky.",
             )
 
+    def test_not_transient(self) -> None:
+        """If no counted run succeeded or failed transiently, the job is not called flaky."""
+        error = "not transient; error: Foo.java:3: error: cannot find symbol"
+        lost = rerun_failed_ci.JobRun.transiently_failed(
+            rerun_failed_ci.CIRCLECI_INFRASTRUCTURE_FAILURE
+        )
+        needs_fix = (
+            "  Each of the 2 counted runs of build failed for a reason that is not transient, so"
+            " build probably needs a fix."
+        )
+        flaky = "  The runs of build did not all fail in the same way, so build is probably flaky."
+        for outcomes, expected in [
+            ([error, error], needs_fix),
+            (["not transient", error], needs_fix),
+            (["succeeded", error], flaky),
+        ]:
+            with self.subTest(outcomes=outcomes):
+                runs = [rerun_failed_ci.JobRun(o, None, examined=True) for o in outcomes]
+                lines = rerun_failed_ci.recurrence_diagnosis(
+                    "build", [*runs, lost], first=1, suggest=True
+                )
+                self.assertEqual(lines[-1], expected)
+
     def test_too_few(self) -> None:
         """Fewer than two counted runs do not show whether a failure recurs."""
         lines = rerun_failed_ci.recurrence_diagnosis(

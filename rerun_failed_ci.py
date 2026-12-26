@@ -245,7 +245,7 @@ fail on every run.  "The maximum number of times" below means whichever limit ap
 
 When a job that failed transiently has already been run the maximum number of times,
 this command does not rerun it, and it also examines the logs of the job's earlier runs,
-and it prints why each run of the job failed.  Then it prints one of three conclusions:
+and it prints why each run of the job failed.  Then it prints one of four conclusions:
  * If this command counts at least two runs and each of them failed transiently in the
    same way, then the failure probably recurs on every run and is not transient.  This
    command counts each run whose outcome it learned, except a run whose runner failed
@@ -260,8 +260,11 @@ and it prints why each run of the job failed.  Then it prints one of three concl
    only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
    repository holds now, because somebody might have published the snapshot after the
    runs.
- * If this command counts at least two runs and they did not all fail in the same way,
-   then the job is probably flaky.
+ * If this command counts at least two runs and each of them failed for a reason that is
+   not transient, then the job probably needs a fix.  (The runner of the job's latest run
+   failed, so this command does not count that run.)
+ * Otherwise, if this command counts at least two runs, then they did not all fail in the
+   same way, so the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
 
 This command also does not rerun a job that failed transiently, and that has been run
@@ -6665,9 +6668,10 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     it), then the conclusion is that the failure probably recurs on every run and is not
     transient, unless temporary_cause returns a cause for the line that shows the failure,
     in which case the conclusion is that the failure is probably transient.  If this
-    procedure counts at least two runs and they did not all fail in the same way, then the
-    conclusion is that the job is probably flaky.
-    Otherwise, the conclusion is that too few runs count to tell.
+    procedure counts at least two runs and each of them failed for a reason that is not
+    transient, then the conclusion is that the job probably needs a fix.  Otherwise, if
+    this procedure counts at least two runs, then the conclusion is that the job is
+    probably flaky.  Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6688,11 +6692,20 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         lines.append(f"    run {i}: {run.outcome}{suffix}")
     counted = counted_runs(runs)
     if same_failure(runs) is None:
-        lines.append(
-            f"  The runs of {job} did not all fail in the same way, so {job} is probably flaky."
-            if len(counted) >= 2
-            else f"  This command counted too few runs of {job} to tell whether its failure recurs."
-        )
+        if len(counted) < 2:
+            conclusion = (
+                f"This command counted too few runs of {job} to tell whether its failure recurs."
+            )
+        elif all(run.outcome.startswith("not transient") for run in counted):
+            conclusion = (
+                f"Each of the {len(counted)} counted runs of {job} failed for a reason that is"
+                f" not transient, so {job} probably needs a fix."
+            )
+        else:
+            conclusion = (
+                f"The runs of {job} did not all fail in the same way, so {job} is probably flaky."
+            )
+        lines.append(f"  {conclusion}")
         return lines
     line = counted[-1].transient or ""
     cause = temporary_cause(line)
