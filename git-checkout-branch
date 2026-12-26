@@ -177,8 +177,11 @@ case "$1" in
       echo "Success: ${SLUG_CLONE} has branch ${slug_branch} checked out"
       exit 0
     fi
-    # The clone is not the current directory, so say which one is used.
-    echo "${SCRIPT_NAME}: checking out branch ${slug_branch} from ${SLUG_CLONE}" >&2
+    # The clone is not the current directory, so say which one is used, before
+    # any other message.  If there is none before the success message, the
+    # success message suffices, because it names the new directory, whose name
+    # starts with the clone's.
+    DEFERRED_NOTE="${SCRIPT_NAME}: checking out branch ${slug_branch} from ${SLUG_CLONE}"
     set -- "${slug_branch}"
     ;;
 esac
@@ -186,11 +189,13 @@ esac
 # Capture the top level first: under a POSIX `sh` (e.g., dash), `cd ""` succeeds
 # as a no-op, so testing `cd "$(...)"` directly would not catch an empty result.
 if ! TOPLEVEL="$(git rev-parse --show-toplevel 2> /dev/null)" || [ -z "${TOPLEVEL}" ]; then
+  print_deferred_note
   report_unusable_working_tree "${PWD}" '' 'Cannot determine top-level directory of git repository' \
     || git rev-parse --show-toplevel >&2
   exit 1
 fi
 if ! cd "${TOPLEVEL}"; then
+  print_deferred_note
   echo "${SCRIPT_NAME}: Cannot cd to top-level directory: ${TOPLEVEL}" >&2
   exit 1
 fi
@@ -201,7 +206,7 @@ fi
 # copies nothing, so a linked worktree is accepted here; the copy that a
 # branch with submodules gets, below, refuses one too, but which branch to
 # check out is known only later.
-if ! check_git_dir_is_directory "${TOPLEVEL}" 'linked-worktree'; then
+if ! run_with_deferred_note check_git_dir_is_directory "${TOPLEVEL}" 'linked-worktree'; then
   exit 1
 fi
 
@@ -210,6 +215,7 @@ BRANCHNAME="$1"
 BRANCHNOSLASH="$(branch_dir_name "${BRANCHNAME}")"
 # Canonicalize the parent directory, because ${BRANCHDIR} does not exist yet.
 if ! PARENTDIR="$(realpath ..)" || [ -z "${PARENTDIR}" ]; then
+  print_deferred_note
   echo "${SCRIPT_NAME}: Cannot canonicalize the parent directory of $(pwd)" >&2
   exit 1
 fi
@@ -228,6 +234,7 @@ BRANCH_TMPDIR="${BRANCHDIR}-TMP"
 # overrides `--ff-only`.
 if [ "${PULL}" = true ] \
   && ! PULL_OUTPUT="$(git pull -q ${SLUG_CLONE:+--no-rebase --ff-only} 2>&1)"; then
+  print_deferred_note
   echo "${SCRIPT_NAME}: warning: \`git pull\` failed in ${TOPLEVEL}:" >&2
   if [ -n "${PULL_OUTPUT}" ]; then
     echo "${PULL_OUTPUT}" >&2
@@ -418,7 +425,7 @@ find_branch() {
     # A named remote has a remote-tracking namespace, so fetch the branch into
     # it, leaving this clone in the state that a clone which had already
     # fetched the branch is in.
-    if ! git_batch_ssh . fetch -q "${REMOTE}" \
+    if ! run_with_deferred_note git_batch_ssh . fetch -q "${REMOTE}" \
       "refs/heads/$1:refs/remotes/${REMOTE}/$1"; then
       return 3
     fi
@@ -427,7 +434,7 @@ find_branch() {
     # ${REMOTE} is a URL or a pathname, which `branch.BRANCH.remote` and
     # `remote.pushDefault` also accept.  Such a remote has no remote-tracking
     # namespace, so a fetch from it records the branch only in FETCH_HEAD.
-    if ! git_batch_ssh . fetch -q "${REMOTE}" "refs/heads/$1"; then
+    if ! run_with_deferred_note git_batch_ssh . fetch -q "${REMOTE}" "refs/heads/$1"; then
       return 3
     fi
     CHECKOUT_START_POINT='FETCH_HEAD'
@@ -582,6 +589,8 @@ choose_worktree_host() {
   if [ -z "${WORKTREE_HOST}" ]; then
     return 0
   fi
+  # Every path below prints a message.
+  print_deferred_note
   choose_worktree_host_reason=''
   if [ -z "${CHECKOUT_START_POINT}" ]; then
     if [ "$(git -C "${WORKTREE_HOST}" rev-parse --verify --quiet "refs/heads/${BRANCHNAME}")" \
@@ -638,7 +647,11 @@ choose_worktree_host() {
 # cannot be checked out does not cost the user a full copy of the repository,
 # where the new directory is one.
 find_branch "${BRANCHNAME}"
-case "$?" in
+find_branch_status=$?
+if [ "${find_branch_status}" -ne 0 ]; then
+  print_deferred_note
+fi
+case "${find_branch_status}" in
   0) ;;
   2)
     echo "${SCRIPT_NAME}: ERROR: branch ${BRANCHNAME} does not exist in this clone, and remote ${REMOTE} could not be asked about it." >&2
@@ -665,6 +678,7 @@ case "$?" in
 esac
 
 if [ -e "${BRANCHDIR}" ]; then
+  print_deferred_note
   echo "${SCRIPT_NAME}: ERROR: directory exists: ${BRANCHDIR}" >&2
   exit 1
 fi
@@ -684,6 +698,7 @@ fi
 # so that a user who runs the command in a linked worktree learns first that
 # no copy can be made there.
 if has_gitlinks "${CHECKOUT_START_POINT:-refs/heads/${BRANCHNAME}}"; then
+  print_deferred_note
   note_copy_for_submodules "branch ${BRANCHNAME}"
   if ! check_git_dir_is_directory "${TOPLEVEL}"; then
     exit 1
@@ -756,8 +771,9 @@ fi
 # `git push --set-upstream ../other.git BRANCH` writes there.
 if [ -n "${CHECKOUT_REMOTE}" ] \
   && [ -z "$(git -C "${NEWDIR}" config --get "branch.${BRANCHNAME}.remote")" ]; then
-  if ! git -C "${NEWDIR}" config "branch.${BRANCHNAME}.remote" "${CHECKOUT_REMOTE}" \
-    || ! git -C "${NEWDIR}" config "branch.${BRANCHNAME}.merge" "refs/heads/${BRANCHNAME}"; then
+  if ! run_with_deferred_note git -C "${NEWDIR}" config "branch.${BRANCHNAME}.remote" "${CHECKOUT_REMOTE}" \
+    || ! run_with_deferred_note git -C "${NEWDIR}" config "branch.${BRANCHNAME}.merge" "refs/heads/${BRANCHNAME}"; then
+    print_deferred_note
     echo "${SCRIPT_NAME}: ERROR: cannot configure ${CHECKOUT_REMOTE} as the upstream of ${BRANCHNAME} in ${NEWDIR}" >&2
     exit 1
   fi

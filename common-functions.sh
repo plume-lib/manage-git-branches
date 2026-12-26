@@ -93,6 +93,44 @@ git_at_least() {
     || { [ "${require_git_major}" -eq 2 ] && [ "${require_git_minor}" -ge "$1" ]; }
 }
 
+# A line that `print_deferred_note` prints before the next diagnostic, or the
+# empty string if there is none.
+DEFERRED_NOTE=''
+
+## Usage: print_deferred_note
+## Prints ${DEFERRED_NOTE} on standard error, if it is not empty, and sets it
+## to the empty string.  A script sets ${DEFERRED_NOTE} to a line that gives
+## the context of its later diagnostics, and that is noise if there are none.
+## The script calls this function before it prints a diagnostic, and it uses
+## `run_with_deferred_note` to run a command that might print one.
+print_deferred_note() {
+  if [ -n "${DEFERRED_NOTE}" ]; then
+    printf '%s\n' "${DEFERRED_NOTE}" >&2
+    DEFERRED_NOTE=''
+  fi
+}
+
+## Usage: run_with_deferred_note COMMAND [ARGUMENT ...]
+## Runs COMMAND and returns its exit status.  If COMMAND prints anything,
+## ${DEFERRED_NOTE} precedes it, as `print_deferred_note` prints that.
+##
+## While ${DEFERRED_NOTE} is not empty, COMMAND runs in a subshell, so it
+## cannot set the caller's variables, and its output, both standard output and
+## standard error, appears on standard error after COMMAND finishes.
+run_with_deferred_note() {
+  if [ -z "${DEFERRED_NOTE}" ]; then
+    "$@"
+    return
+  fi
+  rwdn_output="$("$@" 2>&1)"
+  rwdn_status=$?
+  if [ -n "${rwdn_output}" ]; then
+    print_deferred_note
+    printf '%s\n' "${rwdn_output}" >&2
+  fi
+  return "${rwdn_status}"
+}
+
 ## Usage: undo_worktree_add REPOSITORY WORKTREE GITDIR BRANCH COMMIT
 ## Undoes a `git worktree add` that the calling command ran, or began to run,
 ## in the repository of the working tree REPOSITORY:  removes the directory
@@ -578,13 +616,16 @@ add_worktree() {
   add_worktree_repo="${WORKTREE_HOST:-.}"
   add_worktree_branch="$2"
   if [ -e "${add_worktree_dir}" ] || [ -L "${add_worktree_dir}" ]; then
+    print_deferred_note
     echo "${SCRIPT_NAME}: ERROR: directory exists: ${add_worktree_dir}" >&2
     exit 1
   fi
   if [ "$#" -lt 3 ]; then
     WORKTREE_TO_CLEAN="${add_worktree_dir}"
     # WORKTREE is absolute, so it cannot be mistaken for an option.
-    if ! git -C "${add_worktree_repo}" worktree add -q "${add_worktree_dir}" "${add_worktree_branch}"; then
+    if ! run_with_deferred_note git -C "${add_worktree_repo}" worktree add -q \
+      "${add_worktree_dir}" "${add_worktree_branch}"; then
+      print_deferred_note
       echo "${SCRIPT_NAME}: ERROR: cannot create the worktree ${add_worktree_dir}" >&2
       exit 1
     fi
@@ -594,6 +635,7 @@ add_worktree() {
   shift 3
   if ! BRANCH_COMMIT_TO_CLEAN="$(git -C "${add_worktree_repo}" rev-parse --verify \
     "${add_worktree_start}^{commit}")"; then
+    print_deferred_note
     echo "${SCRIPT_NAME}: ERROR: cannot resolve ${add_worktree_start}" >&2
     exit 1
   fi
@@ -601,15 +643,18 @@ add_worktree() {
     BRANCH_TO_CLEAN="${add_worktree_branch}"
   fi
   WORKTREE_TO_CLEAN="${add_worktree_dir}"
-  if ! git -C "${add_worktree_repo}" worktree add "$@" -q -b "${add_worktree_branch}" \
-    "${add_worktree_dir}" "${add_worktree_start}"; then
+  if ! run_with_deferred_note git -C "${add_worktree_repo}" worktree add "$@" -q \
+    -b "${add_worktree_branch}" "${add_worktree_dir}" "${add_worktree_start}"; then
+    print_deferred_note
     echo "${SCRIPT_NAME}: ERROR: cannot create the worktree ${add_worktree_dir}" >&2
     exit 1
   fi
   # `git-remove-branch-directory` deletes a branch only if this mark says
   # that this package created it for its worktree.  Without the mark, the
   # branch merely outlives its worktree.
-  if ! git -C "${add_worktree_repo}" config "branch.${add_worktree_branch}.createdForBranchDirectory" true; then
+  if ! run_with_deferred_note git -C "${add_worktree_repo}" config \
+    "branch.${add_worktree_branch}.createdForBranchDirectory" true; then
+    print_deferred_note
     echo "${SCRIPT_NAME}: warning: cannot mark the branch ${add_worktree_branch}, so git-remove-branch-directory will keep it" >&2
   fi
 }
