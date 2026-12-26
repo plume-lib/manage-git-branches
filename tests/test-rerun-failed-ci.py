@@ -12068,9 +12068,12 @@ class OnlyRunnersFailedTest(RerunTestCase):
         s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
         s.gha_job(102, None, self.NOT_ACQUIRED)
         s.gha_job(1, None, self.NOT_ACQUIRED)
-        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"].append(
-            {"jobs": [{"id": 1, "name": "a", "conclusion": "failure", "run_attempt": 1}]}
-        )
+        jobs_path = "repos/org/repo/actions/runs/100/jobs?filter={}&per_page=100"
+        # Only the list of the jobs of every attempt contains the earlier run of job a.
+        s.gh[jobs_path.format("all")] = [
+            *s.gh[jobs_path.format("latest")],
+            {"jobs": [{"id": 1, "name": "a", "conclusion": "failure", "run_attempt": 1}]},
+        ]
         output = self.assert_reruns(
             [],
             "--max-attempts",
