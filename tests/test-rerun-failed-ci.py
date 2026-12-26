@@ -4555,6 +4555,131 @@ class CircleciTest(RerunTestCase):
         self.assertIn("job31: transient: Connection reset", output)
         self.assertNotIn("Not run", output)
 
+    def serve_earlier_pipelines(self, *pipelines: list[tuple[str, str, str]]) -> None:
+        """Serve workflow 3, two of whose jobs did not run, and earlier pipelines of its branch.
+
+        Jobs "needed_a" and "needed_b" of workflow 3 did not run, because job "first" failed.
+        The branch is "pull/5".  The earlier pipelines are of commits 101010..., 111111...,
+        and so on, created on 2025-12-20, 2025-12-19, and so on.
+
+        Args:
+            pipelines: for each earlier pipeline, latest first, the name, the status, and the
+                log of each job of its workflow "build".
+        """
+        s = self.server
+        s.circleci_workflow(3, "failed")
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {
+            "vcs": {"revision": "e" * 40, "branch": "pull/5"}
+        }
+        jobs = [
+            ("first", "failed", []),
+            ("needed_a", "not_run", [31]),
+            ("needed_b", "not_run", [31]),
+        ]
+        s.urls[f"{CIRCLECI}/v2/workflow/{uuid(3)}/job"] = {
+            "items": [
+                {
+                    "job_number": 31 + i,
+                    "id": f"id{31 + i}",
+                    "status": status,
+                    "name": name,
+                    "dependencies": [f"id{d}" for d in required],
+                }
+                for i, (name, status, required) in enumerate(jobs)
+            ],
+            "next_page_token": None,
+        }
+        s.circleci_job(31, "Test failed")
+        # Pipeline 8 is newer than workflow 3's pipeline, whose number is 7.
+        listed: list[dict[str, Any]] = [
+            {"id": "pipe-8", "number": 8},
+            {"id": "pipe-3", "number": 7},
+        ]
+        for i, results in enumerate(pipelines):
+            n = 10 + i
+            s.circleci_workflow(n, "failed")
+            listed.append(
+                {
+                    "id": f"pipe-{n}",
+                    "number": 6 - i,
+                    "vcs": {"revision": str(n) * 20},
+                    "created_at": f"2025-12-{20 - i}T10:00:00Z",
+                }
+            )
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"] = {
+                "items": [
+                    {
+                        "job_number": 10 * n + k,
+                        "id": f"id{10 * n + k}",
+                        "status": status,
+                        "name": name,
+                    }
+                    for k, (name, status, _) in enumerate(results)
+                ],
+                "next_page_token": None,
+            }
+            for k, (_, _, log) in enumerate(results):
+                s.circleci_job(10 * n + k, log)
+        s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": listed}
+
+    def test_not_run_last_failed(self) -> None:
+        """A job that did not run, but that failed in an earlier pipeline, is named."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        error = "src/A.java:12: error: cannot find symbol"
+        # The latest earlier pipeline did not run the jobs, and the next one cancelled one of
+        # them and could not start the other.
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "canceled", ""), ("needed_b", "infrastructure_fail", "")],
+            [("needed_a", "failed", error), ("needed_b", "success", "")],
+            [("needed_a", "success", ""), ("needed_b", "failed", "src/B.java:1: error: old")],
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because first did not succeed: needed_a, needed_b\n"
+            "    needed_a failed in an earlier pipeline (commit 121212121, 2025-12-18); error:"
+            f" {error}\n",
+            output,
+        )
+        # The latest result of job needed_b is a success.
+        self.assertNotIn("needed_b failed", output)
+        # The results of both jobs are known, so earlier pipelines are not read.
+        self.assertNotIn(f"GET {CIRCLECI}/v2/pipeline/pipe-13/workflow", self.server.http_requests)
+
+    def test_not_run_last_failed_transiently(self) -> None:
+        """A transient failure of a job that did not run is ignored, but a timeout is not."""
+        self.serve_earlier_pipelines(
+            [("needed_a", "failed", "Connection reset"), ("needed_b", "timedout", "")],
+            [("needed_a", "success", "")],
+        )
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
+        self.assertNotIn("needed_a failed", output)
+        self.assertIn(
+            "    needed_b timed out in an earlier pipeline (commit 101010101, 2025-12-20)\n", output
+        )
+
+    def test_not_run_last_failed_unreadable(self) -> None:
+        """What cannot be read about the jobs that did not run is reported, not fatal."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        self.serve_earlier_pipelines([("needed_a", "failed", "Test failed")])
+        del self.server.urls["https://logs/out-100"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "    needed_a failed in an earlier pipeline (commit 101010101, 2025-12-20)\n",
+            output,
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because first did not succeed: needed_a, needed_b\n"
+            "    cannot read the earlier results of the jobs that did not run: ",
+            output,
+        )
+        # A pipeline that was triggered by a tag has no branch.
+        self.server.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {"vcs": {"revision": "e" * 40}}
+        output = self.assert_reruns([], url)
+        self.assertNotIn("cannot read the earlier results", output)
+
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""
         s = self.server
