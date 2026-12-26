@@ -7,7 +7,8 @@ Usage:
   rerun-failed-ci [--dry-run] [-v | --verbose] [--max-attempts N]
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
-                  [--exit-6-if-no-pr] [--exit-7-if-outage] [--after-outage]
+                  [--exit-6-if-no-pr] [--exit-7-if-outage]
+                  [--exit-8-if-default-branch-fails] [--after-outage]
                   [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
@@ -235,10 +236,9 @@ GitHub Actions job that has already been run N times in total, where N is given 
 `--max-attempts` (default 3).  The limit keeps this command, when it is run repeatedly,
 from rerunning a job forever whose failure resembles a transient one but is not.
 
-When this command does not rerun a job that failed transiently because the job has
-already been run the maximum number of times, it also examines the logs of the job's
-earlier runs, and it prints why each run of the job failed.  Then it prints one of three
-conclusions:
+When a job that failed transiently has already been run the maximum number of times,
+this command does not rerun it, and it also examines the logs of the job's earlier runs,
+and it prints why each run of the job failed.  Then it prints one of three conclusions:
  * If this command counts at least two runs and each of them failed transiently in the
    same way, then the failure probably recurs on every run and is not transient.  This
    command counts each run whose outcome it learned, except a run whose runner failed
@@ -831,6 +831,22 @@ some job because of a service outage, unless the exit status is 3, 4, 5, or 6 be
 the options above, or unless this command could not examine some failed or cancelled
 check, as for `--exit-5-if-blocked`.  A caller can use it to tell that the job needs no
 fix, and that a rerun must wait until the outage ends.
+
+With `--exit-8-if-default-branch-fails`, the exit status is instead 8, even with
+`--exit-4-if-not-transient`, if some job did not fail transiently, and for each such
+job, the latest job of the same name on the repository's default branch "failed the same
+way", as described above, rather than "failed, possibly in the same way", and this
+command does not say that the job of the same name succeeded at the newest commit of the
+default branch that the tested commit contains.  A job that has already been run the
+maximum number of times counts as one that did not fail transiently if this command
+concludes that its failure "probably recurs on every run and is not transient".  The
+exit status is not 8 if it is 3 because of the option above, or if this command could
+not examine some failed or cancelled check, as for `--exit-5-if-blocked`.  A caller can
+use it to tell that the change under test probably causes none of the failures so far.
+Like status 4, status 8 is about only the jobs that have finished:  if a build,
+workflow, or workflow run is still in progress, then another job of it can fail later
+because of the change under test.  This option cannot be used with
+`--stop-if-not-transient`, with which this command does not examine every job.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
@@ -6484,6 +6500,24 @@ def temporary_cause(line: str) -> str | None:
     return None
 
 
+def probably_recurs(runs: list[JobRun]) -> bool:
+    """Return True if the transient failure of `runs` probably recurs on every run.
+
+    Args:
+        runs: some consecutive runs of a job, oldest first, of which the last is the
+            latest.
+
+    Returns:
+        True if recurrence_diagnosis concludes that the failure probably recurs on every
+        run and is not transient:  if same_failure returns a kind of failure, and
+        temporary_cause returns None for the line that shows the failure of the latest run
+        that counted_runs returns.
+    """
+    if same_failure(runs) is None:
+        return False
+    return temporary_cause(counted_runs(runs)[-1].transient or "") is None
+
+
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
@@ -6858,6 +6892,11 @@ class Rerunner:
         real_failure: True if some job that has been examined did not fail
             transiently, including one that ran longer than its time limit on a runner
             that was not slow.
+        other_real_failure: True if some job that has been examined did not fail
+            transiently and, as shows_same_failure determines, is not known to fail
+            because of the default branch.  Unlike for real_failure, such a job can be
+            one that has been run the maximum number of times and whose failure probably
+            recurs on every run.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
@@ -6901,7 +6940,8 @@ class Rerunner:
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
             examined or rerun, as when the check is from an unsupported CI service, the
-            log of a job cannot be read, or a build failed but no job of it failed.
+            log of a job (or of some failed task of an Azure Pipelines job) cannot be
+            read, or a build failed but no job of it failed.
         stopped: True if stop_if_not_transient is True and some job that was examined
             since the previous call to rerun_deferred did not fail transiently, so that
             this examines no more jobs until the next call to rerun_deferred.
@@ -6955,6 +6995,7 @@ class Rerunner:
         self.status = 0
         self.reran = False
         self.real_failure = False
+        self.other_real_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
         self.build_key = ""
@@ -7269,6 +7310,7 @@ class Rerunner:
                 line = f"cannot read the runs of the merge's parents: {request_util.failure(e)}"
             if line is not None:
                 print(f"    {line}")
+        fails_on_default_branch = False
         if compare_default_branch is not None:
             failure = ReportedFailure.from_examination(self.header, timed_out, examination)
             try:
@@ -7278,6 +7320,9 @@ class Rerunner:
                 lines = [f"cannot read the job's results on the default branch: {error}"]
             for line in lines:
                 print(f"    {line}")
+            fails_on_default_branch = shows_same_failure(lines, job)
+        if not fails_on_default_branch:
+            self.other_real_failure = True
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
@@ -7403,11 +7448,15 @@ class Rerunner:
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
+        If the failure probably recurs on every run, this also sets other_real_failure.
+
         Args:
             job: the name of a job, such as "build".
             runs: every run of the job, oldest first, of which the last is the latest.
         """
         print("\n".join(recurrence_diagnosis(job, runs, first=1, suggest=True)))
+        if probably_recurs(runs):
+            self.other_real_failure = True
 
     def recurs(self, job: str, earlier: list[JobRun], reason: str, attempts: int) -> bool:
         """Report `job` as not transient if its previous run failed as its latest run did.
@@ -7431,13 +7480,14 @@ class Rerunner:
             temporary_cause returns None for `reason`.
         """
         runs = [*earlier[-1:], JobRun.transiently_failed(reason)]
-        if temporary_cause(reason) or same_failure(runs) is None:
+        if not probably_recurs(runs):
             return False
         print(f"  {job}: not transient; its last two runs failed in the same way")
         first = attempts - len(runs) + 1
         print("\n".join(recurrence_diagnosis(job, runs, first=first, suggest=False)))
         self.not_rerun(f"job {job} failed in the same way in its last two runs")
         self.real_failure = True
+        self.other_real_failure = True
         if self.stop_if_not_transient:
             self.print_omitted_cancellations()
             print(f"Examining no more jobs:  {job} did not fail transiently.")
@@ -7636,27 +7686,8 @@ class Rerunner:
         stage_attempts: dict[str, int] = {}
         # The stage and the record of each cancelled job to rerun.
         cancelled_jobs: list[tuple[str, dict[str, Any]]] = []
-        # For each stage, the record of each job of it that failed transiently, and the
-        # line that shows it.
-        transient_jobs: dict[str, list[tuple[dict[str, Any], str]]] = {}
         # The timelines of the build's earlier attempts, as for azure_earlier_runs.
         timelines: dict[str, list[dict[str, Any]] | None] = {}
-
-        def report_recurrence(jobs: list[tuple[dict[str, Any], str]]) -> None:
-            """Print whether the failure of each job of `jobs` recurs.
-
-            This prints nothing for a job that has no earlier run.
-
-            Args:
-                jobs: the record of each job of the build that failed transiently, and
-                    the line that shows that it did, as transient_reason returns it.
-            """
-            for job, reason in jobs:
-                earlier = azure_earlier_runs(api, job, timelines, latest_only=False)
-                if earlier:
-                    self.report_recurrence(
-                        job["name"], [*earlier, JobRun.transiently_failed(reason)]
-                    )
 
         by_id = {r["id"]: r for r in records}
         failed_jobs = [
@@ -7721,8 +7752,17 @@ class Rerunner:
                 result = "cancelled" if reason is CANCELLED else "transient"
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
-                if reason is not CANCELLED:
-                    transient_jobs.setdefault(name, []).append((job, reason))
+                if isinstance(reason, str):
+                    if not log.read:
+                        # The log of another failed task might show a failure that needs a
+                        # fix.
+                        self.unexamined = True
+                    if attempts >= self.max_attempts:
+                        earlier = azure_earlier_runs(api, job, timelines, latest_only=False)
+                        if earlier:
+                            self.report_recurrence(
+                                job["name"], [*earlier, JobRun.transiently_failed(reason)]
+                            )
             elif log.read:
                 # The commit that the build built, which for a build of a pull request is a
                 # merge of the pull request's head into its base.
@@ -7781,7 +7821,6 @@ class Rerunner:
                 self.not_rerun(
                     f"Azure Pipelines build {build_name} has already been run {attempts} times"
                 )
-                report_recurrence([job for jobs in transient_jobs.values() for job in jobs])
                 return
             url, body = f"{api}?retry=true&api-version=7.1", {}
             rerun_cancelled = cancelled_jobs
@@ -7817,7 +7856,6 @@ class Rerunner:
                         f"stage {name} of Azure Pipelines build {build_name} has already been"
                         f" run {stage_attempts[name]} times"
                     )
-                    report_recurrence(transient_jobs.get(name, []))
                 else:
                     stages.append(name)
             if not stages:
@@ -8027,8 +8065,6 @@ class Rerunner:
         cancelled_ids = set()
         # The name of the first job that did not fail transiently, or None if there is none.
         real_failure = None
-        # Each job that failed transiently, and the line that shows it.
-        transient_jobs: list[tuple[dict[str, Any], str]] = []
         # The jobs of the earlier workflows, as for circleci_earlier_runs.  They are read
         # only if some job needs them.
         earlier_jobs = functools.cache(lambda: [circleci_jobs_by_name(w) for w in same_name[:-1]])
@@ -8113,8 +8149,9 @@ class Rerunner:
             if not self.omit_blocked_cancellation(reason):
                 self.print_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
-            if reason is not CANCELLED:
-                transient_jobs.append((job, reason))
+            if isinstance(reason, str) and attempts >= self.max_attempts:
+                earlier = circleci_earlier_runs(wf["project_slug"], earlier_jobs(), job)
+                self.report_recurrence(job["name"], [*earlier, JobRun.transiently_failed(reason)])
 
         self.print_omitted_cancellations(len(failed_jobs))
         if in_progress:
@@ -8146,9 +8183,6 @@ class Rerunner:
         if attempts >= self.max_attempts:
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
             self.not_rerun(f"CircleCI workflow {wf['name']} has already been run {attempts} times")
-            for job, reason in transient_jobs:
-                earlier = circleci_earlier_runs(wf["project_slug"], earlier_jobs(), job)
-                self.report_recurrence(job["name"], [*earlier, JobRun.transiently_failed(reason)])
             return
         if all_transient and only_job is None:
             # Rerunning a workflow from its failed jobs also reruns its cancelled jobs and
@@ -10911,6 +10945,26 @@ def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResu
     return line
 
 
+def shows_same_failure(lines: list[str], job: str) -> bool:
+    """Return True if `lines` show that a branch, not the tested commit, makes `job` fail.
+
+    Args:
+        lines: the lines that compared_results_lines returned for `job`, or a line that
+            says that the results on the branch cannot be read.
+        job: the name of a job, such as "systemTest_jdk25".
+
+    Returns:
+        True if the outcome of the latest result is FAILED_THE_SAME_WAY and no line says
+        that the job succeeded at the newest commit of the branch that the tested commit
+        contains.  Such a success suggests that the changes since that commit cause the
+        failure.  The result is False if the latest job succeeded but an earlier one
+        failed the same way.
+    """
+    return any(f", the latest {job} {FAILED_THE_SAME_WAY}" in line for line in lines) and not any(
+        f", {job} succeeded at commit " in line for line in lines
+    )
+
+
 @functools.cache
 def newest_contained_commit(repo: str, branch: str, commit: str) -> str:
     """Return the newest commit of `branch` that `commit` contains.
@@ -11758,6 +11812,12 @@ def main() -> int:
         help="exit with status 7 if a job was not rerun because of a service outage",
     )
     parser.add_argument(
+        "--exit-8-if-default-branch-fails",
+        action="store_true",
+        help="exit with status 8 if some job did not fail transiently and each such job"
+        " failed the same way on the default branch",
+    )
+    parser.add_argument(
         "--after-outage",
         action="store_true",
         help="rerun even a job that failed because of a service outage; use this after the"
@@ -11783,6 +11843,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.stop_if_not_transient and not args.only_if_all_transient:
         parser.error("--stop-if-not-transient requires --only-if-all-transient")
+    if args.stop_if_not_transient and args.exit_8_if_default_branch_fails:
+        parser.error("--exit-8-if-default-branch-fails cannot be used with --stop-if-not-transient")
     if args.classify and args.failed_steps_file is not None:
         parser.error("--failed-steps-file cannot be used with --classify")
 
@@ -11814,6 +11876,13 @@ def main() -> int:
         write_failed_steps(args.failed_steps_file, rerunner.failed_steps or [])
     if args.exit_3_if_reran and rerunner.reran:
         return 3
+    if (
+        args.exit_8_if_default_branch_fails
+        and rerunner.real_failure
+        and not rerunner.other_real_failure
+        and not rerunner.unexamined
+    ):
+        return 8
     if args.exit_4_if_not_transient and rerunner.real_failure:
         return 4
     if args.exit_5_if_blocked and rerunner.withheld and not rerunner.unexamined:
