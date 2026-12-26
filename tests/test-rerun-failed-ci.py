@@ -7109,8 +7109,29 @@ class InputFileAddedLineTest(unittest.TestCase):
             self.added_line(f"/checkout/{self.PATH}", commit=self.added),
             f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
             " branch does not hold; the job tested that commit, so no CI run of an earlier"
-            " commit ran the test",
+            " commit used the file",
         )
+
+    def test_log_follow(self) -> None:
+        """The line does not depend on the user's setting of git's log.follow.
+
+        If log.follow is true, then `git log` of one file reports a new file that resembles
+        an existing one as a copy or a rename, not as an addition.
+        """
+        old = "checker/tests/nullness/Old.java"
+        copy = "checker/tests/nullness/Copy.java"
+        text = "".join(f"line {i}\n" for i in range(20))
+        base = self.repo.commit_on(self.base, old, text, "Lengthen Old")
+        added = self.repo.commit_on(base, copy, text + "last line\n", "Add Copy")
+        for follow in ["false", "true"]:
+            with self.subTest(follow=follow):
+                self.repo.git("config", "log.follow", follow)
+                self.assertEqual(
+                    self.added_line(f"/checkout/{copy}", commit=added, base=base),
+                    f"{copy} was added by commit {added[:9]} (Add Copy), which the base"
+                    " branch does not hold; the job tested that commit, so no CI run of an"
+                    " earlier commit used the file",
+                )
 
     def test_no_line(self) -> None:
         """There is no line for a file that the base holds or that the tested commit lacks."""

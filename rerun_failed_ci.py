@@ -744,7 +744,8 @@ If the pull request did not add the test, but the failure message names an input
 the pull request added, as in "File: SimpleFileObject[/checkout/checker/tests/nullness/A.java]"
 from a crash of the Checker Framework, then the line names the commit that added the file,
 as in "    checker/tests/nullness/A.java was added by commit 28a43d2b9 (Test a crash), which
-the base branch does not hold".
+the base branch does not hold".  If that commit is the one that the job built, then the line
+ends with "; the job tested that commit, so no CI run of an earlier commit used the file".
 
 A job can fail at a commit after it was skipped or cancelled at several earlier commits,
 as when another job that it needs failed there, so the commit before the failed one is
@@ -5575,7 +5576,9 @@ def readable_base(
     return base
 
 
-def first_own_commit_line(added: str, commit: str, base: str, log_args: list[str]) -> str | None:
+def first_own_commit_line(
+    added: str, use: str, commit: str, base: str, log_args: list[str]
+) -> str | None:
     """Return the line that says that a commit of a pull request added `added`.
 
     The commit is the oldest that `git log` lists, given `log_args`, among the pull
@@ -5584,6 +5587,7 @@ def first_own_commit_line(added: str, commit: str, base: str, log_args: list[str
 
     Args:
         added: what the commit added, such as "ValueTest.testFoo".
+        use: what no CI run of an earlier commit did with `added`, such as "ran the test".
         commit: the full hash of the commit that the CI job tested.
         base: the full hash of the pull request's base commit.
         log_args: arguments of `git log` that select the commits that added `added`, such
@@ -5593,13 +5597,16 @@ def first_own_commit_line(added: str, commit: str, base: str, log_args: list[str
         "ADDED was added by commit HASH (SUBJECT), which the base branch does not hold",
         where HASH is the first SHORT_SHA_LENGTH characters of the commit's hash.  If the
         commit is `commit` itself, then "; the job tested that commit, so no CI run of an
-        earlier commit ran the test" follows.  None if git fails or lists no commit.
+        earlier commit USE" follows.  None if git fails or lists no commit.
     """
     # `--first-parent` and `--no-merges` restrict the search to the pull request's own
-    # commits, as error_line_last_change does.
+    # commits, as error_line_last_change does.  If the user's configuration sets log.follow
+    # to true, then `git log` of one file treats a new file that resembles an existing one as
+    # a copy or a rename, so `--diff-filter=A` would omit the commit that added the file.
     output = git_output(
         [
-            *("log", "--no-show-signature", "--first-parent", "--no-merges", "--reverse"),
+            *("-c", "log.follow=false", "log", "--no-show-signature"),
+            *("--first-parent", "--no-merges", "--reverse"),
             *("--format=%H%x00%s", f"{base}..{commit}", *log_args),
         ]
     )
@@ -5607,7 +5614,7 @@ def first_own_commit_line(added: str, commit: str, base: str, log_args: list[str
         return None
     hash_, summary = output.split("\n", 1)[0].split("\0", 1)
     untested = (
-        "; the job tested that commit, so no CI run of an earlier commit ran the test"
+        f"; the job tested that commit, so no CI run of an earlier commit {use}"
         if hash_ == commit
         else ""
     )
@@ -5691,7 +5698,11 @@ def test_added_line(
     if git_tree_contains(commit, declaration, pathspec) is not True:
         return None
     return first_own_commit_line(
-        f"{match['cls']}.{match['method']}", commit, base, ["-S", declaration, "--", pathspec]
+        f"{match['cls']}.{match['method']}",
+        "ran the test",
+        commit,
+        base,
+        ["-S", declaration, "--", pathspec],
     )
 
 
@@ -5747,7 +5758,7 @@ def input_file_added_line(
     if base is None or git_output(["ls-tree", "--full-tree", base, "--", path]) != "":
         return None
     return first_own_commit_line(
-        path, commit, base, ["--diff-filter=A", "--", f":(top,literal){path}"]
+        path, "used the file", commit, base, ["--diff-filter=A", "--", f":(top,literal){path}"]
     )
 
 
