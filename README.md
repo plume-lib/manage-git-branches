@@ -922,7 +922,8 @@ The commands are:
   With `--exit-9-if-only-runners-failed`, the exit status is 9 (unless it
   is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
   picked up the job, no job failed for another reason, and it examined
-  every failed or cancelled check.
+  every failed or cancelled check.  Status 9 too is about only the jobs that
+  have finished.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service

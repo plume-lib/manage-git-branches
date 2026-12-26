@@ -849,8 +849,9 @@ failed only because other jobs of its workflow run failed or were cancelled does
 prevent status 9.  A job that a service outage made fail does, and so does a job that
 has already been run the maximum number of times if this command concludes that its
 failure "probably recurs on every run and is not transient".  A caller can use this
-option to tell that no job needs a fix, even though this command did not rerun the jobs,
-as when some job has already been run the maximum number of times.
+option to tell that no job that has finished needs a fix, even though this command did
+not rerun the jobs, as when some job has already been run the maximum number of times.
+Like status 4, status 9 is about only the jobs that have finished.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
