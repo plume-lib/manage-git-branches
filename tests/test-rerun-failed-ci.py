@@ -3692,27 +3692,54 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
             )
 
     def test_not_transient(self) -> None:
-        """If no counted run succeeded or failed transiently, the job is not called flaky."""
+        """If each counted run failed non-transiently, the conclusion depends on the failures."""
         error = "not transient; error: Foo.java:3: error: cannot find symbol"
+        test_a = "not transient; failed tests: ATest.testFoo"
+        test_b = "not transient; failed tests: BTest.testBar"
         lost = rerun_failed_ci.JobRun.transiently_failed(
             rerun_failed_ci.CIRCLECI_INFRASTRUCTURE_FAILURE
         )
-        needs_fix = (
-            "  Each of the 2 counted runs of build failed for a reason that is not transient, so"
-            " build probably needs a fix."
+        needs_fix = ", so build probably needs a fix."
+        different = (
+            ", but the runs do not show the same failure, so build might be flaky or might need"
+            " a fix."
         )
-        flaky = "  The runs of build did not all fail in the same way, so build is probably flaky."
+        unknown = (
+            ", but the logs do not show whether the runs failed in the same way, so build might"
+            " be flaky or might need a fix."
+        )
         for outcomes, expected in [
             ([error, error], needs_fix),
-            (["not transient", error], needs_fix),
-            (["succeeded", error], flaky),
+            (["not transient; error: took 31 ms", "not transient; error: took 4 ms"], needs_fix),
+            ([test_a, test_b], different),
+            (["not transient", test_a, test_b], different),
+            (["not transient", error], unknown),
+            (["not transient", "not transient"], unknown),
         ]:
             with self.subTest(outcomes=outcomes):
                 runs = [rerun_failed_ci.JobRun(o, None, examined=True) for o in outcomes]
                 lines = rerun_failed_ci.recurrence_diagnosis(
                     "build", [*runs, lost], first=1, suggest=True
                 )
-                self.assertEqual(lines[-1], expected)
+                self.assertEqual(
+                    lines[-1],
+                    f"  Each of the {len(outcomes)} counted runs of build failed for a reason that"
+                    f" is not transient{expected}",
+                )
+
+    def test_success_and_not_transient(self) -> None:
+        """A job that succeeded once and failed non-transiently once is called flaky."""
+        runs = [
+            rerun_failed_ci.JobRun("succeeded", None, examined=True),
+            rerun_failed_ci.JobRun("not transient; error: oops", None, examined=True),
+            rerun_failed_ci.JobRun.transiently_failed(
+                rerun_failed_ci.CIRCLECI_INFRASTRUCTURE_FAILURE
+            ),
+        ]
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True)[-1],
+            "  The runs of build did not all fail in the same way, so build is probably flaky.",
+        )
 
     def test_too_few(self) -> None:
         """Fewer than two counted runs do not show whether a failure recurs."""
@@ -4022,6 +4049,18 @@ class AzureTest(RerunTestCase):
                 output = self.assert_reruns([], "--dry-run", self.BUILD)
                 self.assertEqual("Would rerun" in output, reruns, output)
                 self.assertEqual("has already been run 3 times" in output, not reruns, output)
+
+    def test_earlier_run_succeeded(self) -> None:
+        """An earlier attempt that succeeded, even with warnings, is a run that succeeded."""
+        for result in ["succeeded", "succeededWithIssues"]:
+            with self.subTest(result=result):
+                self.server.urls[f"{AZURE}/500/timeline/{result}"] = {
+                    "records": [{"id": "a1", "type": "Job", "name": "a", "result": result}]
+                }
+                self.assertEqual(
+                    rerun_failed_ci.azure_earlier_run(f"{AZURE}/500", result, "a1"),
+                    rerun_failed_ci.JobRun("succeeded", None, examined=True),
+                )
 
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier attempts, if they failed the same way."""
@@ -11829,6 +11868,42 @@ Execution failed for task ':typecheck'.
                     self.server.urls[f"{AZURE}/500/logs/52"] = earlier_log
                     output = self.assert_status(status, self.AZURE_URL)
                     self.assertIn("  Runs of b:\n", output)
+
+    def test_status_8_not_transient_at_limit(self) -> None:
+        """The status is 4 if a job at the limit failed non-transiently in each counted run."""
+        self.serve_main(("failed", self.ERROR))
+        error = "src/B.java:7: error: ';' expected"
+        for earlier_logs, status, conclusion in [
+            ([error, error, error], 4, "so b probably needs a fix."),
+            ([error, error, self.ERROR], 4, "so b might be flaky or might need a fix."),
+            ([error, error, "Read timed out"], 8, "so b is probably flaky."),
+        ]:
+            with self.subTest(earlier_logs=earlier_logs):
+                self.server.azure_timeline(
+                    500,
+                    ("s1", 1, "a", "failed", self.ERROR),
+                    ("s2", 4, "b", "failed", "We stopped hearing from agent Azure Pipelines 3."),
+                )
+                records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+                next(r for r in records if r["id"] == "b")["previousAttempts"] = [
+                    {"attempt": i, "timelineId": f"t{i}", "recordId": f"b{i}"} for i in (1, 2, 3)
+                ]
+                for i, log in enumerate(earlier_logs, start=1):
+                    self.server.urls[f"{AZURE}/500/timeline/t{i}"] = {
+                        "records": [
+                            {"id": f"b{i}", "type": "Job", "name": "b", "result": "failed"},
+                            {
+                                "id": f"task-b{i}",
+                                "parentId": f"b{i}",
+                                "type": "Task",
+                                "result": "failed",
+                                "log": {"id": 50 + i},
+                            },
+                        ]
+                    }
+                    self.server.urls[f"{AZURE}/500/logs/{50 + i}"] = log
+                output = self.assert_status(status, self.AZURE_URL)
+                self.assertIn(conclusion, output)
 
     def serve_recurring(self, *jobs: tuple[str, int, str, str | None, str | None]) -> None:
         """Serve build 500, whose job b failed in the same way in its last two runs.

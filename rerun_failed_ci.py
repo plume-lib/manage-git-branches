@@ -245,7 +245,7 @@ fail on every run.  "The maximum number of times" below means whichever limit ap
 
 When a job that failed transiently has already been run the maximum number of times,
 this command does not rerun it, and it also examines the logs of the job's earlier runs,
-and it prints why each run of the job failed.  Then it prints one of four conclusions:
+and it prints why each run of the job failed.  Then it prints one of five conclusions:
  * If this command counts at least two runs and each of them failed transiently in the
    same way, then the failure probably recurs on every run and is not transient.  This
    command counts each run whose outcome it learned, except a run whose runner failed
@@ -261,8 +261,12 @@ and it prints why each run of the job failed.  Then it prints one of four conclu
    repository holds now, because somebody might have published the snapshot after the
    runs.
  * If this command counts at least two runs and each of them failed for a reason that is
-   not transient, then the job probably needs a fix.  (The runner of the job's latest run
+   not transient, then the job probably needs a fix if the logs show the same failure,
+   except for its digits, in each of those runs.  (The runner of the job's latest run
    failed, so this command does not count that run.)
+ * If each of those runs failed for a reason that is not transient, but the logs show
+   different failures or do not show why some run failed, then the job might be flaky or
+   might need a fix.
  * Otherwise, if this command counts at least two runs, then they did not all fail in the
    same way, so the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
@@ -854,11 +858,13 @@ job, the latest job of the same name on the repository's default branch "failed 
 way", as described above, rather than "failed, possibly in the same way", and this
 command does not say that the job of the same name succeeded at the newest commit of the
 default branch that the tested commit contains.  A job that has already been run the
-maximum number of times counts as one that did not fail transiently if this command
-concludes that its failure "probably recurs on every run and is not transient".  The
-exit status is not 8 if it is 3 because of the option above, or if this command could
-not examine some failed or cancelled check, as for `--exit-5-if-blocked`.  A caller can
-use it to tell that the change under test probably causes none of the failures so far.
+maximum number of times counts as one that did not fail transiently, and that did not
+fail the same way on the default branch, if this command concludes that its failure
+"probably recurs on every run and is not transient" or that each counted run of the job
+"failed for a reason that is not transient".  The exit status is not 8 if it is 3
+because of the option above, or if this command could not examine some failed or
+cancelled check, as for `--exit-5-if-blocked`.  A caller can use it to tell that the
+change under test probably causes none of the failures so far.
 Like status 4, status 8 is about only the jobs that have finished:  if a build,
 workflow, or workflow run is still in progress, then another job of it can fail later
 because of the change under test.  This option cannot be used with
@@ -6659,6 +6665,48 @@ def probably_recurs(runs: list[JobRun]) -> bool:
     return temporary_cause(counted_runs(runs)[-1].transient or "") is None
 
 
+def never_transient(runs: list[JobRun]) -> bool:
+    """Return True if each counted run of `runs` failed for a reason that is not transient.
+
+    Args:
+        runs: some runs of a job.
+
+    Returns:
+        True if counted_runs returns at least two runs and the outcome of each of them
+        starts with "not transient".
+    """
+    counted = counted_runs(runs)
+    return len(counted) >= 2 and all(run.outcome.startswith("not transient") for run in counted)
+
+
+def not_transient_conclusion(job: str, runs: list[JobRun]) -> str:
+    """Return the conclusion about `job`, each of whose runs failed non-transiently.
+
+    Different failures of the same code suggest that the job is flaky, but they can also be
+    different symptoms of one defect.
+
+    Args:
+        job: the name of a job, such as "build"; used for diagnostics.
+        runs: at least two runs of the job, the outcome of each of which starts with "not
+            transient".
+
+    Returns:
+        The end of a sentence:  "so build probably needs a fix." if the outcomes of `runs`
+        give a cause, such as "not transient; failed tests: ATest.testFoo", and have the
+        same recurrence_key; otherwise text that says that the job might be flaky or might
+        need a fix, because the outcomes give different causes or because the outcome of
+        some run is only "not transient".
+    """
+    causes = {recurrence_key(run.outcome) for run in runs if run.outcome != "not transient"}
+    if len(causes) > 1:
+        reason = "the runs do not show the same failure"
+    elif any(run.outcome == "not transient" for run in runs):
+        reason = "the logs do not show whether the runs failed in the same way"
+    else:
+        return f"so {job} probably needs a fix."
+    return f"but {reason}, so {job} might be flaky or might need a fix."
+
+
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
@@ -6669,9 +6717,9 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     transient, unless temporary_cause returns a cause for the line that shows the failure,
     in which case the conclusion is that the failure is probably transient.  If this
     procedure counts at least two runs and each of them failed for a reason that is not
-    transient, then the conclusion is that the job probably needs a fix.  Otherwise, if
-    this procedure counts at least two runs, then the conclusion is that the job is
-    probably flaky.  Otherwise, the conclusion is that too few runs count to tell.
+    transient, then the conclusion is the one that not_transient_conclusion returns.
+    Otherwise, if this procedure counts at least two runs, then the conclusion is that the
+    job is probably flaky.  Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6696,10 +6744,10 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
             conclusion = (
                 f"This command counted too few runs of {job} to tell whether its failure recurs."
             )
-        elif all(run.outcome.startswith("not transient") for run in counted):
+        elif never_transient(runs):
             conclusion = (
                 f"Each of the {len(counted)} counted runs of {job} failed for a reason that is"
-                f" not transient, so {job} probably needs a fix."
+                f" not transient, {not_transient_conclusion(job, counted)}"
             )
         else:
             conclusion = (
@@ -7048,7 +7096,8 @@ class Rerunner:
             transiently and, as shows_same_failure determines, is not known to fail
             because of the default branch.  Unlike for real_failure, such a job can be
             one that has been run the maximum number of times and whose failure probably
-            recurs on every run.
+            recurs on every run, or each of whose counted runs failed for a reason that is
+            not transient.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
@@ -7629,14 +7678,17 @@ class Rerunner:
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
-        If the failure probably recurs on every run, this also sets other_real_failure.
+        If the failure probably recurs on every run, or if each counted run failed for a
+        reason that is not transient (as never_transient determines it), this also sets
+        other_real_failure, because nothing compares those failures with the job's results
+        on the default branch.
 
         Args:
             job: the name of a job, such as "build".
             runs: every run of the job, oldest first, of which the last is the latest.
         """
         print("\n".join(recurrence_diagnosis(job, runs, first=1, suggest=True)))
-        if probably_recurs(runs):
+        if probably_recurs(runs) or never_transient(runs):
             self.other_real_failure = True
 
     def recurs(self, job: str, earlier: list[JobRun], reason: str, attempts: int) -> bool:
@@ -10084,7 +10136,7 @@ def azure_earlier_run(api: str, timeline_id: str | None, record_id: str | None) 
         log = azure_job_log(api, record, records)
         if azure_job_failed(record, records, log):
             return JobRun.from_log(log)
-    if record.get("result") == "succeeded":
+    if record.get("result") in AZURE_SUCCEEDED:
         return JobRun("succeeded", None, examined=True)
     return JobRun.unexamined(f"result {record.get('result')}")
 
