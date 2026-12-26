@@ -709,6 +709,15 @@ DEFAULT_BRANCH_RUNS pipelines there, as in "    on master, the latest plume_lib_
 failed (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".
 As above, this ignores a job that failed transiently.
 
+Likewise, a job that did not run can already fail on the tested branch, and then a fix of
+the failed jobs reveals its failure.  So, a line also follows for each job that did not run
+but whose latest result in the earlier pipelines of the same branch, among the latest
+DEFAULT_BRANCH_SEARCHED_RUNS pipelines there, is a failure, as in "    plume_lib_jdk25 failed
+in an earlier pipeline (commit f123fec00, 2026-12-22); error: src/A.java:512: error: cannot
+find symbol".  A later commit might have fixed the failure.  This too ignores a job that
+failed transiently.  If a workflow of a pipeline was rerun, this reads only the latest
+workflow of an earlier pipeline, and no earlier workflow of the pipeline being examined.
+
 A repository can run the same jobs on several CI services, such as GitHub Actions and
 CircleCI, and a change that breaks the code makes the job of the same name fail on each.
 So, if a job that did not fail transiently has the same name as a job of another build,
@@ -741,6 +750,12 @@ ends with "; the job tested that commit, so no CI run of an earlier commit ran t
 test":  the test might never have passed.  This command finds the commit with git, in
 the repository of the current directory, only for a test whose method it can find
 declared in a Java file named for the test's class.
+If the pull request did not add the test, but the failure message names an input file that
+the pull request added, as in "File: SimpleFileObject[/checkout/checker/tests/nullness/A.java]"
+from a crash of the Checker Framework, then the line names the commit that added the file,
+as in "    checker/tests/nullness/A.java was added by commit 28a43d2b9 (Test a crash), which
+the base branch does not hold".  If that commit is the one that the job built, then the line
+ends with "; the job tested that commit, so no CI run of an earlier commit used the file".
 
 A job can fail at a commit after it was skipped or cancelled at several earlier commits,
 as when another job that it needs failed there, so the commit before the failed one is
@@ -940,7 +955,7 @@ import ci_build
 import request_util
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Iterator
+    from collections.abc import Callable, Hashable, Iterable, Iterator
 
 PROGRAM = Path(sys.argv[0]).name
 # The most unfinished jobs that the line about a GitHub Actions workflow run that is still
@@ -1408,6 +1423,8 @@ DEFAULT_BRANCH_RUNS = 5
 # pipelines on the default branch gha_default_branch_job_results,
 # azure_default_branch_job_results, and circleci_default_branch_job_results search for one of
 # a particular commit.  This is the number of pipelines in one response of CircleCI.
+# circleci_last_failure_lines searches as many pipelines of the tested branch, which need not
+# be the default branch.
 DEFAULT_BRANCH_SEARCHED_RUNS = 20
 # The outcome of a job on the default branch that failed in the same way as the job of the
 # same name that is being examined.
@@ -4437,9 +4454,9 @@ class LogExamination(NamedTuple):
 
         Args:
             added: a function that returns the line that follows the line of a failure,
-                after "    ", such as the line that test_added_line returns, or None for
-                no line.  Its argument is test_failure or an element of
-                other_class_failures.
+                after "    ", such as the line that test_added_line or
+                input_file_added_line returns, or None for no line.  Its argument is
+                test_failure or an element of other_class_failures.
         """
         if self.test_failure:
             print(f"    first test failure: {self.test_failure}")
@@ -5559,6 +5576,95 @@ def git_tree_contains(commit: str, text: str, pathspec: str) -> bool | None:
     return False if result.returncode == 1 and not result.stderr else None
 
 
+def readable_base(
+    commit: str,
+    get_merged_base: Callable[[], str | None] | None,
+    get_base: Callable[[], str | None] | None,
+) -> str | None:
+    """Return the base commit of the pull request that a CI job tested, if git can compare it.
+
+    A call of `get_merged_base` can be costly, so this calls it only if the clone is not
+    shallow.
+
+    Args:
+        commit: the full hash of the commit that the CI job built, or of the head commit
+            that the job merged into the commit that `get_merged_base` returns.
+        get_merged_base: a function of no arguments that returns the full hash of the
+            commit into which the CI job merged `commit`, or None if it cannot tell which
+            commit; or None if the job built `commit` itself.
+        get_base: a function of no arguments that returns the full hash of the head
+            commit of the base branch of the pull request that the CI job tested, or None
+            if it cannot tell which commit; or None if the job tested no pull request.
+
+    Returns:
+        The commit that `get_merged_base` returns, if `get_merged_base` is not None, and
+        otherwise the commit that `get_base` returns.  None if that is not a full commit
+        hash, if `commit` is not a full commit hash, if the clone is shallow, or if the
+        repository of the current directory does not hold the base commit.
+    """
+    get_tested_base = get_merged_base if get_merged_base is not None else get_base
+    if get_tested_base is None or not COMMIT_HASH_RE.fullmatch(commit):
+        return None
+    # In a shallow clone, `git log` treats each commit at the clone's boundary as a root
+    # commit, whose diff adds every file, so it can name the wrong commit.
+    if git_output(["rev-parse", "--is-shallow-repository"]) != "false\n":
+        return None
+    base = get_tested_base()
+    if base is None or not COMMIT_HASH_RE.fullmatch(base):
+        return None
+    if git_output(["cat-file", "-e", f"{base}^{{commit}}"]) is None:
+        return None
+    return base
+
+
+def first_own_commit_line(
+    added: str, use: str, commit: str, base: str, log_args: list[str]
+) -> str | None:
+    """Return the line that says that a commit of a pull request added `added`.
+
+    The commit is the oldest that `git log` lists, given `log_args`, among the pull
+    request's own commits:  the commits other than merges that `commit` descends from
+    through first parents and that `base` does not hold.
+
+    Args:
+        added: what the commit added, such as "ValueTest.testFoo".
+        use: what no CI run of an earlier commit did with `added`, such as "ran the test".
+        commit: the full hash of the commit that the CI job tested.
+        base: the full hash of the pull request's base commit.
+        log_args: arguments of `git log` that select the commits that added `added`, such
+            as ["-S", "void testFoo("].
+
+    Returns:
+        "ADDED was added by commit HASH (SUBJECT), which the base branch does not hold",
+        where HASH is the first SHORT_SHA_LENGTH characters of the commit's hash.  If the
+        commit is `commit` itself, then "; the job tested that commit, so no CI run of an
+        earlier commit USE" follows.  None if git fails or lists no commit.
+    """
+    # `--first-parent` and `--no-merges` restrict the search to the pull request's own
+    # commits, as error_line_last_change does.  If the user's configuration sets log.follow
+    # to true, then `git log` of one file treats a new file that resembles an existing one as
+    # a copy or a rename, so `--diff-filter=A` would omit the commit that added the file.
+    output = git_output(
+        [
+            *("-c", "log.follow=false", "log", "--no-show-signature"),
+            *("--first-parent", "--no-merges", "--reverse"),
+            *("--format=%H%x00%s", f"{base}..{commit}", *log_args),
+        ]
+    )
+    if not output:
+        return None
+    hash_, summary = output.split("\n", 1)[0].split("\0", 1)
+    untested = (
+        f"; the job tested that commit, so no CI run of an earlier commit {use}"
+        if hash_ == commit
+        else ""
+    )
+    return (
+        f"{added} was added by commit {hash_[:SHORT_SHA_LENGTH]} ({summary}), which the base"
+        f" branch does not hold{untested}"
+    )
+
+
 # Matches the start of the description of a failed test, as first_test_failures returns it,
 # such as "org.example.ValueTest > testFoo()" in "org.example.ValueTest > testFoo():
 # java.lang.AssertionError", and captures the simple name of the test's class, such as
@@ -5621,19 +5727,10 @@ def test_added_line(
         brought the test in.
     """
     match = TEST_FAILURE_METHOD_RE.match(test_failure)
-    if match is None or not COMMIT_HASH_RE.fullmatch(commit):
+    if match is None:
         return None
-    get_tested_base = get_merged_base if get_merged_base is not None else get_base
-    if get_tested_base is None:
-        return None
-    # In a shallow clone, `git log -S` treats each commit at the clone's boundary as a
-    # root commit, whose diff adds every file, so it can name the wrong commit.
-    if git_output(["rev-parse", "--is-shallow-repository"]) != "false\n":
-        return None
-    base = get_tested_base()
-    if base is None or not COMMIT_HASH_RE.fullmatch(base):
-        return None
-    if git_output(["cat-file", "-e", f"{base}^{{commit}}"]) is None:
+    base = readable_base(commit, get_merged_base, get_base)
+    if base is None:
         return None
     declaration = f"void {match['method']}("
     pathspec = f":(glob)**/{match['cls']}.java"
@@ -5641,26 +5738,68 @@ def test_added_line(
         return None
     if git_tree_contains(commit, declaration, pathspec) is not True:
         return None
-    # `--first-parent` and `--no-merges` restrict the search to the pull request's own
-    # commits, as error_line_last_change does.
-    output = git_output(
-        [
-            *("log", "--no-show-signature", "--first-parent", "--no-merges", "--reverse"),
-            *("--format=%H%x00%s", "-S", declaration, f"{base}..{commit}", "--", pathspec),
-        ]
+    return first_own_commit_line(
+        f"{match['cls']}.{match['method']}",
+        "ran the test",
+        commit,
+        base,
+        ["-S", declaration, "--", pathspec],
     )
-    if not output:
+
+
+# Matches the way that javac's file objects print a source file, as the Checker Framework
+# does in the message of a crash, such as
+# "SimpleFileObject[/checkout/checker/tests/nullness/A.java]", and captures the name of the
+# file as "file".
+FILE_OBJECT_RE = re.compile(r"\bSimpleFileObject\[(?P<file>[^\[\]]+)\]")
+
+
+def input_file_added_line(
+    test_failure: str,
+    commit: str,
+    get_merged_base: Callable[[], str | None] | None,
+    get_base: Callable[[], str | None] | None,
+) -> str | None:
+    """Return the line that says which commit of a pull request added a test's input file.
+
+    One test method can process many input files, as the Checker Framework's NullnessTest
+    compiles every file in checker/tests/nullness/.  So a pull request can add an input
+    file that makes the test fail even if the base branch declares the test's method.  The
+    input file is the first one that `test_failure` names in the way that FILE_OBJECT_RE
+    matches.  The pull request added the file if the base commit, which readable_base
+    returns, has no file of that path and `commit` has one.  A file that the pull request
+    renamed counts as added.
+
+    Args:
+        test_failure: a test that failed, and its failure message, as
+            LogExamination.test_failure holds them, such as "NullnessTest > run[...]:
+            BugInCF: ... File: SimpleFileObject[/checkout/checker/tests/nullness/A.java]".
+        commit: the commit that the CI job tested, as for readable_base.
+        get_merged_base: a function that returns the commit into which the CI job merged
+            `commit`, or None, as for readable_base.
+        get_base: a function that returns the head commit of the base branch, or None, as
+            for readable_base.
+
+    Returns:
+        The line that first_own_commit_line returns, as in
+        "checker/tests/nullness/A.java was added by commit 28a43d2b9 (Test a crash), which
+        the base branch does not hold".  None if `test_failure` names no input file, if
+        tree_path finds no such file in `commit`, if readable_base returns None, if the
+        base commit has the file, if git fails, or if none of the pull request's own
+        commits added the file, as when a merge brought the file in.
+    """
+    match = FILE_OBJECT_RE.search(test_failure)
+    if match is None or not COMMIT_HASH_RE.fullmatch(commit):
         return None
-    hash_, summary = output.split("\n", 1)[0].split("\0", 1)
-    untested = (
-        "; the job tested that commit, so no CI run of an earlier commit ran the test"
-        if hash_ == commit
-        else ""
-    )
-    return (
-        f"{match['cls']}.{match['method']} was added by commit"
-        f" {hash_[:SHORT_SHA_LENGTH]} ({summary}), which the base branch does not hold"
-        f"{untested}"
+    path = tree_path(match["file"], commit)
+    if path is None:
+        return None
+    base = readable_base(commit, get_merged_base, get_base)
+    # `git ls-tree` prints nothing, but succeeds, if the tree has no such file.
+    if base is None or git_output(["ls-tree", "--full-tree", base, "--", path]) != "":
+        return None
+    return first_own_commit_line(
+        path, "used the file", commit, base, ["--diff-filter=A", "--", f":(top,literal){path}"]
     )
 
 
@@ -7202,9 +7341,9 @@ class Rerunner:
         same_failure_note returns, if any.  The lines of
         LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others,
         and of LogExamination.print_test_failures follow, if any; if `commit` is not None and
-        test_added_line returns a line for examination.test_failure, `commit`,
-        `get_merged_base`, and pr_base, that line follows the line of
-        examination.test_failure, after "    ".  If `last_success`
+        test_added_line, or else input_file_added_line, returns a line for a test failure,
+        `commit`, `get_merged_base`, and pr_base, that line follows the line of the test
+        failure, after "    ".  If `last_success`
         returns a line, it follows on another line, after "    ", as in "    last
         succeeded at commit 2b7f55687 (2 tested commits earlier; skipped or cancelled at
         the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
@@ -7276,7 +7415,7 @@ class Rerunner:
                 service is not supported.
         """
         if get_merged_base is not None:
-            # Both error_line_last_change and test_added_line can call it.
+            # error_line_last_change, test_added_line, and input_file_added_line can call it.
             get_merged_base = functools.cache(get_merged_base)
         log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
         # Normalizing the log removes its terminal escape sequences, which could otherwise
@@ -7302,7 +7441,10 @@ class Rerunner:
         examination.print_lint_diff_others()
         examination.print_test_failures(
             lambda failure: (
-                test_added_line(failure, commit, get_merged_base, self.pr_base) if commit else None
+                test_added_line(failure, commit, get_merged_base, self.pr_base)
+                or input_file_added_line(failure, commit, get_merged_base, self.pr_base)
+                if commit
+                else None
             )
         )
         if commit and examination.error and not error_clone:
@@ -8180,6 +8322,16 @@ class Rerunner:
                 print(line)
             for line in circleci_not_run_failure_lines(wf, jobs):
                 print(f"    {line}")
+            not_run = [j["name"] for j in jobs if j["status"] == "not_run"]
+            if not_run:
+                try:
+                    for line in circleci_last_failure_lines(wf, not_run):
+                        print(f"    {line}")
+                except request_util.REQUEST_ERRORS as e:
+                    print(
+                        "    cannot read the earlier results of the jobs that did not run:"
+                        f" {request_util.failure(e)}"
+                    )
         if self.withhold_for_outage():
             return
         if real_failure is not None and cancelled_ids:
@@ -10063,7 +10215,7 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
 
     Returns:
         At most DEFAULT_BRANCH_SEARCHED_RUNS pipelines, latest first, each as a dict parsed from
-        the CircleCI API's JSON, with keys such as "id", "vcs", and "created_at".  A
+        the CircleCI API's JSON, with keys such as "id", "number", "vcs", and "created_at".  A
         pipeline of a pull request from a fork is not a pipeline of the pull request's
         base branch, nor of the branch of the fork, because CircleCI calls its branch
         "pull/N".
@@ -10248,8 +10400,33 @@ def circleci_latest_failure_line(
         (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol";
         or None if the latest result is a success or if there is no result.
     """
-    slug = workflow_json["project_slug"]
-    for pipeline in circleci_branch_pipelines(slug, branch)[:DEFAULT_BRANCH_RUNS]:
+    pipelines = circleci_branch_pipelines(workflow_json["project_slug"], branch)
+    failure = circleci_latest_failure(workflow_json, pipelines[:DEFAULT_BRANCH_RUNS], job)
+    return None if failure is None else failure.result.latest_line(branch, job) + failure.error
+
+
+def circleci_latest_failure(
+    workflow_json: dict[str, Any], pipelines: Iterable[dict[str, Any]], job: str
+) -> LatestFailure | None:
+    """Return the latest result of `job` in `pipelines` if that result is a failure.
+
+    The latest result is that of the latest job named `job` that succeeded, or that failed
+    for a reason that is not transient.  This reads no pipeline that is earlier than that
+    one.
+
+    If the jobs of a pipeline cannot be read, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_results.
+        pipelines: pipelines of the project of `workflow_json`, latest first, each as in the
+            result of circleci_branch_pipelines.
+        job: the name of a job of the workflow, such as "plume_lib_jdk25".
+
+    Returns:
+        The failure, or None if the latest result is a success or if there is no result.
+    """
+    for pipeline in pipelines:
         for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
             if j["name"] != job:
                 continue
@@ -10257,22 +10434,68 @@ def circleci_latest_failure_line(
                 return None
             if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
                 continue
-            suffix = ""
+            error = ""
             try:
-                examination = examine_log(circleci_job_output(slug, j["job_number"]).log)
+                output = circleci_job_output(workflow_json["project_slug"], j["job_number"])
+                examination = examine_log(output.log)
             except request_util.REQUEST_ERRORS:
                 pass
             else:
                 if examination.transient is not None:
                     continue
-                suffix = examination.not_transient_suffix()
+                error = examination.not_transient_suffix()
             result = BranchJobResult(
                 "timed out" if j["status"] == "timedout" else "failed",
                 (pipeline.get("vcs") or {}).get("revision") or "",
                 pipeline.get("created_at") or "",
             )
-            return result.latest_line(branch, job) + suffix
+            return LatestFailure(result, error)
     return None
+
+
+def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
+    """Yield a line about each job of `jobs` whose latest result in earlier pipelines is a failure.
+
+    The earlier pipelines are those that circleci_branch_pipelines returns for the branch of
+    `workflow_json` and that precede the pipeline of `workflow_json`.  The latest result is as
+    circleci_latest_failure defines it.  It is not necessarily the job's most recent result,
+    because this does not read a workflow that was later rerun in the same pipeline.
+
+    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, except that
+    if only the log of a failed job cannot be read, the line omits the error.
+
+    Args:
+        workflow_json: a workflow, as for circleci_default_branch_job_results, but also
+            with the key "pipeline_number".
+        jobs: the names of jobs of the workflow, such as ["systemTest-jdk11"].
+
+    Yields:
+        "JOB failed in an earlier pipeline" (or "JOB timed out in an earlier pipeline"),
+        followed by the commit, the date, and the error that the job's log shows, if any, as
+        in "systemTest-jdk11 failed in an earlier pipeline (commit f123fec00, 2026-12-22);
+        error: src/A.java:12: error: cannot find symbol".  This yields nothing if the
+        workflow's pipeline has no branch, as when a tag triggered it.
+    """
+    pipeline_json = request_util.request_object(
+        "GET",
+        f"{ci_build.CIRCLECI_API}/v2/pipeline/{workflow_json['pipeline_id']}",
+        ci_build.circleci_headers(),
+    )
+    branch = (pipeline_json.get("vcs") or {}).get("branch")
+    if not branch:
+        return
+    earlier = [
+        pipeline
+        for pipeline in circleci_branch_pipelines(workflow_json["project_slug"], branch)
+        if pipeline["number"] < workflow_json["pipeline_number"]
+    ]
+    for job in jobs:
+        failure = circleci_latest_failure(workflow_json, earlier, job)
+        if failure is not None:
+            result = failure.result
+            yield (
+                f"{job} {result.outcome} in an earlier pipeline{result.details()}{failure.error}"
+            )
 
 
 def circleci_earlier_runs(
@@ -10814,11 +11037,33 @@ class BranchJobResult(NamedTuple):
             latest plume_lib_jdk25 succeeded (commit 57e7305c6, 2026-12-12)", where SHA is
             the abbreviated commit and DATE is the day on which the build was created.
         """
+        return f"on {branch}, the latest {job} {self.outcome}{self.details()}"
+
+    def details(self) -> str:
+        """Return the text that gives the commit and the date of this result.
+
+        Returns:
+            " (commit SHA, DATE)", as in " (commit 57e7305c6, 2026-12-12)", where SHA is the
+            abbreviated commit and DATE is the day on which the build was created.  Omits
+            each part that is unknown, and is "" if both are.
+        """
         commit = f"commit {self.commit[:SHORT_SHA_LENGTH]}" if self.commit else ""
         details = ", ".join(d for d in [commit, self.created[:10]] if d)
-        return f"on {branch}, the latest {job} {self.outcome}" + (
-            f" ({details})" if details else ""
-        )
+        return f" ({details})" if details else ""
+
+
+class LatestFailure(NamedTuple):
+    """The latest result of a job in some builds of a branch, which is a failure.
+
+    Attributes:
+        result: the result, whose outcome is "failed" or "timed out".
+        error: the suffix that LogExamination.not_transient_suffix returns for the job's
+            log, as in "; error: src/A.java:12: error: cannot find symbol", or "" if the log
+            cannot be read.
+    """
+
+    result: BranchJobResult
+    error: str
 
 
 def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResult]) -> str | None:

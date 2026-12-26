@@ -621,7 +621,9 @@ The commands are:
   warning names the directory and its pull requests.
   But if one of the pull requests was merged, or was closed and superseded by
   a merged one, with some other last commit than the one that the remote
-  branch names, a warning describes the directory instead.
+  branch names, one line of another warning names the directory and that
+  pull request, unless the directory holds untracked files; then a warning
+  describes the directory instead.
   Otherwise, a warning describes the directory, and if the branch landed, the
   warning gives the commands but `--remove` does not run them.
   The script neither deletes, nor gives the commands that delete, a branch
@@ -857,6 +859,11 @@ The commands are:
   default branch failed, a line says so, as in "    on master, the latest
   plume_lib_jdk25 failed (commit a9d4aec2b, 2026-12-23)", because such a job
   can fail even after a correct fix of the failed jobs.
+  Likewise, if the latest result of such a job in the earlier pipelines of the
+  tested branch is a failure, a line says so, as in "    plume_lib_jdk25 failed
+  in an earlier pipeline (commit f123fec00, 2026-12-22); error:
+  src/A.java:12: error: cannot find symbol", because a fix of the failed jobs
+  would reveal that failure.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit

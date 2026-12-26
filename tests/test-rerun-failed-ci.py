@@ -4555,6 +4555,131 @@ class CircleciTest(RerunTestCase):
         self.assertIn("job31: transient: Connection reset", output)
         self.assertNotIn("Not run", output)
 
+    def serve_earlier_pipelines(self, *pipelines: list[tuple[str, str, str]]) -> None:
+        """Serve workflow 3, two of whose jobs did not run, and earlier pipelines of its branch.
+
+        Jobs "needed_a" and "needed_b" of workflow 3 did not run, because job "first" failed.
+        The branch is "pull/5".  The earlier pipelines are of commits 101010..., 111111...,
+        and so on, created on 2025-12-20, 2025-12-19, and so on.
+
+        Args:
+            pipelines: for each earlier pipeline, latest first, the name, the status, and the
+                log of each job of its workflow "build".
+        """
+        s = self.server
+        s.circleci_workflow(3, "failed")
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {
+            "vcs": {"revision": "e" * 40, "branch": "pull/5"}
+        }
+        jobs = [
+            ("first", "failed", []),
+            ("needed_a", "not_run", [31]),
+            ("needed_b", "not_run", [31]),
+        ]
+        s.urls[f"{CIRCLECI}/v2/workflow/{uuid(3)}/job"] = {
+            "items": [
+                {
+                    "job_number": 31 + i,
+                    "id": f"id{31 + i}",
+                    "status": status,
+                    "name": name,
+                    "dependencies": [f"id{d}" for d in required],
+                }
+                for i, (name, status, required) in enumerate(jobs)
+            ],
+            "next_page_token": None,
+        }
+        s.circleci_job(31, "Test failed")
+        # Pipeline 8 is newer than workflow 3's pipeline, whose number is 7.
+        listed: list[dict[str, Any]] = [
+            {"id": "pipe-8", "number": 8},
+            {"id": "pipe-3", "number": 7},
+        ]
+        for i, results in enumerate(pipelines):
+            n = 10 + i
+            s.circleci_workflow(n, "failed")
+            listed.append(
+                {
+                    "id": f"pipe-{n}",
+                    "number": 6 - i,
+                    "vcs": {"revision": str(n) * 20},
+                    "created_at": f"2025-12-{20 - i}T10:00:00Z",
+                }
+            )
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"] = {
+                "items": [
+                    {
+                        "job_number": 10 * n + k,
+                        "id": f"id{10 * n + k}",
+                        "status": status,
+                        "name": name,
+                    }
+                    for k, (name, status, _) in enumerate(results)
+                ],
+                "next_page_token": None,
+            }
+            for k, (_, _, log) in enumerate(results):
+                s.circleci_job(10 * n + k, log)
+        s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": listed}
+
+    def test_not_run_last_failed(self) -> None:
+        """A job that did not run, but that failed in an earlier pipeline, is named."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        error = "src/A.java:12: error: cannot find symbol"
+        # The latest earlier pipeline did not run the jobs, and the next one cancelled one of
+        # them and could not start the other.
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "canceled", ""), ("needed_b", "infrastructure_fail", "")],
+            [("needed_a", "failed", error), ("needed_b", "success", "")],
+            [("needed_a", "success", ""), ("needed_b", "failed", "src/B.java:1: error: old")],
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because first did not succeed: needed_a, needed_b\n"
+            "    needed_a failed in an earlier pipeline (commit 121212121, 2025-12-18); error:"
+            f" {error}\n",
+            output,
+        )
+        # The latest result of job needed_b is a success.
+        self.assertNotIn("needed_b failed", output)
+        # The results of both jobs are known, so earlier pipelines are not read.
+        self.assertNotIn(f"GET {CIRCLECI}/v2/pipeline/pipe-13/workflow", self.server.http_requests)
+
+    def test_not_run_last_failed_transiently(self) -> None:
+        """A transient failure of a job that did not run is ignored, but a timeout is not."""
+        self.serve_earlier_pipelines(
+            [("needed_a", "failed", "Connection reset"), ("needed_b", "timedout", "")],
+            [("needed_a", "success", "")],
+        )
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
+        self.assertNotIn("needed_a failed", output)
+        self.assertIn(
+            "    needed_b timed out in an earlier pipeline (commit 101010101, 2025-12-20)\n", output
+        )
+
+    def test_not_run_last_failed_unreadable(self) -> None:
+        """What cannot be read about the jobs that did not run is reported, not fatal."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        self.serve_earlier_pipelines([("needed_a", "failed", "Test failed")])
+        del self.server.urls["https://logs/out-100"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "    needed_a failed in an earlier pipeline (commit 101010101, 2025-12-20)\n",
+            output,
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because first did not succeed: needed_a, needed_b\n"
+            "    cannot read the earlier results of the jobs that did not run: ",
+            output,
+        )
+        # A pipeline that was triggered by a tag has no branch.
+        self.server.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {"vcs": {"revision": "e" * 40}}
+        output = self.assert_reruns([], url)
+        self.assertNotIn("cannot read the earlier results", output)
+
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""
         s = self.server
@@ -7042,6 +7167,127 @@ class TestAddedLineTest(unittest.TestCase):
                 failure, self.head, lambda: self.head, lambda: self.base
             )
         )
+
+
+class InputFileAddedLineTest(unittest.TestCase):
+    """Tests for input_file_added_line."""
+
+    PATH = "checker/tests/nullness/New.java"
+    """The path of the input file that the pull request adds."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a base commit and two commits of a pull request.
+
+        The base commit holds the input file Old.java.  The pull request's first commit
+        adds New.java beside Old.java, and its second commit changes New.java.
+        """
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root(
+            "checker/tests/nullness/Old.java", "class Old {}\n", "Add Old"
+        )
+        self.added = self.repo.commit_on(self.base, self.PATH, "class New {}\n", "Add New")
+        self.head = self.repo.commit_on(self.added, self.PATH, "class New { }\n", "Reformat New")
+
+    def failure(self, file: str) -> str:
+        """Return a failed test and its failure message, which names `file`.
+
+        Args:
+            file: the name of an input file, such as "/checkout/checker/tests/New.java".
+
+        Returns:
+            The text, as an element of the list that first_test_failures returns.
+        """
+        return (
+            "NullnessTest > [/checkout/checker/tests/nullness] > run[...]:"
+            " java.lang.RuntimeException: org.checkerframework.javacutil.BugInCF: Sanity check"
+            f" failed. File: SimpleFileObject[{file}] Node class: ClassOrInterfaceType"
+        )
+
+    def added_line(
+        self, file: str, commit: str | None = None, base: str | None = None
+    ) -> str | None:
+        """Return what input_file_added_line returns for a failure whose message names `file`.
+
+        Args:
+            file: the name of an input file, such as "/checkout/checker/tests/New.java".
+            commit: the commit that the job tested; by default, the commit "Reformat New".
+            base: the base commit; by default, the commit "Add Old".
+
+        Returns:
+            The line, or None.
+        """
+        return rerun_failed_ci.input_file_added_line(
+            self.failure(file), commit or self.head, None, lambda: base or self.base
+        )
+
+    def test_added_by_pull_request(self) -> None:
+        """The line names the commit that added the file, not one that later changed it."""
+        self.assertEqual(
+            self.added_line(f"/checkout/{self.PATH}"),
+            f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
+            " branch does not hold",
+        )
+
+    def test_added_by_tested_commit(self) -> None:
+        """The line says so when the commit that the job tested added the file."""
+        self.assertEqual(
+            self.added_line(f"/checkout/{self.PATH}", commit=self.added),
+            f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
+            " branch does not hold; the job tested that commit, so no CI run of an earlier"
+            " commit used the file",
+        )
+
+    def test_log_follow(self) -> None:
+        """The line does not depend on the user's setting of git's log.follow.
+
+        If log.follow is true, then `git log` of one file reports a new file that resembles
+        an existing one as a copy or a rename, not as an addition.
+        """
+        old = "checker/tests/nullness/Old.java"
+        copy = "checker/tests/nullness/Copy.java"
+        text = "".join(f"line {i}\n" for i in range(20))
+        base = self.repo.commit_on(self.base, old, text, "Lengthen Old")
+        added = self.repo.commit_on(base, copy, text + "last line\n", "Add Copy")
+        for follow in ["false", "true"]:
+            with self.subTest(follow=follow):
+                self.repo.git("config", "log.follow", follow)
+                self.assertEqual(
+                    self.added_line(f"/checkout/{copy}", commit=added, base=base),
+                    f"{copy} was added by commit {added[:9]} (Add Copy), which the base"
+                    " branch does not hold; the job tested that commit, so no CI run of an"
+                    " earlier commit used the file",
+                )
+
+    def test_no_line(self) -> None:
+        """There is no line for a file that the base holds or that the tested commit lacks."""
+        self.assertIsNone(self.added_line("/checkout/checker/tests/nullness/Old.java"))
+        self.assertIsNone(self.added_line("/checkout/checker/tests/nullness/Absent.java"))
+        self.assertIsNone(self.added_line(f"/checkout/{self.PATH}", base=self.added))
+        self.assertIsNone(self.added_line(f"/checkout/{self.PATH}", base="0" * 40))
+
+    def test_no_file_in_message(self) -> None:
+        """There is no line if the message names no file, or if its name is truncated."""
+        for failure in [
+            "NullnessTest > run: java.lang.AssertionError",
+            f"NullnessTest > run: BugInCF File: SimpleFileObject[/checkout/{self.PATH}",
+        ]:
+            with self.subTest(failure=failure):
+                self.assertIsNone(
+                    rerun_failed_ci.input_file_added_line(
+                        failure, self.head, None, lambda: self.base
+                    )
+                )
+
+    def test_added_by_merge(self) -> None:
+        """There is no line for a file that a merge of another branch brought in."""
+        path = "checker/tests/nullness/Up.java"
+        other = self.repo.commit_on(self.base, path, "class Up {}\n", "Add Up")
+        directory = str(self.repo.directory)
+        self.repo.git("-C", directory, "checkout", "-q", "--detach", self.head)
+        self.repo.git("-C", directory, "merge", "-q", "--no-edit", other)
+        merge = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        self.repo.git("-C", directory, "checkout", "-q", "-")
+        self.assertIsNone(self.added_line(f"/checkout/{path}", commit=merge))
 
 
 UNTESTED_SUFFIX = (

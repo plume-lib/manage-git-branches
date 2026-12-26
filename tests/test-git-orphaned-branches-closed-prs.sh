@@ -813,6 +813,11 @@ git -C "${bdir}" commit -q -a -m "Commit pushed after the pull request landed"
 git -C "${bdir}" push -q origin advanced
 advanced_head="$(git -C "${bdir}" rev-parse HEAD)"
 
+# A branch that holds commits after the last commit of its landed pull
+# request gets a one-line entry in a warning, as a branch whose pull requests
+# were all closed without landing does, rather than a warning of its own.
+advanced_header="git-orphaned-branches: warning: not listing these directories, whose branches still exist in their remotes and hold commits, whose changes have not landed, after the last commit of a pull request that landed or that a landed pull request supersedes:"
+
 # Usage: expect_advanced_kept [ARGUMENT]...
 # Runs git-orphaned-branches with the ARGUMENTs, when the remote branch
 # advanced names ${advanced_head} and its merged pull request #30 has the last
@@ -826,11 +831,20 @@ expect_advanced_kept() {
   [ -e "${bdir}/advanced.txt" ] || fail "${eak_scan} removed ${bdir}, whose branch changed after its pull request landed"
   [ "$(git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/advanced)" = "${advanced_head}" ] \
     || fail "${eak_scan} deleted or changed the branch advanced, which changed after its pull request landed: [${err}]"
-  [ "${err}" = "git-orphaned-branches: warning: not listing ${bdir}:  every pull request for branch advanced of someone/proj is closed or merged (someone/proj #30 (merged)), but the branch still exists in the remote; the branch does not end with the last commit of a merged pull request (#30), and its changes have not landed" ] \
+  [ "${err}" = "${advanced_header}
+  ${bdir}  (someone/proj #30 (merged))" ] \
     || fail "unexpected warning for ${eak_scan} of a branch that changed after its pull request landed: [${err}]"
 }
 expect_advanced_kept
 expect_advanced_kept --remove
+# The entry also names a pull request that was closed without landing, such as
+# one that proposed the commits after the last commit of the landed one.
+scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "MERGED 30 someone/proj me ${landed_last}" 'CLOSED 40 someone/proj')"
+[ "${scan_status}" -eq 0 ] || fail "status ${scan_status} for a branch with a landed pull request and a later closed one: [${err}]"
+[ -z "${out}" ] || fail "listed [${out}], whose branch has a landed pull request and a later closed one"
+[ "${err}" = "${advanced_header}
+  ${bdir}  (someone/proj #30 (merged) #40 (closed))" ] \
+  || fail "unexpected warning for a branch with a landed pull request and a later closed one: [${err}]"
 # Another merged pull request whose last commit is the one that the remote
 # branch names makes the branch landed.
 scan FAKE_GH_PARENT='' FAKE_GH_PRS="$(prs b0 false "MERGED 30 someone/proj me ${landed_last}" 'MERGED 31 someone/proj')"
@@ -855,7 +869,8 @@ if command -v jq > /dev/null 2>&1; then
     [ -e "${bdir}/advanced.txt" ] || fail "${superseded_scan} removed ${bdir}, whose branch changed after its superseded pull request"
     [ "$(git -C "${work}/remote.git" rev-parse --verify --quiet refs/heads/advanced)" = "${advanced_head}" ] \
       || fail "${superseded_scan} deleted or changed the branch advanced, which changed after its superseded pull request: [${err}]"
-    [ "${err}" = "git-orphaned-branches: warning: not listing ${bdir}:  every pull request for branch advanced of someone/proj is closed or merged (someone/proj #32 (closed)), but the branch still exists in the remote; #9, which supersedes #32, was merged, but the branch does not end with the last commit of #32" ] \
+    [ "${err}" = "${advanced_header}
+  ${bdir}  (someone/proj #32 (closed); #9, which supersedes #32, was merged)" ] \
       || fail "unexpected warning for ${superseded_scan} of a branch that changed after its superseded pull request: [${err}]"
   done
   # Another superseded pull request whose last commit is the one that the
