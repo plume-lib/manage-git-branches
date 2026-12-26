@@ -660,16 +660,30 @@ git -C "${slugs}/proj-fork-me" remote add upstream ../up.git
   git push -q origin feature
 ) || exit 1
 feature_commit="$(git -C "${slugs}/pusher" rev-parse HEAD)"
+
+# Usage: expect_note_first BRANCH OUTPUT
+# Reports a failure unless the first line of OUTPUT, the output of a checkout
+# of the slug me:BRANCH, says which clone the checkout used, and no other line
+# does.
+expect_note_first() {
+  note="git-checkout-branch: checking out branch $1 from ${slugs}/proj-fork-me"
+  if [ "$(printf '%s\n' "$2" | sed -n 1p)" != "${note}" ] \
+    || [ "$(printf '%s\n' "$2" | grep -c -x -F -- "${note}")" -ne 1 ]; then
+    fail "the slug me:$1 did not say, once and first, which clone it used: $2"
+  fi
+}
+
 mkdir "${slugs}/proj/subdir"
 fork_head="$(git -C "${slugs}/proj-fork-me" rev-parse HEAD)"
 if ! out="$(cd "${slugs}/proj/subdir" && "${GIT_CHECKOUT_BRANCH}" me:feature 2>&1)"; then
   fail "nonzero exit status for the slug me:feature: ${out}"
 fi
-case "${out}" in
-  *"checking out branch feature from ${slugs}/proj-fork-me"*) ;;
-  *) fail "the slug me:feature did not say which clone it used: ${out}" ;;
-esac
 slug_dir="${slugs}/proj-fork-me-branch-feature"
+# The success message names the new directory, and so the clone, so nothing
+# else does.
+if [ "${out}" != "Success: checked out to ${slug_dir}" ]; then
+  fail "the slug me:feature printed more than the success message: ${out}"
+fi
 if [ ! -d "${slug_dir}" ]; then
   fail "the slug me:feature did not create ${slug_dir}: ${out}"
 else
@@ -703,6 +717,68 @@ case "${out}" in
   *"directory exists: ${slug_dir}"*) ;;
   *) fail "unexpected message for a slug whose directory exists: ${out}" ;;
 esac
+expect_note_first feature "${out}"
+
+# An error message for a slug follows the message that says which clone the
+# command used, whether this package or git prints the error message.
+if out="$(cd "${slugs}/proj" && "${GIT_CHECKOUT_BRANCH}" me:nosuchbranch 2>&1)"; then
+  fail "zero exit status for a slug whose branch does not exist"
+fi
+expect_note_first nosuchbranch "${out}"
+git -C "${slugs}/proj-fork-me" worktree add -q -b elsewhere "${slugs}/elsewhere"
+if out="$(cd "${slugs}/proj" && "${GIT_CHECKOUT_BRANCH}" me:elsewhere 2>&1)"; then
+  fail "zero exit status for a slug whose branch another worktree has checked out"
+fi
+case "${out}" in
+  *"fatal: "*"${slugs}/elsewhere"*"ERROR: cannot create the worktree"*) ;;
+  *) fail "unexpected message for a slug whose branch another worktree has checked out: ${out}" ;;
+esac
+expect_note_first elsewhere "${out}"
+
+# So does the output of a hook during a checkout that succeeds.
+git -C "${slugs}/proj-fork-me" branch hooked
+hook="${slugs}/proj-fork-me/.git/hooks/post-checkout"
+mkdir -p "$(dirname -- "${hook}")"
+printf '#!/bin/sh\necho "hook output"\n' > "${hook}"
+chmod +x "${hook}"
+if ! out="$(cd "${slugs}/proj" && "${GIT_CHECKOUT_BRANCH}" me:hooked 2>&1)"; then
+  fail "nonzero exit status for a slug whose clone has a post-checkout hook: ${out}"
+fi
+case "${out}" in
+  *"hook output"*"Success: checked out to ${slugs}/proj-fork-me-branch-hooked") ;;
+  *) fail "unexpected output for a slug whose clone has a post-checkout hook: ${out}" ;;
+esac
+expect_note_first hooked "${out}"
+
+# The checkout does not wait for a background process that a hook started and
+# that holds the hook's standard output open.  The process runs until the test
+# creates the file "release", and creates the file "timed-out" if that takes
+# too long.  The output goes to a file, because a command substitution would
+# itself wait for the process.
+git -C "${slugs}/proj-fork-me" branch background
+cat > "${hook}" << EOF
+#!/bin/sh
+(
+  tries=0
+  while [ ! -e "${slugs}/release" ]; do
+    if [ "\${tries}" -ge 10 ]; then
+      : > "${slugs}/timed-out"
+      exit
+    fi
+    tries=\$((tries + 1))
+    sleep 1
+  done
+) &
+EOF
+if ! (cd "${slugs}/proj" && "${GIT_CHECKOUT_BRANCH}" me:background > "${slugs}/background.txt" 2>&1); then
+  fail "nonzero exit status for a slug whose clone has a hook that starts a background process: $(cat "${slugs}/background.txt")"
+fi
+if [ -e "${slugs}/timed-out" ]; then
+  fail "the slug me:background waited for a background process that a hook started"
+fi
+: > "${slugs}/release"
+expect_note_first background "$(cat "${slugs}/background.txt")"
+rm -f "${hook}"
 
 # ORG "-" stands for the clone PROJECT itself.
 git -C "${slugs}/proj" branch upother
@@ -796,6 +872,7 @@ case "${out}" in
   *"warning: \`git pull\` failed in ${slugs}/proj-fork-me"*) ;;
   *) fail "the failed pull in a fork's clone that has diverged was not reported: ${out}" ;;
 esac
+expect_note_first localfeature "${out}"
 if [ "$(git -C "${slugs}/proj-fork-me" rev-parse HEAD)" != "${fork_head}" ]; then
   fail "the pull in a fork's clone that has diverged did not leave it as it was"
 fi

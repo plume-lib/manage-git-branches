@@ -747,6 +747,11 @@ The commands are:
   as with HTTP status 429 (Too Many Requests), which lasts only for a while.
   The other exception is a job whose runs failed because Gradle did not find
   a snapshot that Maven Central's snapshot repository holds now.
+  It does not rerun a job that has already been run N times (default 3), not
+  counting a run whose runner failed, as when no runner picked up the job,
+  nor a job that has been run 2N times.
+  Only the limit of 2N applies to a GitHub Actions job that failed only
+  because other jobs failed or were cancelled, such as `all_green`.
   If a job failed because of a service outage, as when Adoptium's API is
   offline, it reruns no job of the same build, because a rerun would fail
   too until the outage ends.  After the outage ends, use `--after-outage`,
