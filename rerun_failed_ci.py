@@ -232,9 +232,16 @@ because GitHub gives a run the status "queued" while some job of it is queued, e
 every other job of it has finished.  This command
 does nothing to a build, workflow, or workflow run that has been rerun since the
 failure.  It also does not rerun an Azure Pipelines stage, a CircleCI workflow, or a
-GitHub Actions job that has already been run N times in total, where N is given by
+GitHub Actions job that has already been run N times, where N is given by
 `--max-attempts` (default 3).  The limit keeps this command, when it is run repeatedly,
-from rerunning a job forever whose failure resembles a transient one but is not.
+from rerunning a job forever whose failure resembles a transient one but is not.  A run
+whose runner failed, as when no runner picked up the job, does not count toward N,
+because such a run says nothing about the job's code.  Nor does the limit of N apply to a
+GitHub Actions job that failed only because other jobs of its workflow run failed or were
+cancelled, such as a job that checks the results of the jobs that it needs.  But this
+command does not rerun a job, stage, or workflow that has been run 2N times, whatever
+made its runs fail, because a job that exhausts its runner's memory can make the runner
+fail on every run.  "The maximum number of times" below means whichever limit applies.
 
 When a job that failed transiently has already been run the maximum number of times,
 this command does not rerun it, and it also examines the logs of the job's earlier runs,
@@ -258,7 +265,7 @@ and it prints why each run of the job failed.  Then it prints one of three concl
  * Otherwise, this command counts too few runs to tell.
 
 This command also does not rerun a job that failed transiently, and that has been run
-at least twice but fewer than the maximum number of times, if the job's previous run
+at least twice but not the maximum number of times, if the job's previous run
 failed transiently in the same way, because such a failure probably recurs on every run.
 This command reports such a job as one that did not fail transiently (see
 `--exit-4-if-not-transient`), with a line such as "  build: not transient; its last two
@@ -2007,6 +2014,9 @@ RUNNER_FAILURE_RE = re.compile(
     ),
     re.IGNORECASE,
 )
+# The most runs of a job, counting a run whose runner failed, is this multiple of
+# `--max-attempts`, which does not count such a run.
+RUNNER_FAILURE_LIMIT_MULTIPLE = 2
 # The status of a CircleCI workflow that waits for approval.
 CIRCLECI_ON_HOLD = "on_hold"
 # The conclusions of a failed GitHub Actions job.
@@ -7006,7 +7016,8 @@ class Rerunner:
 
     Attributes:
         dry_run: True if the reruns should be printed rather than made.
-        max_attempts: the most times that a job can have been run before this reruns it.
+        max_attempts: the most times that a job can have been run before this reruns it,
+            not counting a run whose runner failed (see at_attempt_limit).
         only_if_all_transient: True if, for each pull request or URL, this should rerun
             nothing unless it would rerun every failed or cancelled job that it examines
             for it.
@@ -7576,6 +7587,32 @@ class Rerunner:
         )
         return True
 
+    def at_attempt_limit(self, attempts: int, runs: Callable[[], list[list[JobRun]]]) -> bool:
+        """Return True if a job, stage, or workflow has been run the maximum number of times.
+
+        It has if, for some job of `runs`, max_attempts of the runs had a runner that did
+        not fail (as runner_failed determines it), or if it has been run
+        RUNNER_FAILURE_LIMIT_MULTIPLE times max_attempts times.
+
+        Args:
+            attempts: how many times a job, stage, or workflow has been run.
+            runs: a function that returns, for each failed or cancelled job among them,
+                the job's runs, or an empty list if no run of the job is known to have a
+                runner that failed.  This calls the function only if the result depends
+                on it, because the function can read the log of each run.
+
+        Returns:
+            True if the job, stage, or workflow is not to be run again.
+        """
+        if attempts < self.max_attempts:
+            return False
+        if attempts >= RUNNER_FAILURE_LIMIT_MULTIPLE * self.max_attempts:
+            return True
+        return any(
+            attempts - sum(runner_failed(run) for run in job_runs) >= self.max_attempts
+            for job_runs in runs()
+        )
+
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
@@ -7817,8 +7854,46 @@ class Rerunner:
         stage_attempts: dict[str, int] = {}
         # The stage and the record of each cancelled job to rerun.
         cancelled_jobs: list[tuple[str, dict[str, Any]]] = []
-        # The timelines of the build's earlier attempts, as for azure_earlier_runs.
-        timelines: dict[str, list[dict[str, Any]] | None] = {}
+        # For each stage, the record of each job of it that failed transiently, and the
+        # line that shows it.
+        transient_jobs: dict[str, list[tuple[dict[str, Any], str]]] = {}
+
+        def all_runs(job: dict[str, Any], reason: str) -> list[JobRun]:
+            """Return every run of `job`, oldest first.
+
+            Args:
+                job: the record of a job of the build that failed transiently.
+                reason: the line that shows that it did, as transient_reason returns it.
+
+            Returns:
+                The runs, of which the last is the latest.
+            """
+            earlier = azure_earlier_runs(api, job, latest_only=False)
+            return [*earlier, JobRun.transiently_failed(reason)]
+
+        def stage_at_limit(name: str) -> bool:
+            """Return True if stage `name` has been run the maximum number of times.
+
+            Args:
+                name: the identifier of a stage of the build that has a failed or
+                    cancelled job, every one of which has been examined.
+
+            Returns:
+                True if stage `name` is not to be run again.
+            """
+            return self.at_attempt_limit(
+                stage_attempts[name],
+                lambda: [
+                    *itertools.starmap(all_runs, transient_jobs.get(name, [])),
+                    # A cancelled job that has a failed task can be in transient_jobs too.
+                    *(
+                        []
+                        for stage, job in cancelled_jobs
+                        if stage == name
+                        and all(job["id"] != j["id"] for j, _ in transient_jobs.get(name, []))
+                    ),
+                ],
+            )
 
         by_id = {r["id"]: r for r in records}
         failed_jobs = [
@@ -7861,10 +7936,13 @@ class Rerunner:
                 result = "outage"
             elif (
                 isinstance(reason, str)
-                and 2 <= attempts < self.max_attempts
+                and attempts >= 2
+                and not self.at_attempt_limit(
+                    attempts, functools.partial(lambda j, r: [all_runs(j, r)], job, reason)
+                )
                 and self.recurs(
                     job["name"],
-                    azure_earlier_runs(api, job, timelines, latest_only=True),
+                    azure_earlier_runs(api, job, latest_only=True),
                     reason,
                     attempts,
                 )
@@ -7884,16 +7962,11 @@ class Rerunner:
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
                 if isinstance(reason, str):
+                    transient_jobs.setdefault(name, []).append((job, reason))
                     if not log.read:
                         # The log of another failed task might show a failure that needs a
                         # fix.
                         self.unexamined = True
-                    if attempts >= self.max_attempts:
-                        earlier = azure_earlier_runs(api, job, timelines, latest_only=False)
-                        if earlier:
-                            self.report_recurrence(
-                                job["name"], [*earlier, JobRun.transiently_failed(reason)]
-                            )
             elif log.read:
                 # The commit that the build built, which for a build of a pull request is a
                 # merge of the pull request's head into its base.
@@ -7927,6 +8000,15 @@ class Rerunner:
                 result = "unreadable"
             stage_results.setdefault(name, set()).add(result)
         self.print_omitted_cancellations(len(failed_jobs))
+        # This precedes the returns below, because a failure that recurs affects the exit
+        # status even if another reason prevents a rerun.
+        for name, stage_jobs in transient_jobs.items():
+            if stage_at_limit(name):
+                for job, reason in stage_jobs:
+                    runs = all_runs(job, reason)
+                    # If the job has no earlier run, nothing shows whether its failure recurs.
+                    if len(runs) > 1:
+                        self.report_recurrence(job["name"], runs)
         if not stage_results:
             print("  It has no failed or cancelled job.")
             if not in_progress and build_json["result"] == "failed":
@@ -7946,8 +8028,8 @@ class Rerunner:
         if not any(results & rerunnable for results in stage_results.values()):
             return
         if all(results <= rerunnable for results in stage_results.values()):
-            attempts = max(stage_attempts.values())
-            if attempts >= self.max_attempts:
+            if any(stage_at_limit(name) for name in stage_results):
+                attempts = max(stage_attempts.values())
                 print(f"  Not rerunning:  the build has already been run {attempts} times.")
                 self.not_rerun(
                     f"Azure Pipelines build {build_name} has already been run {attempts} times"
@@ -7978,7 +8060,7 @@ class Rerunner:
                         f"  Not rerunning stage {name or 'of the build'}:  it has a cancelled"
                         " job, and Azure Pipelines reruns all the failed jobs of a stage."
                     )
-                elif stage_attempts[name] >= self.max_attempts:
+                elif stage_at_limit(name):
                     print(
                         f"  Not rerunning stage {name}:  it has already been run"
                         f" {stage_attempts[name]} times."
@@ -8196,9 +8278,36 @@ class Rerunner:
         cancelled_ids = set()
         # The name of the first job that did not fail transiently, or None if there is none.
         real_failure = None
+        # Each job that failed transiently, and the line that shows it.
+        transient_jobs: list[tuple[dict[str, Any], str]] = []
         # The jobs of the earlier workflows, as for circleci_earlier_runs.  They are read
         # only if some job needs them.
         earlier_jobs = functools.cache(lambda: [circleci_jobs_by_name(w) for w in same_name[:-1]])
+
+        def all_runs(job: dict[str, Any], reason: str) -> list[JobRun]:
+            """Return every run of `job`, oldest first.
+
+            Args:
+                job: a job of the workflow that failed transiently.
+                reason: the line that shows that it did.
+
+            Returns:
+                The runs, of which the last is the latest.
+            """
+            earlier = circleci_earlier_runs(wf["project_slug"], earlier_jobs(), job)
+            return [*earlier, JobRun.transiently_failed(reason)]
+
+        # Returns True if the workflow has been run the maximum number of times.  It is
+        # called only after every job of failed_jobs has been examined.
+        at_limit = functools.cache(
+            lambda: self.at_attempt_limit(
+                attempts,
+                lambda: [
+                    *itertools.starmap(all_runs, transient_jobs),
+                    *([] for _ in cancelled_ids),
+                ],
+            )
+        )
         # Read the logs in parallel.
         for job in failed_jobs:
             if job["status"] not in {CIRCLECI_CANCELLED, "infrastructure_fail"}:
@@ -8257,7 +8366,10 @@ class Rerunner:
                 continue
             if (
                 isinstance(reason, str)
-                and 2 <= attempts < self.max_attempts
+                and attempts >= 2
+                and not self.at_attempt_limit(
+                    attempts, functools.partial(lambda j, r: [all_runs(j, r)], job, reason)
+                )
                 and self.recurs(
                     job["name"],
                     circleci_earlier_runs(wf["project_slug"], earlier_jobs()[-1:], job),
@@ -8280,16 +8392,20 @@ class Rerunner:
             if not self.omit_blocked_cancellation(reason):
                 self.print_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
-            if isinstance(reason, str) and attempts >= self.max_attempts:
-                earlier = circleci_earlier_runs(wf["project_slug"], earlier_jobs(), job)
-                self.report_recurrence(job["name"], [*earlier, JobRun.transiently_failed(reason)])
+            if isinstance(reason, str):
+                transient_jobs.append((job, reason))
 
         self.print_omitted_cancellations(len(failed_jobs))
+        # This precedes the returns below, because a failure that recurs affects the exit
+        # status even if another reason prevents a rerun.
+        if transient_jobs and at_limit():
+            for job, reason in transient_jobs:
+                self.report_recurrence(job["name"], all_runs(job, reason))
         if in_progress:
             return
         # Rerunning the workflow from its failed jobs, as this does below if every failed
         # job failed transiently, also runs the jobs that did not run.
-        if only_job is None and (not all_transient or attempts >= self.max_attempts):
+        if only_job is None and (not all_transient or at_limit()):
             for line in circleci_not_run_lines(jobs):
                 print(line)
             for line in circleci_not_run_failure_lines(wf, jobs):
@@ -8311,7 +8427,7 @@ class Rerunner:
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
         if not rerun_ids:
             return
-        if attempts >= self.max_attempts:
+        if at_limit():
             print(f"  Not rerunning:  the workflow has already been run {attempts} times.")
             self.not_rerun(f"CircleCI workflow {wf['name']} has already been run {attempts} times")
             return
@@ -8435,6 +8551,13 @@ class Rerunner:
                     annotations[job_id] = None
             return annotations[job_id]
 
+        # The log of each job of the latest attempt, which is read at most once.
+        job_log_failed = functools.cache(
+            lambda job_id: self.prefetcher.call(
+                gha_log_failed, repo, run, job_id, None, not in_progress
+            )
+        )
+
         # Why the cancelled jobs of the run are to be rerun, as for gha_cancellation.  It
         # is computed only if some job needs it, because it can read the newer runs.
         cancellation = functools.cache(
@@ -8471,6 +8594,37 @@ class Rerunner:
         runs_of_job: dict[str, set[str]] = {}
         for j in all_jobs:
             runs_of_job.setdefault(j["name"], set()).add(j.get("started_at") or str(j["id"]))
+
+        # The ids of the examined jobs that failed only because other jobs of the run failed
+        # or were cancelled.
+        dependent_ids: set[int] = set()
+
+        def job_at_limit(job: dict[str, Any]) -> bool:
+            """Return True if `job` has been run the maximum number of times.
+
+            Only the limit on all runs applies to a job in dependent_ids, because its
+            failure says nothing about its code.  So this must not be called for a job
+            that the loop below has yet to examine.
+
+            Args:
+                job: a failed or cancelled job of the latest attempt of the run, as for
+                    gha_jobs.
+
+            Returns:
+                True if `job` is not to be run again.
+            """
+
+            def runs() -> list[list[JobRun]]:
+                if job["id"] in dependent_ids:
+                    return []
+                # Either a job's log or its failure annotations can show that its runner
+                # failed.
+                latest = JobRun.from_log(
+                    gha_job_log(job_log_failed(job["id"]).text, job_annotations(job["id"]))
+                )
+                return [[*gha_earlier_runs(repo, run, job, all_jobs, latest_only=False), latest]]
+
+            return self.at_attempt_limit(len(runs_of_job.get(job["name"], ())), runs)
 
         @functools.cache
         def cancel_time() -> str | None:
@@ -8558,18 +8712,6 @@ class Rerunner:
         # The name of the first job that failed only because other jobs of the run failed,
         # or None if there is none.
         needs_failed = None
-        # The name of the first failed or cancelled job of the run that has already been
-        # run the maximum number of times, or None if there is none.  Rerunning every
-        # failed job would rerun it, whether or not this command examines it.
-        at_limit = next(
-            (
-                j["name"]
-                for j in latest_jobs
-                if j["conclusion"] in {*GITHUB_FAILED, GITHUB_CANCELLED}
-                and len(runs_of_job.get(j["name"], ())) >= self.max_attempts
-            ),
-            None,
-        )
         # The name of the first cancelled job whose annotations cannot be read, or None if
         # there is none.  Rerunning every failed job would rerun it, although it might
         # have run longer than its time limit.
@@ -8584,9 +8726,7 @@ class Rerunner:
         while to_examine:
             job = to_examine.popleft()
             examined += 1
-            log_failed = self.prefetcher.call(
-                gha_log_failed, repo, run, job["id"], None, not in_progress
-            )
+            log_failed = job_log_failed(job["id"])
             log = gha_job_log(log_failed.text, job_annotations(job["id"]))
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
@@ -8658,6 +8798,7 @@ class Rerunner:
                 # failed because of the cancellation only if its log shows nothing but a
                 # step's exit status, as for a job that checks the results of the jobs
                 # that it needs.
+                dependent_ids.add(job["id"])
                 why = cancellation()
                 if why is None:
                     # It failed because of a cancellation that is not rerun, not because
@@ -8682,8 +8823,9 @@ class Rerunner:
                 # reruns it, and so does rerunning a job that it needs, so it is rerun if
                 # the other failed jobs are, and it is not rerun on its own account.
                 print(f"  {job['name']}: failed only because other jobs failed")
+                dependent_ids.add(job["id"])
                 attempts = len(runs_of_job.get(job["name"], ()))
-                if attempts >= self.max_attempts:
+                if job_at_limit(job):
                     # Rerunning every failed job would rerun it.
                     print(
                         f"  Not rerunning {job['name']}:  it has already been run {attempts} times."
@@ -8762,9 +8904,11 @@ class Rerunner:
                     )
                 all_transient = False
                 continue
+            at_job_limit = job_at_limit(job)
             if (
                 transient is not None
-                and 2 <= attempts < self.max_attempts
+                and attempts >= 2
+                and not at_job_limit
                 and self.recurs(
                     job["name"],
                     gha_earlier_runs(repo, run, job, all_jobs, latest_only=True),
@@ -8778,11 +8922,9 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 all_transient = False
                 continue
-            if attempts >= self.max_attempts or not self.omit_blocked_cancellation(
-                reason, started_after
-            ):
+            if at_job_limit or not self.omit_blocked_cancellation(reason, started_after):
                 self.print_rerun_reason(job["name"], reason, label)
-            if attempts >= self.max_attempts:
+            if at_job_limit:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
                 if transient is not None:
@@ -8821,6 +8963,15 @@ class Rerunner:
             print(f"  Not rerunning the cancelled jobs:  {real_failure} did not fail transiently.")
             rerun_ids = [i for i in rerun_ids if i not in cancelled_ids]
             needs_cancelled = None
+        # The name of the first failed or cancelled job of the run that has already been
+        # run the maximum number of times, or None if there is none.  Rerunning every
+        # failed job would rerun it.  If needs_cancelled is not None, then the loop has
+        # examined every such job.
+        at_limit = (
+            next((j["name"] for j in run_failed_jobs if job_at_limit(j)), None)
+            if needs_cancelled is not None
+            else None
+        )
         if needs_cancelled is not None and (at_limit or unknown_timeout) is not None:
             why = (
                 f"{at_limit} has already been run the maximum number of times"
@@ -9845,8 +9996,12 @@ def azure_branch_job_results(
             )
 
 
+@functools.cache
 def azure_earlier_timeline(api: str, timeline_id: str) -> list[dict[str, Any]] | None:
     """Return the records of the timeline `timeline_id` of the build `api`.
+
+    The timeline of an earlier attempt does not change.  If Azure Pipelines cannot be
+    read, this raises one of request_util.REQUEST_ERRORS.
 
     Args:
         api: the URL of a build in the Azure DevOps API.
@@ -9862,55 +10017,63 @@ def azure_earlier_timeline(api: str, timeline_id: str) -> list[dict[str, Any]] |
     return timeline.get("records") or None
 
 
-def azure_earlier_runs(
-    api: str,
-    job: dict[str, Any],
-    timelines: dict[str, list[dict[str, Any]] | None],
-    latest_only: bool,
-) -> list[JobRun]:
+def azure_earlier_runs(api: str, job: dict[str, Any], latest_only: bool) -> list[JobRun]:
     """Return the earlier runs of `job`, oldest first.
 
     The earlier runs of a job are the attempts that the "previousAttempts" key of its
     record in the build's timeline names.  Each attempt names a timeline of the build
-    and the job's record in that timeline.
+    and the job's record in that timeline.  This procedure does not learn the outcome of
+    a cancelled attempt that did not fail, as azure_job_failed determines it.
 
     Args:
         api: the URL of a build in the Azure DevOps API.
         job: the record of a job of the build, as for azure_stage.
-        timelines: a map from the id of each timeline of the build that this procedure
-            has read to its records, as azure_earlier_timeline returns them.  This
-            procedure adds each timeline that it reads, so that a later call for another
-            job of the build does not read the timeline again.  The timeline of an
-            earlier attempt does not change.
         latest_only: True if only the latest of the earlier runs is to be returned.
 
     Returns:
         The earlier runs.
     """
-
-    def earlier_run(attempt: dict[str, Any]) -> JobRun:
-        timeline_id = attempt.get("timelineId")
-        if not timeline_id:
-            return JobRun.unexamined("timeline not named")
-        if timeline_id not in timelines:
-            try:
-                timelines[timeline_id] = azure_earlier_timeline(api, timeline_id)
-            except request_util.REQUEST_ERRORS:
-                return JobRun.unexamined("timeline cannot be read")
-        records = timelines[timeline_id]
-        if records is None:
-            return JobRun.unexamined("timeline has no records")
-        record = next((r for r in records if r.get("id") == attempt.get("recordId")), None)
-        if record is None:
-            return JobRun.unexamined("record not found in its timeline")
-        if record.get("result") in AZURE_FAILED:
-            return JobRun.from_log(azure_job_log(api, record, records))
-        if record.get("result") == "succeeded":
-            return JobRun("succeeded", None, examined=True)
-        return JobRun.unexamined(f"result {record.get('result')}")
-
     attempts = sorted(job.get("previousAttempts") or [], key=lambda a: a.get("attempt") or 0)
-    return [earlier_run(a) for a in (attempts[-1:] if latest_only else attempts)]
+    return [
+        azure_earlier_run(api, a.get("timelineId"), a.get("recordId"))
+        for a in (attempts[-1:] if latest_only else attempts)
+    ]
+
+
+@functools.cache
+def azure_earlier_run(api: str, timeline_id: str | None, record_id: str | None) -> JobRun:
+    """Return what an earlier attempt of an Azure Pipelines job shows.
+
+    Args:
+        api: the URL of a build in the Azure DevOps API.
+        timeline_id: the id of the timeline of the build that holds the attempt, as for
+            azure_earlier_timeline, or None if Azure Pipelines does not provide it.
+        record_id: the id of the job's record in the timeline, a UUID such as
+            "12f1170f-54f2-53f3-20dd-22fc7dff55f9", or None if Azure Pipelines does not
+            provide it.
+
+    Returns:
+        The run of the job.  Its outcome is unknown if the attempt was cancelled and did
+        not fail, as azure_job_failed determines it.
+    """
+    if not timeline_id:
+        return JobRun.unexamined("timeline not named")
+    try:
+        records = azure_earlier_timeline(api, timeline_id)
+    except request_util.REQUEST_ERRORS:
+        return JobRun.unexamined("timeline cannot be read")
+    if records is None:
+        return JobRun.unexamined("timeline has no records")
+    record = next((r for r in records if r.get("id") == record_id), None)
+    if record is None:
+        return JobRun.unexamined("record not found in its timeline")
+    if record.get("result") in {*AZURE_FAILED, AZURE_CANCELLED}:
+        log = azure_job_log(api, record, records)
+        if azure_job_failed(record, records, log):
+            return JobRun.from_log(log)
+    if record.get("result") == "succeeded":
+        return JobRun("succeeded", None, examined=True)
+    return JobRun.unexamined(f"result {record.get('result')}")
 
 
 def circleci_pipeline_commit(pipeline: str) -> str | None:
@@ -10489,23 +10652,6 @@ def circleci_earlier_runs(
     Returns:
         The earlier runs.
     """
-
-    def earlier_run(job: dict[str, Any] | None) -> JobRun:
-        if job is None:
-            return JobRun.unexamined("not found")
-        status = job.get("status")
-        if status == "infrastructure_fail":
-            return JobRun.transiently_failed(CIRCLECI_INFRASTRUCTURE_FAILURE)
-        if status in CIRCLECI_FAILED and job.get("job_number") is not None:
-            try:
-                log = circleci_job_output(slug, job["job_number"]).log
-            except (*request_util.REQUEST_ERRORS, ValueError):
-                return JobRun.unexamined("log cannot be read")
-            return JobRun.from_log(JobLog(log, read=True))
-        if status == "success":
-            return JobRun("succeeded", None, examined=True)
-        return JobRun.unexamined(f"status {status}")
-
     # The job numbers of the runs of the job.  A workflow lists a job that its rerun did
     # not rerun, with the job number of its run in an earlier workflow.
     seen = {job.get("job_number")}
@@ -10519,8 +10665,38 @@ def circleci_earlier_runs(
         if number is not None and number in seen:
             continue
         seen.add(number)
-        runs.append(earlier_run(earlier))
+        runs.append(
+            circleci_earlier_run(slug, number, earlier.get("status"))
+            if earlier is not None
+            else JobRun.unexamined("not found")
+        )
     return runs
+
+
+@functools.cache
+def circleci_earlier_run(slug: str, job: int | None, status: str | None) -> JobRun:
+    """Return what CircleCI job `job`, of an earlier workflow, shows.
+
+    Args:
+        slug: a project slug, such as "gh/ORG/REPO".
+        job: the number of a job of the project, an integer such as 230602 in
+            ".../jobs/230602", or None if the job has none.
+        status: the status of the job, such as "failed".
+
+    Returns:
+        The run of the job.
+    """
+    if status == "infrastructure_fail":
+        return JobRun.transiently_failed(CIRCLECI_INFRASTRUCTURE_FAILURE)
+    if status in CIRCLECI_FAILED and job is not None:
+        try:
+            log = circleci_job_output(slug, job).log
+        except (*request_util.REQUEST_ERRORS, ValueError):
+            return JobRun.unexamined("log cannot be read")
+        return JobRun.from_log(JobLog(log, read=True))
+    if status == "success":
+        return JobRun("succeeded", None, examined=True)
+    return JobRun.unexamined(f"status {status}")
 
 
 def gha_run(repo: str, run: int) -> dict[str, Any]:
@@ -10868,31 +11044,52 @@ def gha_earlier_runs(
         ):
             earlier[key] = j
 
-    def earlier_run(j: dict[str, Any]) -> JobRun:
-        conclusion = j.get("conclusion")
-        if conclusion == "success":
-            return JobRun("succeeded", None, examined=True)
-        if conclusion not in {*GITHUB_FAILED, GITHUB_CANCELLED}:
-            return JobRun.unexamined(f"conclusion {conclusion}")
-        try:
-            annotations: list[str] | None = gha_failure_annotations(repo, j["id"])
-        except request_util.REQUEST_ERRORS:
-            annotations = None
-        log_failed = gha_log_failed(repo, run, j["id"], j.get("run_attempt"))
-        log = gha_job_log(log_failed.text, annotations)
-        job_run = JobRun.from_log(log)
-        # Like gha_rerun_failed, this procedure examines a run that ran longer than its
-        # time limit like a failed one.
-        if (
-            conclusion == GITHUB_CANCELLED
-            and job_run.transient is None
-            and not JOB_TIMEOUT_RE.search(log.text)
-        ):
-            return JobRun.unexamined("cancelled")
-        return job_run
-
     ordered = sorted(earlier.values(), key=lambda j: ((j.get("run_attempt") or 1), run_key(j)))
-    return [earlier_run(j) for j in (ordered[-1:] if latest_only else ordered)]
+    return [
+        gha_earlier_run(repo, run, j["id"], j.get("run_attempt"), j.get("conclusion"))
+        for j in (ordered[-1:] if latest_only else ordered)
+    ]
+
+
+@functools.cache
+def gha_earlier_run(
+    repo: str, run: int, job: int, attempt: int | None, conclusion: str | None
+) -> JobRun:
+    """Return what GitHub Actions job `job`, of an earlier attempt of `run`, shows.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run: the id of a workflow run of the repository, an integer such as 123 in
+            "https://github.com/ORG/REPO/actions/runs/123".
+        job: the id of a job of the run, an integer such as 456 in
+            "https://github.com/ORG/REPO/actions/runs/123/job/456".
+        attempt: the attempt of the run that the job belongs to, an integer such as 2, or
+            None if GitHub does not provide it.
+        conclusion: the conclusion of the job, such as "failure".
+
+    Returns:
+        The run of the job.  Its outcome is unknown if the job was cancelled, its log
+        shows no transient failure, and it did not run longer than its time limit.
+    """
+    if conclusion == "success":
+        return JobRun("succeeded", None, examined=True)
+    if conclusion not in {*GITHUB_FAILED, GITHUB_CANCELLED}:
+        return JobRun.unexamined(f"conclusion {conclusion}")
+    try:
+        annotations: list[str] | None = gha_failure_annotations(repo, job)
+    except request_util.REQUEST_ERRORS:
+        annotations = None
+    log = gha_job_log(gha_log_failed(repo, run, job, attempt).text, annotations)
+    job_run = JobRun.from_log(log)
+    # Like gha_rerun_failed, this procedure examines a run that ran longer than its time
+    # limit like a failed one.
+    if (
+        conclusion == GITHUB_CANCELLED
+        and job_run.transient is None
+        and not JOB_TIMEOUT_RE.search(log.text)
+    ):
+        return JobRun.unexamined("cancelled")
+    return job_run
 
 
 def gha_failure_annotations(repo: str, job: int) -> list[str]:
@@ -11906,7 +12103,10 @@ def main() -> int:
     )
     parser.add_argument("-n", "--dry-run", action="store_true", help="report but do not rerun")
     parser.add_argument(
-        "--max-attempts", type=positive_integer, default=3, help="the most runs of a job"
+        "--max-attempts",
+        type=positive_integer,
+        default=3,
+        help="the most runs of a job, not counting a run whose runner failed",
     )
     parser.add_argument(
         "--only-if-all-transient",

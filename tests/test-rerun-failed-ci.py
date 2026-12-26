@@ -784,9 +784,13 @@ class RerunTestCase(unittest.TestCase):
             rerun_failed_ci.gha_finished_run_jobs,
             rerun_failed_ci.gha_earlier_branch_runs,
             rerun_failed_ci.gha_commit_runs,
+            rerun_failed_ci.gha_earlier_run,
             rerun_failed_ci.azure_branch_builds,
             rerun_failed_ci.azure_build_records,
+            rerun_failed_ci.azure_earlier_run,
+            rerun_failed_ci.azure_earlier_timeline,
             rerun_failed_ci.circleci_branch_pipelines,
+            rerun_failed_ci.circleci_earlier_run,
             rerun_failed_ci.circleci_pipeline_jobs,
             rerun_failed_ci.newest_contained_commit,
         ]:
@@ -3915,6 +3919,87 @@ class AzureTest(RerunTestCase):
                 self.azure_two_attempts(earlier_log)
                 self.assert_reruns([self.RETRY], self.BUILD)
 
+    def test_runner_failures_at_limit(self) -> None:
+        """An attempt whose runner failed counts only toward the limit on all attempts."""
+        lost = "We stopped hearing from agent Azure Pipelines 3."
+        for logs, reruns in [
+            ([lost] * 3, True),
+            ([lost, "Read timed out", lost], True),
+            ([lost] * 5, True),
+            ([lost] * 6, False),
+            (["Read timed out", lost, "Connection reset", lost, "Read timed out"], False),
+        ]:
+            with self.subTest(logs=logs):
+                n = len(logs)
+                self.server.azure_timeline(500, ("s1", n, "a", "failed", logs[-1]))
+                timeline = self.server.urls[f"{AZURE}/500/timeline"]
+                job = next(r for r in timeline["records"] if r["id"] == "a")
+                job["previousAttempts"] = [
+                    {"attempt": i, "timelineId": f"t{i}", "recordId": f"a{i}"} for i in range(1, n)
+                ]
+                for i, log in enumerate(logs[:-1], start=1):
+                    self.server.urls[f"{AZURE}/500/timeline/t{i}"] = {
+                        "records": [
+                            {"id": f"a{i}", "type": "Job", "name": "a", "result": "failed"},
+                            {
+                                "id": f"task-a{i}",
+                                "parentId": f"a{i}",
+                                "type": "Task",
+                                "result": "failed",
+                                "log": {"id": 50 + i},
+                            },
+                        ]
+                    }
+                    self.server.urls[f"{AZURE}/500/logs/{50 + i}"] = log
+                with mock.patch.object(
+                    rerun_failed_ci, "azure_job_log", wraps=rerun_failed_ci.azure_job_log
+                ) as read:
+                    output = self.assert_reruns([self.RETRY] if reruns else [], self.BUILD)
+                self.assertEqual(f"has already been run {n} times" in output, not reruns, output)
+                # The log of each run is read only once.
+                self.assertEqual(
+                    sorted(c.args[1]["id"] for c in read.call_args_list),
+                    ["a", *(f"a{i}" for i in range(1, n))],
+                )
+
+    def test_runner_failures_at_limit_cancelled(self) -> None:
+        """A cancelled attempt that has a failed task is classified by the task's log."""
+        # The result of job a in its first two attempts, the result of its task in them,
+        # and the result of job a in its third attempt, in which its task failed.
+        for earlier, earlier_task, latest, reruns in [
+            ("canceled", "failed", "failed", True),
+            ("failed", "failed", "canceled", True),
+            ("canceled", "failed", "canceled", True),
+            # An ordinary cancellation counts toward the limit.
+            ("canceled", "canceled", "failed", False),
+        ]:
+            with self.subTest(earlier=earlier, earlier_task=earlier_task, latest=latest):
+                self.server.azure_timeline(500, ("s1", 3, "a", latest, GRADLE_429))
+                records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+                next(r for r in records if r["type"] == "Task")["result"] = "failed"
+                next(r for r in records if r["id"] == "a")["previousAttempts"] = [
+                    {"attempt": i, "timelineId": f"t{i}", "recordId": f"a{i}"} for i in (1, 2)
+                ]
+                for i in (1, 2):
+                    self.server.urls[f"{AZURE}/500/timeline/t{i}"] = {
+                        "records": [
+                            {"id": f"a{i}", "type": "Job", "name": "a", "result": earlier},
+                            {
+                                "id": f"task-a{i}",
+                                "parentId": f"a{i}",
+                                "type": "Task",
+                                "result": earlier_task,
+                                "log": {"id": 50 + i},
+                            },
+                        ]
+                    }
+                    self.server.urls[f"{AZURE}/500/logs/{50 + i}"] = (
+                        "We stopped hearing from agent Azure Pipelines 3."
+                    )
+                output = self.assert_reruns([], "--dry-run", self.BUILD)
+                self.assertEqual("Would rerun" in output, reruns, output)
+                self.assertEqual("has already been run 3 times" in output, not reruns, output)
+
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier attempts, if they failed the same way."""
         self.server.azure_timeline(500, ("s1", 3, "a", "failed", "Connection reset by peer"))
@@ -4446,13 +4531,38 @@ class CircleciTest(RerunTestCase):
 
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier runs, if they failed the same way."""
+        reset = "Connection reset by peer"
+        self.circleci_runs([reset, None, reset, reset])
+        with mock.patch.object(
+            rerun_failed_ci, "circleci_job_output", wraps=rerun_failed_ci.circleci_job_output
+        ) as read:
+            output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
+        # The log of each run is read only once.
+        self.assertEqual(sorted(c.args[1] for c in read.call_args_list), [11, 31, 41])
+        self.assertIn("  Not rerunning:  the workflow has already been run 4 times.\n", output)
+        self.assertIn(
+            "  Runs of test:\n"
+            "    run 1: transient: Connection reset by peer\n"
+            "    run 2: transient: CircleCI infrastructure failure (not counted, because the"
+            " runner failed)\n"
+            "    run 3: transient: Connection reset by peer\n"
+            "    run 4: transient: Connection reset by peer\n"
+            "  Each of the 3 counted runs of test failed in the same way,",
+            output,
+        )
+
+    def circleci_runs(self, logs: list[str | None]) -> None:
+        """Serve workflows 1, 2, ..., each of which reran the failed job test of the previous one.
+
+        Args:
+            logs: for each workflow, the log of its job test, or None if the job failed
+                because of CircleCI's infrastructure.
+        """
         s = self.server
-        s.circleci_workflow(3, "failed", [(1, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")])
-        for workflow, job, log in [
-            (1, 11, "Connection reset by peer"),
-            (2, 21, None),
-            (3, 31, "Connection reset by peer"),
-        ]:
+        n = len(logs)
+        s.circleci_workflow(n, "failed", [(i, f"2026-01-0{i}") for i in range(1, n + 1)])
+        for workflow, log in enumerate(logs, start=1):
+            job = 10 * workflow + 1
             status = "infrastructure_fail" if log is None else "failed"
             s.urls[f"{CIRCLECI}/v2/workflow/{uuid(workflow)}/job"] = {
                 "items": [{"job_number": job, "id": f"id{job}", "status": status, "name": "test"}],
@@ -4460,17 +4570,26 @@ class CircleciTest(RerunTestCase):
             }
             if log is not None:
                 s.circleci_job(job, log)
-        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
-        self.assertIn("  Not rerunning:  the workflow has already been run 3 times.\n", output)
-        self.assertIn(
-            "  Runs of test:\n"
-            "    run 1: transient: Connection reset by peer\n"
-            "    run 2: transient: CircleCI infrastructure failure (not counted, because the"
-            " runner failed)\n"
-            "    run 3: transient: Connection reset by peer\n"
-            "  Each of the 2 counted runs of test failed in the same way,",
-            output,
-        )
+
+    def test_runner_failures_at_limit(self) -> None:
+        """A run whose runner failed counts only toward the limit on all runs."""
+        logs: list[str | None]
+        for logs, reruns in [
+            ([None] * 3, True),
+            (["Connection reset by peer", None, "Read timed out"], True),
+            ([None] * 5, True),
+            ([None] * 6, False),
+        ]:
+            with self.subTest(logs=logs):
+                self.circleci_runs(logs)
+                n = len(logs)
+                output = self.assert_reruns(
+                    [f'POST {CIRCLECI}/v2/workflow/{uuid(n)}/rerun {{"from_failed": true}}']
+                    if reruns
+                    else [],
+                    f"https://app.circleci.com/workflow/{uuid(n)}",
+                )
+                self.assertEqual(f"has already been run {n} times" in output, not reruns, output)
 
     def test_recurring_at_limit_copied_job(self) -> None:
         """A job that a workflow lists with the number of an earlier job is not another run."""
@@ -8864,17 +8983,23 @@ class GithubActionsTest(RerunTestCase):
         jobs.pop(1)
         s.gha_job(101, "Connection reset")
 
-        # Rerunning every failed job would rerun all_green, which has already been run the
-        # maximum number of times, so only job a is rerun.  An earlier attempt ran
-        # all_green too.
+        # Only the limit on all runs, which is 2 * 2, applies to all_green.  Earlier attempts
+        # ran all_green too.
         all_pages = s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"]
-        all_pages.append({"jobs": [{**jobs[1], "id": 3, "started_at": "2026-11-26T20:00:00Z"}]})
-        output = self.assert_reruns(
-            ["gh run rerun --repo org/repo --job 101"], "--max-attempts", "2", self.RUN
-        )
-        self.assertIn("Not rerunning all_green:  it has already been run 2 times.", output)
-        self.assert_reruns([], "--only-if-all-transient", "--max-attempts", "2", self.RUN)
-        all_pages.pop()
+        max_2 = ["--max-attempts", "2"]
+        for i in (2, 3):
+            started = f"2026-11-26T20:00:0{i}Z"
+            all_pages.append({"jobs": [{**jobs[1], "id": i, "started_at": started}]})
+        for args in [max_2, ["--only-if-all-transient", *max_2]]:
+            with self.subTest(args=args):
+                self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], *args, self.RUN)
+        # Rerunning every failed job would rerun all_green, which has now been run 4 times,
+        # so only job a is rerun.
+        all_pages.append({"jobs": [{**jobs[1], "id": 4, "started_at": "2026-11-26T20:00:04Z"}]})
+        output = self.assert_reruns(["gh run rerun --repo org/repo --job 101"], *max_2, self.RUN)
+        self.assertIn("Not rerunning all_green:  it has already been run 4 times.", output)
+        self.assert_reruns([], "--only-if-all-transient", *max_2, self.RUN)
+        del all_pages[1:]
 
         # Two such jobs that run at the same time do not prevent each other's recognition.
         s.gha_job(
@@ -9797,6 +9922,156 @@ Cleaning up orphan processes
         ]
         output = self.assert_reruns(["gh run rerun --repo org/repo --job 103"], self.RUN)
         self.assertIn("Not rerunning a:  it has already been run 3 times.", output)
+
+    def test_runner_failures_at_limit(self) -> None:
+        """A run whose runner failed counts only toward the limit on all runs."""
+        not_acquired = (
+            "The job was not acquired by Runner of type hosted even after multiple attempts"
+        )
+        failed = "gh run rerun --repo org/repo --failed 100"
+        # Each element of `failures` is the failure annotation of one run of job a.
+        for failures, args, expected in [
+            ([not_acquired] * 3, [], [failed]),
+            ([not_acquired] * 3, ["--only-if-all-transient"], [failed]),
+            ([not_acquired] * 5, [], [failed]),
+            ([not_acquired] * 6, [], []),
+            ([not_acquired] * 2, ["--max-attempts", "1"], []),
+            (["Connection reset", not_acquired, "Read timed out"], [], [failed]),
+            (["Connection reset", "Read timed out", not_acquired, "Connection reset"], [], []),
+            (["Test failed", not_acquired, not_acquired, "Read timed out"], [], [failed]),
+            # The last two runs failed in the same way, though the limit is not reached.
+            ([not_acquired, not_acquired, "Read timed out", "Read timed out"], [], []),
+        ]:
+            with self.subTest(failures=failures, args=args):
+                n = len(failures)
+                jobs = [
+                    {
+                        "id": 100 + i,
+                        "name": "a",
+                        "conclusion": "cancelled" if a == not_acquired else "failure",
+                        "started_at": f"T{i}",
+                        "run_attempt": i,
+                    }
+                    for i, a in enumerate(failures, start=1)
+                ]
+                conclusion = jobs[-1]["conclusion"]
+                self.server.gha_run("completed", conclusion, [(100 + n, "a", conclusion)])
+                self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
+                    {"jobs": jobs}
+                ]
+                for i, annotation in enumerate(failures, start=1):
+                    log = "" if annotation == not_acquired else annotation
+                    self.server.gha_job(100 + i, log, annotation)
+                output = self.assert_reruns(expected, *args, self.RUN)
+                if failures[-2:] != ["Read timed out"] * 2:
+                    self.assertEqual(
+                        f"it has already been run {n} times" in output, not expected, output
+                    )
+
+    def test_runner_failures_at_limit_summary_job(self) -> None:
+        """A job that failed because another job's runner failed does not prevent a rerun."""
+        lost = "The job was not acquired by Runner of type hosted even after multiple attempts"
+        exit_1 = "Process completed with exit code 1."
+        # Job build failed in each attempt.  Then job all_green, which needs job build,
+        # failed.
+        for conclusion, n, reruns in [
+            ("failure", 3, True),
+            ("cancelled", 3, True),
+            ("failure", 6, False),
+            ("cancelled", 6, False),
+        ]:
+            jobs = []
+            for i in range(1, n + 1):
+                build = {
+                    "id": 100 + i,
+                    "name": "build",
+                    "conclusion": conclusion,
+                    "started_at": f"2026-11-2{i}T21:00:00Z",
+                    "completed_at": f"2026-11-2{i}T21:10:00Z",
+                    "run_attempt": i,
+                }
+                all_green = {
+                    "id": 200 + i,
+                    "name": "all_green",
+                    "conclusion": "failure",
+                    "started_at": f"2026-11-2{i}T21:10:02Z",
+                    "completed_at": f"2026-11-2{i}T21:10:05Z",
+                    "run_attempt": i,
+                }
+                jobs += [build, all_green]
+                self.server.gha_job(100 + i, "", lost)
+                self.server.gha_job(200 + i, exit_1, exit_1)
+            self.server.gha_run("completed", "failure", [])
+            for which, served in [("latest", jobs[-2:]), ("all", jobs)]:
+                self.server.gh[
+                    f"repos/org/repo/actions/runs/100/jobs?filter={which}&per_page=100"
+                ] = [{"jobs": served}]
+            expected = ["gh run rerun --repo org/repo --failed 100"] if reruns else []
+            for args in [
+                [self.RUN],
+                ["--only-if-all-transient", self.RUN],
+                [f"{self.RUN}/job/{200 + n}"],
+            ]:
+                with self.subTest(conclusion=conclusion, n=n, args=args):
+                    output = self.assert_reruns(expected, *args)
+                    self.assertEqual("has already been run" in output, not reruns, output)
+
+    def test_earlier_logs_read_once(self) -> None:
+        """The log of each earlier run is read only once, even at the attempt limit."""
+        for logs in [
+            ["Connection reset", "Read timed out", "Connection reset"],
+            ["Connection reset", "The runner has received a shutdown signal", "Read timed out"],
+        ]:
+            with self.subTest(logs=logs):
+                jobs = [
+                    {
+                        "id": 100 + i,
+                        "name": "a",
+                        "conclusion": "failure",
+                        "started_at": f"T{i}",
+                        "run_attempt": i,
+                    }
+                    for i in (1, 2, 3)
+                ]
+                self.server.gha_run("completed", "failure", [])
+                for which, served in [("latest", jobs[-1:]), ("all", jobs)]:
+                    self.server.gh[
+                        f"repos/org/repo/actions/runs/100/jobs?filter={which}&per_page=100"
+                    ] = [{"jobs": served}]
+                for i, log in enumerate(logs, start=1):
+                    self.server.gha_job(100 + i, log)
+                with mock.patch.object(
+                    rerun_failed_ci, "gha_log_failed", wraps=rerun_failed_ci.gha_log_failed
+                ) as read:
+                    self.rerun(self.RUN)
+                self.assertEqual(sorted(c.args[2] for c in read.call_args_list), [101, 102, 103])
+
+    def test_runner_failure_in_log_at_limit(self) -> None:
+        """The latest run is not counted if only its log shows that its runner failed."""
+        jobs = [
+            {
+                "id": 100 + i,
+                "name": "a",
+                "conclusion": "failure",
+                "started_at": f"T{i}",
+                "run_attempt": i,
+            }
+            for i in (1, 2, 3)
+        ]
+        self.server.gha_run("completed", "failure", [(103, "a", "failure")])
+        # The start time distinguishes the latest run from the earlier ones.
+        self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=latest&per_page=100"] = [
+            {"jobs": jobs[-1:]}
+        ]
+        self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
+            {"jobs": jobs}
+        ]
+        self.server.gha_job(101, "Connection reset")
+        self.server.gha_job(102, "Read timed out")
+        self.server.gha_job(
+            103, "The job was not acquired by Runner of type hosted even after multiple attempts"
+        )
+        self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
 
     def gha_two_runs(self, earlier_log: str) -> None:
         """Serve run 100, whose job a failed in its second attempt and in its first.
