@@ -7169,6 +7169,127 @@ class TestAddedLineTest(unittest.TestCase):
         )
 
 
+class InputFileAddedLineTest(unittest.TestCase):
+    """Tests for input_file_added_line."""
+
+    PATH = "checker/tests/nullness/New.java"
+    """The path of the input file that the pull request adds."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a base commit and two commits of a pull request.
+
+        The base commit holds the input file Old.java.  The pull request's first commit
+        adds New.java beside Old.java, and its second commit changes New.java.
+        """
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root(
+            "checker/tests/nullness/Old.java", "class Old {}\n", "Add Old"
+        )
+        self.added = self.repo.commit_on(self.base, self.PATH, "class New {}\n", "Add New")
+        self.head = self.repo.commit_on(self.added, self.PATH, "class New { }\n", "Reformat New")
+
+    def failure(self, file: str) -> str:
+        """Return a failed test and its failure message, which names `file`.
+
+        Args:
+            file: the name of an input file, such as "/checkout/checker/tests/New.java".
+
+        Returns:
+            The text, as an element of the list that first_test_failures returns.
+        """
+        return (
+            "NullnessTest > [/checkout/checker/tests/nullness] > run[...]:"
+            " java.lang.RuntimeException: org.checkerframework.javacutil.BugInCF: Sanity check"
+            f" failed. File: SimpleFileObject[{file}] Node class: ClassOrInterfaceType"
+        )
+
+    def added_line(
+        self, file: str, commit: str | None = None, base: str | None = None
+    ) -> str | None:
+        """Return what input_file_added_line returns for a failure whose message names `file`.
+
+        Args:
+            file: the name of an input file, such as "/checkout/checker/tests/New.java".
+            commit: the commit that the job tested; by default, the commit "Reformat New".
+            base: the base commit; by default, the commit "Add Old".
+
+        Returns:
+            The line, or None.
+        """
+        return rerun_failed_ci.input_file_added_line(
+            self.failure(file), commit or self.head, None, lambda: base or self.base
+        )
+
+    def test_added_by_pull_request(self) -> None:
+        """The line names the commit that added the file, not one that later changed it."""
+        self.assertEqual(
+            self.added_line(f"/checkout/{self.PATH}"),
+            f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
+            " branch does not hold",
+        )
+
+    def test_added_by_tested_commit(self) -> None:
+        """The line says so when the commit that the job tested added the file."""
+        self.assertEqual(
+            self.added_line(f"/checkout/{self.PATH}", commit=self.added),
+            f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
+            " branch does not hold; the job tested that commit, so no CI run of an earlier"
+            " commit used the file",
+        )
+
+    def test_log_follow(self) -> None:
+        """The line does not depend on the user's setting of git's log.follow.
+
+        If log.follow is true, then `git log` of one file reports a new file that resembles
+        an existing one as a copy or a rename, not as an addition.
+        """
+        old = "checker/tests/nullness/Old.java"
+        copy = "checker/tests/nullness/Copy.java"
+        text = "".join(f"line {i}\n" for i in range(20))
+        base = self.repo.commit_on(self.base, old, text, "Lengthen Old")
+        added = self.repo.commit_on(base, copy, text + "last line\n", "Add Copy")
+        for follow in ["false", "true"]:
+            with self.subTest(follow=follow):
+                self.repo.git("config", "log.follow", follow)
+                self.assertEqual(
+                    self.added_line(f"/checkout/{copy}", commit=added, base=base),
+                    f"{copy} was added by commit {added[:9]} (Add Copy), which the base"
+                    " branch does not hold; the job tested that commit, so no CI run of an"
+                    " earlier commit used the file",
+                )
+
+    def test_no_line(self) -> None:
+        """There is no line for a file that the base holds or that the tested commit lacks."""
+        self.assertIsNone(self.added_line("/checkout/checker/tests/nullness/Old.java"))
+        self.assertIsNone(self.added_line("/checkout/checker/tests/nullness/Absent.java"))
+        self.assertIsNone(self.added_line(f"/checkout/{self.PATH}", base=self.added))
+        self.assertIsNone(self.added_line(f"/checkout/{self.PATH}", base="0" * 40))
+
+    def test_no_file_in_message(self) -> None:
+        """There is no line if the message names no file, or if its name is truncated."""
+        for failure in [
+            "NullnessTest > run: java.lang.AssertionError",
+            f"NullnessTest > run: BugInCF File: SimpleFileObject[/checkout/{self.PATH}",
+        ]:
+            with self.subTest(failure=failure):
+                self.assertIsNone(
+                    rerun_failed_ci.input_file_added_line(
+                        failure, self.head, None, lambda: self.base
+                    )
+                )
+
+    def test_added_by_merge(self) -> None:
+        """There is no line for a file that a merge of another branch brought in."""
+        path = "checker/tests/nullness/Up.java"
+        other = self.repo.commit_on(self.base, path, "class Up {}\n", "Add Up")
+        directory = str(self.repo.directory)
+        self.repo.git("-C", directory, "checkout", "-q", "--detach", self.head)
+        self.repo.git("-C", directory, "merge", "-q", "--no-edit", other)
+        merge = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        self.repo.git("-C", directory, "checkout", "-q", "-")
+        self.assertIsNone(self.added_line(f"/checkout/{path}", commit=merge))
+
+
 UNTESTED_SUFFIX = (
     ", and the job last succeeded without it, so that commit of the pull request, rather"
     " than a merged commit, likely caused the error"
