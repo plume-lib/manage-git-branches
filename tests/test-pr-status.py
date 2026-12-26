@@ -950,7 +950,7 @@ class ModelTest(unittest.TestCase):
             {1: "Land after #2.", 2: "Land after #3.", 3: "", 4: "Land after #3."}, set()
         )
         repo = model.repo
-        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set())
+        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), {})
         repo.master_conflicts = {1: ["c.txt"], 3: ["c.txt"]}
         repo.pair_conflicts = {(1, 2): ["b.txt"], (1, 3): ["c.txt"], (2, 3): ["a.txt"]}
         repo.link = lambda n, **_: f"#{n}"
@@ -976,12 +976,34 @@ class ModelTest(unittest.TestCase):
         """The cell's parts are separated by one space, with none at either end."""
         model = self.conflicting_model()
         model.repo.reviews_and_ci = pr_status.ReviewsAndCi(
-            {1: [True, False], 4: [False]}, {1: [None], 2: [None]}, {1, 4}, {3}
+            {1: [True, False], 4: [False]}, {1: [None], 2: [None]}, {1, 4}, {3}, {}
         )
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
             ["2 (1 outdated) [❌](checks/1) 🔀", "[❌](checks/2) 🔀", "🔀", "1 ✅"],
         )
+
+    def test_unresolved_threads_shows_skipped_ci(self):
+        """The cell shows a red X for a PR whose CI was skipped due to conflicts that it lacks.
+
+        PR 1 conflicts with the default branch, and PR 2 conflicts with its direct
+        prerequisite, so their cells show only 🔀.  PR 4 has no conflict.
+        """
+        model = self.conflicting_model()
+        skipped = {n: [JOB_URL] for n in (1, 2, 4)}
+        model.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), skipped)
+        self.assertEqual(
+            [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
+            ["🔀", "🔀", "🔀", "[❌](checks/4)"],
+        )
+
+    def test_unresolved_threads_shows_one_mark_for_failed_and_skipped_ci(self):
+        """The cell shows one red X for a PR with both a failed check and a skipped one."""
+        model = self.conflicting_model()
+        model.repo.reviews_and_ci = pr_status.ReviewsAndCi(
+            {}, {4: ["failed"]}, set(), set(), {4: [JOB_URL]}
+        )
+        self.assertEqual(model.unresolved_threads(4), "[❌](checks/4)")
 
     def test_unresolved_threads_shows_cycle(self):
         """The cell shows a red clockwise arrow for a PR in, or after, a cycle of dependencies."""
@@ -995,7 +1017,7 @@ class ModelTest(unittest.TestCase):
     def test_unresolved_threads_shows_unknown_reviews_and_ci(self):
         """The cell shows "?" for the threads and CI results if GitHub could not say them."""
         model = self.conflicting_model()
-        model.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)
+        model.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), {}, known=False)
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)], ["? 🔀", "? 🔀", "? 🔀", "?"]
         )
@@ -1102,6 +1124,7 @@ class ModelTest(unittest.TestCase):
         with mock.patch.object(pr_status, "paginated_query", return_value=prs):
             result = pr_status.read_reviews_and_ci(REPO)
         self.assertEqual(result.ci_failed, {2: ["failed"], 3: [JOB_URL], 4: [JOB_URL]})
+        self.assertEqual(result.ci_skipped, {1: [JOB_URL], 2: [JOB_URL]})
         self.assertEqual(result.ci_state(1), "pending")
 
     def test_check_fields_select_the_title(self):
@@ -1151,7 +1174,7 @@ class ModelTest(unittest.TestCase):
 
     def test_ci_state_is_unknown_if_github_could_not_say(self):
         """Every PR's CI state is "unknown" if GitHub could not say the CI results."""
-        reviews_and_ci = pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {3}, known=False)
+        reviews_and_ci = pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {3}, {}, known=False)
         self.assertEqual([reviews_and_ci.ci_state(n) for n in (1, 2, 3, 4)], ["unknown"] * 4)
 
     def test_load_reviews_and_ci_survives_github_failure(self):
@@ -1162,7 +1185,7 @@ class ModelTest(unittest.TestCase):
             mock.patch("sys.stderr") as stderr,
         ):
             result = pr_status.load_reviews_and_ci(REPO)
-        self.assertEqual(result, pr_status.ReviewsAndCi({}, {}, set(), set(), known=False))
+        self.assertEqual(result, pr_status.ReviewsAndCi({}, {}, set(), set(), {}, known=False))
         written = "".join(call.args[0] for call in stderr.write.call_args_list)
         self.assertIn("cannot read the review threads and CI results of owner/repo", written)
         self.assertIn("HTTP 502: Bad Gateway", written)
@@ -1380,7 +1403,7 @@ class DependsOnTest(unittest.TestCase):
                 "default_branch": "master",
             },
         )
-        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, failed, set(), set())
+        repo.reviews_and_ci = pr_status.ReviewsAndCi({}, failed, set(), set(), {})
         return repo
 
     def prerequisites_model(self, prefix="#", other_prefix="#"):
@@ -1453,6 +1476,15 @@ class DependsOnTest(unittest.TestCase):
         self.assertEqual(
             [repo.failed_link(n) for n in (1, 2, 3)],
             [f"[❌]({JOB_URL})", f"[❌]({checks(2)})", f"[❌]({checks(3)})"],
+        )
+
+    def test_failed_link_targets_the_skipped_check(self):
+        """The red X links to the skipped check only if no check failed."""
+        repo = self.repo("owner/repo", {2: ["https://ci.example.com/failed"]})
+        repo.reviews_and_ci.ci_skipped.update({1: [JOB_URL], 2: [JOB_URL]})
+        self.assertEqual(
+            [repo.failed_link(n) for n in (1, 2)],
+            [f"[❌]({JOB_URL})", "[❌](https://ci.example.com/failed)"],
         )
 
     def test_failed_link_encodes_characters_that_end_a_link_target(self):
@@ -1536,7 +1568,7 @@ class DependsOnTest(unittest.TestCase):
         """An open prerequisite has a "?" if GitHub could not say what its CI results are."""
         model = self.prerequisites_model()
         for m in model.by_gh.values():
-            m.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)
+            m.repo.reviews_and_ci = pr_status.ReviewsAndCi({}, {}, set(), set(), {}, known=False)
         link = self.link
         self.assertEqual(
             pr_status.depends_on(model, 2, mark_failed=True),
@@ -2563,10 +2595,10 @@ class UnblockedPrsTest(unittest.TestCase):
             self.model(
                 "a",
                 [3, 1, 2, 4],
-                pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {4}),
+                pr_status.ReviewsAndCi({}, {1: [None]}, {2}, {4}, {}),
                 {1: ["bob", "alice"], 3: ["carol"]},
             ),
-            self.model("b", [5], pr_status.ReviewsAndCi({}, {}, set(), set(), known=False)),
+            self.model("b", [5], pr_status.ReviewsAndCi({}, {}, set(), set(), {}, known=False)),
             self.model("c", [], None),
         ]
         directories = {1: ["a-branch-x", "a-branch-y"], 5: ["b-branch-z"]}
@@ -2665,7 +2697,7 @@ class BlockedPrsTest(unittest.TestCase):
         repo = types.SimpleNamespace(
             url=lambda n: f"https://github.com/org/a/pull/{n}",
             prs={n: {"author": {"login": f"user{n}"}} for n in (3, 4, 5)},
-            reviews_and_ci=pr_status.ReviewsAndCi({}, {3: [None]}, {4}, set()),
+            reviews_and_ci=pr_status.ReviewsAndCi({}, {3: [None]}, {4}, set(), {}),
         )
         model = types.SimpleNamespace(
             repo=repo,
