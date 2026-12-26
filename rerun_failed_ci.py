@@ -8,7 +8,8 @@ Usage:
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
                   [--exit-6-if-no-pr] [--exit-7-if-outage]
-                  [--exit-8-if-default-branch-fails] [--after-outage]
+                  [--exit-8-if-default-branch-fails]
+                  [--exit-9-if-only-runners-failed] [--after-outage]
                   [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
@@ -860,6 +861,21 @@ Like status 4, status 8 is about only the jobs that have finished:  if a build,
 workflow, or workflow run is still in progress, then another job of it can fail later
 because of the change under test.  This option cannot be used with
 `--stop-if-not-transient`, with which this command does not examine every job.
+
+With `--exit-9-if-only-runners-failed`, the exit status is instead 9 if the runner of
+the latest run of some job failed, as when no runner picked up the job, and no job
+failed for another reason, unless the exit status is 3, 4, 5, 6, 7, or 8 because of the
+options above, or unless this command could not examine some failed or cancelled check,
+as for `--exit-5-if-blocked`.  A job that was cancelled, that did not run, or that
+failed only because other jobs of its workflow run failed or were cancelled does not
+prevent status 9.  A job that a service outage made fail does, and so does a job that
+has already been run the maximum number of times if this command concludes that its
+failure "probably recurs on every run and is not transient".  A caller can use this
+option to tell that the latest run of each job that has finished shows no problem to
+fix, even though this command did not rerun the jobs, as when some job has already been
+run the maximum number of times.  The exit status can be 9 even if an earlier run of a
+job failed for a reason that is not transient.
+Like status 4, status 9 is about only the jobs that have finished.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
@@ -7036,6 +7052,11 @@ class Rerunner:
             because of the default branch.  Unlike for real_failure, such a job can be
             one that has been run the maximum number of times and whose failure probably
             recurs on every run.
+        runner_failure: True if the runner of the latest run of some job that has been
+            examined failed.
+        other_transient_failure: True if some job that has been examined failed
+            transiently though the runner of its latest run did not fail.  It does not
+            reflect a job that a service outage made fail; see outage.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
@@ -7135,6 +7156,8 @@ class Rerunner:
         self.reran = False
         self.real_failure = False
         self.other_real_failure = False
+        self.runner_failure = False
+        self.other_transient_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
         self.build_key = ""
@@ -7159,14 +7182,15 @@ class Rerunner:
         self.outage_builds: set[str] = set()
         self.lists_commits_since = False
 
-    def print_rerun_reason(
+    def report_rerun_reason(
         self, job: str, reason: str | Cancelled, label: str | None = None
     ) -> None:
         """Print the line that reports that job `job` is to be rerun for `reason`.
 
         The line is "  JOB: TEXT", where TEXT is as rerun_label returns it, as in
         "  build: transient", or, if verbose is True, "  build: transient: Connection
-        reset".
+        reset".  If the job failed rather than being cancelled, this also sets
+        runner_failure or other_transient_failure.
 
         Args:
             job: the name of a job, such as "build".
@@ -7174,6 +7198,12 @@ class Rerunner:
             label: the kind of `reason`, as rerun_label's `kind`.
         """
         print(f"  {job}: {rerun_label(reason, label, self.verbose)}")
+        if reason is CANCELLED or GHA_CONCURRENCY_CANCEL_RE.search(reason):
+            return
+        if RUNNER_FAILURE_RE.search(reason):
+            self.runner_failure = True
+        else:
+            self.other_transient_failure = True
 
     def omit_blocked_cancellation(
         self, reason: str | Cancelled, started_after: bool = False
@@ -7957,7 +7987,7 @@ class Rerunner:
                 result = "not transient"
             elif reason is not None:
                 if not self.omit_blocked_cancellation(reason):
-                    self.print_rerun_reason(job["name"], reason)
+                    self.report_rerun_reason(job["name"], reason)
                 result = "cancelled" if reason is CANCELLED else "transient"
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
@@ -8390,7 +8420,7 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 continue
             if not self.omit_blocked_cancellation(reason):
-                self.print_rerun_reason(job["name"], reason)
+                self.report_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
             if isinstance(reason, str):
                 transient_jobs.append((job, reason))
@@ -8730,7 +8760,7 @@ class Rerunner:
             log = gha_job_log(log_failed.text, job_annotations(job["id"]))
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
-            # The label of `reason`, as for print_rerun_reason.
+            # The label of `reason`, as for report_rerun_reason.
             label: str | None = None
             started_after = False
             # A job that ran longer than its time limit is examined like a failed one,
@@ -8923,7 +8953,7 @@ class Rerunner:
                 all_transient = False
                 continue
             if at_job_limit or not self.omit_blocked_cancellation(reason, started_after):
-                self.print_rerun_reason(job["name"], reason, label)
+                self.report_rerun_reason(job["name"], reason, label)
             if at_job_limit:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
@@ -12149,6 +12179,11 @@ def main() -> int:
         " failed the same way on the default branch",
     )
     parser.add_argument(
+        "--exit-9-if-only-runners-failed",
+        action="store_true",
+        help="exit with status 9 if some job's runner failed and no job failed for another reason",
+    )
+    parser.add_argument(
         "--after-outage",
         action="store_true",
         help="rerun even a job that failed because of a service outage; use this after the"
@@ -12222,6 +12257,16 @@ def main() -> int:
         return 6
     if args.exit_7_if_outage and rerunner.outage and not rerunner.unexamined:
         return 7
+    if (
+        args.exit_9_if_only_runners_failed
+        and rerunner.runner_failure
+        and not rerunner.other_transient_failure
+        and not rerunner.real_failure
+        and not rerunner.other_real_failure
+        and not rerunner.outage
+        and not rerunner.unexamined
+    ):
+        return 9
     return rerunner.status
 
 
