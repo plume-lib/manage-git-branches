@@ -116,7 +116,9 @@ print_deferred_note() {
 ##
 ## While ${DEFERRED_NOTE} is not empty, COMMAND runs in a subshell, so it
 ## cannot set the caller's variables, and its output, both standard output and
-## standard error, appears on standard error after COMMAND finishes.
+## standard error, appears on standard error after COMMAND finishes and after
+## each background process that holds COMMAND's output open finishes.  If
+## COMMAND might run a hook, call `print_deferred_note` first.
 run_with_deferred_note() {
   if [ -z "${DEFERRED_NOTE}" ]; then
     "$@"
@@ -619,6 +621,14 @@ add_worktree() {
     print_deferred_note
     echo "${SCRIPT_NAME}: ERROR: directory exists: ${add_worktree_dir}" >&2
     exit 1
+  fi
+  # `git worktree add` runs the post-checkout hook.  Print the note first, so
+  # that `run_with_deferred_note` does not capture the hook's output.  Capturing
+  # it would hide a slow hook's progress, and would wait for any background
+  # process that the hook starts.
+  if [ -x "$(git -C "${add_worktree_repo}" rev-parse --path-format=absolute \
+    --git-path hooks/post-checkout)" ]; then
+    print_deferred_note
   fi
   if [ "$#" -lt 3 ]; then
     WORKTREE_TO_CLEAN="${add_worktree_dir}"

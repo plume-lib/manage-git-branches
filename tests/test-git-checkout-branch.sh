@@ -749,6 +749,35 @@ case "${out}" in
   *) fail "unexpected output for a slug whose clone has a post-checkout hook: ${out}" ;;
 esac
 expect_note_first hooked "${out}"
+
+# The checkout does not wait for a background process that a hook started and
+# that holds the hook's standard output open.  The process runs until the test
+# creates the file "release", and creates the file "timed-out" if that takes
+# too long.  The output goes to a file, because a command substitution would
+# itself wait for the process.
+git -C "${slugs}/proj-fork-me" branch background
+cat > "${hook}" << EOF
+#!/bin/sh
+(
+  tries=0
+  while [ ! -e "${slugs}/release" ]; do
+    if [ "\${tries}" -ge 10 ]; then
+      : > "${slugs}/timed-out"
+      exit
+    fi
+    tries=\$((tries + 1))
+    sleep 1
+  done
+) &
+EOF
+if ! (cd "${slugs}/proj" && "${GIT_CHECKOUT_BRANCH}" me:background > "${slugs}/background.txt" 2>&1); then
+  fail "nonzero exit status for a slug whose clone has a hook that starts a background process: $(cat "${slugs}/background.txt")"
+fi
+if [ -e "${slugs}/timed-out" ]; then
+  fail "the slug me:background waited for a background process that a hook started"
+fi
+: > "${slugs}/release"
+expect_note_first background "$(cat "${slugs}/background.txt")"
 rm -f "${hook}"
 
 # ORG "-" stands for the clone PROJECT itself.
