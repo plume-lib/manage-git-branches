@@ -10241,7 +10241,7 @@ Cleaning up orphan processes
         )
 
     def test_recurring_at_limit_timed_out(self) -> None:
-        """An earlier run that ran longer than its time limit failed, not transiently."""
+        """A run that ran longer than its time limit is not counted; the other runs are."""
         self.server.gha_run("completed", "failure", [(101, "a", "failure")])
         self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
             {"jobs": [{"id": i, "name": "a", "started_at": f"T{n}", "run_attempt": n} | c]}
@@ -10262,12 +10262,102 @@ Cleaning up orphan processes
         output = self.assert_reruns([], self.RUN)
         self.assertIn(
             "  Runs of a:\n"
-            "    run 1: not transient\n"
+            "    run 1: ran longer than its time limit\n"
             "    run 2: transient: connect: Connection refused\n"
             "    run 3: transient: Connection reset\n"
             "  The runs of a did not all fail in the same way, so a is probably flaky.",
             output,
         )
+
+    def serve_lost_runner_at_limit(self, attempts: list[list[dict[str, Any]]]) -> None:
+        """Serve run 100, whose job a failed in 3 attempts and then lost its runner in a fourth.
+
+        Job a is job 200+N of attempt N.  It starts at 21:10:02.
+
+        Args:
+            attempts: for each of the first 3 attempts, the jobs of the attempt.  Each job
+                is a dict with the keys that the GitHub API provides, except for
+                "run_attempt".
+        """
+        lost = "The job was not acquired by Runner of type hosted even after multiple attempts"
+        self.server.gha_run("completed", "failure", [])
+        latest = [self.summary_job(4, "cancelled")]
+        self.server.gha_job(204, "", lost)
+        jobs = [
+            job | {"run_attempt": i}
+            for i, attempt in enumerate([*attempts, latest], start=1)
+            for job in attempt
+        ]
+        for which, served in [("latest", latest), ("all", jobs)]:
+            self.server.gh[f"repos/org/repo/actions/runs/100/jobs?filter={which}&per_page=100"] = [
+                {"jobs": served}
+            ]
+
+    @staticmethod
+    def summary_job(attempt: int, conclusion: str) -> dict[str, Any]:
+        """Return job a of the given attempt of the run that serve_lost_runner_at_limit serves.
+
+        Args:
+            attempt: the number of an attempt, starting from 1.
+            conclusion: the conclusion of the job, such as "failure".
+
+        Returns:
+            The job, as a dict with keys such as "id" and "name".
+        """
+        return {
+            "id": 200 + attempt,
+            "name": "a",
+            "conclusion": conclusion,
+            "started_at": f"2026-11-2{attempt}T21:10:02Z",
+            "completed_at": f"2026-11-2{attempt}T21:10:05Z",
+        }
+
+    def test_needs_failed_at_limit(self) -> None:
+        """A run that failed only because the jobs that it needs did not succeed is not counted."""
+        exit_1 = "##[error]Process completed with exit code 1."
+        error = "src/B.java:7: error: ';' expected"
+        too_few = "This command counted too few runs of a to tell whether its failure recurs."
+        # Job a needs job build.
+        for build_conclusion, build_completed, log, outcome, conclusion in [
+            ("failure", "21:10:00", exit_1, "failed only because", too_few),
+            ("timed_out", "21:10:00", exit_1, "failed only because", too_few),
+            ("cancelled", "21:10:00", exit_1, "failed only because", too_few),
+            # Job build did not make job a fail.
+            ("success", "21:10:00", exit_1, "not transient", "a might be flaky or might need"),
+            ("failure", "21:10:04", exit_1, "not transient", "a might be flaky or might need"),
+            # The log of job a shows a failure of its own.
+            ("failure", "21:10:00", error, "not transient; error", "a probably needs"),
+        ]:
+            with self.subTest(build=build_conclusion, completed=build_completed, log=log):
+                attempts = []
+                for i in (1, 2, 3):
+                    build = {
+                        "id": 100 + i,
+                        "name": "build",
+                        "conclusion": build_conclusion,
+                        "started_at": f"2026-11-2{i}T21:00:00Z",
+                        "completed_at": f"2026-11-2{i}T{build_completed}Z",
+                    }
+                    attempts.append([build, self.summary_job(i, "failure")])
+                    self.server.gha_job(200 + i, log, "Process completed with exit code 1.")
+                self.serve_lost_runner_at_limit(attempts)
+                output = self.assert_reruns([], self.RUN)
+                for i in (1, 2, 3):
+                    self.assertIn(f"    run {i}: {outcome}", output)
+                self.assertIn(conclusion, output)
+
+    def test_timed_out_at_limit(self) -> None:
+        """Runs that ran longer than their time limit do not show that a job needs a fix."""
+        for conclusion in ["timed_out", "cancelled"]:
+            with self.subTest(conclusion=conclusion):
+                for i in (1, 2, 3):
+                    self.server.gha_job(200 + i, "Running tests", GHA_TIMEOUT)
+                self.serve_lost_runner_at_limit(
+                    [[self.summary_job(i, conclusion)] for i in (1, 2, 3)]
+                )
+                output = self.assert_reruns([], self.RUN)
+                self.assertIn("    run 3: ran longer than its time limit\n", output)
+                self.assertIn("This command counted too few runs of a to tell", output)
 
 
 ###########################################################################
