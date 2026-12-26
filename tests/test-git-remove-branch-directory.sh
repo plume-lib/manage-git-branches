@@ -286,8 +286,9 @@ check_present 'a patch application in progress' "${applying}"
 check_message 'a patch application in progress' \
   "tracked file(s) have uncommitted changes, and a patch application (git am) is in progress"
 
-# A cherry-pick or revert of several commits with --no-commit that stops with
-# a conflict is recorded only in the `sequencer` directory.
+# After a cherry-pick or revert of several commits stops with a conflict and the
+# user commits the resolution, only the `sequencer` directory records the
+# operation.
 for operation in cherry-pick revert; do
   case "${operation}" in
     cherry-pick) sequenced="$(make_clone picking)" ;;
@@ -301,9 +302,11 @@ for operation in cherry-pick revert; do
   git -C "${sequenced}" checkout -q -
   echo "a conflicting change" >> "${sequenced}/file.txt"
   git -C "${sequenced}" commit -q -a -m "A conflicting change"
-  if git -C "${sequenced}" "${operation}" --no-commit side~1 side > /dev/null 2>&1; then
+  if git -C "${sequenced}" "${operation}" side~1 side > /dev/null 2>&1; then
     fail "the ${operation} in ${sequenced} did not stop with a conflict"
   fi
+  git -C "${sequenced}" commit -q -a -m "Resolve the first conflict"
+  echo "an uncommitted change" >> "${sequenced}/file.txt"
   if [ ! -f "${sequenced}/.git/sequencer/todo" ] \
     || [ -e "${sequenced}/.git/CHERRY_PICK_HEAD" ] \
     || [ -e "${sequenced}/.git/REVERT_HEAD" ]; then

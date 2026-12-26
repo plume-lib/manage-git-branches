@@ -538,9 +538,9 @@ report_unlanded() {
 # Prints the operation that is in progress in the working tree DIRECTORY,
 # such as "a merge" or "a rebase", which typically explains its uncommitted
 # changes, or nothing if there is none.  `rebase-apply/applying` says that
-# `git am`, not a rebase, owns `rebase-apply`.  A cherry-pick or revert of
-# several commits with --no-commit that stops with a conflict creates no
-# CHERRY_PICK_HEAD or REVERT_HEAD, but the first line of `sequencer/todo`
+# `git am`, not a rebase, owns `rebase-apply`.  During a cherry-pick or revert
+# of several commits, committing the resolution of a conflict removes
+# CHERRY_PICK_HEAD or REVERT_HEAD, but the first line of `sequencer/todo` still
 # names the command.
 operation_in_progress() {
   oip_gitdir="$(git -C "$1" rev-parse --path-format=absolute --git-dir \
