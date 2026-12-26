@@ -11298,6 +11298,194 @@ Execution failed for task ':typecheck'.
         self.assertEqual(caught.exception.code, 2)
 
 
+class OnlyRunnersFailedTest(RerunTestCase):
+    """Tests of --exit-9-if-only-runners-failed."""
+
+    AZURE_URL = "https://dev.azure.com/org/proj/_build/results?buildId=500"
+    CIRCLECI_URL = f"https://app.circleci.com/workflow/{uuid(1)}"
+    GHA_URL = "https://github.com/org/repo/actions/runs/100"
+
+    LOST = "We stopped hearing from agent Azure Pipelines 3."
+    """The log of an Azure Pipelines job whose runner failed."""
+
+    NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
+    """The annotation of a GitHub Actions job whose runner failed."""
+
+    RESET = "Connection reset by peer"
+    """The log of a job that failed transiently, though its runner did not fail."""
+
+    def setUp(self) -> None:
+        """Serve a build of each CI service, in which the runner of the only failed job failed."""
+        super().setUp()
+        s = self.server
+        s.azure_build(500, "completed", "failed")
+        s.azure_timeline(500, ("s1", 1, "a", "failed", self.LOST))
+        s.circleci_workflow(1, "failed")
+        s.circleci_jobs(1, [(11, "infrastructure_fail")])
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(101, None, self.NOT_ACQUIRED)
+
+    def assert_status(self, status: int, *args: str) -> str:
+        """Check the exit status of rerun-failed-ci when every job is at the limit on runs.
+
+        Args:
+            status: the expected exit status.
+            args: the command-line arguments, other than --max-attempts,
+                --only-if-all-transient, and --exit-9-if-only-runners-failed.
+
+        Returns:
+            The output.
+        """
+        return self.assert_reruns(
+            [],
+            "--max-attempts",
+            "1",
+            "--only-if-all-transient",
+            "--exit-9-if-only-runners-failed",
+            *args,
+            status=status,
+        )
+
+    def test_only_runners(self) -> None:
+        """The status is 9 if the runner of each failed job failed."""
+        urls = (self.AZURE_URL, self.CIRCLECI_URL, self.GHA_URL)
+        for url in urls:
+            with self.subTest(url=url):
+                self.assert_status(9, url)
+        self.assert_status(9, *urls)
+        # Without the option, the status is 0.
+        self.assert_reruns([], "--max-attempts", "1", *urls)
+
+    def test_rerun(self) -> None:
+        """The status is 3 if --exit-3-if-reran is given and the job is rerun."""
+        self.assert_reruns(
+            ["gh run rerun --repo org/repo --failed 100"],
+            "--exit-3-if-reran",
+            "--exit-9-if-only-runners-failed",
+            self.GHA_URL,
+            status=3,
+        )
+
+    def test_other_transient_failure(self) -> None:
+        """The status is 0 if some job failed transiently though its runner did not fail."""
+        s = self.server
+        s.azure_timeline(
+            500, ("s1", 1, "a", "failed", self.LOST), ("s2", 1, "b", "failed", self.RESET)
+        )
+        s.circleci_jobs(1, [(11, "infrastructure_fail"), (12, "failed")])
+        s.circleci_job(12, self.RESET)
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
+        s.gha_job(102, self.RESET)
+        for url in (self.AZURE_URL, self.CIRCLECI_URL, self.GHA_URL):
+            with self.subTest(url=url):
+                self.assert_status(0, url)
+
+    def test_no_runner_failure(self) -> None:
+        """The status is 0 if no job's runner failed."""
+        self.server.gha_run("completed", "cancelled", [(101, "a", "cancelled")])
+        self.server.gha_job(101, None, "The operation was canceled.")
+        self.assert_status(0, self.GHA_URL)
+
+    def test_real_failure(self) -> None:
+        """A job that did not fail transiently prevents status 9."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
+        s.gha_job(102, "Test failed")
+        self.assert_status(0, self.GHA_URL)
+        self.assert_status(4, "--exit-4-if-not-transient", self.GHA_URL)
+
+    def test_outage(self) -> None:
+        """A job that a service outage made fail prevents status 9."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
+        s.gha_job(102, OUTAGE_LOG)
+        self.assert_status(0, self.GHA_URL)
+
+    def test_unexamined(self) -> None:
+        """A build that failed though no job of it failed prevents status 9."""
+        self.server.circleci_jobs(1, [])
+        self.assert_status(0, self.GHA_URL, self.CIRCLECI_URL)
+
+    def test_earlier_runs(self) -> None:
+        """If the latest runner failed, only a failure that probably recurs prevents status 9."""
+        s = self.server
+        s.circleci_workflow(3, "failed", [(4, "2026-01-01"), (2, "2026-01-02"), (3, "2026-01-03")])
+        for workflow, job, status in [
+            (4, 41, "failed"),
+            (2, 21, "failed"),
+            (3, 31, "infrastructure_fail"),
+        ]:
+            s.circleci_jobs(workflow, [(job, status)])
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(workflow)}/job"]["items"][0]["name"] = "test"
+        s.circleci_job(21, self.RESET)
+        for earliest_log, status, conclusion in [
+            (self.RESET, 0, "so the failure probably recurs on every run"),
+            ("Read timed out", 9, "so test is probably flaky"),
+        ]:
+            with self.subTest(earliest_log=earliest_log):
+                s.circleci_job(41, earliest_log)
+                output = self.assert_reruns(
+                    [],
+                    "--exit-9-if-only-runners-failed",
+                    f"https://app.circleci.com/workflow/{uuid(3)}",
+                    status=status,
+                )
+                self.assertIn(conclusion, output)
+
+    def test_one_job_at_limit(self) -> None:
+        """The status is 9 even if only one of the jobs has been run the maximum number of times."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
+        s.gha_job(102, None, self.NOT_ACQUIRED)
+        s.gha_job(1, None, self.NOT_ACQUIRED)
+        s.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"].append(
+            {"jobs": [{"id": 1, "name": "a", "conclusion": "failure", "run_attempt": 1}]}
+        )
+        output = self.assert_reruns(
+            [],
+            "--max-attempts",
+            "2",
+            "--only-if-all-transient",
+            "--exit-9-if-only-runners-failed",
+            self.GHA_URL,
+            status=9,
+        )
+        self.assertIn("Rerunning no job:  job a has already been run 2 times.", output)
+
+    def test_jobs_that_did_not_fail_on_their_own(self) -> None:
+        """A cancelled job and a job that did not run do not prevent status 9."""
+        s = self.server
+        s.azure_timeline(500, ("s1", 1, "a", "failed", self.LOST), ("s1", 1, "b", "canceled", None))
+        s.circleci_jobs(1, [(11, "infrastructure_fail"), (12, "not_run", [11]), (13, "canceled")])
+        s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "cancelled")])
+        s.gha_job(102, None, "The operation was canceled.")
+        for url in (self.AZURE_URL, self.CIRCLECI_URL, self.GHA_URL):
+            with self.subTest(url=url):
+                self.assert_status(9, url)
+
+    def test_summary_job(self) -> None:
+        """A job that failed only because other jobs failed does not prevent status 9."""
+        s = self.server
+        jobs = [
+            {
+                "id": job,
+                "name": name,
+                "conclusion": "failure",
+                "started_at": f"2026-11-26T21:{minute}:02Z",
+                "completed_at": f"2026-11-26T21:{minute}:05Z",
+            }
+            for job, name, minute in [(101, "a", 10), (103, "all_green", 11)]
+        ]
+        for which in ["latest", "all"]:
+            s.gh[f"repos/org/repo/actions/runs/100/jobs?filter={which}&per_page=100"] = [
+                {"jobs": jobs}
+            ]
+        exit_text = "Process completed with exit code 1."
+        s.gha_job(103, f"##[error]{exit_text}", exit_text)
+        output = self.assert_status(9, self.GHA_URL)
+        self.assertIn("all_green: failed only because other jobs failed", output)
+
+
 class BlockedTest(RerunTestCase):
     """Tests for a blocked pull request, whose jobs cancel-blocked-ci cancels."""
 
