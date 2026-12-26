@@ -7211,7 +7211,7 @@ class Rerunner:
         print(f"  {job}: {rerun_label(reason, label, self.verbose)}")
         if reason is CANCELLED or GHA_CONCURRENCY_CANCEL_RE.search(reason):
             return
-        if RUNNER_FAILURE_RE.search(reason):
+        if isinstance(reason, RunnerFailure):
             self.runner_failure = True
         else:
             self.other_transient_failure = True

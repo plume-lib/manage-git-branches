@@ -12007,7 +12007,7 @@ class OnlyRunnersFailedTest(RerunTestCase):
     GHA_URL = "https://github.com/org/repo/actions/runs/100"
 
     LOST = "We stopped hearing from agent Azure Pipelines 3."
-    """The log of an Azure Pipelines job whose runner failed."""
+    """The error that Azure Pipelines reports for a job whose runner failed."""
 
     NOT_ACQUIRED = "The job was not acquired by Runner of type hosted even after multiple attempts"
     """The annotation of a GitHub Actions job whose runner failed."""
@@ -12025,11 +12025,18 @@ class OnlyRunnersFailedTest(RerunTestCase):
         self.addCleanup(patcher.stop)
         s = self.server
         s.azure_build(500, "completed", "failed")
-        s.azure_timeline(500, ("s1", 1, "a", "failed", self.LOST))
+        s.azure_timeline(500, ("s1", 1, "a", "failed", ""))
+        self.lose_azure_agent()
         s.circleci_workflow(1, "failed")
         s.circleci_jobs(1, [(11, "infrastructure_fail")])
         s.gha_run("completed", "failure", [(101, "a", "failure")])
         s.gha_job(101, None, self.NOT_ACQUIRED)
+
+    def lose_azure_agent(self) -> None:
+        """Make the timeline of Azure Pipelines build 500 report that the runner of job a failed."""
+        records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+        job = next(r for r in records if r["id"] == "a")
+        job["issues"] = [{"type": "error", "message": self.LOST}]
 
     def assert_status(self, status: int, *args: str) -> str:
         """Check the exit status of rerun-failed-ci when every job is at the limit on runs.
@@ -12075,13 +12082,33 @@ class OnlyRunnersFailedTest(RerunTestCase):
     def test_other_transient_failure(self) -> None:
         """The status is 0 if some job failed transiently though its runner did not fail."""
         s = self.server
-        s.azure_timeline(
-            500, ("s1", 1, "a", "failed", self.LOST), ("s2", 1, "b", "failed", self.RESET)
-        )
+        s.azure_timeline(500, ("s1", 1, "a", "failed", ""), ("s2", 1, "b", "failed", self.RESET))
+        self.lose_azure_agent()
         s.circleci_jobs(1, [(11, "infrastructure_fail"), (12, "failed")])
         s.circleci_job(12, self.RESET)
         s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "failure")])
         s.gha_job(102, self.RESET)
+        for url in (self.AZURE_URL, self.CIRCLECI_URL, self.GHA_URL):
+            with self.subTest(url=url):
+                self.assert_status(0, url)
+
+    def test_transient_failure_before_runner_failure(self) -> None:
+        """The status is 9 even if the log shows another transient failure before the runner's."""
+        self.server.azure_timeline(500, ("s1", 1, "a", "failed", self.RESET))
+        self.lose_azure_agent()
+        self.server.gha_job(101, self.RESET, self.NOT_ACQUIRED)
+        for url in (self.AZURE_URL, self.GHA_URL):
+            with self.subTest(url=url):
+                self.assert_status(9, url)
+
+    def test_message_in_log(self) -> None:
+        """The status is 0 if only the job's own output says that a runner failed."""
+        s = self.server
+        quoted = f"AssertionError: '{self.LOST}' != ''"
+        s.azure_timeline(500, ("s1", 1, "a", "failed", quoted))
+        s.circleci_jobs(1, [(11, "failed")])
+        s.circleci_job(11, quoted)
+        s.gha_job(101, quoted, "Process completed with exit code 1.")
         for url in (self.AZURE_URL, self.CIRCLECI_URL, self.GHA_URL):
             with self.subTest(url=url):
                 self.assert_status(0, url)
@@ -12161,7 +12188,8 @@ class OnlyRunnersFailedTest(RerunTestCase):
     def test_jobs_that_did_not_fail_on_their_own(self) -> None:
         """A cancelled job and a job that did not run do not prevent status 9."""
         s = self.server
-        s.azure_timeline(500, ("s1", 1, "a", "failed", self.LOST), ("s1", 1, "b", "canceled", None))
+        s.azure_timeline(500, ("s1", 1, "a", "failed", ""), ("s1", 1, "b", "canceled", None))
+        self.lose_azure_agent()
         s.circleci_jobs(1, [(11, "infrastructure_fail"), (12, "not_run", [11]), (13, "canceled")])
         s.gha_run("completed", "failure", [(101, "a", "failure"), (102, "b", "cancelled")])
         s.gha_job(102, None, "The operation was canceled.")
