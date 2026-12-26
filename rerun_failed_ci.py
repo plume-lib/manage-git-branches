@@ -692,11 +692,12 @@ As above, this ignores a job that failed transiently.
 
 Likewise, a job that did not run can already fail on the tested branch, and then a fix of
 the failed jobs reveals its failure.  So, a line also follows for each job that did not run
-but that failed when it last completed in an earlier pipeline of the same branch, among the
-latest DEFAULT_BRANCH_SEARCHED_RUNS pipelines there, as in "    plume_lib_jdk25 failed when
-it last completed (commit f123fec00, 2026-12-22); error: src/A.java:512: error: cannot find
-symbol".  A later commit might have fixed the failure.  This too ignores a job that failed
-transiently.
+but whose latest result in the earlier pipelines of the same branch, among the latest
+DEFAULT_BRANCH_SEARCHED_RUNS pipelines there, is a failure, as in "    plume_lib_jdk25 failed
+in an earlier pipeline (commit f123fec00, 2026-12-22); error: src/A.java:512: error: cannot
+find symbol".  A later commit might have fixed the failure.  This too ignores a job that
+failed transiently.  If a workflow of a pipeline was rerun, this reads only the latest
+workflow of an earlier pipeline, and no earlier workflow of the pipeline being examined.
 
 A repository can run the same jobs on several CI services, such as GitHub Actions and
 CircleCI, and a change that breaks the code makes the job of the same name fail on each.
@@ -10136,11 +10137,12 @@ def circleci_latest_failure(
 
 
 def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
-    """Yield a line about each job of `jobs` that failed when it last completed.
+    """Yield a line about each job of `jobs` whose latest result in earlier pipelines is a failure.
 
-    A job last completed in the latest of the pipelines that circleci_branch_pipelines
-    returns for the branch of `workflow_json`, among those that precede the pipeline of
-    `workflow_json`, in which it has a result, as circleci_latest_failure defines it.
+    The earlier pipelines are those that circleci_branch_pipelines returns for the branch of
+    `workflow_json` and that precede the pipeline of `workflow_json`.  The latest result is as
+    circleci_latest_failure defines it.  It is not necessarily the job's most recent result,
+    because this does not read a workflow that was later rerun in the same pipeline.
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, except that
     if only the log of a failed job cannot be read, the line omits the error.
@@ -10151,9 +10153,9 @@ def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) 
         jobs: the names of jobs of the workflow, such as ["systemTest-jdk11"].
 
     Yields:
-        "JOB failed when it last completed" (or "JOB timed out when it last completed"),
+        "JOB failed in an earlier pipeline" (or "JOB timed out in an earlier pipeline"),
         followed by the commit, the date, and the error that the job's log shows, if any, as
-        in "systemTest-jdk11 failed when it last completed (commit f123fec00, 2026-12-22);
+        in "systemTest-jdk11 failed in an earlier pipeline (commit f123fec00, 2026-12-22);
         error: src/A.java:12: error: cannot find symbol".  This yields nothing if the
         workflow's pipeline has no branch, as when a tag triggered it.
     """
@@ -10175,7 +10177,7 @@ def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) 
         if failure is not None:
             result = failure.result
             yield (
-                f"{job} {result.outcome} when it last completed{result.details()}{failure.error}"
+                f"{job} {result.outcome} in an earlier pipeline{result.details()}{failure.error}"
             )
 
 

@@ -4499,7 +4499,7 @@ class CircleciTest(RerunTestCase):
         s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": listed}
 
     def test_not_run_last_failed(self) -> None:
-        """A job that did not run, but that failed when it last completed, is named."""
+        """A job that did not run, but that failed in an earlier pipeline, is named."""
         url = f"https://app.circleci.com/workflow/{uuid(3)}"
         error = "src/A.java:12: error: cannot find symbol"
         # The latest earlier pipeline did not run the jobs, and the next one cancelled one of
@@ -4513,11 +4513,11 @@ class CircleciTest(RerunTestCase):
         output = self.assert_reruns([], url)
         self.assertIn(
             "  Not run, because first did not succeed: needed_a, needed_b\n"
-            "    needed_a failed when it last completed (commit 121212121, 2025-12-18); error:"
+            "    needed_a failed in an earlier pipeline (commit 121212121, 2025-12-18); error:"
             f" {error}\n",
             output,
         )
-        # Job needed_b succeeded when it last completed.
+        # The latest result of job needed_b is a success.
         self.assertNotIn("needed_b failed", output)
         # The results of both jobs are known, so earlier pipelines are not read.
         self.assertNotIn(f"GET {CIRCLECI}/v2/pipeline/pipe-13/workflow", self.server.http_requests)
@@ -4531,7 +4531,7 @@ class CircleciTest(RerunTestCase):
         output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
         self.assertNotIn("needed_a failed", output)
         self.assertIn(
-            "    needed_b timed out when it last completed (commit 101010101, 2025-12-20)\n", output
+            "    needed_b timed out in an earlier pipeline (commit 101010101, 2025-12-20)\n", output
         )
 
     def test_not_run_last_failed_unreadable(self) -> None:
@@ -4541,7 +4541,7 @@ class CircleciTest(RerunTestCase):
         del self.server.urls["https://logs/out-100"]
         output = self.assert_reruns([], url)
         self.assertIn(
-            "    needed_a failed when it last completed (commit 101010101, 2025-12-20)\n",
+            "    needed_a failed in an earlier pipeline (commit 101010101, 2025-12-20)\n",
             output,
         )
         del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
