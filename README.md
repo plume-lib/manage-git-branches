@@ -727,6 +727,7 @@ The commands are:
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
   [--exit-5-if-blocked] [--exit-6-if-no-pr] [--exit-7-if-outage]
+  [--exit-8-if-default-branch-fails]
   [--after-outage] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
@@ -863,6 +864,11 @@ The commands are:
   default branch failed, a line says so, as in "    on master, the latest
   plume_lib_jdk25 failed (commit a9d4aec2b, 2026-12-23)", because such a job
   can fail even after a correct fix of the failed jobs.
+  Likewise, if the latest result of such a job in the earlier pipelines of the
+  tested branch is a failure, a line says so, as in "    plume_lib_jdk25 failed
+  in an earlier pipeline (commit f123fec00, 2026-12-22); error:
+  src/A.java:12: error: cannot find symbol", because a fix of the failed jobs
+  would reveal that failure.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
@@ -918,6 +924,13 @@ The commands are:
   With `--exit-7-if-outage`, the exit status is 7 (unless it is 3, 4, 5, or
   6) if it did not rerun some job because of a service outage, and it
   examined every failed or cancelled check.
+  With `--exit-8-if-default-branch-fails`, the exit status is 8 (unless it
+  is 3), rather than 4, if some job did not fail transiently, each such job
+  failed the same way on the default branch and is not known to have
+  succeeded at the newest commit of the default branch that the tested commit
+  contains, and it examined every failed or cancelled check.  Like status 4,
+  status 8 is about only the jobs that have finished, even if a build is still
+  in progress.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service

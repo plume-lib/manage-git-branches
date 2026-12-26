@@ -4539,8 +4539,8 @@ class CircleciTest(RerunTestCase):
             output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
         # The log of each run is read only once.
         self.assertEqual(sorted(c.args[1] for c in read.call_args_list), [11, 31, 41])
+        self.assertIn("  Not rerunning:  the workflow has already been run 4 times.\n", output)
         self.assertIn(
-            "  Not rerunning:  the workflow has already been run 4 times.\n"
             "  Runs of test:\n"
             "    run 1: transient: Connection reset by peer\n"
             "    run 2: transient: CircleCI infrastructure failure (not counted, because the"
@@ -4673,6 +4673,131 @@ class CircleciTest(RerunTestCase):
         )
         self.assertIn("job31: transient: Connection reset", output)
         self.assertNotIn("Not run", output)
+
+    def serve_earlier_pipelines(self, *pipelines: list[tuple[str, str, str]]) -> None:
+        """Serve workflow 3, two of whose jobs did not run, and earlier pipelines of its branch.
+
+        Jobs "needed_a" and "needed_b" of workflow 3 did not run, because job "first" failed.
+        The branch is "pull/5".  The earlier pipelines are of commits 101010..., 111111...,
+        and so on, created on 2025-12-20, 2025-12-19, and so on.
+
+        Args:
+            pipelines: for each earlier pipeline, latest first, the name, the status, and the
+                log of each job of its workflow "build".
+        """
+        s = self.server
+        s.circleci_workflow(3, "failed")
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {
+            "vcs": {"revision": "e" * 40, "branch": "pull/5"}
+        }
+        jobs = [
+            ("first", "failed", []),
+            ("needed_a", "not_run", [31]),
+            ("needed_b", "not_run", [31]),
+        ]
+        s.urls[f"{CIRCLECI}/v2/workflow/{uuid(3)}/job"] = {
+            "items": [
+                {
+                    "job_number": 31 + i,
+                    "id": f"id{31 + i}",
+                    "status": status,
+                    "name": name,
+                    "dependencies": [f"id{d}" for d in required],
+                }
+                for i, (name, status, required) in enumerate(jobs)
+            ],
+            "next_page_token": None,
+        }
+        s.circleci_job(31, "Test failed")
+        # Pipeline 8 is newer than workflow 3's pipeline, whose number is 7.
+        listed: list[dict[str, Any]] = [
+            {"id": "pipe-8", "number": 8},
+            {"id": "pipe-3", "number": 7},
+        ]
+        for i, results in enumerate(pipelines):
+            n = 10 + i
+            s.circleci_workflow(n, "failed")
+            listed.append(
+                {
+                    "id": f"pipe-{n}",
+                    "number": 6 - i,
+                    "vcs": {"revision": str(n) * 20},
+                    "created_at": f"2025-12-{20 - i}T10:00:00Z",
+                }
+            )
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"] = {
+                "items": [
+                    {
+                        "job_number": 10 * n + k,
+                        "id": f"id{10 * n + k}",
+                        "status": status,
+                        "name": name,
+                    }
+                    for k, (name, status, _) in enumerate(results)
+                ],
+                "next_page_token": None,
+            }
+            for k, (_, _, log) in enumerate(results):
+                s.circleci_job(10 * n + k, log)
+        s.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"] = {"items": listed}
+
+    def test_not_run_last_failed(self) -> None:
+        """A job that did not run, but that failed in an earlier pipeline, is named."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        error = "src/A.java:12: error: cannot find symbol"
+        # The latest earlier pipeline did not run the jobs, and the next one cancelled one of
+        # them and could not start the other.
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "canceled", ""), ("needed_b", "infrastructure_fail", "")],
+            [("needed_a", "failed", error), ("needed_b", "success", "")],
+            [("needed_a", "success", ""), ("needed_b", "failed", "src/B.java:1: error: old")],
+        )
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because first did not succeed: needed_a, needed_b\n"
+            "    needed_a failed in an earlier pipeline (commit 121212121, 2025-12-18); error:"
+            f" {error}\n",
+            output,
+        )
+        # The latest result of job needed_b is a success.
+        self.assertNotIn("needed_b failed", output)
+        # The results of both jobs are known, so earlier pipelines are not read.
+        self.assertNotIn(f"GET {CIRCLECI}/v2/pipeline/pipe-13/workflow", self.server.http_requests)
+
+    def test_not_run_last_failed_transiently(self) -> None:
+        """A transient failure of a job that did not run is ignored, but a timeout is not."""
+        self.serve_earlier_pipelines(
+            [("needed_a", "failed", "Connection reset"), ("needed_b", "timedout", "")],
+            [("needed_a", "success", "")],
+        )
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(3)}")
+        self.assertNotIn("needed_a failed", output)
+        self.assertIn(
+            "    needed_b timed out in an earlier pipeline (commit 101010101, 2025-12-20)\n", output
+        )
+
+    def test_not_run_last_failed_unreadable(self) -> None:
+        """What cannot be read about the jobs that did not run is reported, not fatal."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        self.serve_earlier_pipelines([("needed_a", "failed", "Test failed")])
+        del self.server.urls["https://logs/out-100"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "    needed_a failed in an earlier pipeline (commit 101010101, 2025-12-20)\n",
+            output,
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "  Not run, because first did not succeed: needed_a, needed_b\n"
+            "    cannot read the earlier results of the jobs that did not run: ",
+            output,
+        )
+        # A pipeline that was triggered by a tag has no branch.
+        self.server.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {"vcs": {"revision": "e" * 40}}
+        output = self.assert_reruns([], url)
+        self.assertNotIn("cannot read the earlier results", output)
 
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""
@@ -7161,6 +7286,127 @@ class TestAddedLineTest(unittest.TestCase):
                 failure, self.head, lambda: self.head, lambda: self.base
             )
         )
+
+
+class InputFileAddedLineTest(unittest.TestCase):
+    """Tests for input_file_added_line."""
+
+    PATH = "checker/tests/nullness/New.java"
+    """The path of the input file that the pull request adds."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository with a base commit and two commits of a pull request.
+
+        The base commit holds the input file Old.java.  The pull request's first commit
+        adds New.java beside Old.java, and its second commit changes New.java.
+        """
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root(
+            "checker/tests/nullness/Old.java", "class Old {}\n", "Add Old"
+        )
+        self.added = self.repo.commit_on(self.base, self.PATH, "class New {}\n", "Add New")
+        self.head = self.repo.commit_on(self.added, self.PATH, "class New { }\n", "Reformat New")
+
+    def failure(self, file: str) -> str:
+        """Return a failed test and its failure message, which names `file`.
+
+        Args:
+            file: the name of an input file, such as "/checkout/checker/tests/New.java".
+
+        Returns:
+            The text, as an element of the list that first_test_failures returns.
+        """
+        return (
+            "NullnessTest > [/checkout/checker/tests/nullness] > run[...]:"
+            " java.lang.RuntimeException: org.checkerframework.javacutil.BugInCF: Sanity check"
+            f" failed. File: SimpleFileObject[{file}] Node class: ClassOrInterfaceType"
+        )
+
+    def added_line(
+        self, file: str, commit: str | None = None, base: str | None = None
+    ) -> str | None:
+        """Return what input_file_added_line returns for a failure whose message names `file`.
+
+        Args:
+            file: the name of an input file, such as "/checkout/checker/tests/New.java".
+            commit: the commit that the job tested; by default, the commit "Reformat New".
+            base: the base commit; by default, the commit "Add Old".
+
+        Returns:
+            The line, or None.
+        """
+        return rerun_failed_ci.input_file_added_line(
+            self.failure(file), commit or self.head, None, lambda: base or self.base
+        )
+
+    def test_added_by_pull_request(self) -> None:
+        """The line names the commit that added the file, not one that later changed it."""
+        self.assertEqual(
+            self.added_line(f"/checkout/{self.PATH}"),
+            f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
+            " branch does not hold",
+        )
+
+    def test_added_by_tested_commit(self) -> None:
+        """The line says so when the commit that the job tested added the file."""
+        self.assertEqual(
+            self.added_line(f"/checkout/{self.PATH}", commit=self.added),
+            f"{self.PATH} was added by commit {self.added[:9]} (Add New), which the base"
+            " branch does not hold; the job tested that commit, so no CI run of an earlier"
+            " commit used the file",
+        )
+
+    def test_log_follow(self) -> None:
+        """The line does not depend on the user's setting of git's log.follow.
+
+        If log.follow is true, then `git log` of one file reports a new file that resembles
+        an existing one as a copy or a rename, not as an addition.
+        """
+        old = "checker/tests/nullness/Old.java"
+        copy = "checker/tests/nullness/Copy.java"
+        text = "".join(f"line {i}\n" for i in range(20))
+        base = self.repo.commit_on(self.base, old, text, "Lengthen Old")
+        added = self.repo.commit_on(base, copy, text + "last line\n", "Add Copy")
+        for follow in ["false", "true"]:
+            with self.subTest(follow=follow):
+                self.repo.git("config", "log.follow", follow)
+                self.assertEqual(
+                    self.added_line(f"/checkout/{copy}", commit=added, base=base),
+                    f"{copy} was added by commit {added[:9]} (Add Copy), which the base"
+                    " branch does not hold; the job tested that commit, so no CI run of an"
+                    " earlier commit used the file",
+                )
+
+    def test_no_line(self) -> None:
+        """There is no line for a file that the base holds or that the tested commit lacks."""
+        self.assertIsNone(self.added_line("/checkout/checker/tests/nullness/Old.java"))
+        self.assertIsNone(self.added_line("/checkout/checker/tests/nullness/Absent.java"))
+        self.assertIsNone(self.added_line(f"/checkout/{self.PATH}", base=self.added))
+        self.assertIsNone(self.added_line(f"/checkout/{self.PATH}", base="0" * 40))
+
+    def test_no_file_in_message(self) -> None:
+        """There is no line if the message names no file, or if its name is truncated."""
+        for failure in [
+            "NullnessTest > run: java.lang.AssertionError",
+            f"NullnessTest > run: BugInCF File: SimpleFileObject[/checkout/{self.PATH}",
+        ]:
+            with self.subTest(failure=failure):
+                self.assertIsNone(
+                    rerun_failed_ci.input_file_added_line(
+                        failure, self.head, None, lambda: self.base
+                    )
+                )
+
+    def test_added_by_merge(self) -> None:
+        """There is no line for a file that a merge of another branch brought in."""
+        path = "checker/tests/nullness/Up.java"
+        other = self.repo.commit_on(self.base, path, "class Up {}\n", "Add Up")
+        directory = str(self.repo.directory)
+        self.repo.git("-C", directory, "checkout", "-q", "--detach", self.head)
+        self.repo.git("-C", directory, "merge", "-q", "--no-edit", other)
+        merge = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        self.repo.git("-C", directory, "checkout", "-q", "-")
+        self.assertIsNone(self.added_line(f"/checkout/{path}", commit=merge))
 
 
 UNTESTED_SUFFIX = (
@@ -11460,6 +11706,221 @@ Execution failed for task ':typecheck'.
         """If the builds of main cannot be read, a line says so."""
         del self.server.gh[COMPLETED_MAIN_RUNS]
         self.assert_line("    cannot read the job's results on the default branch: ")
+
+    AZURE_URL = "https://dev.azure.com/org/proj/_build/results?buildId=500"
+    CIRCLECI_URL = f"https://app.circleci.com/workflow/{uuid(4)}"
+
+    def assert_status(self, status: int, *urls: str) -> str:
+        """Check the exit status of rerun-failed-ci with the options of statuses 4 and 8.
+
+        Args:
+            status: the expected exit status.
+            urls: the URLs of the builds to examine.
+
+        Returns:
+            The output.
+        """
+        return self.assert_reruns(
+            [],
+            "--only-if-all-transient",
+            "--exit-4-if-not-transient",
+            "--exit-8-if-default-branch-fails",
+            *urls,
+            status=status,
+        )
+
+    def test_status_8(self) -> None:
+        """The status is 8 only if each job failed the same way as its latest run on main."""
+        both = (self.AZURE_URL, self.CIRCLECI_URL)
+        self.serve_main(("failed", self.ERROR))
+        self.assert_status(8, *both)
+        # Without the option, the status is 4.
+        self.assert_reruns([], "--exit-4-if-not-transient", *both, status=4)
+        # The option does not depend on --exit-4-if-not-transient.
+        self.assert_reruns([], "--exit-8-if-default-branch-fails", *both, status=8)
+        # One of the two jobs has another failure.
+        self.server.circleci_job(41, "src/B.java:7: error: ';' expected")
+        self.assert_status(8, self.AZURE_URL)
+        self.assert_status(4, *both)
+
+    def test_status_8_other_results(self) -> None:
+        """The status is 4 if main has another failure, or the failure is not known to recur."""
+        for results in [
+            [],
+            [("failed", "src/B.java:7: error: ';' expected")],
+            [("succeeded", ""), ("failed", self.ERROR)],
+        ]:
+            with self.subTest(results=results):
+                self.serve_main(*results)
+                self.assert_status(4, self.AZURE_URL)
+                self.assert_status(4, self.CIRCLECI_URL)
+        # The logs show no specific cause.
+        self.serve_failure("Test failed")
+        self.serve_main(("failed", "Test failed"))
+        self.assert_status(4, self.AZURE_URL)
+
+    def test_status_8_transient(self) -> None:
+        """The status is not 8 if every job failed transiently."""
+        self.serve_failure("Connection reset by peer")
+        self.server.azure_timeline(500, ("s1", 3, "a", "failed", "Connection reset by peer"))
+        self.assert_status(0, self.AZURE_URL)
+
+    def test_status_8_unexamined(self) -> None:
+        """The status is 4 if some build cannot be examined or failed without a failed job."""
+        self.serve_main(("failed", self.ERROR))
+        self.server.circleci_jobs(4, [])
+        for status in ["failed", "unauthorized"]:
+            with self.subTest(status=status):
+                self.server.circleci_workflow(4, status)
+                self.assert_status(4, self.AZURE_URL, self.CIRCLECI_URL)
+        self.server.circleci_workflow(4, "failed")
+        self.server.circleci_jobs(4, [(41, "failed")])
+        del self.server.urls["https://logs/out-41"]
+        self.assert_status(4, self.AZURE_URL, self.CIRCLECI_URL)
+
+    def test_status_8_recurring(self) -> None:
+        """The status is 4 if a job at the limit failed in the same way in each run."""
+        reset = "Connection reset by peer"
+        self.serve_main(("failed", self.ERROR))
+        for stage in ["s1", "s2"]:
+            for earlier_log, status in [(reset, 4), ("Read timed out", 8)]:
+                with self.subTest(stage=stage, earlier_log=earlier_log):
+                    self.server.azure_timeline(
+                        500, ("s1", 3, "a", "failed", self.ERROR), (stage, 3, "b", "failed", reset)
+                    )
+                    records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+                    job = next(r for r in records if r["id"] == "b")
+                    job["previousAttempts"] = [{"attempt": 2, "timelineId": "t2", "recordId": "b2"}]
+                    self.server.urls[f"{AZURE}/500/timeline/t2"] = {
+                        "records": [
+                            {"id": "b2", "type": "Job", "name": "b", "result": "failed"},
+                            {
+                                "id": "task-b2",
+                                "parentId": "b2",
+                                "type": "Task",
+                                "result": "failed",
+                                "log": {"id": 52},
+                            },
+                        ]
+                    }
+                    self.server.urls[f"{AZURE}/500/logs/52"] = earlier_log
+                    output = self.assert_status(status, self.AZURE_URL)
+                    self.assertIn("  Runs of b:\n", output)
+
+    def serve_recurring(self, *jobs: tuple[str, int, str, str | None, str | None]) -> None:
+        """Serve build 500, whose job b failed in the same way in its last two runs.
+
+        Its job a failed as on main.
+
+        Args:
+            jobs: the other jobs of the build, as for FakeServer.azure_timeline.
+        """
+        reset = "Connection reset by peer"
+        self.server.azure_timeline(
+            500, ("s1", 3, "a", "failed", self.ERROR), ("s2", 3, "b", "failed", reset), *jobs
+        )
+        records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+        job = next(r for r in records if r["id"] == "b")
+        job["previousAttempts"] = [{"attempt": 2, "timelineId": "t2", "recordId": "b2"}]
+        self.server.urls[f"{AZURE}/500/timeline/t2"] = {
+            "records": [
+                {
+                    "id": "b2",
+                    "type": "Job",
+                    "name": "b",
+                    "result": "failed",
+                    "issues": [{"type": "error", "message": reset}],
+                }
+            ]
+        }
+
+    def test_status_8_recurring_not_rerunnable(self) -> None:
+        """The status is 4 even if another reason prevents a rerun of a recurring failure."""
+        self.serve_main(("failed", self.ERROR))
+        for job in [("s2", 3, "c", "canceled", ""), ("s3", 1, "d", "failed", OUTAGE_LOG)]:
+            with self.subTest(job=job):
+                self.serve_recurring(job)
+                output = self.assert_status(4, self.AZURE_URL)
+                self.assertEqual(output.count("  Runs of b:\n"), 1)
+        self.serve_recurring()
+        self.server.urls[f"{AZURE}/500"].update({"status": "inProgress", "result": None})
+        output = self.assert_status(4, self.AZURE_URL)
+        self.assertEqual(output.count("  Runs of b:\n"), 1)
+
+    def test_status_8_recurring_circleci(self) -> None:
+        """The status is 4 if a job recurs in a workflow that is unfinished or had an outage."""
+        s = self.server
+        self.serve_main(("failed", self.ERROR))
+        logs = {1: self.ERROR, 2: "Connection reset by peer", 3: OUTAGE_LOG}
+        for status, last_job in [("failed", 2), ("running", 2), ("failed", 3)]:
+            with self.subTest(status=status, last_job=last_job):
+                s.circleci_workflow(4, status, [(3, "2026-01-01"), (4, "2026-01-02")])
+                for workflow in (3, 4):
+                    s.circleci_jobs(
+                        workflow, [(workflow * 10 + n, "failed") for n in range(1, last_job + 1)]
+                    )
+                    items = s.urls[f"{CIRCLECI}/v2/workflow/{uuid(workflow)}/job"]["items"]
+                    for n, item in enumerate(items, start=1):
+                        item["name"] = f"job4{n}"
+                        s.circleci_job(workflow * 10 + n, logs[n])
+                output = self.assert_reruns(
+                    [],
+                    "--max-attempts=2",
+                    "--exit-4-if-not-transient",
+                    "--exit-8-if-default-branch-fails",
+                    self.CIRCLECI_URL,
+                    status=4,
+                )
+                self.assertIn("on main, the latest job41 failed the same way", output)
+                self.assertEqual(output.count("  Runs of job42:\n"), 1)
+
+    def test_status_8_unreadable_task(self) -> None:
+        """The status is 4 if the log of a failed task of a transiently failed job is unread."""
+        self.serve_main(("failed", self.ERROR))
+        self.server.azure_timeline(
+            500,
+            ("s1", 1, "a", "failed", self.ERROR),
+            ("s2", 1, "b", "failed", "Connection reset by peer"),
+        )
+        self.assert_status(8, self.AZURE_URL)
+        self.server.urls[f"{AZURE}/500/timeline"]["records"].append(
+            {"id": "b2", "parentId": "b", "type": "Task", "result": "failed", "log": {"id": 98}}
+        )
+        self.assert_status(4, self.AZURE_URL)
+
+    def test_status_8_fork_point(self) -> None:
+        """The status is 4 if the job succeeded at the newest commit of main that is tested."""
+        for result, status in [
+            (("succeeded", ""), 4),
+            (("failed", self.ERROR), 8),
+            (("failed", "src/B.java:7: error: ';' expected"), 8),
+        ]:
+            self.serve_main(*[("failed", self.ERROR)] * 6, result)
+            self.serve_fork_point("16" * 20)
+            for url in (self.AZURE_URL, self.CIRCLECI_URL, ClonedRerunTest.URL):
+                with self.subTest(result=result, url=url):
+                    output = self.assert_status(status, url)
+                    self.assertIn("the newest commit of main", output)
+
+    def test_status_8_in_progress(self) -> None:
+        """The status can be 8 while a build is in progress; it covers only finished jobs."""
+        self.serve_main(("failed", self.ERROR))
+        self.server.azure_timeline(
+            500, ("s1", 1, "a", "failed", self.ERROR), ("s2", 1, "b", None, None)
+        )
+        self.server.urls[f"{AZURE}/500"].update({"status": "inProgress", "result": None})
+        self.assert_status(8, self.AZURE_URL)
+
+    def test_status_8_and_stop_if_not_transient(self) -> None:
+        """The option is refused with --stop-if-not-transient, which examines only some jobs."""
+        with self.assertRaises(SystemExit) as caught:
+            self.rerun(
+                "--only-if-all-transient",
+                "--stop-if-not-transient",
+                "--exit-8-if-default-branch-fails",
+                self.AZURE_URL,
+            )
+        self.assertEqual(caught.exception.code, 2)
 
 
 class BlockedTest(RerunTestCase):
