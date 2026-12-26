@@ -245,7 +245,7 @@ fail on every run.  "The maximum number of times" below means whichever limit ap
 
 When a job that failed transiently has already been run the maximum number of times,
 this command does not rerun it, and it also examines the logs of the job's earlier runs,
-and it prints why each run of the job failed.  Then it prints one of three conclusions:
+and it prints why each run of the job failed.  Then it prints one of five conclusions:
  * If this command counts at least two runs and each of them failed transiently in the
    same way, then the failure probably recurs on every run and is not transient.  This
    command counts each run whose outcome it learned, except a run whose runner failed
@@ -260,8 +260,15 @@ and it prints why each run of the job failed.  Then it prints one of three concl
    only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
    repository holds now, because somebody might have published the snapshot after the
    runs.
- * If this command counts at least two runs and they did not all fail in the same way,
-   then the job is probably flaky.
+ * If this command counts at least two runs and each of them failed for a reason that is
+   not transient, then the job probably needs a fix if the logs show the same failure,
+   except for its digits, in each of those runs.  (The runner of the job's latest run
+   failed, so this command does not count that run.)
+ * If each of those runs failed for a reason that is not transient, but the logs show
+   different failures or do not show why some run failed, then the job might be flaky or
+   might need a fix.
+ * Otherwise, if this command counts at least two runs, then they did not all fail in the
+   same way, so the job is probably flaky.
  * Otherwise, this command counts too few runs to tell.
 
 This command also does not rerun a job that failed transiently, and that has been run
@@ -851,11 +858,13 @@ job, the latest job of the same name on the repository's default branch "failed 
 way", as described above, rather than "failed, possibly in the same way", and this
 command does not say that the job of the same name succeeded at the newest commit of the
 default branch that the tested commit contains.  A job that has already been run the
-maximum number of times counts as one that did not fail transiently if this command
-concludes that its failure "probably recurs on every run and is not transient".  The
-exit status is not 8 if it is 3 because of the option above, or if this command could
-not examine some failed or cancelled check, as for `--exit-5-if-blocked`.  A caller can
-use it to tell that the change under test probably causes none of the failures so far.
+maximum number of times counts as one that did not fail transiently, and that did not
+fail the same way on the default branch, if this command concludes that its failure
+"probably recurs on every run and is not transient" or that each counted run of the job
+"failed for a reason that is not transient".  The exit status is not 8 if it is 3
+because of the option above, or if this command could not examine some failed or
+cancelled check, as for `--exit-5-if-blocked`.  A caller can use it to tell that the
+change under test probably causes none of the failures so far.
 Like status 4, status 8 is about only the jobs that have finished:  if a build,
 workflow, or workflow run is still in progress, then another job of it can fail later
 because of the change under test.  This option cannot be used with
@@ -948,7 +957,7 @@ import ci_build
 import request_util
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Hashable, Iterable, Iterator
+    from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
 
 PROGRAM = Path(sys.argv[0]).name
 # The most unfinished jobs that the line about a GitHub Actions workflow run that is still
@@ -5935,6 +5944,61 @@ def gha_only_exit_status(log: str) -> bool:
     )
 
 
+def gha_timed_out(conclusion: str | None, log: JobLog) -> bool:
+    """Return True if a GitHub Actions job ran longer than its time limit.
+
+    GitHub reports such a job as timed out, or as cancelled with an annotation that says
+    that the job reached its time limit.
+
+    Args:
+        conclusion: the conclusion of a job, such as "failure".
+        log: the job's log, as gha_job_log returns it.
+
+    Returns:
+        True if `conclusion` is "timed_out", or if it is GITHUB_CANCELLED and
+        JOB_TIMEOUT_RE matches `log`.
+    """
+    return conclusion == "timed_out" or (
+        conclusion == GITHUB_CANCELLED and bool(JOB_TIMEOUT_RE.search(log.text))
+    )
+
+
+def gha_started_after(
+    job: dict[str, Any], jobs: list[dict[str, Any]], conclusions: Collection[str]
+) -> bool:
+    """Return True if `job` started after the other jobs that have one of `conclusions`.
+
+    A job of a workflow run starts after the jobs that it needs complete.  Another job
+    that needs the same jobs can start at about the same time, so a job that started no
+    earlier than those jobs completed is not required to have completed.
+
+    Args:
+        job: a job of an attempt of a workflow run, as for gha_jobs.
+        jobs: the jobs of the attempt.
+        conclusions: some conclusions of a job that did not succeed, such as
+            GITHUB_FAILED.
+
+    Returns:
+        True if some other job of `jobs` has one of `conclusions` and completed no later
+        than `job` started, and every other job that has one of `conclusions` either did
+        so too or started no earlier than the last such job completed.
+    """
+    started = job.get("started_at")
+    if not started:
+        return False
+    others = [j for j in jobs if j["id"] != job["id"] and j.get("conclusion") in conclusions]
+
+    def completed_before(j: dict[str, Any]) -> bool:
+        return bool(j.get("completed_at")) and j["completed_at"] <= started
+
+    # The time at which the last job of `others` that completed before `job` started
+    # completed, a timestamp such as "2026-11-24T23:36:11Z".
+    ready = max((j["completed_at"] for j in others if completed_before(j)), default=None)
+    return ready is not None and all(
+        completed_before(j) or (j.get("started_at") or "") >= ready for j in others
+    )
+
+
 class FailedStep(NamedTuple):
     """A failed step of a CI job, and the script that the step ran.
 
@@ -6490,9 +6554,11 @@ class JobRun(NamedTuple):
         transient: the line that shows that the run failed transiently, as
             transient_reason returns it, or None if the run did not fail transiently or
             its log cannot be read.
-        examined: True if the run's outcome is known:  the run did not fail, this
-            command read its log, or its failure needs no log to be transient, as for a
-            CircleCI job whose status is "infrastructure_fail".
+        examined: True if the run shows whether the job fails transiently:  the run did
+            not fail, this command read its log, or its failure needs no log to be
+            transient, as for a CircleCI job whose status is "infrastructure_fail".
+            False if the outcome is unknown, or if it says nothing about the job's code,
+            as when a GitHub Actions job failed only because a job that it needs failed.
     """
 
     outcome: str
@@ -6531,10 +6597,10 @@ class JobRun(NamedTuple):
 
     @classmethod
     def unexamined(cls, outcome: str) -> JobRun:
-        """Return the run whose outcome is unknown for the reason that `outcome` gives.
+        """Return the run that does not show whether its job fails transiently.
 
         Args:
-            outcome: why the outcome is unknown, such as "log cannot be read".
+            outcome: why the run does not show it, such as "log cannot be read".
 
         Returns:
             The run.
@@ -6580,8 +6646,8 @@ def runner_failed(run: JobRun) -> bool:
 def counted_runs(runs: list[JobRun]) -> list[JobRun]:
     """Return the runs of `runs` that show whether the failure of their job recurs.
 
-    They are the runs whose outcome is known, except a run whose runner failed (as
-    runner_failed determines it), because such a run says nothing about the job's code.
+    They are the runs whose `examined` attribute is True, except a run whose runner failed
+    (as runner_failed determines it), because such a run says nothing about the job's code.
 
     Args:
         runs: some runs of a job.
@@ -6656,6 +6722,48 @@ def probably_recurs(runs: list[JobRun]) -> bool:
     return temporary_cause(counted_runs(runs)[-1].transient or "") is None
 
 
+def never_transient(runs: list[JobRun]) -> bool:
+    """Return True if each counted run of `runs` failed for a reason that is not transient.
+
+    Args:
+        runs: some runs of a job.
+
+    Returns:
+        True if counted_runs returns at least two runs and the outcome of each of them
+        starts with "not transient".
+    """
+    counted = counted_runs(runs)
+    return len(counted) >= 2 and all(run.outcome.startswith("not transient") for run in counted)
+
+
+def not_transient_conclusion(job: str, runs: list[JobRun]) -> str:
+    """Return the conclusion about `job`, each of whose runs failed non-transiently.
+
+    Different failures of the same code suggest that the job is flaky, but they can also be
+    different symptoms of one defect.
+
+    Args:
+        job: the name of a job, such as "build"; used for diagnostics.
+        runs: at least two runs of the job, the outcome of each of which starts with "not
+            transient".
+
+    Returns:
+        The end of a sentence:  "so build probably needs a fix." if the outcomes of `runs`
+        give a cause, such as "not transient; failed tests: ATest.testFoo", and have the
+        same recurrence_key; otherwise text that says that the job might be flaky or might
+        need a fix, because the outcomes give different causes or because the outcome of
+        some run is only "not transient".
+    """
+    causes = {recurrence_key(run.outcome) for run in runs if run.outcome != "not transient"}
+    if len(causes) > 1:
+        reason = "the runs do not show the same failure"
+    elif any(run.outcome == "not transient" for run in runs):
+        reason = "the logs do not show whether the runs failed in the same way"
+    else:
+        return f"so {job} probably needs a fix."
+    return f"but {reason}, so {job} might be flaky or might need a fix."
+
+
 def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool) -> list[str]:
     """Return the lines that say whether the failure of `job` recurs on every run.
 
@@ -6665,9 +6773,10 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
     it), then the conclusion is that the failure probably recurs on every run and is not
     transient, unless temporary_cause returns a cause for the line that shows the failure,
     in which case the conclusion is that the failure is probably transient.  If this
-    procedure counts at least two runs and they did not all fail in the same way, then the
-    conclusion is that the job is probably flaky.
-    Otherwise, the conclusion is that too few runs count to tell.
+    procedure counts at least two runs and each of them failed for a reason that is not
+    transient, then the conclusion is the one that not_transient_conclusion returns.
+    Otherwise, if this procedure counts at least two runs, then the conclusion is that the
+    job is probably flaky.  Otherwise, the conclusion is that too few runs count to tell.
 
     Args:
         runs: some consecutive runs of a job, oldest first, of which the last is the
@@ -6688,11 +6797,20 @@ def recurrence_diagnosis(job: str, runs: list[JobRun], first: int, suggest: bool
         lines.append(f"    run {i}: {run.outcome}{suffix}")
     counted = counted_runs(runs)
     if same_failure(runs) is None:
-        lines.append(
-            f"  The runs of {job} did not all fail in the same way, so {job} is probably flaky."
-            if len(counted) >= 2
-            else f"  This command counted too few runs of {job} to tell whether its failure recurs."
-        )
+        if len(counted) < 2:
+            conclusion = (
+                f"This command counted too few runs of {job} to tell whether its failure recurs."
+            )
+        elif never_transient(runs):
+            conclusion = (
+                f"Each of the {len(counted)} counted runs of {job} failed for a reason that is"
+                f" not transient, {not_transient_conclusion(job, counted)}"
+            )
+        else:
+            conclusion = (
+                f"The runs of {job} did not all fail in the same way, so {job} is probably flaky."
+            )
+        lines.append(f"  {conclusion}")
         return lines
     line = counted[-1].transient or ""
     cause = temporary_cause(line)
@@ -7035,7 +7153,8 @@ class Rerunner:
             transiently and, as shows_same_failure determines, is not known to fail
             because of the default branch.  Unlike for real_failure, such a job can be
             one that has been run the maximum number of times and whose failure probably
-            recurs on every run.
+            recurs on every run, or each of whose counted runs failed for a reason that is
+            not transient.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
@@ -7616,14 +7735,17 @@ class Rerunner:
     def report_recurrence(self, job: str, runs: list[JobRun]) -> None:
         """Print whether the failure of job `job`, run the maximum number of times, recurs.
 
-        If the failure probably recurs on every run, this also sets other_real_failure.
+        If the failure probably recurs on every run, or if each counted run failed for a
+        reason that is not transient (as never_transient determines it), this also sets
+        other_real_failure, because nothing compares those failures with the job's results
+        on the default branch.
 
         Args:
             job: the name of a job, such as "build".
             runs: every run of the job, oldest first, of which the last is the latest.
         """
         print("\n".join(recurrence_diagnosis(job, runs, first=1, suggest=True)))
-        if probably_recurs(runs):
+        if probably_recurs(runs) or never_transient(runs):
             self.other_real_failure = True
 
     def recurs(self, job: str, earlier: list[JobRun], reason: str, attempts: int) -> bool:
@@ -8657,39 +8779,6 @@ class Rerunner:
                 None,
             )
 
-        def started_after_failures(job: dict[str, Any]) -> bool:
-            """Return True if the given job started after the other failed jobs of the run.
-
-            A job of a workflow run starts after the jobs that it needs complete.  Another
-            job that needs the same jobs can start at about the same time, so a failed job
-            that started no earlier than those jobs completed is not required to have
-            completed.
-
-            Args:
-                job: a job of the latest attempt of the run, as for gha_jobs.
-
-            Returns:
-                True if some other job of the latest attempt failed and completed no later
-                than the given job started, and every other failed job either did so too
-                or started no earlier than the last such job completed.
-            """
-            started = job.get("started_at")
-            if not started:
-                return False
-            others = [
-                j for j in latest_jobs if j["id"] != job["id"] and j["conclusion"] in GITHUB_FAILED
-            ]
-
-            def completed_before(j: dict[str, Any]) -> bool:
-                return bool(j.get("completed_at")) and j["completed_at"] <= started
-
-            # The time at which the last failed job that completed before the given job
-            # started completed, a timestamp such as "2026-11-24T23:36:11Z".
-            ready = max((j["completed_at"] for j in others if completed_before(j)), default=None)
-            return ready is not None and all(
-                completed_before(j) or (j.get("started_at") or "") >= ready for j in others
-            )
-
         # The text that says why a job that started after a cancellation failed.
         started_after_text = (
             "started after the run was cancelled"
@@ -8736,11 +8825,7 @@ class Rerunner:
             # A job that ran longer than its time limit is examined like a failed one,
             # because the hang is usually a problem with the code.  It failed transiently,
             # though, if its runner was slow.
-            # GitHub reports such a job as timed out, or as cancelled with an annotation
-            # that says that it reached its time limit.
-            timed_out = job["conclusion"] == "timed_out" or (
-                job["conclusion"] == GITHUB_CANCELLED and bool(JOB_TIMEOUT_RE.search(log.text))
-            )
+            timed_out = gha_timed_out(job["conclusion"], log)
             # Records the job's failed steps.  It is called if the job did not fail transiently.
             record_job_failed_steps = functools.partial(
                 self.record_failed_steps,
@@ -8816,7 +8901,7 @@ class Rerunner:
                 and job["conclusion"] in GITHUB_FAILED
                 and log.read
                 and gha_only_exit_status(log.text)
-                and started_after_failures(job)
+                and gha_started_after(job, latest_jobs, GITHUB_FAILED)
             ):
                 # It is probably a job that checks the results of the jobs that it needs,
                 # and it failed because one of them failed.  Rerunning every failed job
@@ -10071,7 +10156,7 @@ def azure_earlier_run(api: str, timeline_id: str | None, record_id: str | None) 
         log = azure_job_log(api, record, records)
         if azure_job_failed(record, records, log):
             return JobRun.from_log(log)
-    if record.get("result") == "succeeded":
+    if record.get("result") in AZURE_SUCCEEDED:
         return JobRun("succeeded", None, examined=True)
     return JobRun.unexamined(f"result {record.get('result')}")
 
@@ -11012,9 +11097,7 @@ def gha_earlier_runs(
 
     This procedure distinguishes the runs of a job by their start times, as
     gha_rerun_failed does.  For each earlier run, it examines the job of the earliest
-    attempt that has the run's start time.  It does not learn the outcome of a cancelled
-    run whose log shows no transient failure and that did not run longer than its time
-    limit, such as a run that a newer push cancelled.
+    attempt that has the run's start time.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -11045,15 +11128,36 @@ def gha_earlier_runs(
             earlier[key] = j
 
     ordered = sorted(earlier.values(), key=lambda j: ((j.get("run_attempt") or 1), run_key(j)))
+
+    def started_after_unsuccessful(j: dict[str, Any]) -> bool:
+        attempt_jobs = [
+            other
+            for other in all_jobs
+            if (other.get("run_attempt") or 1) == (j.get("run_attempt") or 1)
+        ]
+        return gha_started_after(j, attempt_jobs, {*GITHUB_FAILED, GITHUB_CANCELLED})
+
     return [
-        gha_earlier_run(repo, run, j["id"], j.get("run_attempt"), j.get("conclusion"))
+        gha_earlier_run(
+            repo,
+            run,
+            j["id"],
+            j.get("run_attempt"),
+            j.get("conclusion"),
+            started_after_unsuccessful(j),
+        )
         for j in (ordered[-1:] if latest_only else ordered)
     ]
 
 
 @functools.cache
 def gha_earlier_run(
-    repo: str, run: int, job: int, attempt: int | None, conclusion: str | None
+    repo: str,
+    run: int,
+    job: int,
+    attempt: int | None,
+    conclusion: str | None,
+    started_after_unsuccessful: bool,
 ) -> JobRun:
     """Return what GitHub Actions job `job`, of an earlier attempt of `run`, shows.
 
@@ -11066,10 +11170,19 @@ def gha_earlier_run(
         attempt: the attempt of the run that the job belongs to, an integer such as 2, or
             None if GitHub does not provide it.
         conclusion: the conclusion of the job, such as "failure".
+        started_after_unsuccessful: True if the job started after the other jobs of the
+            attempt that failed or were cancelled, as gha_started_after determines it.
 
     Returns:
-        The run of the job.  Its outcome is unknown if the job was cancelled, its log
-        shows no transient failure, and it did not run longer than its time limit.
+        The run of the job.  If its log shows no transient failure, then its `examined`
+        attribute is False in each of these cases:
+         * The job ran longer than its time limit.  Its runner might have been slow, which
+           this procedure does not determine, because gha_slow_runner_reason makes several
+           requests.
+         * The job was cancelled, as by a newer push.
+         * The job failed only because the jobs that it needs did not succeed:
+           `started_after_unsuccessful` is True and the log shows only a step's exit
+           status.
     """
     if conclusion == "success":
         return JobRun("succeeded", None, examined=True)
@@ -11081,14 +11194,14 @@ def gha_earlier_run(
         annotations = None
     log = gha_job_log(gha_log_failed(repo, run, job, attempt).text, annotations)
     job_run = JobRun.from_log(log)
-    # Like gha_rerun_failed, this procedure examines a run that ran longer than its time
-    # limit like a failed one.
-    if (
-        conclusion == GITHUB_CANCELLED
-        and job_run.transient is None
-        and not JOB_TIMEOUT_RE.search(log.text)
-    ):
+    if job_run.transient is not None:
+        return job_run
+    if gha_timed_out(conclusion, log):
+        return JobRun.unexamined("ran longer than its time limit")
+    if conclusion == GITHUB_CANCELLED:
         return JobRun.unexamined("cancelled")
+    if started_after_unsuccessful and log.read and gha_only_exit_status(log.text):
+        return JobRun.unexamined("failed only because other jobs did not succeed")
     return job_run
 
 

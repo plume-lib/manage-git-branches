@@ -3691,6 +3691,56 @@ class RecurrenceDiagnosisTest(unittest.TestCase):
                 "  The runs of build did not all fail in the same way, so build is probably flaky.",
             )
 
+    def test_not_transient(self) -> None:
+        """If each counted run failed non-transiently, the conclusion depends on the failures."""
+        error = "not transient; error: Foo.java:3: error: cannot find symbol"
+        test_a = "not transient; failed tests: ATest.testFoo"
+        test_b = "not transient; failed tests: BTest.testBar"
+        lost = rerun_failed_ci.JobRun.transiently_failed(
+            rerun_failed_ci.CIRCLECI_INFRASTRUCTURE_FAILURE
+        )
+        needs_fix = ", so build probably needs a fix."
+        different = (
+            ", but the runs do not show the same failure, so build might be flaky or might need"
+            " a fix."
+        )
+        unknown = (
+            ", but the logs do not show whether the runs failed in the same way, so build might"
+            " be flaky or might need a fix."
+        )
+        for outcomes, expected in [
+            ([error, error], needs_fix),
+            (["not transient; error: took 31 ms", "not transient; error: took 4 ms"], needs_fix),
+            ([test_a, test_b], different),
+            (["not transient", test_a, test_b], different),
+            (["not transient", error], unknown),
+            (["not transient", "not transient"], unknown),
+        ]:
+            with self.subTest(outcomes=outcomes):
+                runs = [rerun_failed_ci.JobRun(o, None, examined=True) for o in outcomes]
+                lines = rerun_failed_ci.recurrence_diagnosis(
+                    "build", [*runs, lost], first=1, suggest=True
+                )
+                self.assertEqual(
+                    lines[-1],
+                    f"  Each of the {len(outcomes)} counted runs of build failed for a reason that"
+                    f" is not transient{expected}",
+                )
+
+    def test_success_and_not_transient(self) -> None:
+        """A job that succeeded once and failed non-transiently once is called flaky."""
+        runs = [
+            rerun_failed_ci.JobRun("succeeded", None, examined=True),
+            rerun_failed_ci.JobRun("not transient; error: oops", None, examined=True),
+            rerun_failed_ci.JobRun.transiently_failed(
+                rerun_failed_ci.CIRCLECI_INFRASTRUCTURE_FAILURE
+            ),
+        ]
+        self.assertEqual(
+            rerun_failed_ci.recurrence_diagnosis("build", runs, first=1, suggest=True)[-1],
+            "  The runs of build did not all fail in the same way, so build is probably flaky.",
+        )
+
     def test_too_few(self) -> None:
         """Fewer than two counted runs do not show whether a failure recurs."""
         lines = rerun_failed_ci.recurrence_diagnosis(
@@ -3999,6 +4049,18 @@ class AzureTest(RerunTestCase):
                 output = self.assert_reruns([], "--dry-run", self.BUILD)
                 self.assertEqual("Would rerun" in output, reruns, output)
                 self.assertEqual("has already been run 3 times" in output, not reruns, output)
+
+    def test_earlier_run_succeeded(self) -> None:
+        """An earlier attempt that succeeded, even with warnings, is a run that succeeded."""
+        for result in ["succeeded", "succeededWithIssues"]:
+            with self.subTest(result=result):
+                self.server.urls[f"{AZURE}/500/timeline/{result}"] = {
+                    "records": [{"id": "a1", "type": "Job", "name": "a", "result": result}]
+                }
+                self.assertEqual(
+                    rerun_failed_ci.azure_earlier_run(f"{AZURE}/500", result, "a1"),
+                    rerun_failed_ci.JobRun("succeeded", None, examined=True),
+                )
 
     def test_recurring_at_limit(self) -> None:
         """A job at the limit is reported with its earlier attempts, if they failed the same way."""
@@ -10179,7 +10241,7 @@ Cleaning up orphan processes
         )
 
     def test_recurring_at_limit_timed_out(self) -> None:
-        """An earlier run that ran longer than its time limit failed, not transiently."""
+        """A run that ran longer than its time limit is not counted; the other runs are."""
         self.server.gha_run("completed", "failure", [(101, "a", "failure")])
         self.server.gh["repos/org/repo/actions/runs/100/jobs?filter=all&per_page=100"] = [
             {"jobs": [{"id": i, "name": "a", "started_at": f"T{n}", "run_attempt": n} | c]}
@@ -10200,12 +10262,102 @@ Cleaning up orphan processes
         output = self.assert_reruns([], self.RUN)
         self.assertIn(
             "  Runs of a:\n"
-            "    run 1: not transient\n"
+            "    run 1: ran longer than its time limit\n"
             "    run 2: transient: connect: Connection refused\n"
             "    run 3: transient: Connection reset\n"
             "  The runs of a did not all fail in the same way, so a is probably flaky.",
             output,
         )
+
+    def serve_lost_runner_at_limit(self, attempts: list[list[dict[str, Any]]]) -> None:
+        """Serve run 100, whose job a failed in 3 attempts and then lost its runner in a fourth.
+
+        Job a is job 200+N of attempt N.  It starts at 21:10:02.
+
+        Args:
+            attempts: for each of the first 3 attempts, the jobs of the attempt.  Each job
+                is a dict with the keys that the GitHub API provides, except for
+                "run_attempt".
+        """
+        lost = "The job was not acquired by Runner of type hosted even after multiple attempts"
+        self.server.gha_run("completed", "failure", [])
+        latest = [self.summary_job(4, "cancelled")]
+        self.server.gha_job(204, "", lost)
+        jobs = [
+            job | {"run_attempt": i}
+            for i, attempt in enumerate([*attempts, latest], start=1)
+            for job in attempt
+        ]
+        for which, served in [("latest", latest), ("all", jobs)]:
+            self.server.gh[f"repos/org/repo/actions/runs/100/jobs?filter={which}&per_page=100"] = [
+                {"jobs": served}
+            ]
+
+    @staticmethod
+    def summary_job(attempt: int, conclusion: str) -> dict[str, Any]:
+        """Return job a of the given attempt of the run that serve_lost_runner_at_limit serves.
+
+        Args:
+            attempt: the number of an attempt, starting from 1.
+            conclusion: the conclusion of the job, such as "failure".
+
+        Returns:
+            The job, as a dict with keys such as "id" and "name".
+        """
+        return {
+            "id": 200 + attempt,
+            "name": "a",
+            "conclusion": conclusion,
+            "started_at": f"2026-11-2{attempt}T21:10:02Z",
+            "completed_at": f"2026-11-2{attempt}T21:10:05Z",
+        }
+
+    def test_needs_failed_at_limit(self) -> None:
+        """A run that failed only because the jobs that it needs did not succeed is not counted."""
+        exit_1 = "##[error]Process completed with exit code 1."
+        error = "src/B.java:7: error: ';' expected"
+        too_few = "This command counted too few runs of a to tell whether its failure recurs."
+        # Job a needs job build.
+        for build_conclusion, build_completed, log, outcome, conclusion in [
+            ("failure", "21:10:00", exit_1, "failed only because", too_few),
+            ("timed_out", "21:10:00", exit_1, "failed only because", too_few),
+            ("cancelled", "21:10:00", exit_1, "failed only because", too_few),
+            # Job build did not make job a fail.
+            ("success", "21:10:00", exit_1, "not transient", "a might be flaky or might need"),
+            ("failure", "21:10:04", exit_1, "not transient", "a might be flaky or might need"),
+            # The log of job a shows a failure of its own.
+            ("failure", "21:10:00", error, "not transient; error", "a probably needs"),
+        ]:
+            with self.subTest(build=build_conclusion, completed=build_completed, log=log):
+                attempts = []
+                for i in (1, 2, 3):
+                    build = {
+                        "id": 100 + i,
+                        "name": "build",
+                        "conclusion": build_conclusion,
+                        "started_at": f"2026-11-2{i}T21:00:00Z",
+                        "completed_at": f"2026-11-2{i}T{build_completed}Z",
+                    }
+                    attempts.append([build, self.summary_job(i, "failure")])
+                    self.server.gha_job(200 + i, log, "Process completed with exit code 1.")
+                self.serve_lost_runner_at_limit(attempts)
+                output = self.assert_reruns([], self.RUN)
+                for i in (1, 2, 3):
+                    self.assertIn(f"    run {i}: {outcome}", output)
+                self.assertIn(conclusion, output)
+
+    def test_timed_out_at_limit(self) -> None:
+        """Runs that ran longer than their time limit do not show that a job needs a fix."""
+        for conclusion in ["timed_out", "cancelled"]:
+            with self.subTest(conclusion=conclusion):
+                for i in (1, 2, 3):
+                    self.server.gha_job(200 + i, "Running tests", GHA_TIMEOUT)
+                self.serve_lost_runner_at_limit(
+                    [[self.summary_job(i, conclusion)] for i in (1, 2, 3)]
+                )
+                output = self.assert_reruns([], self.RUN)
+                self.assertIn("    run 3: ran longer than its time limit\n", output)
+                self.assertIn("This command counted too few runs of a to tell", output)
 
 
 ###########################################################################
@@ -11806,6 +11958,42 @@ Execution failed for task ':typecheck'.
                     self.server.urls[f"{AZURE}/500/logs/52"] = earlier_log
                     output = self.assert_status(status, self.AZURE_URL)
                     self.assertIn("  Runs of b:\n", output)
+
+    def test_status_8_not_transient_at_limit(self) -> None:
+        """The status is 4 if a job at the limit failed non-transiently in each counted run."""
+        self.serve_main(("failed", self.ERROR))
+        error = "src/B.java:7: error: ';' expected"
+        for earlier_logs, status, conclusion in [
+            ([error, error, error], 4, "so b probably needs a fix."),
+            ([error, error, self.ERROR], 4, "so b might be flaky or might need a fix."),
+            ([error, error, "Read timed out"], 8, "so b is probably flaky."),
+        ]:
+            with self.subTest(earlier_logs=earlier_logs):
+                self.server.azure_timeline(
+                    500,
+                    ("s1", 1, "a", "failed", self.ERROR),
+                    ("s2", 4, "b", "failed", "We stopped hearing from agent Azure Pipelines 3."),
+                )
+                records = self.server.urls[f"{AZURE}/500/timeline"]["records"]
+                next(r for r in records if r["id"] == "b")["previousAttempts"] = [
+                    {"attempt": i, "timelineId": f"t{i}", "recordId": f"b{i}"} for i in (1, 2, 3)
+                ]
+                for i, log in enumerate(earlier_logs, start=1):
+                    self.server.urls[f"{AZURE}/500/timeline/t{i}"] = {
+                        "records": [
+                            {"id": f"b{i}", "type": "Job", "name": "b", "result": "failed"},
+                            {
+                                "id": f"task-b{i}",
+                                "parentId": f"b{i}",
+                                "type": "Task",
+                                "result": "failed",
+                                "log": {"id": 50 + i},
+                            },
+                        ]
+                    }
+                    self.server.urls[f"{AZURE}/500/logs/{50 + i}"] = log
+                output = self.assert_status(status, self.AZURE_URL)
+                self.assertIn(conclusion, output)
 
     def serve_recurring(self, *jobs: tuple[str, int, str, str | None, str | None]) -> None:
         """Serve build 500, whose job b failed in the same way in its last two runs.
