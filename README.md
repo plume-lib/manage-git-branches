@@ -914,8 +914,11 @@ The commands are:
   examined every failed or cancelled check.
   With `--exit-8-if-default-branch-fails`, the exit status is 8 (unless it
   is 3), rather than 4, if some job did not fail transiently, each such job
-  failed the same way on the default branch, and it examined every failed or
-  cancelled check.
+  failed the same way on the default branch and is not known to have
+  succeeded at the newest commit of the default branch that the tested commit
+  contains, and it examined every failed or cancelled check.  Like status 4,
+  status 8 is about only the jobs that have finished, even if a build is still
+  in progress.
   With `--exit-9-if-only-runners-failed`, the exit status is 9 (unless it
   is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
   picked up the job, no job failed for another reason, and it examined
