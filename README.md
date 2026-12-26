@@ -727,7 +727,7 @@ The commands are:
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
   [--exit-5-if-blocked] [--exit-6-if-no-pr] [--exit-7-if-outage]
-  [--exit-8-if-default-branch-fails]
+  [--exit-8-if-default-branch-fails] [--exit-9-if-only-runners-failed]
   [--after-outage] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
@@ -931,6 +931,11 @@ The commands are:
   contains, and it examined every failed or cancelled check.  Like status 4,
   status 8 is about only the jobs that have finished, even if a build is still
   in progress.
+  With `--exit-9-if-only-runners-failed`, the exit status is 9 (unless it
+  is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
+  picked up the job, no job failed for another reason, and it examined
+  every failed or cancelled check.  Status 9 too is about only the jobs that
+  have finished.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service

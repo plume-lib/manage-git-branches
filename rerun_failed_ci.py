@@ -8,7 +8,8 @@ Usage:
                   [--only-if-all-transient] [--stop-if-not-transient]
                   [--exit-3-if-reran] [--exit-4-if-not-transient] [--exit-5-if-blocked]
                   [--exit-6-if-no-pr] [--exit-7-if-outage]
-                  [--exit-8-if-default-branch-fails] [--after-outage]
+                  [--exit-8-if-default-branch-fails]
+                  [--exit-9-if-only-runners-failed] [--after-outage]
                   [--failed-steps-file FILE] [PR | BRANCH | URL]...
   rerun-failed-ci --classify [LOG-FILE]...
 
@@ -236,12 +237,15 @@ GitHub Actions job that has already been run N times, where N is given by
 `--max-attempts` (default 3).  The limit keeps this command, when it is run repeatedly,
 from rerunning a job forever whose failure resembles a transient one but is not.  A run
 whose runner failed, as when no runner picked up the job, does not count toward N,
-because such a run says nothing about the job's code.  Nor does the limit of N apply to a
-GitHub Actions job that failed only because other jobs of its workflow run failed or were
-cancelled, such as a job that checks the results of the jobs that it needs.  But this
-command does not rerun a job, stage, or workflow that has been run 2N times, whatever
-made its runs fail, because a job that exhausts its runner's memory can make the runner
-fail on every run.  "The maximum number of times" below means whichever limit applies.
+because such a run says nothing about the job's code.  This command concludes that a
+runner failed only if the CI service itself reports it, not if the job's log contains
+such a message, because a job can print the message, as when a test fails whose expected
+output contains it.  Nor does the limit of N apply to a GitHub Actions job that failed
+only because other jobs of its workflow run failed or were cancelled, such as a job that
+checks the results of the jobs that it needs.  But this command does not rerun a job,
+stage, or workflow that has been run 2N times, whatever made its runs fail, because a
+job that exhausts its runner's memory can make the runner fail on every run.  "The
+maximum number of times" below means whichever limit applies.
 
 When a job that failed transiently has already been run the maximum number of times,
 this command does not rerun it, and it also examines the logs of the job's earlier runs,
@@ -861,6 +865,21 @@ workflow, or workflow run is still in progress, then another job of it can fail 
 because of the change under test.  This option cannot be used with
 `--stop-if-not-transient`, with which this command does not examine every job.
 
+With `--exit-9-if-only-runners-failed`, the exit status is instead 9 if the runner of
+the latest run of some job failed, as when no runner picked up the job, and no job
+failed for another reason, unless the exit status is 3, 4, 5, 6, 7, or 8 because of the
+options above, or unless this command could not examine some failed or cancelled check,
+as for `--exit-5-if-blocked`.  A job that was cancelled, that did not run, or that
+failed only because other jobs of its workflow run failed or were cancelled does not
+prevent status 9.  A job that a service outage made fail does, and so does a job that
+has already been run the maximum number of times if this command concludes that its
+failure "probably recurs on every run and is not transient".  A caller can use this
+option to tell that the latest run of each job that has finished shows no problem to
+fix, even though this command did not rerun the jobs, as when some job has already been
+run the maximum number of times.  The exit status can be 9 even if an earlier run of a
+job failed for a reason that is not transient.
+Like status 4, status 9 is about only the jobs that have finished.
+
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
 of each job that did not fail transiently (each job that `--exit-4-if-not-transient`
 counts), and the script that each step ran, so that a caller can run the scripts on
@@ -973,10 +992,10 @@ MAX_COMMITS_SINCE = 5
 # Matches a commit's full or abbreviated SHA, such as "02722dbcd".
 SHA_RE = re.compile(r"[0-9a-f]{7,64}")
 
-# Regular expressions, each of which matches a line of a log that shows that the job's
-# runner failed:  the runner was lost, stopped responding, or never picked up the job.
-# Such a failure is transient, and it says nothing about the job's code, even if it
-# recurs.  They are matched without regard to case.
+# Regular expressions, each of which matches a line of an error by which a CI service
+# reports that a job's runner failed:  the runner was lost, stopped responding, or never
+# picked up the job.  Such a failure is transient, and it says nothing about the job's
+# code, even if it recurs.  They are matched without regard to case.
 RUNNER_FAILURE_PATTERNS = [
     # A runner that was lost or stopped responding.
     r"We stopped hearing from agent",
@@ -2004,16 +2023,23 @@ AZURE_RERUN_CHECK_INTERVAL = 5
 GHA_LOG_RETRY_WAIT = 5
 # The status of a cancelled CircleCI job or workflow.
 CIRCLECI_CANCELLED = "canceled"
+
+
+class RunnerFailure(str):  # ruff: ignore[subclass-builtin]  -- a UserString is not a str
+    """The reason to rerun a job whose runner failed, as the job's CI service reports it.
+
+    An example is "We stopped hearing from agent Azure Pipelines 3.".  This type
+    distinguishes the reason from an equal line that the job itself printed, which does not
+    show that the runner failed.
+    """
+
+    __slots__ = ()
+
+
 # The reason to rerun a CircleCI job whose status is "infrastructure_fail".
-CIRCLECI_INFRASTRUCTURE_FAILURE = "CircleCI infrastructure failure"
-# Matches a line that shows that a job's runner failed:  a line that a pattern of
-# RUNNER_FAILURE_PATTERNS matches, or CIRCLECI_INFRASTRUCTURE_FAILURE.
-RUNNER_FAILURE_RE = re.compile(
-    "|".join(
-        f"(?:{p})" for p in [*RUNNER_FAILURE_PATTERNS, re.escape(CIRCLECI_INFRASTRUCTURE_FAILURE)]
-    ),
-    re.IGNORECASE,
-)
+CIRCLECI_INFRASTRUCTURE_FAILURE = RunnerFailure("CircleCI infrastructure failure")
+# Matches a line of an error by which a CI service reports that a job's runner failed.
+RUNNER_FAILURE_RE = re.compile("|".join(f"(?:{p})" for p in RUNNER_FAILURE_PATTERNS), re.IGNORECASE)
 # The most runs of a job, counting a run whose runner failed, is this multiple of
 # `--max-attempts`, which does not count such a run.
 RUNNER_FAILURE_LIMIT_MULTIPLE = 2
@@ -6487,9 +6513,9 @@ class JobRun(NamedTuple):
     Attributes:
         outcome: a description of the run's outcome, such as "transient: Connection
             reset", "not transient", "succeeded", or "log cannot be read".
-        transient: the line that shows that the run failed transiently, as
-            transient_reason returns it, or None if the run did not fail transiently or
-            its log cannot be read.
+        transient: the line that shows that the run failed transiently, which is a
+            RunnerFailure if the CI service reports that the run's runner failed, or None
+            if the run did not fail transiently or its log cannot be read.
         examined: True if the run's outcome is known:  the run did not fail, this
             command read its log, or its failure needs no log to be transient, as for a
             CircleCI job whose status is "infrastructure_fail".
@@ -6517,12 +6543,12 @@ class JobRun(NamedTuple):
         """Return the run of a failed job whose log is `log`.
 
         Args:
-            log: the log of the failed steps of a run of a CI job, as for examine_log.
+            log: the log of the failed steps of a run of a CI job.
 
         Returns:
             The run.
         """
-        examination = examine_log(log.text)
+        examination = examine_job_log(log)
         if examination.transient is not None:
             return cls.transiently_failed(examination.transient)
         if log.read:
@@ -6571,10 +6597,11 @@ def runner_failed(run: JobRun) -> bool:
         run: a run of a job.
 
     Returns:
-        True if RUNNER_FAILURE_RE matches the line that shows the transient failure of
-        `run`, such as "We stopped hearing from agent Azure Pipelines 3.".
+        True if the CI service reported that the runner of `run` failed, as with "We
+        stopped hearing from agent Azure Pipelines 3.", so that the reason that `run`
+        failed transiently is a RunnerFailure.
     """
-    return run.transient is not None and RUNNER_FAILURE_RE.search(run.transient) is not None
+    return isinstance(run.transient, RunnerFailure)
 
 
 def counted_runs(runs: list[JobRun]) -> list[JobRun]:
@@ -7036,6 +7063,11 @@ class Rerunner:
             because of the default branch.  Unlike for real_failure, such a job can be
             one that has been run the maximum number of times and whose failure probably
             recurs on every run.
+        runner_failure: True if the runner of the latest run of some job that has been
+            examined failed.
+        other_transient_failure: True if some job that has been examined failed
+            transiently though the runner of its latest run did not fail.  It does not
+            reflect a job that a service outage made fail; see outage.
         examined: the keys, as for record_if_unexamined, of the builds that have been
             examined, so that a build that a pull request has several failed checks for
             is examined only once.
@@ -7135,6 +7167,8 @@ class Rerunner:
         self.reran = False
         self.real_failure = False
         self.other_real_failure = False
+        self.runner_failure = False
+        self.other_transient_failure = False
         self.examined: set[tuple[Any, ...]] = set()
         self.header = ""
         self.build_key = ""
@@ -7159,14 +7193,15 @@ class Rerunner:
         self.outage_builds: set[str] = set()
         self.lists_commits_since = False
 
-    def print_rerun_reason(
+    def report_rerun_reason(
         self, job: str, reason: str | Cancelled, label: str | None = None
     ) -> None:
         """Print the line that reports that job `job` is to be rerun for `reason`.
 
         The line is "  JOB: TEXT", where TEXT is as rerun_label returns it, as in
         "  build: transient", or, if verbose is True, "  build: transient: Connection
-        reset".
+        reset".  If the job failed rather than being cancelled, this also sets
+        runner_failure or other_transient_failure.
 
         Args:
             job: the name of a job, such as "build".
@@ -7174,6 +7209,12 @@ class Rerunner:
             label: the kind of `reason`, as rerun_label's `kind`.
         """
         print(f"  {job}: {rerun_label(reason, label, self.verbose)}")
+        if reason is CANCELLED or GHA_CONCURRENCY_CANCEL_RE.search(reason):
+            return
+        if isinstance(reason, RunnerFailure):
+            self.runner_failure = True
+        else:
+            self.other_transient_failure = True
 
     def omit_blocked_cancellation(
         self, reason: str | Cancelled, started_after: bool = False
@@ -7923,7 +7964,7 @@ class Rerunner:
                 # A job that ran longer than its time limit, or that has a failed task, is
                 # examined like a failed one, because the hang or the task's failure is
                 # usually a problem with the code.
-                examination = examine_log(log.text)
+                examination = examine_job_log(log)
                 reason = examination.transient
             if reason is not None and self.report_outage(job["name"], reason):
                 if not log.read:
@@ -7957,7 +7998,7 @@ class Rerunner:
                 result = "not transient"
             elif reason is not None:
                 if not self.omit_blocked_cancellation(reason):
-                    self.print_rerun_reason(job["name"], reason)
+                    self.report_rerun_reason(job["name"], reason)
                 result = "cancelled" if reason is CANCELLED else "transient"
                 if job["result"] == AZURE_CANCELLED:
                     cancelled_jobs.append((name, job))
@@ -8390,7 +8431,7 @@ class Rerunner:
                 real_failure = real_failure or job["name"]
                 continue
             if not self.omit_blocked_cancellation(reason):
-                self.print_rerun_reason(job["name"], reason)
+                self.report_rerun_reason(job["name"], reason)
             rerun_ids.append(job["id"])
             if isinstance(reason, str):
                 transient_jobs.append((job, reason))
@@ -8617,8 +8658,7 @@ class Rerunner:
             def runs() -> list[list[JobRun]]:
                 if job["id"] in dependent_ids:
                     return []
-                # Either a job's log or its failure annotations can show that its runner
-                # failed.
+                # A job's failure annotations can show that its runner failed.
                 latest = JobRun.from_log(
                     gha_job_log(job_log_failed(job["id"]).text, job_annotations(job["id"]))
                 )
@@ -8728,9 +8768,9 @@ class Rerunner:
             examined += 1
             log_failed = job_log_failed(job["id"])
             log = gha_job_log(log_failed.text, job_annotations(job["id"]))
-            examination = examine_log(log.text)
+            examination = examine_job_log(log)
             reason: str | Cancelled | None = examination.transient
-            # The label of `reason`, as for print_rerun_reason.
+            # The label of `reason`, as for report_rerun_reason.
             label: str | None = None
             started_after = False
             # A job that ran longer than its time limit is examined like a failed one,
@@ -8923,7 +8963,7 @@ class Rerunner:
                 all_transient = False
                 continue
             if at_job_limit or not self.omit_blocked_cancellation(reason, started_after):
-                self.print_rerun_reason(job["name"], reason, label)
+                self.report_rerun_reason(job["name"], reason, label)
             if at_job_limit:
                 print(f"  Not rerunning {job['name']}:  it has already been run {attempts} times.")
                 self.not_rerun(f"job {job['name']} has already been run {attempts} times")
@@ -9700,10 +9740,40 @@ class JobLog(NamedTuple):
             picked up, that leave no log.
         read: True if the log could be read.  If it could not, text contains only the
             errors.
+        errors: the errors that the CI service reports for the job, or () if the service
+            reports none, as CircleCI does not.
     """
 
     text: str
     read: bool
+    errors: tuple[str, ...] = ()
+
+
+def examine_job_log(log: JobLog) -> LogExamination:
+    """Return what `log` shows about the failure of its job.
+
+    The result is as examine_log returns it for the text of `log`, except that if it shows
+    that the job failed transiently, and an error that the CI service reports shows that
+    the job's runner failed, then the runner's failure takes precedence over a transient
+    failure that the log shows earlier, such as that of a download that a retry completed.
+    A service outage takes precedence over the runner's failure, because a rerun fails
+    until the outage ends.
+
+    Args:
+        log: the log of a failed CI job.
+
+    Returns:
+        What the log shows.  Its `transient` is a RunnerFailure if the runner's failure
+        takes precedence.
+    """
+    examination = examine_log(log.text)
+    if examination.transient is None or SERVICE_OUTAGE_RE.search(examination.transient):
+        return examination
+    for error in log.errors:
+        for line in error.splitlines():
+            if RUNNER_FAILURE_RE.search(line):
+                return examination._replace(transient=RunnerFailure(line.lstrip()[:200]))
+    return examination
 
 
 def azure_stage(record: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -9767,13 +9837,13 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
             )
         except request_util.REQUEST_ERRORS:
             read = False
-    parts.extend(
+    errors = tuple(
         issue["message"]
         for r in [job, *failed_tasks]
         for issue in r.get("issues") or []
         if issue.get("type") == "error" and issue.get("message")
     )
-    return JobLog("\n".join(parts), read)
+    return JobLog("\n".join([*parts, *errors]), read, errors)
 
 
 def azure_timed_out(job: dict[str, Any], log: JobLog) -> bool:
@@ -11001,8 +11071,8 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
             len(parts),
         )
         parts = parts[:complete_start]
-    parts.extend(annotations or [])
-    return JobLog("\n".join(parts), read)
+    errors = tuple(annotations or ())
+    return JobLog("\n".join([*parts, *errors]), read, errors)
 
 
 def gha_earlier_runs(
@@ -12149,6 +12219,11 @@ def main() -> int:
         " failed the same way on the default branch",
     )
     parser.add_argument(
+        "--exit-9-if-only-runners-failed",
+        action="store_true",
+        help="exit with status 9 if some job's runner failed and no job failed for another reason",
+    )
+    parser.add_argument(
         "--after-outage",
         action="store_true",
         help="rerun even a job that failed because of a service outage; use this after the"
@@ -12222,6 +12297,16 @@ def main() -> int:
         return 6
     if args.exit_7_if_outage and rerunner.outage and not rerunner.unexamined:
         return 7
+    if (
+        args.exit_9_if_only_runners_failed
+        and rerunner.runner_failure
+        and not rerunner.other_transient_failure
+        and not rerunner.real_failure
+        and not rerunner.other_real_failure
+        and not rerunner.outage
+        and not rerunner.unexamined
+    ):
+        return 9
     return rerunner.status
 
 
