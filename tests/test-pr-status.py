@@ -976,12 +976,43 @@ class ModelTest(unittest.TestCase):
         """The cell's parts are separated by one space, with none at either end."""
         model = self.conflicting_model()
         model.repo.reviews_and_ci = pr_status.ReviewsAndCi(
-            {1: [True, False], 4: [False]}, {1: [None], 2: [None]}, {1, 4}, {3}
+            {1: 2, 4: 1}, {1: [None], 2: [None]}, {1, 4}, {3}
         )
         self.assertEqual(
             [model.unresolved_threads(n) for n in (1, 2, 3, 4)],
-            ["2 (1 outdated) [❌](checks/1) 🔀", "[❌](checks/2) 🔀", "🔀", "1 ✅"],
+            ["2 [❌](checks/1) 🔀", "[❌](checks/2) 🔀", "🔀", "1 ✅"],
         )
+
+    def test_unresolved_threads_omits_resolved_and_outdated_threads(self):
+        """The cell counts only the threads that are neither resolved nor outdated."""
+
+        def pr(n, *threads):
+            return {
+                "number": n,
+                "reviewThreads": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [
+                        {"isResolved": resolved, "isOutdated": outdated}
+                        for resolved, outdated in threads
+                    ],
+                },
+                "commits": {"nodes": []},
+            }
+
+        current, outdated = (False, False), (False, True)
+        resolved, resolved_outdated = (True, False), (True, True)
+        prs = [
+            pr(1, current, outdated, resolved, current, resolved_outdated),
+            pr(2, outdated, outdated),
+            pr(3, resolved, resolved_outdated),
+            pr(4),
+        ]
+        model = self.conflicting_model()
+        model.repo.master_conflicts = {}
+        model.repo.pair_conflicts = {}
+        with mock.patch.object(pr_status, "paginated_query", return_value=prs):
+            model.repo.reviews_and_ci = pr_status.read_reviews_and_ci(REPO)
+        self.assertEqual([model.unresolved_threads(n) for n in (1, 2, 3, 4)], ["2", "", "", ""])
 
     def test_unresolved_threads_shows_cycle(self):
         """The cell shows a red clockwise arrow for a PR in, or after, a cycle of dependencies."""
