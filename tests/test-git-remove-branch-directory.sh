@@ -113,7 +113,8 @@ echo "first line" > "${work}/seed/file.txt"
 git -C "${work}/seed" add file.txt
 git -C "${work}/seed" commit -q -m "Initial commit"
 git -C "${work}/seed" push -q -u origin main
-for branch in clean dirty merging unpushed both several1 several2 host inside \
+for branch in clean dirty merging applying picking reverting \
+  unpushed both several1 several2 host inside \
   stashed detached localtag corrupt stale lockedstale envgitdir indexfile wthost \
   squashed empty landedwaived landedforced savedchange partlysaved deletion \
   chmodded localsaved submodulesaved manytags savedcommit reverted copied \
@@ -266,6 +267,53 @@ run_command 'a merge in progress' 1 "${merging}"
 check_present 'a merge in progress' "${merging}"
 check_message 'a merge in progress' \
   "tracked file(s) have uncommitted changes, and a merge is in progress"
+
+# `git am` uses a state directory that a rebase can also use, but it is not a
+# rebase.
+applying="$(make_clone applying)"
+git -C "${applying}" checkout -q -b side
+echo "the side's change" >> "${applying}/file.txt"
+git -C "${applying}" commit -q -a -m "The side's change"
+git -C "${applying}" format-patch -1 --stdout > "${work}/side.patch"
+git -C "${applying}" checkout -q -
+echo "a conflicting change" >> "${applying}/file.txt"
+git -C "${applying}" commit -q -a -m "A conflicting change"
+if git -C "${applying}" am -q --3way "${work}/side.patch" > /dev/null 2>&1; then
+  fail "the patch application in ${applying} did not stop with a conflict"
+fi
+run_command 'a patch application in progress' 1 "${applying}"
+check_present 'a patch application in progress' "${applying}"
+check_message 'a patch application in progress' \
+  "tracked file(s) have uncommitted changes, and a patch application (git am) is in progress"
+
+# A cherry-pick or revert of several commits with --no-commit that stops with
+# a conflict is recorded only in the `sequencer` directory.
+for operation in cherry-pick revert; do
+  case "${operation}" in
+    cherry-pick) sequenced="$(make_clone picking)" ;;
+    revert) sequenced="$(make_clone reverting)" ;;
+  esac
+  git -C "${sequenced}" checkout -q -b side
+  for change in first second; do
+    echo "the side's ${change} change" >> "${sequenced}/file.txt"
+    git -C "${sequenced}" commit -q -a -m "The side's ${change} change"
+  done
+  git -C "${sequenced}" checkout -q -
+  echo "a conflicting change" >> "${sequenced}/file.txt"
+  git -C "${sequenced}" commit -q -a -m "A conflicting change"
+  if git -C "${sequenced}" "${operation}" --no-commit side~1 side > /dev/null 2>&1; then
+    fail "the ${operation} in ${sequenced} did not stop with a conflict"
+  fi
+  if [ ! -f "${sequenced}/.git/sequencer/todo" ] \
+    || [ -e "${sequenced}/.git/CHERRY_PICK_HEAD" ] \
+    || [ -e "${sequenced}/.git/REVERT_HEAD" ]; then
+    fail "the ${operation} in ${sequenced} is not recorded only in the sequencer directory"
+  fi
+  run_command "a ${operation} in progress" 1 "${sequenced}"
+  check_present "a ${operation} in progress" "${sequenced}"
+  check_message "a ${operation} in progress" \
+    "tracked file(s) have uncommitted changes, and a ${operation} is in progress"
+done
 
 # An untracked file is not a reason to refuse:  a branch directory is full of
 # build output, and refusing on account of it would refuse nearly every
