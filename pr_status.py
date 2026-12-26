@@ -769,9 +769,8 @@ class ReviewsAndCi(NamedTuple):
     """The unresolved review threads and the CI results of a repository's open PRs.
 
     Attributes:
-        review_threads: a map from the number of each open PR, such as 123, to a list with
-            an element for each of the PR's unresolved review threads:  True if the thread
-            is outdated.
+        thread_counts: a map from the number of each open PR, such as 123, to the number of
+            the PR's review threads that are neither resolved nor outdated.
         ci_failed: a map from the number of each PR whose CI failed, such as 123, to the URLs
             of the PR's failed checks, as failed_check_urls returns them.
         ci_passed: the numbers of the PRs whose CI completed and passed.
@@ -781,7 +780,7 @@ class ReviewsAndCi(NamedTuple):
             the other attributes are empty.
     """
 
-    review_threads: dict[int, list[bool]]
+    thread_counts: dict[int, int]
     ci_failed: dict[int, list[str | None]]
     ci_passed: set[int]
     ci_absent: set[int]
@@ -852,9 +851,9 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
                 ".data.repository.pullRequest.reviewThreads.nodes[]",
                 f"number={pr['number']}",
             )
-        result.review_threads[pr["number"]] = [
-            t["isOutdated"] for t in threads if not t["isResolved"]
-        ]
+        result.thread_counts[pr["number"]] = sum(
+            not t["isResolved"] and not t["isOutdated"] for t in threads
+        )
         commits = pr["commits"]["nodes"]
         rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
         if not rollup:
@@ -1937,7 +1936,7 @@ class Model:
 
         Returns:
             The parts that apply, separated by single spaces:  the number of the PR's
-            unresolved review threads and how many of them are outdated, if the PR has any;
+            review threads that are neither resolved nor outdated, if the PR has any;
             a red X that links to the PR's failed check or its Checks tab (see
             Repo.failed_link) if the PR's CI failed, or else a green checkmark if its CI
             completed and passed; shuffle arrows (🔀) if merging the default branch, or a
@@ -1948,12 +1947,10 @@ class Model:
             applies.
         """
         reviews_and_ci = self.repo.reviews_and_ci
-        threads = reviews_and_ci.review_threads.get(n, [])
         ci = reviews_and_ci.ci_state(n)
         cell = ["?"] if ci == "unknown" else []
-        if threads:
-            outdated = sum(threads)
-            cell.append(str(len(threads)) + (f" ({outdated} outdated)" if outdated else ""))
+        if thread_count := reviews_and_ci.thread_counts.get(n):
+            cell.append(str(thread_count))
         if ci == "failed":
             cell.append(self.repo.failed_link(n))
         elif ci == "passed":
