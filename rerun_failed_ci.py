@@ -7693,7 +7693,13 @@ class Rerunner:
                 stage_attempts[name],
                 lambda: [
                     *itertools.starmap(all_runs, transient_jobs.get(name, [])),
-                    *([] for stage, _ in cancelled_jobs if stage == name),
+                    # A cancelled job that has a failed task can be in transient_jobs too.
+                    *(
+                        []
+                        for stage, job in cancelled_jobs
+                        if stage == name
+                        and all(job["id"] != j["id"] for j, _ in transient_jobs.get(name, []))
+                    ),
                 ],
             )
 
@@ -8343,6 +8349,13 @@ class Rerunner:
                     annotations[job_id] = None
             return annotations[job_id]
 
+        # The log of each job of the latest attempt, which is read at most once.
+        job_log_failed = functools.cache(
+            lambda job_id: self.prefetcher.call(
+                gha_log_failed, repo, run, job_id, None, not in_progress
+            )
+        )
+
         # Why the cancelled jobs of the run are to be rerun, as for gha_cancellation.  It
         # is computed only if some job needs it, because it can read the newer runs.
         cancellation = functools.cache(
@@ -8392,8 +8405,11 @@ class Rerunner:
             """
 
             def runs() -> list[list[JobRun]]:
-                # A job's failure annotations show that its runner failed.
-                latest = JobRun.from_log(gha_job_log("", job_annotations(job["id"])))
+                # Either a job's log or its failure annotations can show that its runner
+                # failed.
+                latest = JobRun.from_log(
+                    gha_job_log(job_log_failed(job["id"]).text, job_annotations(job["id"]))
+                )
                 return [[*gha_earlier_runs(repo, run, job, all_jobs, latest_only=False), latest]]
 
             return self.at_attempt_limit(len(runs_of_job.get(job["name"], ())), runs)
@@ -8509,9 +8525,7 @@ class Rerunner:
         while to_examine:
             job = to_examine.popleft()
             examined += 1
-            log_failed = self.prefetcher.call(
-                gha_log_failed, repo, run, job["id"], None, not in_progress
-            )
+            log_failed = job_log_failed(job["id"])
             log = gha_job_log(log_failed.text, job_annotations(job["id"]))
             examination = examine_log(log.text)
             reason: str | Cancelled | None = examination.transient
@@ -9797,7 +9811,8 @@ def azure_earlier_runs(
 
     The earlier runs of a job are the attempts that the "previousAttempts" key of its
     record in the build's timeline names.  Each attempt names a timeline of the build
-    and the job's record in that timeline.
+    and the job's record in that timeline.  This procedure does not learn the outcome of
+    a cancelled attempt that did not fail, as azure_job_failed determines it.
 
     Args:
         api: the URL of a build in the Azure DevOps API.
@@ -9828,8 +9843,10 @@ def azure_earlier_runs(
         record = next((r for r in records if r.get("id") == attempt.get("recordId")), None)
         if record is None:
             return JobRun.unexamined("record not found in its timeline")
-        if record.get("result") in AZURE_FAILED:
-            return JobRun.from_log(azure_job_log(api, record, records))
+        if record.get("result") in {*AZURE_FAILED, AZURE_CANCELLED}:
+            log = azure_job_log(api, record, records)
+            if azure_job_failed(record, records, log):
+                return JobRun.from_log(log)
         if record.get("result") == "succeeded":
             return JobRun("succeeded", None, examined=True)
         return JobRun.unexamined(f"result {record.get('result')}")
