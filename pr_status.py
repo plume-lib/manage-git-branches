@@ -399,10 +399,11 @@ class Repo:
         return highlight(self.gh, n, f"[{text}]({self.url(n)})")
 
     def failed_link(self, n: int) -> str:
-        """Return the mark that shows that PR n's CI failed.
+        """Return the mark that shows that PR n's CI failed or must be rerun.
 
         Args:
-            n: the number of a PR whose CI failed, such as 95.
+            n: the number of a PR, such as 95, whose CI failed or for which the CI service
+                skipped a check due to merge conflicts.
 
         Returns:
             A Markdown link whose text is FAILED_MARK.  If exactly one of the PR's checks
@@ -410,9 +411,11 @@ class Repo:
             (see without_builds_of_failed_jobs), and its CI service gives a page for it, the
             link's target is that page, where a reader can rerun the check.  Otherwise, the
             target is the PR's Checks tab on GitHub, such as
-            https://github.com/ORG/REPO/pull/95/checks, which lists the PR's checks.
+            https://github.com/ORG/REPO/pull/95/checks, which lists the PR's checks.  If none
+            of the PR's checks failed, the skipped checks determine the target in the same way.
         """
-        urls = without_builds_of_failed_jobs(self.reviews_and_ci.ci_failed.get(n, []))
+        ci = self.reviews_and_ci
+        urls = without_builds_of_failed_jobs(ci.ci_failed.get(n) or ci.ci_skipped.get(n, []))
         url = urls[0] if len(urls) == 1 and urls[0] else f"{self.url(n)}/checks"
         return f"[{FAILED_MARK}]({url.translate(MARKDOWN_LINK_TARGET_ESCAPES)})"
 
@@ -591,7 +594,7 @@ PRS_PER_PAGE = 20
 
 # A GraphQL selection, on a check run or commit status, of the fields that failed_check_urls reads.
 CHECK_FIELDS = (
-    "... on CheckRun { status conclusion detailsUrl checkSuite { id conclusion } }"
+    "... on CheckRun { status conclusion title detailsUrl checkSuite { id conclusion } }"
     " ... on StatusContext { state targetUrl }"
 )
 
@@ -690,6 +693,10 @@ def paginated_query(repo: Repo, query: str, jq: str, *fields: str) -> list[Any]:
 CHECK_FAILURES = {"ACTION_REQUIRED", "FAILURE", "STARTUP_FAILURE", "TIMED_OUT"}
 STATUS_FAILURES = {"ERROR", "FAILURE"}
 
+# The title of the check run that Azure Pipelines creates, with conclusion "ACTION_REQUIRED",
+# when it does not build a PR because the PR conflicts with its base branch.
+SKIPPED_DUE_TO_CONFLICTS_TITLE = "Skipped due to merge conflicts"
+
 
 def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
     """Return the URLs of the given checks that failed.
@@ -700,11 +707,14 @@ def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
     fail:  someone cancelled the whole workflow run, or the failure of another job of the
     workflow run cancelled it.
 
+    A check run that the CI service skipped because the PR has merge conflicts did not fail:
+    the CI service tested nothing.
+
     Args:
         checks: a commit's checks, each a dict parsed from the GitHub GraphQL API's JSON:  a
-            check run, with keys "status", "conclusion", "detailsUrl", and "checkSuite" (a
-            dict with keys "id" and "conclusion"), or a commit status, with keys "state" and
-            "targetUrl".
+            check run, with keys "status", "conclusion", "title", "detailsUrl", and
+            "checkSuite" (a dict with keys "id" and "conclusion"), or a commit status, with
+            keys "state" and "targetUrl".
 
     Returns:
         The URL of each check that failed, even if other checks are still running, in the
@@ -728,9 +738,24 @@ def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
                 and suite["conclusion"] in CHECK_FAILURES
                 and suite["id"] not in explained_suites
             )
+        if check.get("title") == SKIPPED_DUE_TO_CONFLICTS_TITLE:
+            return False
         return check.get("conclusion") in CHECK_FAILURES or check.get("state") in STATUS_FAILURES
 
     return [c.get("detailsUrl") or c.get("targetUrl") for c in checks if failed(c)]
+
+
+def skipped_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
+    """Return the URLs of the given checks that the CI service skipped due to merge conflicts.
+
+    Args:
+        checks: a commit's checks, as for failed_check_urls.
+
+    Returns:
+        The URL of each check run that the CI service skipped because the PR had merge
+        conflicts, in the order of checks, or None for a check run that has no URL.
+    """
+    return [c.get("detailsUrl") for c in checks if c.get("title") == SKIPPED_DUE_TO_CONFLICTS_TITLE]
 
 
 # Matches the parameter of the URL of an Azure Pipelines job that names the job, such as
@@ -776,6 +801,9 @@ class ReviewsAndCi(NamedTuple):
         ci_passed: the numbers of the PRs whose CI completed and passed.
         ci_absent: the numbers of the PRs whose head commit has no CI checks, as when the
             repository has no CI, or when CI has not yet started on a newly pushed commit.
+        ci_skipped: a map from the number of each PR for which the CI service skipped a check
+            due to merge conflicts, such as 123, to the URLs of the skipped checks, as
+            skipped_check_urls returns them.  The PR can also be in ci_failed.
         known: True if they were read from GitHub; False if GitHub could not be asked, and
             the other attributes are empty.
     """
@@ -784,6 +812,7 @@ class ReviewsAndCi(NamedTuple):
     ci_failed: dict[int, list[str | None]]
     ci_passed: set[int]
     ci_absent: set[int]
+    ci_skipped: dict[int, list[str | None]]
     known: bool = True
 
     def ci_state(self, n: int) -> str:
@@ -795,7 +824,8 @@ class ReviewsAndCi(NamedTuple):
         Returns:
             "unknown" if GitHub could not say; "failed" if the PR's CI failed; "passed" if it
             completed and passed; "none" if the PR's head commit has no CI checks; and
-            otherwise "pending" (its CI has not completed).
+            otherwise "pending" (its CI has not completed, or the CI service skipped a check
+            because the PR has merge conflicts).
         """
         if not self.known:
             return "unknown"
@@ -827,7 +857,7 @@ def load_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
             f" documents show them as unknown (?): {' '.join(error.stderr.split())}",
             file=sys.stderr,
         )
-        return ReviewsAndCi({}, {}, set(), set(), known=False)
+        return ReviewsAndCi({}, {}, set(), set(), {}, known=False)
 
 
 def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
@@ -840,7 +870,7 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
         The unresolved review threads and the CI results, read from GitHub.  If GitHub
         cannot be asked, raises a subprocess.CalledProcessError.
     """
-    result = ReviewsAndCi({}, {}, set(), set())
+    result = ReviewsAndCi({}, {}, set(), set(), {})
     for pr in paginated_query(repo, REVIEW_THREADS_QUERY, ".data.repository.pullRequests.nodes[]"):
         threads = pr["reviewThreads"]["nodes"]
         if pr["reviewThreads"]["pageInfo"]["hasNextPage"]:
@@ -869,6 +899,8 @@ def read_reviews_and_ci(repo: Repo) -> ReviewsAndCi:
                 ".contexts.nodes[]?",
                 f"number={pr['number']}",
             )
+        if skipped := skipped_check_urls(checks):
+            result.ci_skipped[pr["number"]] = skipped
         if failed := failed_check_urls(checks):
             result.ci_failed[pr["number"]] = failed
         # The rollup's state is SUCCESS only if every check has completed and passed.
@@ -1938,16 +1970,19 @@ class Model:
             The parts that apply, separated by single spaces:  the number of the PR's
             review threads that are neither resolved nor outdated, if the PR has any;
             a red X that links to the PR's failed check or its Checks tab (see
-            Repo.failed_link) if the PR's CI failed, or else a green checkmark if its CI
-            completed and passed; shuffle arrows (🔀) if merging the default branch, or a
-            branch that the PR's branch is updated from, into the PR would conflict, in any
-            file; and a red clockwise arrow (CYCLE_MARK) if the PR is in, or depends on, a
-            cycle of dependencies.  If GitHub could not say what the review threads and the
-            CI results are, a "?" replaces the first two parts.  The result is "" if no part
-            applies.
+            Repo.failed_link) if the PR's CI failed, or a green checkmark if its CI completed
+            and passed, or a red X that links to the skipped check if the CI service skipped a
+            check due to merge conflicts but the PR has no conflict that the shuffle arrows
+            would show, so someone must rerun the CI; shuffle arrows (🔀) if merging the
+            default branch, or a branch that the PR's branch is updated from, into the PR would
+            conflict, in any file; and a red clockwise arrow (CYCLE_MARK) if the PR is in, or
+            depends on, a cycle of dependencies.  If GitHub could not say what the review
+            threads and the CI results are, a "?" replaces the first two parts.  The result is
+            "" if no part applies.
         """
         reviews_and_ci = self.repo.reviews_and_ci
         ci = reviews_and_ci.ci_state(n)
+        conflicts = n in self.repo.master_conflicts or bool(self.conflicting_prerequisites(n))
         cell = ["?"] if ci == "unknown" else []
         if thread_count := reviews_and_ci.thread_counts.get(n):
             cell.append(str(thread_count))
@@ -1955,7 +1990,9 @@ class Model:
             cell.append(self.repo.failed_link(n))
         elif ci == "passed":
             cell.append("✅")
-        if n in self.repo.master_conflicts or self.conflicting_prerequisites(n):
+        elif n in reviews_and_ci.ci_skipped and not conflicts:
+            cell.append(self.repo.failed_link(n))
+        if conflicts:
             cell.append("🔀")
         if n in self.cycle_affected:
             cell.append(CYCLE_MARK)
