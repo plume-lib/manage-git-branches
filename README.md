@@ -914,8 +914,11 @@ The commands are:
   examined every failed or cancelled check.
   With `--exit-8-if-default-branch-fails`, the exit status is 8 (unless it
   is 3), rather than 4, if some job did not fail transiently, each such job
-  failed the same way on the default branch, and it examined every failed or
-  cancelled check.
+  failed the same way on the default branch and is not known to have
+  succeeded at the newest commit of the default branch that the tested commit
+  contains, and it examined every failed or cancelled check.  Like status 4,
+  status 8 is about only the jobs that have finished, even if a build is still
+  in progress.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
