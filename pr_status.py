@@ -591,7 +591,7 @@ PRS_PER_PAGE = 20
 
 # A GraphQL selection, on a check run or commit status, of the fields that failed_check_urls reads.
 CHECK_FIELDS = (
-    "... on CheckRun { status conclusion detailsUrl checkSuite { id conclusion } }"
+    "... on CheckRun { status conclusion title detailsUrl checkSuite { id conclusion } }"
     " ... on StatusContext { state targetUrl }"
 )
 
@@ -690,6 +690,10 @@ def paginated_query(repo: Repo, query: str, jq: str, *fields: str) -> list[Any]:
 CHECK_FAILURES = {"ACTION_REQUIRED", "FAILURE", "STARTUP_FAILURE", "TIMED_OUT"}
 STATUS_FAILURES = {"ERROR", "FAILURE"}
 
+# The title of the check run that Azure Pipelines creates, with conclusion "ACTION_REQUIRED",
+# when it does not build a PR because the PR conflicts with its base branch.
+SKIPPED_DUE_TO_CONFLICTS_TITLE = "Skipped due to merge conflicts"
+
 
 def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
     """Return the URLs of the given checks that failed.
@@ -700,11 +704,14 @@ def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
     fail:  someone cancelled the whole workflow run, or the failure of another job of the
     workflow run cancelled it.
 
+    A check run that the CI service skipped because the PR has merge conflicts did not fail:
+    the CI service tested nothing.
+
     Args:
         checks: a commit's checks, each a dict parsed from the GitHub GraphQL API's JSON:  a
-            check run, with keys "status", "conclusion", "detailsUrl", and "checkSuite" (a
-            dict with keys "id" and "conclusion"), or a commit status, with keys "state" and
-            "targetUrl".
+            check run, with keys "status", "conclusion", "title", "detailsUrl", and
+            "checkSuite" (a dict with keys "id" and "conclusion"), or a commit status, with
+            keys "state" and "targetUrl".
 
     Returns:
         The URL of each check that failed, even if other checks are still running, in the
@@ -728,6 +735,8 @@ def failed_check_urls(checks: Iterable[dict[str, Any]]) -> list[str | None]:
                 and suite["conclusion"] in CHECK_FAILURES
                 and suite["id"] not in explained_suites
             )
+        if check.get("title") == SKIPPED_DUE_TO_CONFLICTS_TITLE:
+            return False
         return check.get("conclusion") in CHECK_FAILURES or check.get("state") in STATUS_FAILURES
 
     return [c.get("detailsUrl") or c.get("targetUrl") for c in checks if failed(c)]
@@ -796,7 +805,8 @@ class ReviewsAndCi(NamedTuple):
         Returns:
             "unknown" if GitHub could not say; "failed" if the PR's CI failed; "passed" if it
             completed and passed; "none" if the PR's head commit has no CI checks; and
-            otherwise "pending" (its CI has not completed).
+            otherwise "pending" (its CI has not completed, or the CI service skipped a check
+            because the PR has merge conflicts).
         """
         if not self.known:
             return "unknown"

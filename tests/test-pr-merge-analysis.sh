@@ -1070,6 +1070,78 @@ if [ "${analysis_status}" -ne 0 ] || [ "${analysis_output}" != "${expected_large
   fail "large PRs: expected [${expected_large}], got [${analysis_output}]"
 fi
 
+## The user's git configuration defines a merge driver that keeps the additions
+## of both sides.  The user's attributes assign the driver to log.txt, and the
+## repository's .gitattributes assigns the driver to goals.txt.  Main, PR 71,
+## and PR 72 each add a line at the same place in both files.  The merges with
+## main have conflicts, because GitHub does not use the driver, but the merge
+## of the two PRs uses the driver, so it is clean.  The attributes file in
+## ${XDG_CONFIG_HOME}, which git reads if core.attributesFile is not set, does
+## not affect the merges with main either.
+## Usage: commit_additions LINE
+## Commits, in ${seed}, LINE as the first line of log.txt and of goals.txt.
+commit_additions() {
+  for additions_file in log.txt goals.txt; do
+    printf '%s\nold\n' "$1" > "${seed}/${additions_file}"
+  done
+  git -C "${seed}" commit -q -a -m "Add $1"
+}
+git -C "${seed}" checkout -q main
+printf 'old\n' > "${seed}/log.txt"
+printf 'old\n' > "${seed}/goals.txt"
+git -C "${seed}" add log.txt goals.txt
+git -C "${seed}" commit -q -m "Add log.txt and goals.txt"
+additions_base="$(git -C "${seed}" rev-parse HEAD)"
+for pr in 71 72; do
+  git -C "${seed}" checkout -q --detach "${additions_base}"
+  commit_additions "pr${pr}"
+  git -C "${seed}" push -q "${STUB_REMOTE}" "HEAD:refs/pull/${pr}/head"
+done
+git -C "${seed}" checkout -q main
+commit_additions main
+git -C "${seed}" push -q "${STUB_REMOTE}" main
+cp "${GIT_CONFIG_GLOBAL}" "${WORK_DIR}/gitconfig.saved"
+git config --global merge.keep-both.driver 'git merge-file --union %A %O %B'
+git config --global core.attributesFile "${WORK_DIR}/attributes"
+echo 'log.txt merge=keep-both' > "${WORK_DIR}/attributes"
+echo 'goals.txt merge=keep-both' > "${clone}/.gitattributes"
+mkdir -p "${WORK_DIR}/xdg/git"
+echo 'log.txt merge=union' > "${WORK_DIR}/xdg/git/attributes"
+saved_xdg_config_home="${XDG_CONFIG_HOME-}"
+XDG_CONFIG_HOME="${WORK_DIR}/xdg"
+export XDG_CONFIG_HOME
+prs='71 72'
+# A cached result of a merge with main that used the driver is not used.
+main_sha="$(git -C "${seed}" rev-parse main)"
+: > "${cache}"
+for pr in 71 72; do
+  pr_sha="$(git -C "${STUB_REMOTE}" rev-parse "refs/pull/${pr}/head")"
+  printf '%s\n' "${main_sha}" "${pr_sha}" | sort | tr '\n' '\t' \
+    | sed 's|^|test/repo	merge	|; s|$|clean	|' >> "${cache}"
+  echo >> "${cache}"
+done
+expected_driver="## master conflicts
+71: goals.txt log.txt
+72: goals.txt log.txt
+## containment (A contains all non-merge commits of B, and B's changes)
+## pairwise conflicts"
+analyze '' --prune
+if [ "${analysis_status}" -ne 0 ] || [ "${analysis_output}" != "${expected_driver}" ]; then
+  fail "merge driver: expected [${expected_driver}], got [${analysis_output}]"
+fi
+## The second run uses the cache, and gives the same report.
+analyze merge-tree --prune
+if [ "${analysis_status}" -ne 0 ] || [ "${analysis_output}" != "${expected_driver}" ]; then
+  fail "merge driver: the second run did not use the cache: ${analysis_output}"
+fi
+cp "${WORK_DIR}/gitconfig.saved" "${GIT_CONFIG_GLOBAL}"
+rm "${clone}/.gitattributes"
+if [ -n "${saved_xdg_config_home}" ]; then
+  XDG_CONFIG_HOME="${saved_xdg_config_home}"
+else
+  unset XDG_CONFIG_HOME
+fi
+
 ## No run leaves a temporary file behind.
 leftovers="$(find "${run_dir}" -name '.pr-merge-analysis-cache.tsv.*')"
 if [ -n "${leftovers}" ]; then

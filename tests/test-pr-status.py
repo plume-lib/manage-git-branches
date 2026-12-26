@@ -1068,6 +1068,47 @@ class ModelTest(unittest.TestCase):
                 cancelled = check("CANCELLED", "A", suite_conclusion, JOB_URL)
                 self.assertEqual(pr_status.failed_check_urls([cancelled]), [])
 
+    def test_check_skipped_due_to_merge_conflicts(self):
+        """A check that Azure Pipelines skipped due to merge conflicts did not fail or pass."""
+
+        def pr(n, *checks):
+            rollup = {
+                "state": "FAILURE",
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": list(checks)},
+            }
+            return {
+                "number": n,
+                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
+            }
+
+        def action_required(title):
+            return {
+                "status": "COMPLETED",
+                "conclusion": "ACTION_REQUIRED",
+                "title": title,
+                "detailsUrl": JOB_URL,
+            }
+
+        passed = {"status": "COMPLETED", "conclusion": "SUCCESS", "title": "Finished"}
+        skipped = action_required("Skipped due to merge conflicts")
+        failed = {"status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "failed"}
+        prs = [
+            pr(1, passed, skipped),
+            pr(2, skipped, failed),
+            pr(3, action_required("Approve the workflow")),
+            pr(4, action_required(None)),
+        ]
+        with mock.patch.object(pr_status, "paginated_query", return_value=prs):
+            result = pr_status.read_reviews_and_ci(REPO)
+        self.assertEqual(result.ci_failed, {2: ["failed"], 3: [JOB_URL], 4: [JOB_URL]})
+        self.assertEqual(result.ci_state(1), "pending")
+
+    def test_check_fields_select_the_title(self):
+        """The queries ask for the title that failed_check_urls reads."""
+        for query in (pr_status.REVIEW_THREADS_QUERY, pr_status.PR_CHECKS_QUERY):
+            self.assertRegex(query, r"\.\.\. on CheckRun \{[^{}]* title ")
+
     def test_check_fields_select_the_workflow_run(self):
         """The queries ask for the check suite that failed_check_urls reads."""
         for query in (pr_status.REVIEW_THREADS_QUERY, pr_status.PR_CHECKS_QUERY):
