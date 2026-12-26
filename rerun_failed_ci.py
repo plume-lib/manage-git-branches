@@ -236,12 +236,15 @@ GitHub Actions job that has already been run N times, where N is given by
 `--max-attempts` (default 3).  The limit keeps this command, when it is run repeatedly,
 from rerunning a job forever whose failure resembles a transient one but is not.  A run
 whose runner failed, as when no runner picked up the job, does not count toward N,
-because such a run says nothing about the job's code.  Nor does the limit of N apply to a
-GitHub Actions job that failed only because other jobs of its workflow run failed or were
-cancelled, such as a job that checks the results of the jobs that it needs.  But this
-command does not rerun a job, stage, or workflow that has been run 2N times, whatever
-made its runs fail, because a job that exhausts its runner's memory can make the runner
-fail on every run.  "The maximum number of times" below means whichever limit applies.
+because such a run says nothing about the job's code.  This command concludes that a
+runner failed only if the CI service itself reports it, not if the job's log contains
+such a message, because a job can print the message, as when a test fails whose expected
+output contains it.  Nor does the limit of N apply to a GitHub Actions job that failed
+only because other jobs of its workflow run failed or were cancelled, such as a job that
+checks the results of the jobs that it needs.  But this command does not rerun a job,
+stage, or workflow that has been run 2N times, whatever made its runs fail, because a
+job that exhausts its runner's memory can make the runner fail on every run.  "The
+maximum number of times" below means whichever limit applies.
 
 When a job that failed transiently has already been run the maximum number of times,
 this command does not rerun it, and it also examines the logs of the job's earlier runs,
@@ -973,10 +976,10 @@ MAX_COMMITS_SINCE = 5
 # Matches a commit's full or abbreviated SHA, such as "02722dbcd".
 SHA_RE = re.compile(r"[0-9a-f]{7,64}")
 
-# Regular expressions, each of which matches a line of a log that shows that the job's
-# runner failed:  the runner was lost, stopped responding, or never picked up the job.
-# Such a failure is transient, and it says nothing about the job's code, even if it
-# recurs.  They are matched without regard to case.
+# Regular expressions, each of which matches a line of an error by which a CI service
+# reports that a job's runner failed:  the runner was lost, stopped responding, or never
+# picked up the job.  Such a failure is transient, and it says nothing about the job's
+# code, even if it recurs.  They are matched without regard to case.
 RUNNER_FAILURE_PATTERNS = [
     # A runner that was lost or stopped responding.
     r"We stopped hearing from agent",
@@ -2004,16 +2007,23 @@ AZURE_RERUN_CHECK_INTERVAL = 5
 GHA_LOG_RETRY_WAIT = 5
 # The status of a cancelled CircleCI job or workflow.
 CIRCLECI_CANCELLED = "canceled"
+
+
+class RunnerFailure(str):  # ruff: ignore[subclass-builtin]  -- a UserString is not a str
+    """The reason to rerun a job whose runner failed, as the job's CI service reports it.
+
+    An example is "We stopped hearing from agent Azure Pipelines 3.".  This type
+    distinguishes the reason from an equal line that the job itself printed, which does not
+    show that the runner failed.
+    """
+
+    __slots__ = ()
+
+
 # The reason to rerun a CircleCI job whose status is "infrastructure_fail".
-CIRCLECI_INFRASTRUCTURE_FAILURE = "CircleCI infrastructure failure"
-# Matches a line that shows that a job's runner failed:  a line that a pattern of
-# RUNNER_FAILURE_PATTERNS matches, or CIRCLECI_INFRASTRUCTURE_FAILURE.
-RUNNER_FAILURE_RE = re.compile(
-    "|".join(
-        f"(?:{p})" for p in [*RUNNER_FAILURE_PATTERNS, re.escape(CIRCLECI_INFRASTRUCTURE_FAILURE)]
-    ),
-    re.IGNORECASE,
-)
+CIRCLECI_INFRASTRUCTURE_FAILURE = RunnerFailure("CircleCI infrastructure failure")
+# Matches a line of an error by which a CI service reports that a job's runner failed.
+RUNNER_FAILURE_RE = re.compile("|".join(f"(?:{p})" for p in RUNNER_FAILURE_PATTERNS), re.IGNORECASE)
 # The most runs of a job, counting a run whose runner failed, is this multiple of
 # `--max-attempts`, which does not count such a run.
 RUNNER_FAILURE_LIMIT_MULTIPLE = 2
@@ -6487,9 +6497,9 @@ class JobRun(NamedTuple):
     Attributes:
         outcome: a description of the run's outcome, such as "transient: Connection
             reset", "not transient", "succeeded", or "log cannot be read".
-        transient: the line that shows that the run failed transiently, as
-            transient_reason returns it, or None if the run did not fail transiently or
-            its log cannot be read.
+        transient: the line that shows that the run failed transiently, which is a
+            RunnerFailure if the CI service reports that the run's runner failed, or None
+            if the run did not fail transiently or its log cannot be read.
         examined: True if the run's outcome is known:  the run did not fail, this
             command read its log, or its failure needs no log to be transient, as for a
             CircleCI job whose status is "infrastructure_fail".
@@ -6517,12 +6527,12 @@ class JobRun(NamedTuple):
         """Return the run of a failed job whose log is `log`.
 
         Args:
-            log: the log of the failed steps of a run of a CI job, as for examine_log.
+            log: the log of the failed steps of a run of a CI job.
 
         Returns:
             The run.
         """
-        examination = examine_log(log.text)
+        examination = examine_job_log(log)
         if examination.transient is not None:
             return cls.transiently_failed(examination.transient)
         if log.read:
@@ -6571,10 +6581,11 @@ def runner_failed(run: JobRun) -> bool:
         run: a run of a job.
 
     Returns:
-        True if RUNNER_FAILURE_RE matches the line that shows the transient failure of
-        `run`, such as "We stopped hearing from agent Azure Pipelines 3.".
+        True if the CI service reported that the runner of `run` failed, as with "We
+        stopped hearing from agent Azure Pipelines 3.", so that the reason that `run`
+        failed transiently is a RunnerFailure.
     """
-    return run.transient is not None and RUNNER_FAILURE_RE.search(run.transient) is not None
+    return isinstance(run.transient, RunnerFailure)
 
 
 def counted_runs(runs: list[JobRun]) -> list[JobRun]:
@@ -7923,7 +7934,7 @@ class Rerunner:
                 # A job that ran longer than its time limit, or that has a failed task, is
                 # examined like a failed one, because the hang or the task's failure is
                 # usually a problem with the code.
-                examination = examine_log(log.text)
+                examination = examine_job_log(log)
                 reason = examination.transient
             if reason is not None and self.report_outage(job["name"], reason):
                 if not log.read:
@@ -8617,8 +8628,7 @@ class Rerunner:
             def runs() -> list[list[JobRun]]:
                 if job["id"] in dependent_ids:
                     return []
-                # Either a job's log or its failure annotations can show that its runner
-                # failed.
+                # A job's failure annotations can show that its runner failed.
                 latest = JobRun.from_log(
                     gha_job_log(job_log_failed(job["id"]).text, job_annotations(job["id"]))
                 )
@@ -8728,7 +8738,7 @@ class Rerunner:
             examined += 1
             log_failed = job_log_failed(job["id"])
             log = gha_job_log(log_failed.text, job_annotations(job["id"]))
-            examination = examine_log(log.text)
+            examination = examine_job_log(log)
             reason: str | Cancelled | None = examination.transient
             # The label of `reason`, as for print_rerun_reason.
             label: str | None = None
@@ -9700,10 +9710,40 @@ class JobLog(NamedTuple):
             picked up, that leave no log.
         read: True if the log could be read.  If it could not, text contains only the
             errors.
+        errors: the errors that the CI service reports for the job, or () if the service
+            reports none, as CircleCI does not.
     """
 
     text: str
     read: bool
+    errors: tuple[str, ...] = ()
+
+
+def examine_job_log(log: JobLog) -> LogExamination:
+    """Return what `log` shows about the failure of its job.
+
+    The result is as examine_log returns it for the text of `log`, except that if it shows
+    that the job failed transiently, and an error that the CI service reports shows that
+    the job's runner failed, then the runner's failure takes precedence over a transient
+    failure that the log shows earlier, such as that of a download that a retry completed.
+    A service outage takes precedence over the runner's failure, because a rerun fails
+    until the outage ends.
+
+    Args:
+        log: the log of a failed CI job.
+
+    Returns:
+        What the log shows.  Its `transient` is a RunnerFailure if the runner's failure
+        takes precedence.
+    """
+    examination = examine_log(log.text)
+    if examination.transient is None or SERVICE_OUTAGE_RE.search(examination.transient):
+        return examination
+    for error in log.errors:
+        for line in error.splitlines():
+            if RUNNER_FAILURE_RE.search(line):
+                return examination._replace(transient=RunnerFailure(line.lstrip()[:200]))
+    return examination
 
 
 def azure_stage(record: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -9767,13 +9807,13 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
             )
         except request_util.REQUEST_ERRORS:
             read = False
-    parts.extend(
+    errors = tuple(
         issue["message"]
         for r in [job, *failed_tasks]
         for issue in r.get("issues") or []
         if issue.get("type") == "error" and issue.get("message")
     )
-    return JobLog("\n".join(parts), read)
+    return JobLog("\n".join([*parts, *errors]), read, errors)
 
 
 def azure_timed_out(job: dict[str, Any], log: JobLog) -> bool:
@@ -11001,8 +11041,8 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
             len(parts),
         )
         parts = parts[:complete_start]
-    parts.extend(annotations or [])
-    return JobLog("\n".join(parts), read)
+    errors = tuple(annotations or ())
+    return JobLog("\n".join([*parts, *errors]), read, errors)
 
 
 def gha_earlier_runs(
