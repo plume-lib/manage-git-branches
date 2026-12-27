@@ -816,6 +816,22 @@ review_unstaged_changes() {
   done
 }
 
+## Usage: review_split_comments OLD NEW
+## Prints a notice for each place where a formatter, whose changes are those
+## between the commits or trees OLD and NEW of the repository of the current
+## directory, split a line of a "//" comment's paragraph without refilling the
+## paragraph, as google-java-format does (see find-split-comments.awk), and
+## appends the notice to the summary (see `review_notice`).  A notice is such
+## as "src/A.java:12: the formatter split a comment line here; refill the
+## comment's paragraph".
+review_split_comments() {
+  git diff -U1 --no-ext-diff --no-textconv --no-color --no-prefix --no-renames "$1" "$2" \
+    | awk -f "${SCRIPT_DIR}/find-split-comments.awk" \
+    | while IFS= read -r review_split_place; do
+      review_notice "${review_split_place}: the formatter split a comment line here; refill the comment's paragraph"
+    done
+}
+
 ## Usage: hook_changes_state HOOK TREE
 ## Prints a phrase that says which of the changes that the hook HOOK, such as
 ## "pre-commit", made to tracked files in the current directory, the top
@@ -876,6 +892,8 @@ hook_changes_state() {
 ## (see `hook_changes_state`).  If the hook changed no tracked file but
 ## created or deleted an untracked file, it prints such a notice too; if the
 ## hook changed nothing, it prints none.
+## If the commit succeeds, it also prints a notice for each comment that the
+## hook's changes left ragged (see `review_split_comments`).
 ## For each file that has unstaged changes afterward, as when the hook
 ## changed a file again when it ran again, it also prints a notice and
 ## appends it to the summary (see `review_unstaged_changes`).
@@ -986,6 +1004,7 @@ commit_staged_again() {
     return 1
   fi
   review_unstaged_changes "${commit_again_hook}" "are not committed"
+  review_split_comments "${commit_again_tree}" HEAD
 }
 
 ## Usage: commit_rejected_merge MESSAGE

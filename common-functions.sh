@@ -564,7 +564,8 @@ append_merge_note_summary() {
 ## look at after a run:  each change by an AI agent to review, each commit
 ## that a hook rejected and that was not made again, with the reason, each
 ## file that changed after a hook's changes were staged (see
-## `commit_staged_again`),
+## `commit_staged_again`), each comment that a formatter left ragged (see
+## `review_split_comments`),
 ## each merge left in progress and each agent session that can be continued
 ## (which `report_merge_in_progress` and `report_agent_session` also note in
 ## AGENT-TODO.md), each build that failed, with a copy of its output (see

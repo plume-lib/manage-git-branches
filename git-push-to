@@ -35,6 +35,9 @@
 # each commit that a hook rejected and that this script did not make again,
 # with the reason, and each file that changed after this script staged a
 # hook's changes (see "Conflicts" below),
+# each place where a formatter split a line of a "//" comment without
+# refilling the rest of the comment's paragraph, as in
+#   in /home/me/myrepo-branch-feature: src/A.java:12: the formatter split a comment line here; refill the comment's paragraph
 # each merge left in progress and each agent session that can be continued,
 # which are also noted in AGENT-TODO.md, each build that failed, with a copy
 # of its output that later builds do not overwrite and, if no merge might have

@@ -214,6 +214,8 @@ The commands are:
   With `--summary FILE`, it appends to FILE each change by the agent to
   review, each commit that a hook rejected and that it did not make again,
   with the reason, each file that changed after it staged a hook's changes,
+  each place where a formatter split a line of a `//` comment without
+  refilling the rest of the comment's paragraph,
   each merge that it left in progress, each agent session that can be
   continued, and, if a pull, push, or rebase fails, the step that failed.
 
