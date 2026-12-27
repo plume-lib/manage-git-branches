@@ -738,7 +738,11 @@ but whose latest result in the earlier pipelines of the same branch, among the l
 DEFAULT_BRANCH_SEARCHED_RUNS pipelines there, is a failure, as in "    plume_lib_jdk25 failed
 in an earlier pipeline (commit f123fec00, 2026-12-22); error: src/A.java:512: error: cannot
 find symbol".  A later commit might have fixed the failure.  This too ignores a job that
-failed transiently.  If a workflow of a pipeline was rerun, this reads only the latest
+failed transiently.  If the latest result is instead a success, then the job is named in a
+line such as "    succeeded in an earlier pipeline (commit 84328a565, 2025-12-18):
+systemTest-jdk11, systemTest-jdk17", which names every such job whose latest result is for
+the same commit.  Those jobs might not have tested any later commit, so a later commit can
+make them fail.  If a workflow of a pipeline was rerun, this reads only the latest
 workflow of an earlier pipeline, and no earlier workflow of the pipeline being examined.
 
 A repository can run the same jobs on several CI services, such as GitHub Actions and
@@ -1456,7 +1460,7 @@ DEFAULT_BRANCH_RUNS = 5
 # pipelines on the default branch gha_default_branch_job_results,
 # azure_default_branch_job_results, and circleci_default_branch_job_results search for one of
 # a particular commit.  This is the number of pipelines in one response of CircleCI.
-# circleci_last_failure_lines searches as many pipelines of the tested branch, which need not
+# circleci_earlier_result_lines searches as many pipelines of the tested branch, which need not
 # be the default branch.
 DEFAULT_BRANCH_SEARCHED_RUNS = 20
 # The outcome of a job on the default branch that failed in the same way as the job of the
@@ -8597,7 +8601,7 @@ class Rerunner:
             not_run = [j["name"] for j in jobs if j["status"] == "not_run"]
             if not_run:
                 try:
-                    for line in circleci_last_failure_lines(wf, not_run):
+                    for line in circleci_earlier_result_lines(wf, not_run):
                         print(f"    {line}")
                 except request_util.REQUEST_ERRORS as e:
                     print(
@@ -10724,14 +10728,16 @@ def circleci_latest_failure_line(
         or None if the latest result is a success or if there is no result.
     """
     pipelines = circleci_branch_pipelines(workflow_json["project_slug"], branch)
-    failure = circleci_latest_failure(workflow_json, pipelines[:DEFAULT_BRANCH_RUNS], job)
-    return None if failure is None else failure.result.latest_line(branch, job) + failure.error
+    latest = circleci_latest_result(workflow_json, pipelines[:DEFAULT_BRANCH_RUNS], job)
+    if latest is None or latest.succeeded:
+        return None
+    return latest.result.latest_line(branch, job) + latest.error
 
 
-def circleci_latest_failure(
+def circleci_latest_result(
     workflow_json: dict[str, Any], pipelines: Iterable[dict[str, Any]], job: str
-) -> LatestFailure | None:
-    """Return the latest result of `job` in `pipelines` if that result is a failure.
+) -> LatestResult | None:
+    """Return the latest result of `job` in `pipelines`.
 
     The latest result is that of the latest job named `job` that succeeded, or that failed
     for a reason that is not transient.  This reads no pipeline that is earlier than that
@@ -10747,14 +10753,16 @@ def circleci_latest_failure(
         job: the name of a job of the workflow, such as "plume_lib_jdk25".
 
     Returns:
-        The failure, or None if the latest result is a success or if there is no result.
+        The result, or None if there is none.
     """
     for pipeline in pipelines:
+        commit = (pipeline.get("vcs") or {}).get("revision") or ""
+        created = pipeline.get("created_at") or ""
         for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
             if j["name"] != job:
                 continue
             if j["status"] == "success":
-                return None
+                return LatestResult(BranchJobResult("succeeded", commit, created), "")
             if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
                 continue
             error = ""
@@ -10767,21 +10775,19 @@ def circleci_latest_failure(
                 if examination.transient is not None:
                     continue
                 error = examination.not_transient_suffix()
-            result = BranchJobResult(
-                "timed out" if j["status"] == "timedout" else "failed",
-                (pipeline.get("vcs") or {}).get("revision") or "",
-                pipeline.get("created_at") or "",
-            )
-            return LatestFailure(result, error)
+            outcome = "timed out" if j["status"] == "timedout" else "failed"
+            return LatestResult(BranchJobResult(outcome, commit, created), error)
     return None
 
 
-def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
-    """Yield a line about each job of `jobs` whose latest result in earlier pipelines is a failure.
+def circleci_earlier_result_lines(
+    workflow_json: dict[str, Any], jobs: list[str]
+) -> Iterator[str]:
+    """Yield lines that give the latest result of each job of `jobs` in earlier pipelines.
 
     The earlier pipelines are those that circleci_branch_pipelines returns for the branch of
     `workflow_json` and that precede the pipeline of `workflow_json`.  The latest result is as
-    circleci_latest_failure defines it.  It is not necessarily the job's most recent result,
+    circleci_latest_result defines it.  It is not necessarily the job's most recent result,
     because this does not read a workflow that was later rerun in the same pipeline.
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, except that
@@ -10793,11 +10799,17 @@ def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) 
         jobs: the names of jobs of the workflow, such as ["systemTest-jdk11"].
 
     Yields:
-        "JOB failed in an earlier pipeline" (or "JOB timed out in an earlier pipeline"),
-        followed by the commit, the date, and the error that the job's log shows, if any, as
-        in "systemTest-jdk11 failed in an earlier pipeline (commit f123fec00, 2026-12-22);
-        error: src/A.java:12: error: cannot find symbol".  This yields nothing if the
-        workflow's pipeline has no branch, as when a tag triggered it.
+        For each job whose latest result is a failure, "JOB failed in an earlier pipeline"
+        (or "JOB timed out in an earlier pipeline"), followed by the commit, the date, and
+        the error that the job's log shows, if any, as in "systemTest-jdk11 failed in an
+        earlier pipeline (commit f123fec00, 2026-12-22); error: src/A.java:12: error: cannot
+        find symbol".  Then, for each pipeline that has the latest result of some job, if
+        that result is a success, "succeeded in an earlier pipeline", followed by the
+        commit, the date, and the names of all such jobs, as in "succeeded in an earlier
+        pipeline (commit 84328a565, 2026-12-25): systemTest-jdk11, systemTest-jdk17".  The
+        lines, and the names in each line, are in the order of `jobs`.  This yields nothing
+        for a job that has no result, and nothing at all if the workflow's pipeline has no
+        branch, as when a tag triggered it.
     """
     pipeline_json = request_util.request_object(
         "GET",
@@ -10812,13 +10824,19 @@ def circleci_last_failure_lines(workflow_json: dict[str, Any], jobs: list[str]) 
         for pipeline in circleci_branch_pipelines(workflow_json["project_slug"], branch)
         if pipeline["number"] < workflow_json["pipeline_number"]
     ]
+    # Maps each result that is a success to the names of the jobs that have it.
+    succeeded: dict[BranchJobResult, list[str]] = {}
     for job in jobs:
-        failure = circleci_latest_failure(workflow_json, earlier, job)
-        if failure is not None:
-            result = failure.result
-            yield (
-                f"{job} {result.outcome} in an earlier pipeline{result.details()}{failure.error}"
-            )
+        latest = circleci_latest_result(workflow_json, earlier, job)
+        if latest is None:
+            continue
+        result = latest.result
+        if latest.succeeded:
+            succeeded.setdefault(result, []).append(job)
+        else:
+            yield f"{job} {result.outcome} in an earlier pipeline{result.details()}{latest.error}"
+    for result, names in succeeded.items():
+        yield f"succeeded in an earlier pipeline{result.details()}: {', '.join(names)}"
 
 
 def circleci_earlier_runs(
@@ -11441,18 +11459,23 @@ class BranchJobResult(NamedTuple):
         return f" ({details})" if details else ""
 
 
-class LatestFailure(NamedTuple):
-    """The latest result of a job in some builds of a branch, which is a failure.
+class LatestResult(NamedTuple):
+    """The latest result of a job in some builds of a branch.
 
     Attributes:
-        result: the result, whose outcome is "failed" or "timed out".
+        result: the result, whose outcome is "succeeded", "failed", or "timed out".
         error: the suffix that LogExamination.not_transient_suffix returns for the job's
-            log, as in "; error: src/A.java:12: error: cannot find symbol", or "" if the log
-            cannot be read.
+            log, as in "; error: src/A.java:12: error: cannot find symbol", or "" if the job
+            succeeded or the log cannot be read.
     """
 
     result: BranchJobResult
     error: str
+
+    @property
+    def succeeded(self) -> bool:
+        """True if the job succeeded."""
+        return self.result.outcome == "succeeded"
 
 
 def compared_results_line(branch: str, job: str, results: Iterator[BranchJobResult]) -> str | None:

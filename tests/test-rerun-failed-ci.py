@@ -4840,13 +4840,38 @@ class CircleciTest(RerunTestCase):
         self.assertIn(
             "  Not run, because first did not succeed: needed_a, needed_b\n"
             "    needed_a failed in an earlier pipeline (commit 121212121, 2025-12-18); error:"
-            f" {error}\n",
+            f" {error}\n"
+            "    succeeded in an earlier pipeline (commit 121212121, 2025-12-18): needed_b\n",
             output,
         )
         # The latest result of job needed_b is a success.
         self.assertNotIn("needed_b failed", output)
         # The results of both jobs are known, so earlier pipelines are not read.
         self.assertNotIn(f"GET {CIRCLECI}/v2/pipeline/pipe-13/workflow", self.server.http_requests)
+
+    def test_not_run_last_succeeded(self) -> None:
+        """Jobs that did not run, but that succeeded at the same earlier commit, share a line."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        header = "  Not run, because first did not succeed: needed_a, needed_b\n"
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "success", ""), ("needed_b", "success", "")],
+        )
+        self.assertIn(
+            f"{header}    succeeded in an earlier pipeline (commit 111111111, 2025-12-19):"
+            " needed_a, needed_b\n",
+            self.assert_reruns([], url),
+        )
+        # The latest successes of the jobs are at different commits.
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "success", "")],
+            [("needed_a", "success", ""), ("needed_b", "success", "")],
+        )
+        self.assertIn(
+            f"{header}    succeeded in an earlier pipeline (commit 111111111, 2025-12-19): needed_a\n"
+            "    succeeded in an earlier pipeline (commit 101010101, 2025-12-20): needed_b\n",
+            self.assert_reruns([], url),
+        )
 
     def test_not_run_last_failed_transiently(self) -> None:
         """A transient failure of a job that did not run is ignored, but a timeout is not."""
