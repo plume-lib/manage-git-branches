@@ -262,14 +262,14 @@ and it prints why each run of the job failed.  Then it prints one of five conclu
    such a run says nothing about the job's code, and except a run that failed
    transiently but whose failure annotations, which would show whether its runner
    failed, cannot be read.  The runs fail in the same way if the lines that show their
-   transient failures are the same except for their digits.  This command then asks an AI agent that reads its output to suggest a change to this
-   command that recognizes the failure as not transient, so that this command reports
-   such a failure at once instead of rerunning the job.  If the failure shows a
-   server's rate limit, as in "Received status code 429 from server: Too Many
-   Requests", then the failure is probably transient anyway, because a rate limit lasts
-   only for a while.  So is a failure to find a snapshot that Maven Central's snapshot
-   repository holds now, because somebody might have published the snapshot after the
-   runs.
+   transient failures are the same except for their digits.  This command then asks an
+   AI agent that reads its output to suggest a change to this command that recognizes
+   the failure as not transient, so that this command reports such a failure at once
+   instead of rerunning the job.  If the failure shows a server's rate limit, as in
+   "Received status code 429 from server: Too Many Requests", then the failure is
+   probably transient anyway, because a rate limit lasts only for a while.  So is a
+   failure to find a snapshot that Maven Central's snapshot repository holds now,
+   because somebody might have published the snapshot after the runs.
  * If this command counts at least two runs and each of them failed for a reason that is
    not transient, then the job probably needs a fix if the logs show the same failure,
    except for its digits, in each of those runs.  (The runner of the job's latest run
