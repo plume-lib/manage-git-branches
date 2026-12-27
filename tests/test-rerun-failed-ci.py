@@ -5593,6 +5593,35 @@ class ExamineJobLogTest(unittest.TestCase):
         self.assertEqual(reason, self.LOST)
         self.assertNotIsInstance(reason, rerun_failed_ci.RunnerFailure)
 
+    def test_runner_failure_messages(self) -> None:
+        """Each message by which a CI service reports a runner failure is recognized."""
+        for message in [
+            "We stopped hearing from agent Azure Pipelines 3. Verify the agent machine is running.",
+            "The job was abandoned because agent did not renew the lock. Ensure agent is running.",
+            "The runner has received a shutdown signal. This can happen when the runner stops.",
+            "The hosted runner: GitHub Actions 18 lost communication with the server.",
+            "The self-hosted runner: my-runner lost communication with the server.",
+            "The hosted runner lost communication with the server.",
+            "The job was not acquired by Runner of type hosted even after multiple attempts",
+        ]:
+            with self.subTest(message=message):
+                self.assertIsInstance(self.transient("", message), rerun_failed_ci.RunnerFailure)
+
+    def test_message_quoted_in_error(self) -> None:
+        """An error that contains a runner failure's message, but not at its start, is no evidence.
+
+        A step of a job can create such an error, as with an "::error::" command.
+        """
+        for error in [
+            f"AssertionError: '{self.LOST}' != ''",
+            f"Test failed; its output is:\n{self.LOST}",
+        ]:
+            for log in ["", "Connection reset"]:
+                with self.subTest(error=error, log=log):
+                    reason = self.transient(log, error)
+                    self.assertIsNotNone(reason)
+                    self.assertNotIsInstance(reason, rerun_failed_ci.RunnerFailure)
+
     def test_other_failure(self) -> None:
         """A compiler's error or a service outage takes precedence over a runner failure."""
         self.assertIsNone(self.transient("Foo.java:3: error: cannot find symbol", self.LOST))
@@ -10246,6 +10275,34 @@ Cleaning up orphan processes
             output,
         )
 
+    def test_recurring_unreadable_annotations(self) -> None:
+        """A job is rerun if the runner of one of its last two runs might have failed."""
+        for job in (1, 101):
+            with self.subTest(job=job):
+                self.gha_two_runs("Connection reset by peer")
+                del self.server.gh[f"repos/org/repo/check-runs/{job}/annotations?per_page=100"]
+                self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.RUN)
+
+    def test_unreadable_annotations_at_limit(self) -> None:
+        """A run whose runner might have failed is not counted when diagnosing a failure."""
+        unknown = "; its annotations, which would show whether its runner failed, cannot be read"
+        for job, suffix1, suffix2 in [(1, unknown, ""), (101, "", unknown)]:
+            with self.subTest(job=job):
+                self.gha_two_runs("Connection reset by peer")
+                del self.server.gh[f"repos/org/repo/check-runs/{job}/annotations?per_page=100"]
+                output = self.assert_reruns([], "--max-attempts", "2", self.RUN, status=1)
+                self.assertIn(
+                    "  Not rerunning a:  it has already been run 2 times.\n"
+                    "  Runs of a:\n"
+                    f"    run 1: transient: Connection reset by peer{suffix1}\n"
+                    f"    run 2: transient: Connection reset by peer{suffix2}\n"
+                    "  This command counted too few runs of a to tell whether its failure recurs.",
+                    output,
+                )
+                self.assertIn(
+                    "cannot read the annotations of some run of GitHub Actions job a (101)", output
+                )
+
     def test_not_recurring(self) -> None:
         """A job whose last two runs failed in different ways is rerun."""
         self.gha_two_runs("Test failed")
@@ -12304,6 +12361,29 @@ class OnlyRunnersFailedTest(RerunTestCase):
         for url in (self.AZURE_URL, self.CIRCLECI_URL, self.GHA_URL):
             with self.subTest(url=url):
                 self.assert_status(0, url)
+
+    def test_message_quoted_in_error(self) -> None:
+        """The status is 0 if an error that a step created quotes a runner failure's message."""
+        s = self.server
+        quoted = f"AssertionError: '{self.LOST}' != ''"
+        s.azure_timeline(
+            500, ("s1", 1, "a", "failed", quoted), issue={"type": "error", "message": quoted}
+        )
+        s.gha_job(101, quoted, quoted)
+        for url in (self.AZURE_URL, self.GHA_URL):
+            with self.subTest(url=url):
+                self.assert_status(0, url)
+
+    def test_unreadable_annotations(self) -> None:
+        """The status is 1 if annotations that might show a runner failure cannot be read."""
+        self.server.gha_job(101, "##[error]The runner has received a shutdown signal.")
+        del self.server.gh["repos/org/repo/check-runs/101/annotations?per_page=100"]
+        output = self.assert_status(1, self.GHA_URL)
+        self.assertIn(
+            "cannot read the annotations of some run of GitHub Actions job a (101), which would"
+            " show whether its runner failed",
+            output,
+        )
 
     def test_no_runner_failure(self) -> None:
         """The status is 0 if no job's runner failed."""
