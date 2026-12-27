@@ -838,6 +838,51 @@ hook_changes_state() {
   fi
 }
 
+## Usage: split_merge_commit HOOK TREE
+## If HEAD, in the current directory, is a merge commit whose tree is not
+## TREE, replaces it by two commits:  a merge of the same parents with the
+## same message but with the tree TREE, and then a commit of the rest of the
+## changes, whose message says that they are those of the hook HOOK, such as
+## "pre-commit".  So a reader can see what the hook changed, which `git show`
+## of a single merge commit would mix with the merge's resolution of
+## conflicts.  HEAD must be a commit that the caller just made and that nothing
+## has pushed, of the files as the hook left them.  TREE is the tree that the
+## merge had before the hook changed it, as a hash.  Neither the index nor the
+## working tree changes, because the second commit has the tree that HEAD had.
+## No hook runs:  the hooks accepted the tree of the second commit when the
+## caller committed it.  The commits are signed if `commit.gpgSign` is true.
+## If the commits cannot be made, prints a notice and leaves HEAD unchanged.
+split_merge_commit() {
+  if ! split_merge_old="$(git rev-parse --verify --quiet HEAD)" \
+    || ! git rev-parse --verify --quiet 'HEAD^2' > /dev/null \
+    || [ "$(git rev-parse --verify --quiet 'HEAD^{tree}')" = "$2" ]; then
+    return 0
+  fi
+  split_merge_hook="$1"
+  split_merge_tree="$2"
+  # `git commit-tree` ignores `commit.gpgSign`.
+  if [ "$(git config --type=bool commit.gpgSign 2> /dev/null)" = true ]; then
+    split_merge_sign=-S
+  else
+    split_merge_sign=''
+  fi
+  set --
+  for split_merge_parent in $(git rev-parse 'HEAD^@'); do
+    set -- "$@" -p "${split_merge_parent}"
+  done
+  # The first empty line of a commit object ends its header.
+  if split_merge_new="$(git cat-file commit "${split_merge_old}" | sed -e '1,/^$/d' \
+    | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} "$@" "${split_merge_tree}")" \
+    && split_merge_new="$(printf '%s\n' "Apply the changes of the ${split_merge_hook} hook" \
+      | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} -p "${split_merge_new}" "${split_merge_old}^{tree}")" \
+    && git update-ref -m "commit: apply the changes of the ${split_merge_hook} hook" \
+      HEAD "${split_merge_new}" "${split_merge_old}"; then
+    echo "${SCRIPT_NAME}: committed the ${split_merge_hook} hook's changes separately from the merge, in commit $(git rev-parse --short HEAD)" >&2
+  else
+    echo "${SCRIPT_NAME}: cannot commit the ${split_merge_hook} hook's changes separately; the merge commit $(git rev-parse --short "${split_merge_old}") includes them" >&2
+  fi
+}
+
 ## Usage: commit_staged_again HOOK MESSAGE TREE [COMMAND...]
 ## Commits again, with `git commit` and the message MESSAGE, in the current
 ## directory, the top level of a working tree, after the hook HOOK, such as
@@ -847,9 +892,11 @@ hook_changes_state() {
 ## hook that formats the whole project, such as one that runs
 ## `./gradlew spotlessApply`, can also change a file that the commit does not
 ## change, relative to HEAD, if that file was not formatted at HEAD; the
-## commit then includes the hook's changes to that file too.  If the commit
-## of the files as the hook left them succeeds, the hook accepted its
-## changes, so they need no review.
+## commit then includes the hook's changes to that file too.  If the commit is
+## a merge, this function then moves the hook's changes to a commit of their
+## own, which follows the merge (see `split_merge_commit`).  If the commit of
+## the files as the hook left them succeeds, the hook accepted its changes, so
+## they need no review.
 ## TREE is the tree that the rejected commit would have had, as a hash such
 ## as "4b825dc642cb6eb9a060e54bf8d69288fbee4904", or empty if it is not
 ## known.  This function stages the hook's changes only if
@@ -985,6 +1032,7 @@ commit_staged_again() {
     review_unstaged_changes "${commit_again_hook}" "are not staged"
     return 1
   fi
+  split_merge_commit "${commit_again_hook}" "${commit_again_tree}"
   review_unstaged_changes "${commit_again_hook}" "are not committed"
 }
 
