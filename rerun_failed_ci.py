@@ -10780,9 +10780,7 @@ def circleci_latest_result(
     return None
 
 
-def circleci_earlier_result_lines(
-    workflow_json: dict[str, Any], jobs: list[str]
-) -> Iterator[str]:
+def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
     """Yield lines that give the latest result of each job of `jobs` in earlier pipelines.
 
     The earlier pipelines are those that circleci_branch_pipelines returns for the branch of

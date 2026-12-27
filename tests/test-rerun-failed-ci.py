@@ -4868,7 +4868,8 @@ class CircleciTest(RerunTestCase):
             [("needed_a", "success", ""), ("needed_b", "success", "")],
         )
         self.assertIn(
-            f"{header}    succeeded in an earlier pipeline (commit 111111111, 2025-12-19): needed_a\n"
+            f"{header}"
+            "    succeeded in an earlier pipeline (commit 111111111, 2025-12-19): needed_a\n"
             "    succeeded in an earlier pipeline (commit 101010101, 2025-12-20): needed_b\n",
             self.assert_reruns([], url),
         )
