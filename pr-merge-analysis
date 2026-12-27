@@ -5,6 +5,12 @@
 #    changes, and
 #  * which pairs of PRs conflict with each other.
 #
+# A PR conflicts with master if GitHub cannot merge them, so for these merges,
+# this script ignores the user's git configuration and attributes.  They can
+# name a merge driver that resolves conflicts and that GitHub does not use.
+# The other merges use the user's git configuration, because the user does
+# them locally.
+#
 # Usage: pr-merge-analysis [--no-pairwise] [--default-branch BRANCH] [--prune] [--jobs N] REPO_DIR OWNER/REPO [PR_NUMBER...]
 #   REPO_DIR is a local clone, into which the PR heads are fetched
 #   (as refs/remotes/pr/N) along with master (as refs/remotes/csm/master).
@@ -32,6 +38,8 @@
 # Cache lines, each of which starts with the GitHub slug OWNER/REPO:
 #   OWNER/REPO<TAB>merge<TAB>SHA1<TAB>SHA2<TAB>clean|conflict<TAB>conflicting files
 #     (SHA1 < SHA2, so the order of the two branches does not matter)
+#   OWNER/REPO<TAB>github-merge<TAB>SHA1<TAB>SHA2<TAB>clean|conflict<TAB>conflicting files
+#     (the same, but for a merge that ignores the user's git configuration)
 #   OWNER/REPO<TAB>contains<TAB>MASTER_SHA<TAB>A_SHA<TAB>B_SHA<TAB>yes|no
 #   OWNER/REPO<TAB>net-changes<TAB>MASTER_SHA<TAB>A_SHA<TAB>B_SHA<TAB>B_EXCLUDED<TAB>A_EXCLUDED<TAB>yes|no
 #     (B_EXCLUDED is the comma-separated heads of the PRs whose commits are not
@@ -273,11 +281,11 @@ cache_entries=$(cache_lines 1 | awk -F '\t' '
     for (i = 1; i <= n; i++) if (!is_oid(parts[i])) return 0
     return n > 0
   }
-  $2 == "merge" && NF >= 5 && is_oid($3) && is_oid($4) && ($5 == "clean" || $5 == "conflict") {
+  ($2 == "merge" || $2 == "github-merge") && NF >= 5 && is_oid($3) && is_oid($4) && ($5 == "clean" || $5 == "conflict") {
     # The value is the status, a tab, and the rest of the line.
     value = $5 "\t"
     for (i = 6; i <= NF; i++) value = value (i > 6 ? "\t" : "") $i
-    print "merge " $3 " " $4
+    print $2 " " $3 " " $4
     print value
   }
   $2 == "contains" && NF == 6 && is_oid($3) && is_oid($4) && is_oid($5) && ($6 == "yes" || $6 == "no") {
@@ -319,17 +327,38 @@ describe_commit() {
   fi
 }
 
-# Runs "git merge-tree" on commits $1 and $2.  Sets RESULT to the object ID of
-# the merged tree, MERGE_STATUS to "clean" or "conflict", and MERGE_FILES to the
-# names of the files on which the commits conflict, separated by spaces and
-# quoted as git quotes unusual file names.  A file on which they conflict holds
-# conflict markers, or, for a binary file or a modify/delete conflict, one
-# side's version.
+# A merge's kind is "merge" if the merge uses the user's git configuration and
+# attributes, or "github-merge" if the merge ignores them, as GitHub does.
+
+# Makes the git commands that the current shell runs hereafter ignore the
+# user's git configuration and attributes if $1, a merge's kind, is
+# "github-merge".  Call it in a subshell.
+configure_merge() {
+  [ "$1" = github-merge ] || return 0
+  # In a repository whose .gitattributes names a merge driver that no
+  # configuration defines, git uses its default driver, as GitHub does.
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_ATTR_NOSYSTEM=1
+  # Without core.attributesFile, git would read ~/.config/git/attributes.
+  # safe.directory is usually set in the user's configuration.  Without
+  # safe.directory, git would refuse to read a clone that another user owns.
+  export GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=core.attributesFile GIT_CONFIG_VALUE_0=/dev/null \
+    GIT_CONFIG_KEY_1=safe.directory GIT_CONFIG_VALUE_1='*'
+}
+
+# Runs "git merge-tree", as a merge of kind $1, on commits $2 and $3.  Sets
+# RESULT to the object ID of the merged tree, MERGE_STATUS to "clean" or
+# "conflict", and MERGE_FILES to the names of the files on which the commits
+# conflict, separated by spaces and quoted as git quotes unusual file names.  A
+# file on which they conflict holds conflict markers, or, for a binary file or a
+# modify/delete conflict, one side's version.
 merge_tree() {
-  local out status prefetched="$MERGES_DIR/$1-$2"
-  if [ -n "${PREFETCHED["$1 $2"]+set}" ]; then
+  local kind=$1
+  shift
+  local out status prefetched="$MERGES_DIR/$kind-$1-$2"
+  if [ -n "${PREFETCHED["$kind $1 $2"]+set}" ]; then
     # prefetch_merges runs the merge.  Wait until it finishes.
-    unset "PREFETCHED[$1 $2]"
+    unset "PREFETCHED[$kind $1 $2]"
     while [ ! -e "$prefetched.status" ]; do
       read -r -u "$PREFETCH_FD" _ \
         || die "cannot run git merge-tree in parallel: no result for $1 and $2"
@@ -344,7 +373,10 @@ merge_tree() {
     # the files.
     # core.quotePath=true, so that the quoting does not depend on the user's
     # configuration.
-    out=$("${G[@]}" -c core.quotePath=true merge-tree --write-tree --name-only "$1" "$2" 2> "$MERGE_TREE_ERR")
+    out=$(
+      configure_merge "$kind"
+      "${G[@]}" -c core.quotePath=true merge-tree --write-tree --name-only "$1" "$2" 2> "$MERGE_TREE_ERR"
+    )
     status=$?
   fi
   # A clean merge yields exit status 0, and a conflict yields exit status 1;
@@ -375,21 +407,24 @@ merge_tree() {
   fi
 }
 
-# Sets RESULT to "clean" or "conflict<TAB>files".
+# Sets RESULT to "clean<TAB>" or "conflict<TAB>files", for a merge of kind $1
+# of commits $2 and $3.
 merge_result() {
+  local kind=$1
+  shift
   local x=$1 y=$2
   [[ $x > $y ]] && {
     local t=$x
     x=$y
     y=$t
   }
-  local key="merge $x $y"
+  local key="$kind $x $y"
   if [ -z "${CACHED[$key]+set}" ]; then
     # The commits' order, which the cache key ignores, does not change which
     # files conflict, but a diagnostic names them in the caller's order.
-    merge_tree "$1" "$2"
+    merge_tree "$kind" "$1" "$2"
     CACHED[$key]="$MERGE_STATUS	$MERGE_FILES"
-    printf '%s\tmerge\t%s\t%s\t%s\t%s\n' "$REPO" "$x" "$y" "$MERGE_STATUS" "$MERGE_FILES" >> "$CACHE"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$REPO" "$kind" "$x" "$y" "$MERGE_STATUS" "$MERGE_FILES" >> "$CACHE"
   fi
   RESULT=${CACHED[$key]}
 }
@@ -402,11 +437,11 @@ if [ -z "$JOBS" ]; then
   [ "$JOBS" -le 8 ] || JOBS=8
 fi
 
-# PREFETCHED maps "X Y" to 1 if prefetch_merges has started to merge commits X
-# and Y and merge_tree has not yet read the result.  PREFETCH_FD is a file
-# descriptor from which merge_tree reads a line each time such a merge
-# finishes, and PREFETCH_PID is the process ID of the xargs that runs the
-# merges, or empty if none has started.
+# PREFETCHED maps "KIND X Y" to 1 if prefetch_merges has started a merge of
+# kind KIND of commits X and Y and merge_tree has not yet read the result.
+# PREFETCH_FD is a file descriptor from which merge_tree reads a line each time
+# such a merge finishes, and PREFETCH_PID is the process ID of the xargs that
+# runs the merges, or empty if none has started.
 declare -A PREFETCHED
 PREFETCH_FD=
 PREFETCH_PID=
@@ -435,14 +470,16 @@ stop_prefetch() {
   while read -r -u "$PREFETCH_FD" _; do :; done
 }
 
-# Starts to run, in parallel and in the background, the merges of the pairs of
-# commits $1 and $2, $3 and $4, and so on, that the cache lacks, so that
-# merge_tree need not run them one at a time.  For each such pair X and Y, it
-# writes the standard output, the standard error, and the exit status of "git
-# merge-tree" to files "$MERGES_DIR/X-Y.out", ".err", and ".status", which
+# Starts to run, in parallel and in the background, the merges of kind $1 of
+# the pairs of commits $2 and $3, $4 and $5, and so on, that the cache lacks, so
+# that merge_tree need not run them one at a time.  For each such pair X and Y,
+# it writes the standard output, the standard error, and the exit status of "git
+# merge-tree" to files "$MERGES_DIR/$1-X-Y.out", ".err", and ".status", which
 # merge_tree reads and removes.  Each merge starts in the order of the pairs,
 # so that merge_tree, called on them in that order, waits little.
 prefetch_merges() {
+  local kind=$1
+  shift
   local x y key
   local -a pairs=()
   while [ $# -ge 2 ]; do
@@ -450,10 +487,10 @@ prefetch_merges() {
     y=$2
     shift 2
     # The cache key, as merge_result makes it.
-    if [[ $x > $y ]]; then key="merge $y $x"; else key="merge $x $y"; fi
-    [ -z "${CACHED[$key]+set}" ] && [ -z "${PREFETCHED["$x $y"]+set}" ] \
-      && [ -z "${PREFETCHED["$y $x"]+set}" ] || continue
-    PREFETCHED["$x $y"]=1
+    if [[ $x > $y ]]; then key="$kind $y $x"; else key="$kind $x $y"; fi
+    [ -z "${CACHED[$key]+set}" ] && [ -z "${PREFETCHED["$kind $x $y"]+set}" ] \
+      && [ -z "${PREFETCHED["$kind $y $x"]+set}" ] || continue
+    PREFETCHED["$kind $x $y"]=1
     pairs+=("$x" "$y")
   done
   [ ${#pairs[@]} -gt 0 ] || return 0
@@ -470,20 +507,21 @@ prefetch_merges() {
   # The script that bash runs writes the status to a temporary file and renames
   # it, so that merge_tree never reads a status that is not written in full.
   # See merge_tree for the options of "git merge-tree".  The script gets
-  # $MERGES_DIR as $0, $REPO_DIR as $1, and the commits as $2 and $3.
+  # "$MERGES_DIR/$kind" as $0, $REPO_DIR as $1, and the commits as $2 and $3.
   # The script runs git in the background, so that, when stop_prefetch or a
   # Ctrl-C interrupts the script, the script can stop git and wait until git
   # exits; otherwise git would keep running after the script exits.
   # shellcheck disable=SC2016 # bash, not this shell, expands the script.
   exec {PREFETCH_FD}< <(
     echo "$BASHPID"
+    configure_merge "$kind"
     exec xargs -P "$JOBS" -n 2 bash -c '
       trap '\''kill $! 2> /dev/null; wait $!; exit 143'\'' INT TERM
       git -C "$1" -c core.quotePath=true merge-tree --write-tree --name-only "$2" "$3" \
-        > "$0/$2-$3.out" 2> "$0/$2-$3.err" &
+        > "$0-$2-$3.out" 2> "$0-$2-$3.err" &
       wait $!
-      echo $? > "$0/$2-$3.status-tmp" && mv "$0/$2-$3.status-tmp" "$0/$2-$3.status"
-      echo "$2 $3"' "$MERGES_DIR" "$REPO_DIR" < "$MERGES_DIR/pairs"
+      echo $? > "$0-$2-$3.status-tmp" && mv "$0-$2-$3.status-tmp" "$0-$2-$3.status"
+      echo "$2 $3"' "$MERGES_DIR/$kind" "$REPO_DIR" < "$MERGES_DIR/pairs"
   ) || die "cannot run git merge-tree in parallel"
   read -r -u "$PREFETCH_FD" PREFETCH_PID || die "cannot run git merge-tree in parallel"
 }
@@ -657,7 +695,7 @@ merge_commits() {
   mapfile -t independent <<< "$out"
   cur=${independent[0]}
   for x in "${independent[@]:1}"; do
-    merge_tree "$cur" "$x"
+    merge_tree merge "$cur" "$x"
     # A fixed author, committer, and date, so that the same merge yields the
     # same commit, and so that a repository without user.name can make it.
     cur=$(GIT_AUTHOR_NAME=pr-merge-analysis GIT_AUTHOR_EMAIL=pr-merge-analysis \
@@ -802,10 +840,10 @@ contains_result() {
 
 pairs=()
 for n in $P; do pairs+=("$MSHA" "${SHA[$n]}"); done
-prefetch_merges "${pairs[@]}"
+prefetch_merges github-merge "${pairs[@]}"
 echo "## master conflicts"
 for n in $P; do
-  merge_result "$MSHA" "${SHA[$n]}"
+  merge_result github-merge "$MSHA" "${SHA[$n]}"
   [ "${RESULT%%	*}" = conflict ] && echo "$n: ${RESULT#*	}"
 done
 echo "## containment (A contains all non-merge commits of B, and B's changes)"
@@ -819,11 +857,11 @@ if [ $PAIRWISE = yes ]; then
   for a in $P; do for b in $P; do
     [ "$a" -lt "$b" ] && pairs+=("${SHA[$a]}" "${SHA[$b]}")
   done; done
-  prefetch_merges "${pairs[@]}"
+  prefetch_merges merge "${pairs[@]}"
   echo "## pairwise conflicts"
   for a in $P; do for b in $P; do
     [ "$a" -lt "$b" ] || continue
-    merge_result "${SHA[$a]}" "${SHA[$b]}"
+    merge_result merge "${SHA[$a]}" "${SHA[$b]}"
     [ "${RESULT%%	*}" = conflict ] && echo "$a vs $b: ${RESULT#*	}"
   done; done
 fi
@@ -851,9 +889,9 @@ cp -p "$CACHE" "$NEW_CACHE" || exit 1
   for key in "${!CACHED[@]}"; do
     # shellcheck disable=SC2206 # A key is words without glob characters; "read <<<" would be slow.
     k=($key)
-    if [ "${k[0]}" = merge ]; then
+    if [ "${k[0]}" = merge ] || [ "${k[0]}" = github-merge ]; then
       if [ -n "${CURRENT[${k[1]}]+set}" ] && [ -n "${CURRENT[${k[2]}]+set}" ]; then
-        printf '%s\tmerge\t%s\t%s\t%s\n' "$REPO" "${k[1]}" "${k[2]}" "${CACHED[$key]}"
+        printf '%s\t%s\t%s\t%s\t%s\n' "$REPO" "${k[0]}" "${k[1]}" "${k[2]}" "${CACHED[$key]}"
       fi
     elif [ "${k[1]}" = "$MSHA" ] && [ -n "${CURRENT[${k[2]}]+set}" ] && [ -n "${CURRENT[${k[3]}]+set}" ]; then
       if [ "${k[0]}" = contains ]; then

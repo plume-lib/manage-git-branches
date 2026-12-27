@@ -338,7 +338,9 @@ The commands are:
   which are entries of the directory that holds the working copy
   directories, such as "checker-framework-fork-me-branch-foo"), and "ci"
   ("failed", "none" if the pull request's head commit has no CI checks,
-  "passed", "pending", or "unknown").
+  "passed", "pending", or "unknown").  It is "pending", not "failed", if the
+  only checks that did not pass are ones that Azure Pipelines skipped because
+  the pull request has merge conflicts.
   With `--print-blocked-prs`, it prints the pull requests that depend on
   another open pull request (as of its last run that wrote the snapshot),
   and does nothing else.  It prints them as a JSON array with one object per
@@ -361,17 +363,18 @@ The commands are:
   default, all of them), reports which ones conflict with the default
   branch, which ones contain every non-merge commit of another and the
   other's changes, and (unless `--no-pairwise`) which pairs conflict with
-  each other.  It fetches the
-  pull requests into `REPO_DIR`, a clone of the repository, and caches its
-  results in the current directory.  When the run covers every open pull
-  request (no PR number is given, or `--prune` says that the given ones are
-  all of them), it removes the cached results for commits that are no longer
-  the head of an open pull request, and it deletes from `REPO_DIR` the refs of
-  the pull requests that are not open.  `--default-branch BRANCH` compares
-  against BRANCH rather than the repository's default branch.  `--jobs N`
-  runs at most N merges at once (default: the number of processors that it
-  can use, but at most 8, because each merge can use much memory in a large
-  repository).
+  each other.  A pull request conflicts with the default branch if GitHub
+  cannot merge them, even if a merge driver in your git configuration can.
+  It fetches the pull requests into `REPO_DIR`, a clone of the repository,
+  and caches its results in the current directory.  When the run covers
+  every open pull request (no PR number is given, or `--prune` says that
+  the given ones are all of them), it removes the cached results for
+  commits that are no longer the head of an open pull request, and it
+  deletes from `REPO_DIR` the refs of the pull requests that are not open.
+  `--default-branch BRANCH` compares against BRANCH rather than the
+  repository's default branch.  `--jobs N` runs at most N merges at once
+  (default: the number of processors that it can use, but at most 8,
+  because each merge can use much memory in a large repository).
   `pr-status` runs it.
 * [`resolve-conflicts`](resolve-conflicts)
   `[--nocompile] [--noformat] [--claude | --codex] [-C DIR]`:
@@ -727,7 +730,7 @@ The commands are:
   `[--dry-run] [-v | --verbose] [--max-attempts N] [--only-if-all-transient]
   [--stop-if-not-transient] [--exit-3-if-reran] [--exit-4-if-not-transient]
   [--exit-5-if-blocked] [--exit-6-if-no-pr] [--exit-7-if-outage]
-  [--exit-8-if-default-branch-fails]
+  [--exit-8-if-default-branch-fails] [--exit-9-if-only-runners-failed]
   [--after-outage] [--failed-steps-file FILE] [PR | BRANCH | URL]...`:
   For each transient failure of a CI job, and each cancelled CI job, reruns
   it.  Works on the given GitHub pull request (by default, the one for the
@@ -931,6 +934,11 @@ The commands are:
   contains, and it examined every failed or cancelled check.  Like status 4,
   status 8 is about only the jobs that have finished, even if a build is still
   in progress.
+  With `--exit-9-if-only-runners-failed`, the exit status is 9 (unless it
+  is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
+  picked up the job, no job failed for another reason, and it examined
+  every failed or cancelled check.  Status 9 too is about only the jobs that
+  have finished.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
