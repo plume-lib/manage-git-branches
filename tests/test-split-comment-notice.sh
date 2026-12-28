@@ -1,7 +1,10 @@
 #!/bin/sh
 
 # Tests that `git-push-to` says where a formatter split a line of a comment's
-# paragraph, whether `compile-project --format` or a hook ran the formatter.
+# paragraph, whether `compile-project --format` or a hook ran the formatter,
+# and that find-split-comments.awk finds each split.
+# test-push-to-llm-hooks.sh tests the case in which an AI agent fixes what
+# the hook rejected.
 #
 # Usage:
 #   tests/test-split-comment-notice.sh
@@ -158,6 +161,73 @@ if ! "${COMMANDS_DIR}/git-push-to" --no-llm --summary "${WORK_DIR}/summary" \
 elif [ -s "${WORK_DIR}/summary" ]; then
   fail "no split: a notice: $(cat "${WORK_DIR}/summary")"
 fi
+
+## Usage: check_splits DESCRIPTION EXPECTED [GIT-OPTION...]
+## Checks that find-split-comments.awk prints EXPECTED, the line numbers of
+## splits, separated by blanks, for the differences between
+## ${WORK_DIR}/old and ${WORK_DIR}/new, which `git GIT-OPTION... diff` writes.
+check_splits() {
+  splits_description="$1"
+  splits_expected="$2"
+  shift 2
+  splits_actual="$(git "$@" diff -U1 --no-index --no-color --no-prefix "${WORK_DIR}/old" "${WORK_DIR}/new" \
+    | awk -f "${COMMANDS_DIR}/find-split-comments.awk" 2>&1 \
+    | sed -e 's/.*://' | paste -s -d ' ' -)"
+  if [ "${splits_actual}" != "${splits_expected}" ]; then
+    fail "${splits_description}: expected splits at lines \"${splits_expected}\", but got \"${splits_actual}\""
+  fi
+}
+
+## A split at two blanks, as after a period, and a line that contains two
+## blanks but is split elsewhere.
+printf '%s\n' '// A call retains what is known.  The' '// constructor might not.' \
+  '// One.  Two is too long to' '// fit.' > "${WORK_DIR}/old"
+printf '%s\n' '// A call retains what is known.' '// The' '// constructor might not.' \
+  '// One.  Two is too long' '// to' '// fit.' > "${WORK_DIR}/new"
+check_splits "two blanks" "2 5"
+
+## The formatter also reindented the line of code before the comment.
+printf '%s\n' '  foo();' '  // A call retains what is known, unless the' '  // constructor might not.' \
+  > "${WORK_DIR}/old"
+printf '%s\n' '    foo();' '    // A call retains what is known, unless' '    // the' '    // constructor might not.' \
+  > "${WORK_DIR}/new"
+check_splits "reindented code" "3"
+
+## The formatter also inserted a blank after "//".
+printf '%s\n' '//Short.' '//A call retains what is known, unless the' '//constructor might not.' \
+  > "${WORK_DIR}/old"
+printf '%s\n' '// Short.' '// A call retains what is known, unless' '// the' '// constructor might not.' \
+  > "${WORK_DIR}/new"
+check_splits "no blank after the slashes" "3"
+
+## A pathname begins the short line, or the line after it.
+printf '%s\n' '// The configuration file is /etc/foo' '// unless overridden.' \
+  '' '// The files are the' '// /etc/foo file and others.' > "${WORK_DIR}/old"
+printf '%s\n' '// The configuration file is' '// /etc/foo' '// unless overridden.' \
+  '' '// The files are' '// the' '// /etc/foo file and others.' > "${WORK_DIR}/new"
+check_splits "pathname" "2 6"
+
+## A row of slashes is not the next line of a paragraph.
+printf '%s\n' '// A heading that is too long' '////////////////' > "${WORK_DIR}/old"
+printf '%s\n' '// A heading that is too' '// long' '////////////////' > "${WORK_DIR}/new"
+check_splits "row of slashes" ""
+
+## Git writes a blank line of context as an empty line.
+printf '%s\n' '' '// A call retains what is known, unless the' '// constructor might not.' \
+  '' 'class A {}' 'class B {}' '' '// A second call is known, unless the' '// constructor might not.' \
+  > "${WORK_DIR}/old"
+printf '%s\n' '' '// A call retains what is known, unless' '// the' '// constructor might not.' \
+  '' 'class A {}' 'class B {}' '' '// A second call is known, unless' '// the' '// constructor might not.' \
+  > "${WORK_DIR}/new"
+check_splits "blank context" "3 10"
+check_splits "suppressed blank context" "3 10" -c diff.suppressBlankEmpty=true
+
+## An awk that conforms strictly to POSIX, as gawk does if POSIXLY_CORRECT is
+## set, accepts the script.
+POSIXLY_CORRECT=1
+export POSIXLY_CORRECT
+check_splits "strict POSIX awk" "3 10"
+unset POSIXLY_CORRECT
 
 if [ "${failures}" -ne 0 ]; then
   echo "${SCRIPT_NAME}: ${failures} failure(s)" >&2

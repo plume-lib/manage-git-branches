@@ -1064,7 +1064,9 @@ commit_resolved_merge() {
 ## the merge failed:  asks RESOLVER, an AI agent such as "claude", to fix
 ## what a hook rejected, if it is not empty and if ${commit_again_fixable}
 ## is 1 (see `commit_staged_again`), and then commits the merge (see
-## `fix_rejected_commit`).  Returns 0 if the commit succeeded.  Otherwise
+## `fix_rejected_commit`).  If the commit succeeded, prints a notice for each
+## comment that the changes of the hooks and of RESOLVER left ragged (see
+## `review_split_comments`), and returns 0.  Otherwise
 ## prints a diagnostic, notes the merge in progress in AGENT-TODO.md, with
 ## the end of the hooks' output if the agent ran, and returns 1.
 fix_rejected_merge() {
@@ -1086,7 +1088,11 @@ fix_rejected_merge() {
     "The script merged $3 into branch ${fix_merge_branch}, and the merge is in progress, with every change staged."
   fix_merge_status=$?
   case "${fix_merge_status}" in
-    0) return 0 ;;
+    0)
+      # The tree that the commit would have had if no hook had changed a file.
+      review_split_comments "${commit_again_tree}" HEAD
+      return 0
+      ;;
     2)
       # The agent changed git's configuration, so no git command runs, and
       # the note names the commit that MERGE_HEAD named before the agent ran.

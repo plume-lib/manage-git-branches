@@ -18,18 +18,23 @@
 # if the next line continues the paragraph, that is, if it is a "//" comment
 # that has text:  splitting the last line of a paragraph does no harm.
 
-# Returns LINE without its indentation, or "" if LINE is not a "//" comment
-# that has text.
-function comment(line) {
-  sub(/^[ \t]+/, "", line)
-  sub(/[ \t\r]+$/, "", line)
-  return line ~ /^\/\/+[ \t]*[^ \t\/]/ ? line : ""
+# Returns the text of LINE, a "//" comment, without its slashes and with each
+# run of blanks replaced by one space, or "" if LINE is not a "//" comment that
+# has text.  A formatter can change the blanks:  it inserts one after "//", and
+# it removes those at which it splits a line.
+function comment_text(line) {
+  if (line !~ /^[ \t]*\/\//) return ""
+  sub(/^[ \t]*\/\/+/, "", line)
+  gsub(/[ \t\r]+/, " ", line)
+  sub(/^ /, "", line)
+  sub(/ $/, "", line)
+  return line
 }
 
-# Returns the text of COMMENT, a result of `comment`, without its "//".
-function text(comment) {
-  sub(/^\/\/+[ \t]*/, "", comment)
-  return comment
+# Returns LINE without its blanks.
+function without_blanks(line) {
+  gsub(/[ \t\r]+/, "", line)
+  return line
 }
 
 # Examines the change that replaced removed[1..removed_count] by
@@ -41,22 +46,23 @@ function end_change(next_line,    i, j, first, joined, wanted) {
   j = 1
   for (i = 1; i <= removed_count && j <= added_count; i++) {
     first = j
-    wanted = comment(removed[i])
-    joined = comment(added[j])
+    wanted = comment_text(removed[i])
+    joined = comment_text(added[j])
     if (wanted == "" || joined == "") {
-      # The rest of the change is compared only as far as its lines correspond.
-      if (removed[i] != added[j]) break
+      # The rest of the change is compared only as far as its lines correspond,
+      # except for their blanks, because a formatter can reindent a line.
+      if (without_blanks(removed[i]) != without_blanks(added[j])) break
       j++
       continue
     }
     j++
     while (length(joined) < length(wanted) && j <= added_count \
-      && comment(added[j]) != "") {
-      joined = joined " " text(comment(added[j]))
+      && comment_text(added[j]) != "") {
+      joined = joined " " comment_text(added[j])
       j++
     }
     if (joined != wanted) break
-    if (j - first > 1 && comment(added[j]) != "") {
+    if (j - first > 1 && comment_text(added[j]) != "") {
       print file ":" (added_start + j - 2)
     }
   }
@@ -77,7 +83,9 @@ old_left > 0 || new_left > 0 {
     added[++added_count] = line
     new_line++
     new_left--
-  } else if (kind == " ") {
+  } else if (kind == " " || kind == "") {
+    # Git writes a blank line of context as an empty line if the configuration
+    # sets diff.suppressBlankEmpty.
     end_change(line)
     new_line++
     old_left--
