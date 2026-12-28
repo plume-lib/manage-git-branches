@@ -836,6 +836,20 @@ the merge, rather than either parent's changes alone, likely caused the failure"
 There is no such line if the job succeeded at no parent.  This command does not print
 such a line for an Azure Pipelines or CircleCI job.
 
+A GitHub Actions run for a "pull_request" event tests a merge of the pull request's head
+into its base branch, but the line that names the run names only the head.  So the merge
+can contain a commit of the base branch that the head lacks, such as one that changes a
+diagnostic that a test of the pull request expects, and then a job of the same name that
+tests the head itself, as on CircleCI, can fail differently or succeed.  So, for each job
+of such a run that did not fail transiently, this command prints a line that names both
+commits, as in "    the job tested a merge of 6e832058b into 44657ecb1, a base commit that
+6e832058b does not contain".  The line omits ", a base commit that 6e832058b does not
+contain" if git, in the repository of the current directory, cannot tell.  There is no
+such line if the head contains the base commit, because then the merge has the same files
+as the head, or if the job's log does not name the base commit.  This command does not
+print such a line for an Azure Pipelines build, which also tests a merge, or for a
+CircleCI job.
+
 With `--exit-5-if-blocked`, the exit status is instead 5 if this command did not rerun
 some failed or cancelled job because its pull request is blocked, unless the exit status
 is 3 or 4 because of the options above, or unless this command could not examine some
@@ -5959,6 +5973,34 @@ def gha_merged_base(repo: str, job: int, head: str) -> str | None:
     )
 
 
+def tested_merge_line(head: str, base: str | None) -> str | None:
+    """Return the line that says that a job tested a merge of `head` into `base`.
+
+    git runs in the repository of the current directory, as for git_is_ancestor.
+
+    Args:
+        head: the full hash of the head commit of a pull request, such as "d3cf9464bf...".
+        base: the full hash of the commit into which a CI job merged `head`, such as
+            "95251ff41f...", as gha_merged_base returns it, or None if it is unknown.
+
+    Returns:
+        The line, as in "the job tested a merge of 6e832058b into 44657ecb1, a base commit
+        that 6e832058b does not contain", or without the text that starts at the comma if
+        git cannot tell whether `head` contains `base`.  None if `base` is None or if
+        `head` contains `base`, because then the merge has the same files as `head`.
+    """
+    if base is None:
+        return None
+    contained = git_is_ancestor(base, head)
+    if contained:
+        return None
+    short_head = head[:SHORT_SHA_LENGTH]
+    line = f"the job tested a merge of {short_head} into {base[:SHORT_SHA_LENGTH]}"
+    if contained is None:
+        return line
+    return f"{line}, a base commit that {short_head} does not contain"
+
+
 def gha_only_exit_status(log: str) -> bool:
     """Return True if the given log shows no failure other than a step's exit status.
 
@@ -7529,6 +7571,10 @@ class Rerunner:
         failures, after "    ", as in "    commit b432cc3ef3 (Widen a parameter) undid the
         change of commit 1738469743 (Fix Signature Checker errors) to src/A.java".
 
+        If `commit` and `get_merged_base` are not None and tested_merge_line returns a line
+        for `commit` and the commit that `get_merged_base` returns, then that line follows,
+        after "    ", before the line that `last_success` returns.
+
         If `clone_log`, as normalize_log normalizes it, shows that the job cloned other
         repositories, as cloned_repositories returns them, then a line follows that
         starts with "    cloned: " and gives each repository's description, as
@@ -7579,7 +7625,7 @@ class Rerunner:
                 service is not supported.
         """
         if get_merged_base is not None:
-            # error_line_last_change, test_added_line, and input_file_added_line can call it.
+            # This procedure and several procedures that it calls can call it.
             get_merged_base = functools.cache(get_merged_base)
         log = clone_log if clone_log is None or isinstance(clone_log, str) else clone_log()
         # Normalizing the log removes its terminal escape sequences, which could otherwise
@@ -7619,6 +7665,10 @@ class Rerunner:
             )
             if undone is not None:
                 print(f"    {undone}")
+        if commit and get_merged_base is not None:
+            tested_merge = tested_merge_line(commit, get_merged_base())
+            if tested_merge is not None:
+                print(f"    {tested_merge}")
         if last_success is not None:
             try:
                 line = last_success(examination.last_change)
@@ -8998,9 +9048,9 @@ class Rerunner:
                     get_merged_base = None
                     if run_json.get("event") == "pull_request":
                         if commit:
-                            # gha_merged_base reads the job's whole log, which costs a
-                            # request, so error_line_last_change calls it only if it can
-                            # use the base.
+                            # gha_merged_base reads the job's whole log, which
+                            # report_real_failure also reads, to find the repositories that
+                            # the job cloned; gha_whole_job_log caches the log.
                             get_merged_base = functools.partial(
                                 gha_merged_base, repo, job["id"], commit
                             )

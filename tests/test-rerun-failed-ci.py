@@ -7670,6 +7670,36 @@ class UntestedChangeTextTest(unittest.TestCase):
         )
 
 
+class TestedMergeLineTest(unittest.TestCase):
+    """Tests for tested_merge_line."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository, and a base commit that its later commit lacks."""
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change Top")
+
+    def test_base_not_contained(self) -> None:
+        """The line names the head and a base commit that the head lacks."""
+        head = self.repo.later[:9]
+        self.assertEqual(
+            rerun_failed_ci.tested_merge_line(self.repo.later, self.base),
+            f"the job tested a merge of {head} into {self.base[:9]}, a base commit that"
+            f" {head} does not contain",
+        )
+
+    def test_unknown_commit(self) -> None:
+        """If the clone lacks the base commit, the line does not say whether the head has it."""
+        self.assertEqual(
+            rerun_failed_ci.tested_merge_line(self.repo.later, sha(1)),
+            f"the job tested a merge of {self.repo.later[:9]} into {sha(1)[:9]}",
+        )
+
+    def test_no_line(self) -> None:
+        """There is no line if the base is unknown or if the head contains it."""
+        self.assertIsNone(rerun_failed_ci.tested_merge_line(self.repo.later, None))
+        self.assertIsNone(rerun_failed_ci.tested_merge_line(self.repo.later, self.repo.root))
+
+
 class GhaMergeParentsLineTest(unittest.TestCase):
     """Tests for gha_merge_parents_line, gha_commit_job_outcome, and gha_commit_runs."""
 
@@ -11937,6 +11967,16 @@ Execution failed for task ':typecheck'.
             "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20)\n"
             + self.FORK_POINT_LINE.replace("OUTCOME", "failed the same way")
         )
+
+    def test_tested_merge(self) -> None:
+        """Only the GitHub Actions job of a "pull_request" run has a line about the merge."""
+        self.serve_main(("succeeded", ""))
+        self.serve_fork_point("16" * 20)
+        line = "    the job tested a merge of 6a6a6a6a6 into 161616161\n"
+        self.assertEqual(sum(line in output for output in self.outputs().values()), 1)
+        self.server.gh["repos/org/repo/actions/runs/100"]["event"] = "push"
+        for output in self.outputs().values():
+            self.assertNotIn("tested a merge", output)
 
     def test_success_at_fork_point(self) -> None:
         """A success at the fork point shows that a later commit made the job fail."""
