@@ -1578,7 +1578,8 @@ merge_build_push() {
 ## the changes that the build makes to tracked files, and prints a notice
 ## that names those files and appends it to the summary.  If a pre-commit hook rejects the commit
 ## after changing files, commits the files as the hook left them, as
-## `commit_staged` describes.
+## `commit_staged` describes.  After the commit, prints a notice for each
+## comment that the formatter left ragged (see `review_split_comments`).
 ##
 ## Does not reformat, but prints a notice and appends it to the summary (see
 ## `append_summary`), and returns 0, if:
@@ -1665,6 +1666,7 @@ reformat_commit() {
     return 1
   fi
   echo "${SCRIPT_NAME}: reformatted $(pwd) in commit $(git rev-parse --short HEAD)" >&2
+  review_split_comments HEAD^ HEAD
 }
 
 ## Usage: reformat_note NOTE

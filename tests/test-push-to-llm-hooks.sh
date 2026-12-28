@@ -127,6 +127,23 @@ if ! grep -q 'the pre-merge-commit hook rejected the commit' "${STUB_PROMPT}"; t
   fail "agent fixes what the pre-merge-commit hook rejected: the instructions do not name the hook: $(cat "${STUB_PROMPT}")"
 fi
 
+## If a hook's formatter splits a line of a comment's paragraph, and the agent
+## fixes what the hook still rejects, git-push-to says where the split is.
+setup_hook_case clean-split clean
+printf '%s\n' '// A call retains what is known, unless the' '// constructor might not.' > "${main_dir}/A.java"
+git -C "${main_dir}" add A.java
+git -C "${main_dir}" commit -q -m "Add A.java"
+git -C "${main_dir}" push -q
+install_git_hook "${feature_dir}" pre-merge-commit \
+  "printf '%s\\n' '// A call retains what is known, unless' '// the' '// constructor might not.' > A.java" \
+  "${lint_hook}" 'git diff --quiet'
+push_to STUB_HOOK=fix good --llm
+check_fixed "agent fixes what a formatting hook rejected" 1
+case "${push_output}" in
+  *"A.java:2: the formatter split a comment line here"*) ;;
+  *) fail "agent fixes what a formatting hook rejected: no notice about the split comment: ${push_output}" ;;
+esac
+
 ## An agent that changes nothing leaves the merge in progress, and the entry
 ## in AGENT-TODO.md gives the hook's output and the command that continues
 ## the agent's session.
