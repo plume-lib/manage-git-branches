@@ -785,7 +785,10 @@ untracked_files_changed() {
 ## commit if a merge is in progress.  `--cleanup=whitespace` keeps every line
 ## of MESSAGE, whatever comment character the configuration names.  If a
 ## pre-commit hook rejects the commit, commits again if
-## `commit_staged_again`, given COMMAND, can.
+## `commit_staged_again`, given COMMAND, can.  Sets ${commit_staged_tree} to
+## the tree that the index held before a hook ran, as a hash, so that the
+## caller can report the comments that a hook's changes left ragged (see
+## `review_split_comments`).
 ##
 ## Returns 0 if a commit succeeded, and a nonzero status otherwise.
 commit_staged() {
@@ -892,8 +895,6 @@ hook_changes_state() {
 ## (see `hook_changes_state`).  If the hook changed no tracked file but
 ## created or deleted an untracked file, it prints such a notice too; if the
 ## hook changed nothing, it prints none.
-## If the commit succeeds, it also prints a notice for each comment that the
-## hook's changes left ragged (see `review_split_comments`).
 ## For each file that has unstaged changes afterward, as when the hook
 ## changed a file again when it ran again, it also prints a notice and
 ## appends it to the summary (see `review_unstaged_changes`).
@@ -1004,7 +1005,6 @@ commit_staged_again() {
     return 1
   fi
   review_unstaged_changes "${commit_again_hook}" "are not committed"
-  review_split_comments "${commit_again_tree}" HEAD
 }
 
 ## Usage: commit_rejected_merge MESSAGE
@@ -1015,7 +1015,9 @@ commit_staged_again() {
 ## requires that `commit_staged_before` recorded the state of the working
 ## tree before the merge.  Before committing, it runs the pre-merge-commit
 ## hook again, on the files as the hook left them; `git commit` then runs the
-## pre-commit hook, as for a merge whose conflicts were resolved.
+## pre-commit hook, as for a merge whose conflicts were resolved.  Sets
+## ${commit_rejected_tree} to the tree of the merge without any hook's
+## changes, as a hash, or to the empty string if it cannot be determined.
 ##
 ## Returns 0 if the commit succeeded, and a nonzero status otherwise.
 commit_rejected_merge() {
@@ -1034,7 +1036,9 @@ commit_rejected_merge() {
 ## `commit_rejected_merge` instead.  If a hook rejects the commit of the
 ## files that the index holds, and RESOLVER, an AI agent such as "claude", is
 ## not empty, the agent fixes what the hook rejected (see
-## `fix_rejected_commit`).  Returns 1, after printing a diagnostic, on
+## `fix_rejected_commit`).  After the commit, prints a notice for each comment
+## that the changes of the hooks and of that agent left ragged (see
+## `review_split_comments`).  Returns 1, after printing a diagnostic, on
 ## failure, and leaves the merge in progress, which it notes in
 ## AGENT-TODO.md, as `resolve_merge_conflicts` does.  The note gives the end
 ## of the hooks' output, if the agent ran.
@@ -1053,6 +1057,11 @@ commit_resolved_merge() {
   if ! "${commit_resolved_with}" "$4" && ! fix_rejected_merge "$@"; then
     return 1
   fi
+  if [ "${commit_resolved_with}" = commit_staged ]; then
+    review_split_comments "${commit_staged_tree}" HEAD
+  else
+    review_split_comments "${commit_rejected_tree}" HEAD
+  fi
   forget_conflicted_files
   # The entries of AGENT-TODO.md about the merge are out of date.
   prune_agent_todo 0
@@ -1064,9 +1073,7 @@ commit_resolved_merge() {
 ## the merge failed:  asks RESOLVER, an AI agent such as "claude", to fix
 ## what a hook rejected, if it is not empty and if ${commit_again_fixable}
 ## is 1 (see `commit_staged_again`), and then commits the merge (see
-## `fix_rejected_commit`).  If the commit succeeded, prints a notice for each
-## comment that the changes of the hooks and of RESOLVER left ragged (see
-## `review_split_comments`), and returns 0.  Otherwise
+## `fix_rejected_commit`).  Returns 0 if the commit succeeded.  Otherwise
 ## prints a diagnostic, notes the merge in progress in AGENT-TODO.md, with
 ## the end of the hooks' output if the agent ran, and returns 1.
 fix_rejected_merge() {
@@ -1088,11 +1095,7 @@ fix_rejected_merge() {
     "The script merged $3 into branch ${fix_merge_branch}, and the merge is in progress, with every change staged."
   fix_merge_status=$?
   case "${fix_merge_status}" in
-    0)
-      # The tree that the commit would have had if no hook had changed a file.
-      review_split_comments "${commit_again_tree}" HEAD
-      return 0
-      ;;
+    0) return 0 ;;
     2)
       # The agent changed git's configuration, so no git command runs, and
       # the note names the commit that MERGE_HEAD named before the agent ran.

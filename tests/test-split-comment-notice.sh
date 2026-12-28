@@ -142,6 +142,26 @@ if [ "$(git -C "${FEATURE_DIR}" log -1 --format=%s)" != "Reformat" ]; then
 fi
 check_notices "compile-project" B.java
 
+## A pre-commit hook rejected the "Reformat" commit after it split another
+## comment.  Each split, by `compile-project --format` or by the hook, yields
+## one notice.
+printf '%s\n' '// Is known, unless the' '// constructor might not.' > "${FEATURE_DIR}/E.java"
+git -C "${FEATURE_DIR}" add E.java
+git -C "${FEATURE_DIR}" commit -q -m "Add E.java"
+install_git_hook "${FEATURE_DIR}" pre-commit \
+  "printf '%s\\n' '// Is known, unless' '// the' '// constructor might not.' > E.java" 'git diff --quiet'
+push_file F.java
+if [ "$(git -C "${FEATURE_DIR}" log -1 --format=%s)" != "Reformat" ]; then
+  fail "hook and compile-project: the last commit is not \"Reformat\": $(git -C "${FEATURE_DIR}" log --oneline -3)"
+fi
+reformat_expected="$(for reformat_place in E.java:2 F.java:2 F.java:7 F.java:9; do
+  echo "in ${FEATURE_DIR}: ${reformat_place}: ${NOTICE}"
+done)"
+reformat_actual="$(grep -F "the formatter split" "${WORK_DIR}/summary" | sort)"
+if [ "${reformat_actual}" != "${reformat_expected}" ]; then
+  fail "hook and compile-project: wrong notices: ${reformat_actual}; errors: $(cat "${WORK_DIR}/errors")"
+fi
+
 ## A hook ran the formatter, and rejected the commit of the merge.
 # shellcheck disable=SC2016 # The hook expands ${f}.
 install_git_hook "${FEATURE_DIR}" pre-merge-commit \
