@@ -683,6 +683,39 @@ for signed_commit in HEAD HEAD^; do
   fi
 done
 
+## If git-push-to cannot read the parents or the message of the merge, it
+## keeps the merge, which then contains the hook's changes.
+real_git="$(command -v git)"
+for unreadable in parents message; do
+  setup_clean_case "pre-merge-commit-reformats-no-${unreadable}"
+  install_git_hook "${feature_dir}" pre-merge-commit "${lowercase_hook}"
+  # Each value is a `case` pattern that matches the arguments of the `git`
+  # command that fails.
+  case "${unreadable}" in
+    parents) failing_arguments='"rev-parse "*"^@"' ;;
+    message) failing_arguments='"cat-file commit "*' ;;
+  esac
+  mkdir "${case_dir}/bin"
+  cat > "${case_dir}/bin/git" << END
+#!/bin/sh
+case "\$*" in
+  ${failing_arguments}) exit 127 ;;
+esac
+exec "${real_git}" "\$@"
+END
+  chmod +x "${case_dir}/bin/git"
+  original_path="${PATH}"
+  PATH="${case_dir}/bin:${PATH}"
+  push_to
+  PATH="${original_path}"
+  check_resolved "a merge whose ${unreadable} cannot be read" "Merge branch 'main' into feature" \
+    one two three four five six same seven-main same2 eight nine
+  case "${push_output}" in
+    *"cannot commit the pre-merge-commit hook's changes separately"*) ;;
+    *) fail "a merge whose ${unreadable} cannot be read: no diagnostic: ${push_output}" ;;
+  esac
+done
+
 ## A pre-merge-commit hook that rejects the files as it left them stops
 ## git-push-to.
 setup_clean_case pre-merge-commit-always-fails

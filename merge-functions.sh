@@ -866,13 +866,19 @@ split_merge_commit() {
   else
     split_merge_sign=''
   fi
+  # `git commit-tree` succeeds even if it receives no parents or an empty
+  # message, so this function checks the status of each command that reads them.
+  split_merge_parents="$(git rev-parse "${split_merge_old}^@")" || split_merge_parents=''
   set --
-  for split_merge_parent in $(git rev-parse 'HEAD^@'); do
+  for split_merge_parent in ${split_merge_parents}; do
     set -- "$@" -p "${split_merge_parent}"
   done
   # The first empty line of a commit object ends its header.
-  if split_merge_new="$(git cat-file commit "${split_merge_old}" | sed -e '1,/^$/d' \
-    | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} "$@" "${split_merge_tree}")" \
+  if [ -n "${split_merge_parents}" ] \
+    && split_merge_object="$(git cat-file commit "${split_merge_old}")" \
+    && split_merge_message="$(printf '%s\n' "${split_merge_object}" | sed -e '1,/^$/d')" \
+    && split_merge_new="$(printf '%s\n' "${split_merge_message}" \
+      | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} "$@" "${split_merge_tree}")" \
     && split_merge_new="$(printf '%s\n' "Apply the changes of the ${split_merge_hook} hook" \
       | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} -p "${split_merge_new}" "${split_merge_old}^{tree}")" \
     && git update-ref -m "commit: apply the changes of the ${split_merge_hook} hook" \
