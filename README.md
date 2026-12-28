@@ -849,6 +849,12 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
+  If a GitHub Actions run for a "pull_request" event tested a merge of the
+  pull request's head into a base commit that the head does not contain, a
+  line names both commits, as in "    the job tested a merge of 6e832058b
+  into 44657ecb1, a base commit that 6e832058b does not contain", because a
+  change to the base branch can then cause the failure, and because a job
+  that tests the head itself, as on CircleCI, can fail differently.
   If a job failed because Gradle did not find an artifact, then the job's
   line names the artifact, as in "; Gradle did not find
   org.plumelib:plume-util:2.1.0-SNAPSHOT".
