@@ -4907,6 +4907,18 @@ class CircleciTest(RerunTestCase):
         self.server.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {"vcs": {"revision": "e" * 40}}
         output = self.assert_reruns([], url)
         self.assertNotIn("cannot read the earlier results", output)
+        # The result of job needed_b requires a pipeline that cannot be read.
+        self.serve_earlier_pipelines(
+            [("needed_a", "success", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "success", ""), ("needed_b", "success", "")],
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(11)}/job"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "    succeeded in an earlier pipeline (commit 101010101, 2025-12-20): needed_a\n"
+            "    cannot read the earlier results of the jobs that did not run: ",
+            output,
+        )
 
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""

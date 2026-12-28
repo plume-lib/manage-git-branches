@@ -10788,8 +10788,10 @@ def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]
     circleci_latest_result defines it.  It is not necessarily the job's most recent result,
     because this does not read a workflow that was later rerun in the same pipeline.
 
-    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, except that
-    if only the log of a failed job cannot be read, the line omits the error.
+    If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, after
+    yielding the lines about the jobs of `jobs` that precede the first job whose latest result
+    cannot be read.  As an exception, if only the log of a failed job cannot be read, the line
+    omits the error.
 
     Args:
         workflow_json: a workflow, as for circleci_default_branch_job_results, but also
@@ -10824,8 +10826,14 @@ def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]
     ]
     # Maps each result that is a success to the names of the jobs that have it.
     succeeded: dict[BranchJobResult, list[str]] = {}
+    error: Exception | None = None
     for job in jobs:
-        latest = circleci_latest_result(workflow_json, earlier, job)
+        try:
+            latest = circleci_latest_result(workflow_json, earlier, job)
+        except request_util.REQUEST_ERRORS as e:
+            # Raise the exception only after yielding the successes that are already known.
+            error = e
+            break
         if latest is None:
             continue
         result = latest.result
@@ -10835,6 +10843,8 @@ def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]
             yield f"{job} {result.outcome} in an earlier pipeline{result.details()}{latest.error}"
     for result, names in succeeded.items():
         yield f"succeeded in an earlier pipeline{result.details()}: {', '.join(names)}"
+    if error is not None:
+        raise error
 
 
 def circleci_earlier_runs(
