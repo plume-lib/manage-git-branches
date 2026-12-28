@@ -234,6 +234,47 @@ git -C "${fork}" reset -q --hard "${before}"
 git -C "${fork}" pull -q --ff-only
 rm -f "${fork}/AGENT-TODO.md"
 
+# Nor is a commit of a hook's changes to a merge, which has the trailer that
+# `split_merge_commit` writes, whether the current branch or its upstream
+# branch has the commit.
+before="$(git -C "${fork}" rev-parse HEAD)"
+for hook_side in local remote; do
+  git -C "${parallel}" pull -q --ff-only
+  git -C "${parallel}" switch -q -c "side-${hook_side}"
+  commit_file "${parallel}" "side-${hook_side}.txt" 'side'
+  git -C "${parallel}" push -q origin "side-${hook_side}"
+  git -C "${parallel}" switch -q feature
+  case "${hook_side}" in
+    local)
+      hook_dir="${fork}"
+      other_dir="${parallel}"
+      ;;
+    remote)
+      hook_dir="${parallel}"
+      other_dir="${fork}"
+      ;;
+  esac
+  git -C "${hook_dir}" fetch -q origin "side-${hook_side}"
+  git -C "${hook_dir}" merge -q --no-ff --no-edit FETCH_HEAD
+  printf 'reformatted\n' > "${hook_dir}/c.txt"
+  git -C "${hook_dir}" commit -q -a -m "Apply the changes of the pre-commit hook" \
+    -m "Merge-hook-changes: pre-commit"
+  commit_file "${other_dir}" c.txt "work, ${hook_side} hook"
+  git -C "${parallel}" push -q origin feature
+  if pull_upstream_nocompile "${fork}" --no-llm; then
+    fail "${hook_side} hook commit: succeeded"
+  elif grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
+    fail "${hook_side} hook commit: reported parallel work: $(cat "${testdir}/errors")"
+  elif ! git -C "${fork}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
+    fail "${hook_side} hook commit: did not pull: $(cat "${testdir}/errors")"
+  fi
+  git -C "${fork}" merge --abort
+  git -C "${fork}" reset -q --hard "${before}"
+  git -C "${fork}" pull -q --ff-only
+  before="$(git -C "${fork}" rev-parse HEAD)"
+  rm -f "${fork}/AGENT-TODO.md"
+done
+
 # With `merge.log` set, the merge message has the commit summaries that
 # `git merge` writes, but not the comment lines, such as "# By AUTHOR", that
 # `git fmt-merge-msg` adds when someone other than the user wrote a commit.

@@ -264,6 +264,30 @@ if [ "$(git -C "${PART1}" rev-parse HEAD)" != "${part1_head}" ] \
   fail "git-rebase-to --squash rewrote branches that were already squashed"
 fi
 
+## The squashed commit has the changes that a hook made to the merge of main,
+## but its message does not mention them.
+part1_message="$(git -C "${PART1}" log -1 --format=%B)"
+commit_and_push_file "${MAIN}" main.txt "main d" "main commit d"
+install_git_hook "${PART1}" pre-merge-commit \
+  'if grep -q "MAIN D" main.txt; then exit 0; fi' \
+  'echo "MAIN D" > main.txt' \
+  'exit 1'
+"${COMMANDS_DIR}/git-rebase-to" --squash "${MAIN}" "${PART1}" 2> "${WORK_DIR}/err.txt" \
+  || fail "with a hook that changes the merge, --squash failed: $(cat "${WORK_DIR}/err.txt")"
+rm -f "${PART1}/.git/hooks/pre-merge-commit"
+grep -q "committed the pre-merge-commit hook's changes separately" "${WORK_DIR}/err.txt" \
+  || fail "the hook's changes were not committed separately: $(cat "${WORK_DIR}/err.txt")"
+check_linear "${PART1}" "${MAIN}"
+if [ "$(cat "${PART1}/main.txt")" != "MAIN D" ]; then
+  fail "--squash lost the hook's changes"
+fi
+squash_message="$(git -C "${PART1}" log -1 --format=%B)"
+if [ "${squash_message}" != "${part1_message}" ]; then
+  fail "with a hook that changes the merge, the squashed commit has the message: ${squash_message}"
+fi
+# The later tests change main.txt on main, so undo the hook's change.
+commit_and_push_file "${PART1}" main.txt "main d" "Undo the hook's change"
+
 ## Each push, and each force-push, sends only the directory's own branch.
 ## When `push.default` is "matching", a plain `git push` in part1's clone
 ## would also push the clone's branch main, which has a commit that the remote
