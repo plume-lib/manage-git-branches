@@ -4840,13 +4840,39 @@ class CircleciTest(RerunTestCase):
         self.assertIn(
             "  Not run, because first did not succeed: needed_a, needed_b\n"
             "    needed_a failed in an earlier pipeline (commit 121212121, 2025-12-18); error:"
-            f" {error}\n",
+            f" {error}\n"
+            "    succeeded in an earlier pipeline (commit 121212121, 2025-12-18): needed_b\n",
             output,
         )
         # The latest result of job needed_b is a success.
         self.assertNotIn("needed_b failed", output)
         # The results of both jobs are known, so earlier pipelines are not read.
         self.assertNotIn(f"GET {CIRCLECI}/v2/pipeline/pipe-13/workflow", self.server.http_requests)
+
+    def test_not_run_last_succeeded(self) -> None:
+        """Jobs that did not run, but that succeeded at the same earlier commit, share a line."""
+        url = f"https://app.circleci.com/workflow/{uuid(3)}"
+        header = "  Not run, because first did not succeed: needed_a, needed_b\n"
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "success", ""), ("needed_b", "success", "")],
+        )
+        self.assertIn(
+            f"{header}    succeeded in an earlier pipeline (commit 111111111, 2025-12-19):"
+            " needed_a, needed_b\n",
+            self.assert_reruns([], url),
+        )
+        # The latest successes of the jobs are at different commits.
+        self.serve_earlier_pipelines(
+            [("needed_a", "not_run", ""), ("needed_b", "success", "")],
+            [("needed_a", "success", ""), ("needed_b", "success", "")],
+        )
+        self.assertIn(
+            f"{header}"
+            "    succeeded in an earlier pipeline (commit 111111111, 2025-12-19): needed_a\n"
+            "    succeeded in an earlier pipeline (commit 101010101, 2025-12-20): needed_b\n",
+            self.assert_reruns([], url),
+        )
 
     def test_not_run_last_failed_transiently(self) -> None:
         """A transient failure of a job that did not run is ignored, but a timeout is not."""
@@ -4881,6 +4907,18 @@ class CircleciTest(RerunTestCase):
         self.server.urls[f"{CIRCLECI}/v2/pipeline/pipe-3"] = {"vcs": {"revision": "e" * 40}}
         output = self.assert_reruns([], url)
         self.assertNotIn("cannot read the earlier results", output)
+        # The result of job needed_b requires a pipeline that cannot be read.
+        self.serve_earlier_pipelines(
+            [("needed_a", "success", ""), ("needed_b", "not_run", "")],
+            [("needed_a", "success", ""), ("needed_b", "success", "")],
+        )
+        del self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(11)}/job"]
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            "    succeeded in an earlier pipeline (commit 101010101, 2025-12-20): needed_a\n"
+            "    cannot read the earlier results of the jobs that did not run: ",
+            output,
+        )
 
     def test_in_progress_not_transient(self) -> None:
         """The completed jobs of a workflow that is in progress are examined, but not rerun."""

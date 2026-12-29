@@ -879,7 +879,10 @@ The commands are:
   tested branch is a failure, a line says so, as in "    plume_lib_jdk25 failed
   in an earlier pipeline (commit f123fec00, 2026-12-22); error:
   src/A.java:12: error: cannot find symbol", because a fix of the failed jobs
-  would reveal that failure.
+  would reveal that failure.  If that latest result is a success, a line names
+  the commit, as in "    succeeded in an earlier pipeline (commit 84328a565,
+  2026-12-25): systemTest-jdk11, systemTest-jdk17", so that a reader can tell
+  which later commits those jobs might not have tested.
   If one of a pull request's own commits that change the file of the job's
   error undid an earlier such commit's change, a line says so, as in
   "    commit b432cc3ef3 (Widen a parameter) undid the change of commit
