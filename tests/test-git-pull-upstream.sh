@@ -234,7 +234,7 @@ git -C "${fork}" reset -q --hard "${before}"
 git -C "${fork}" pull -q --ff-only
 rm -f "${fork}/AGENT-TODO.md"
 
-# Nor is a commit of a hook's changes to a merge, which has the trailer that
+# Nor is a commit of a hook's changes to a merge, which has the subject that
 # `split_merge_commit` writes, whether the current branch or its upstream
 # branch has the commit.
 before="$(git -C "${fork}" rev-parse HEAD)"
@@ -257,8 +257,7 @@ for hook_side in local remote; do
   git -C "${hook_dir}" fetch -q origin "side-${hook_side}"
   git -C "${hook_dir}" merge -q --no-ff --no-edit FETCH_HEAD
   printf 'reformatted\n' > "${hook_dir}/c.txt"
-  git -C "${hook_dir}" commit -q -a -m "Apply the changes of the pre-commit hook" \
-    -m "Merge-hook-changes: pre-commit"
+  git -C "${hook_dir}" commit -q -a -m "Apply the changes of the pre-commit hook"
   commit_file "${other_dir}" c.txt "work, ${hook_side} hook"
   git -C "${parallel}" push -q origin feature
   if pull_upstream_nocompile "${fork}" --no-llm; then
@@ -269,6 +268,35 @@ for hook_side in local remote; do
     fail "${hook_side} hook commit: did not pull: $(cat "${testdir}/errors")"
   fi
   git -C "${fork}" merge --abort
+  git -C "${fork}" reset -q --hard "${before}"
+  git -C "${fork}" pull -q --ff-only
+  before="$(git -C "${fork}" rev-parse HEAD)"
+  rm -f "${fork}/AGENT-TODO.md"
+done
+
+# But a commit whose message quotes the message of such a commit is the
+# branch's own, as when GitHub squashed a pull request that contained one.
+# So is a commit that has the subject of such a commit but whose parent is
+# not a merge.
+for own_message in 'Fix c.txt (#12)
+
+* Fix c.txt
+
+* Apply the changes of the pre-commit hook
+
+Apply the changes of the pre-commit hook' \
+  'Apply the changes of the pre-commit hook'; do
+  git -C "${parallel}" pull -q --ff-only
+  printf 'work in: %s\n' "${own_message}" > "${parallel}/c.txt"
+  git -C "${parallel}" commit -q -a -m "${own_message}"
+  git -C "${parallel}" push -q origin feature
+  commit_file "${fork}" c.txt 'local work'
+  if pull_upstream_nocompile "${fork}" --no-llm; then
+    fail "own commit \"${own_message}\": succeeded"
+  elif ! grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
+    fail "own commit \"${own_message}\": did not report parallel work: $(cat "${testdir}/errors")"
+  fi
+  git -C "${fork}" merge --abort 2> /dev/null || true
   git -C "${fork}" reset -q --hard "${before}"
   git -C "${fork}" pull -q --ff-only
   before="$(git -C "${fork}" rev-parse HEAD)"

@@ -624,10 +624,11 @@ refuse_conflicting_parallel_work() {
     || ! rcpw_fetched="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')"; then
     return 0
   fi
-  rcpw_local="$(git rev-list --count --first-parent --no-merges \
-    --basic-regexp --invert-grep --grep="${hook_commit_regexp}" HEAD "^${rcpw_fetched}" ${1:+"^$1"})" || return 0
-  rcpw_remote_only="$(git rev-list --count --first-parent --no-merges \
-    --basic-regexp --invert-grep --grep="${hook_commit_regexp}" "${rcpw_fetched}" ^HEAD ${1:+"^$1"})" || return 0
+  rcpw_local="$(own_commits --first-parent HEAD "^${rcpw_fetched}" ${1:+"^$1"})" || return 0
+  rcpw_remote_only="$(own_commits --first-parent "${rcpw_fetched}" ^HEAD ${1:+"^$1"})" || return 0
+  # Convert each list of commits to its length.
+  rcpw_local="$(printf '%s' "${rcpw_local}" | awk 'END { print NR }')"
+  rcpw_remote_only="$(printf '%s' "${rcpw_remote_only}" | awk 'END { print NR }')"
   rcpw_status=1
   # shellcheck disable=SC2154 # `merge_conflicts` sets the variable.
   if [ "${rcpw_local}" -gt 0 ] && [ "${rcpw_remote_only}" -gt 0 ] \
@@ -859,21 +860,48 @@ hook_changes_state() {
   fi
 }
 
-## The key of the trailer that `split_merge_commit` writes in the message of a
-## commit of a hook's changes to a merge.  The trailer's value is the name of
-## the hook, as in "Merge-hook-changes: pre-commit".
-hook_commit_trailer=Merge-hook-changes
+## Matches, as a basic regular expression, the whole subject that
+## `split_merge_commit` writes for a commit of a hook's changes to a merge, such
+## as "Apply the changes of the pre-commit hook".  Compare it only to the
+## subject of a commit, not to every line of the message as `git log --grep`
+## does, because the body of another commit's message can quote such a subject,
+## as when GitHub squashes a pull request.
+hook_commit_regexp='Apply the changes of the [a-z-]* hook'
 
-## Matches, as a basic regular expression, the start of a line that is the
-## trailer that ${hook_commit_trailer} describes.
-hook_commit_regexp="^${hook_commit_trailer}: "
+## Usage: hook_commits LOG_ARGUMENT...
+## Prints a line "PARENT COMMIT", such as "1a2b3c4... 5d6e7f8..." but with full
+## hashes, for each commit that `git log --no-merges LOG_ARGUMENT...` lists and
+## whose subject is that of a commit of a hook's changes to a merge (see
+## `split_merge_commit`).  Returns 1 if git fails.
+hook_commits() {
+  hook_commits_log="$(git log --no-show-signature --no-merges --format='%P %H %s' "$@")" || return 1
+  printf '%s\n' "${hook_commits_log}" \
+    | sed -n -e "s/^\([0-9a-f]* [0-9a-f]*\) ${hook_commit_regexp}\$/\1/p"
+}
+
+## Usage: own_commits LOG_ARGUMENT...
+## Prints the full hash, one per line, of each commit that
+## `git log --no-merges LOG_ARGUMENT...` lists, other than each commit of a
+## hook's changes to a merge (see `is_hook_commit`).  Returns 1 if git fails.
+own_commits() {
+  own_commits_log="$(git log --no-show-signature --no-merges --format='%H %s' "$@")" || return 1
+  # Call `is_hook_commit`, which runs several processes, only for a commit
+  # whose subject matches.
+  for own_commits_hook in $(printf '%s\n' "${own_commits_log}" \
+    | sed -n -e "s/^\([0-9a-f]*\) ${hook_commit_regexp}\$/\1/p"); do
+    if is_hook_commit "${own_commits_hook}"; then
+      own_commits_log="$(printf '%s\n' "${own_commits_log}" | sed -e "/^${own_commits_hook} /d")"
+    fi
+  done
+  printf '%s\n' "${own_commits_log}" | sed -e '/^$/d' -e 's/ .*//'
+}
 
 ## Usage: is_hook_commit COMMIT
 ## Returns 0 if COMMIT contains a hook's changes to the merge that is its
 ## parent, as a commit that `split_merge_commit` made does, and a nonzero
 ## status otherwise, as when a rebase replayed COMMIT without the merge.
 is_hook_commit() {
-  git log -1 --format=%B "$1" | grep -q -e "${hook_commit_regexp}" \
+  git log -1 --format=%s "$1" | grep -q -x -e "${hook_commit_regexp}" \
     && git rev-parse --verify --quiet "$1^1^2" > /dev/null
 }
 
@@ -881,14 +909,15 @@ is_hook_commit() {
 ## If HEAD, in the current directory, is a merge commit whose tree is not
 ## TREE, replaces it by two commits:  a merge of the same parents with the
 ## same message but with the tree TREE, and then a commit of the rest of the
-## changes, whose message says that they are those of the hook HOOK, such as
-## "pre-commit", and has a trailer that distinguishes that commit from the
-## branch's own work (see ${hook_commit_trailer}).  So a reader can see what
-## the hook changed, which `git show` of a single merge commit would mix with
-## the merge's resolution of conflicts.  HEAD must be a commit that the caller just made and that nothing
-## has pushed, of the files as the hook left them.  TREE is the tree that the
-## merge had before the hook changed it, as a hash.  Neither the index nor the
-## working tree changes, because the second commit has the tree that HEAD had.
+## changes, whose subject says that they are those of the hook HOOK, such as
+## "pre-commit".  That subject distinguishes the commit from the branch's own
+## work (see ${hook_commit_regexp}).  So a reader can see what the hook changed,
+## which `git show` of a single merge commit would mix with the merge's
+## resolution of conflicts.  HEAD must be a commit that the caller just made and
+## that nothing has pushed, of the files as the hook left them.  TREE is the
+## tree that the merge had before the hook changed it, as a hash.  Neither the
+## index nor the working tree changes, because the second commit has the tree
+## that HEAD had.
 ## No hook runs:  the hooks accepted the tree of the second commit when the
 ## caller committed it.  The commits are signed if `commit.gpgSign` is true.
 ## If the commits cannot be made, prints a notice and leaves HEAD unchanged.
@@ -919,8 +948,7 @@ split_merge_commit() {
     && split_merge_message="$(printf '%s\n' "${split_merge_object}" | sed -e '1,/^$/d')" \
     && split_merge_new="$(printf '%s\n' "${split_merge_message}" \
       | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} "$@" "${split_merge_tree}")" \
-    && split_merge_new="$(printf '%s\n\n%s\n' "Apply the changes of the ${split_merge_hook} hook" \
-      "${hook_commit_trailer}: ${split_merge_hook}" \
+    && split_merge_new="$(printf '%s\n' "Apply the changes of the ${split_merge_hook} hook" \
       | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} -p "${split_merge_new}" "${split_merge_old}^{tree}")" \
     && git update-ref -m "commit: apply the changes of the ${split_merge_hook} hook" \
       HEAD "${split_merge_new}" "${split_merge_old}"; then
