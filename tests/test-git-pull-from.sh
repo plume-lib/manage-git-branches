@@ -62,7 +62,8 @@ date > "${workdir}/from/change.txt"
 git -C "${workdir}/from" add change.txt
 git -C "${workdir}/from" commit -q -m "a change"
 
-if ! (cd "${workdir}/to" && "${REPO_DIR}/git-pull-from" --nocompile "${workdir}/from"); then
+if ! (cd "${workdir}/to" \
+  && GIT_TRACE="${workdir}/trace" "${REPO_DIR}/git-pull-from" --nocompile "${workdir}/from"); then
   fail "git-pull-from --nocompile failed"
 fi
 if [ ! -f "${workdir}/to/change.txt" ]; then
@@ -85,15 +86,11 @@ if [ "${subject}" != "Merge branch 'main'" ]; then
 fi
 
 # `git-push-to` fetches the other repository by a pathname relative to this
-# one.  FETCH_HEAD is where git records the pathname that it fetched from.
-fetch_head="$(cat "${workdir}/to/.git/FETCH_HEAD")"
-case "${fetch_head}" in
-  *"${workdir}"*) fail "git-push-to fetched from an absolute pathname: ${fetch_head}" ;;
-esac
-case "${fetch_head}" in
-  *../from*) ;;
-  *) fail "git-push-to did not fetch from ../from: ${fetch_head}" ;;
-esac
+# one.  The later pull of this repository overwrites FETCH_HEAD, so look at
+# the trace of the git commands.
+if ! grep -q -F -e 'git fetch -q -- ../from refs/heads/main' "${workdir}/trace"; then
+  fail "git-push-to did not fetch from ../from: $(grep -F -e ' fetch ' "${workdir}/trace")"
+fi
 
 # `git-pull-from` requires the current directory to be the top level of a
 # working tree.  A subdirectory of a working tree is in a git repository, so

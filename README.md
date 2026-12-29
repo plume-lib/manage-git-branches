@@ -191,7 +191,7 @@ The commands are:
 
   It locks each directory while it works there:  from when the chain reaches
   the directory until it has fetched the directory's branch into the next
-  directory, before the merge and the build there, or, with `--rebase`,
+  directory, before it pulls, merges, or builds there, or, with `--rebase`,
   until it has rebased the next directory's branch onto it, or, for the last
   directory, until the chain ends.  Before it pushes anything, it checks the
   lock of each directory that it pulls (every directory, except the first

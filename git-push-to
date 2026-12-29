@@ -171,14 +171,14 @@
 # reaches a directory, even one that it does not pull, this script locks the
 # directory, and holds the lock until the chain is done with the directory:
 # until it has fetched the directory's branch into the next directory, before
-# the merge and the build there, or, with "--rebase", until it has rebased
-# the next directory's branch onto it, or, for the last directory, until the
-# chain ends.  This script locks a directory that it does not pull because
-# another script could otherwise be merging there, or could have committed a
-# merge there that it has not built yet, and because this script can change
-# AGENT-TODO.md there and can abort a redundant merge there.  The chain still
-# fails partway if another script takes a directory's lock after the check;
-# a rerun resumes the chain.  `git-pull-upstream` locks its directory until
+# it pulls, merges, or builds there, or, with "--rebase", until it has
+# rebased the next directory's branch onto it, or, for the last directory,
+# until the chain ends.  This script locks a directory that it does not pull
+# because another script could otherwise be merging there, or could have
+# committed a merge there that it has not built yet, and because this script
+# can change AGENT-TODO.md there and can abort a redundant merge there.  The
+# chain still fails partway if another script takes a directory's lock after
+# the check; a rerun resumes the chain.  `git-pull-upstream` locks its directory until
 # it exits; `crreview-resolve-all` locks the directories of each of its
 # runs, until the run ends; and a script outside this package, such as
 # `fix-ci`, can lock a directory with `working-tree-lock`.  While another
@@ -952,6 +952,20 @@ git_push_to() {
     return 1
   fi
 
+  # Note: pwd=to_absolute
+  # Fetch before the work in TO_DIR, all of which uses only ${merge_head}, so
+  # that other scripts can work in FROM_DIR meanwhile.  That work can take a
+  # long time, as when an AI agent resolves the conflicts of a pull or when
+  # TO_DIR is built.  A rebase, however, reads FROM_DIR's branch again.
+  push_step="fetching the branch of ${from}"
+  if ! fetch_branch "${from_absolute}" "${from_branch}"; then
+    return 1
+  fi
+  merge_head="${fetched_head}"
+  if [ "${rebase}" -eq 0 ]; then
+    unlock_working_tree "${from_absolute}"
+  fi
+
   # TO_DIR is never the first directory of the chain.  A merge in progress in
   # the first directory makes `refuse_merge_in_progress` above, which
   # `pull_resolving` calls, fail, unless `settle_merge_in_progress` aborted
@@ -982,19 +996,6 @@ git_push_to() {
     return 1
   fi
   to_fetched="${pull_fetched}"
-
-  # Note: pwd=to_absolute
-  push_step="fetching the branch of ${from}"
-  if ! fetch_branch "${from_absolute}" "${from_branch}"; then
-    return 1
-  fi
-  merge_head="${fetched_head}"
-  # The merge and the build use only ${merge_head}, so other scripts can work
-  # in FROM_DIR during them, which can take a long time.  A rebase, however,
-  # reads FROM_DIR's branch again.
-  if [ "${rebase}" -eq 0 ]; then
-    unlock_working_tree "${from_absolute}"
-  fi
 
   # FROM_DIR and TO_DIR are clones of one project, so the merge should read
   # the way it does when two branches of one clone are merged:
