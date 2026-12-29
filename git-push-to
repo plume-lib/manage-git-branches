@@ -962,6 +962,16 @@ git_push_to() {
     return 1
   fi
   merge_head="${fetched_head}"
+  # `merge_build_push` uses these commits only if a build fails and there is
+  # an agent to fix it.  Find them now, although finding them can fetch,
+  # because once FROM_DIR is unlocked, another script can push FROM_DIR's
+  # merges, which would then seem to have been built, or can read a
+  # FETCH_HEAD that the fetch would overwrite.
+  from_built=''
+  if [ -n "${llm_agent}" ] && [ "${nocompile}" -eq 0 ] \
+    && [ -z "${MANAGE_GIT_BRANCHES_SKIP_COMPILE_PROJECT}" ]; then
+    from_built="$(built_commits "${from_absolute}")"
+  fi
   if [ "${rebase}" -eq 0 ]; then
     unlock_working_tree "${from_absolute}"
   fi
@@ -1019,7 +1029,7 @@ git_push_to() {
   # Note: pwd=to_absolute
   if ! merge_build_push "${merge_head}" "branch '${from_branch}' of ." \
     "${from_branch} of ${from_absolute}" "${nocompile}" "${noformat}" "${llm_agent}" \
-    "${to_fetched} ${from_fetched}" "${from_absolute}"; then
+    "${to_fetched} ${from_fetched} ${from_built}"; then
     push_step="${merge_build_push_step}"
     return 1
   fi
