@@ -605,11 +605,8 @@ has_unbuilt_merge() {
     return 1
   fi
   # Lines "MERGE COMMIT", for each commit of a hook's changes to a merge.
-  # `merge-functions.sh` sets ${hook_commit_regexp}.
-  # shellcheck disable=SC2086,SC2154 # the other variables are lists of commits
-  if ! merge_fix_hook_commits="$(git log --no-merges --format='%P %H' \
-    --basic-regexp --grep="${hook_commit_regexp}" \
-    HEAD --not ${merge_fix_remotes} ${merge_fix_built} --)"; then
+  # shellcheck disable=SC2086 # the variables are lists of commits
+  if ! merge_fix_hook_commits="$(hook_commits HEAD --not ${merge_fix_remotes} ${merge_fix_built} --)"; then
     echo "${SCRIPT_NAME}: cannot list the commits of hooks' changes in $(pwd), so no AI agent is asked to fix the build" >&2
     return 1
   fi

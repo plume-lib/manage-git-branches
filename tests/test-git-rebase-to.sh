@@ -272,7 +272,9 @@ part1_fix_message='Fix part1 (#12)
 
 * Fix part1
 
-* Apply the changes of the pre-commit hook'
+* Apply the changes of the pre-commit hook
+
+Apply the changes of the pre-commit hook'
 part1_message="$(printf '%s\n\n%s' "$(git -C "${PART1}" log -1 --format=%B)" "${part1_fix_message}")"
 commit_and_push_file "${PART1}" fix.txt "fix" "${part1_fix_message}"
 commit_and_push_file "${MAIN}" main.txt "main d" "main commit d"

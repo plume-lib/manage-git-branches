@@ -234,7 +234,7 @@ git -C "${fork}" reset -q --hard "${before}"
 git -C "${fork}" pull -q --ff-only
 rm -f "${fork}/AGENT-TODO.md"
 
-# Nor is a commit of a hook's changes to a merge, which has the message that
+# Nor is a commit of a hook's changes to a merge, which has the subject that
 # `split_merge_commit` writes, whether the current branch or its upstream
 # branch has the commit.
 before="$(git -C "${fork}" rev-parse HEAD)"
@@ -282,7 +282,9 @@ git -C "${parallel}" commit -q -a -m 'Fix c.txt (#12)
 
 * Fix c.txt
 
-* Apply the changes of the pre-commit hook'
+* Apply the changes of the pre-commit hook
+
+Apply the changes of the pre-commit hook'
 git -C "${parallel}" push -q origin feature
 commit_file "${fork}" c.txt 'local squashed'
 if pull_upstream_nocompile "${fork}" --no-llm; then
