@@ -129,10 +129,11 @@ The commands are:
   directory, it only pulls that directory.  A run of several chains that
   start with the same directory, such as a working copy of the upstream
   default branch, pulls it only once, so that every chain merges the same
-  commit of it, even if its remote changes during the run.  Otherwise, a
-  branch could get a newer upstream commit than a branch that it builds on,
-  and merging the latter into the former would later be a criss-cross merge,
-  which has several merge bases.  `git-push-to` itself,
+  commit of it, even if its remote changes during the run, unless a person or
+  another script changes the directory during the run.  If two chains merged
+  different commits of it, a branch could get a newer upstream commit than a
+  branch that it builds on, and merging the latter into the former would later
+  be a criss-cross merge, which has several merge bases.  `git-push-to` itself,
   `resolve-conflicts`, and the commands that `pr-status` prints pull each
   first directory before the first chain that starts with it, and run every
   chain with `--no-pull-first`.  None of them pulls a directory that an
