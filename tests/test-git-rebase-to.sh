@@ -265,8 +265,16 @@ if [ "$(git -C "${PART1}" rev-parse HEAD)" != "${part1_head}" ] \
 fi
 
 ## The squashed commit has the changes that a hook made to the merge of main,
-## but its message does not mention them.
-part1_message="$(git -C "${PART1}" log -1 --format=%B)"
+## but its message does not mention them.  Its message does include that of a
+## commit that quotes the message of a commit of a hook's changes, as when
+## GitHub squashed a pull request that contained one.
+part1_fix_message='Fix part1 (#12)
+
+* Fix part1
+
+* Apply the changes of the pre-commit hook'
+part1_message="$(printf '%s\n\n%s' "$(git -C "${PART1}" log -1 --format=%B)" "${part1_fix_message}")"
+commit_and_push_file "${PART1}" fix.txt "fix" "${part1_fix_message}"
 commit_and_push_file "${MAIN}" main.txt "main d" "main commit d"
 install_git_hook "${PART1}" pre-merge-commit \
   'if grep -q "MAIN D" main.txt; then exit 0; fi' \

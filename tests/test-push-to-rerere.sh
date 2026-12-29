@@ -138,9 +138,8 @@ push_to() {
 ## and with ${cfile} consisting of the LINEs, or else of ${default_resolution}.
 ## If ${hook_commit} is not empty, it is the name of a hook, such as
 ## "pre-commit"; then checks instead that the pushed commit is a child of the
-## merge, that its message says that it contains that hook's changes and has
-## the trailer that marks such a commit, and that
-## ${cfile} has those contents in the pushed commit.
+## merge, that its message says that it contains that hook's changes, and
+## that ${cfile} has those contents in the pushed commit.
 check_resolved() {
   check_description="$1"
   check_message="$2"
@@ -162,7 +161,7 @@ check_resolved() {
   check_final="${remote_head}"
   if [ -n "${hook_commit:-}" ]; then
     message="$(git -C "${remote}" log -1 --format=%B "${remote_head}")"
-    if [ "${message}" != "$(printf '%s\n\n%s' "Apply the changes of the ${hook_commit} hook" "Merge-hook-changes: ${hook_commit}")" ]; then
+    if [ "${message}" != "Apply the changes of the ${hook_commit} hook" ]; then
       fail "${check_description}: the hook's changes are not in a commit of their own: ${message}"
     fi
     if git -C "${remote}" rev-parse --verify --quiet "${remote_head}^2" > /dev/null; then

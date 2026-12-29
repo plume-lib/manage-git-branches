@@ -234,7 +234,7 @@ git -C "${fork}" reset -q --hard "${before}"
 git -C "${fork}" pull -q --ff-only
 rm -f "${fork}/AGENT-TODO.md"
 
-# Nor is a commit of a hook's changes to a merge, which has the trailer that
+# Nor is a commit of a hook's changes to a merge, which has the message that
 # `split_merge_commit` writes, whether the current branch or its upstream
 # branch has the commit.
 before="$(git -C "${fork}" rev-parse HEAD)"
@@ -257,8 +257,7 @@ for hook_side in local remote; do
   git -C "${hook_dir}" fetch -q origin "side-${hook_side}"
   git -C "${hook_dir}" merge -q --no-ff --no-edit FETCH_HEAD
   printf 'reformatted\n' > "${hook_dir}/c.txt"
-  git -C "${hook_dir}" commit -q -a -m "Apply the changes of the pre-commit hook" \
-    -m "Merge-hook-changes: pre-commit"
+  git -C "${hook_dir}" commit -q -a -m "Apply the changes of the pre-commit hook"
   commit_file "${other_dir}" c.txt "work, ${hook_side} hook"
   git -C "${parallel}" push -q origin feature
   if pull_upstream_nocompile "${fork}" --no-llm; then
@@ -274,6 +273,27 @@ for hook_side in local remote; do
   before="$(git -C "${fork}" rev-parse HEAD)"
   rm -f "${fork}/AGENT-TODO.md"
 done
+
+# But a commit whose message quotes the message of such a commit is the
+# branch's own, as when GitHub squashed a pull request that contained one.
+git -C "${parallel}" pull -q --ff-only
+printf 'squashed\n' > "${parallel}/c.txt"
+git -C "${parallel}" commit -q -a -m 'Fix c.txt (#12)
+
+* Fix c.txt
+
+* Apply the changes of the pre-commit hook'
+git -C "${parallel}" push -q origin feature
+commit_file "${fork}" c.txt 'local squashed'
+if pull_upstream_nocompile "${fork}" --no-llm; then
+  fail "squashed hook commit: succeeded"
+elif ! grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
+  fail "squashed hook commit: did not report parallel work: $(cat "${testdir}/errors")"
+fi
+git -C "${fork}" merge --abort 2> /dev/null || true
+git -C "${fork}" reset -q --hard "${before}"
+git -C "${fork}" pull -q --ff-only
+rm -f "${fork}/AGENT-TODO.md"
 
 # With `merge.log` set, the merge message has the commit summaries that
 # `git merge` writes, but not the comment lines, such as "# By AUTHOR", that

@@ -856,21 +856,19 @@ hook_changes_state() {
   fi
 }
 
-## The key of the trailer that `split_merge_commit` writes in the message of a
-## commit of a hook's changes to a merge.  The trailer's value is the name of
-## the hook, as in "Merge-hook-changes: pre-commit".
-hook_commit_trailer=Merge-hook-changes
-
-## Matches, as a basic regular expression, the start of a line that is the
-## trailer that ${hook_commit_trailer} describes.
-hook_commit_regexp="^${hook_commit_trailer}: "
+## Matches, as a basic regular expression, the message that
+## `split_merge_commit` writes for a commit of a hook's changes to a merge, such
+## as "Apply the changes of the pre-commit hook".  Does not match a line of a
+## list of commits, such as "* Apply the changes of the pre-commit hook", which
+## GitHub writes in the message of a squashed pull request.
+hook_commit_regexp='^Apply the changes of the [a-z-]* hook$'
 
 ## Usage: is_hook_commit COMMIT
 ## Returns 0 if COMMIT contains a hook's changes to the merge that is its
 ## parent, as a commit that `split_merge_commit` made does, and a nonzero
 ## status otherwise, as when a rebase replayed COMMIT without the merge.
 is_hook_commit() {
-  git log -1 --format=%B "$1" | grep -q -e "${hook_commit_regexp}" \
+  git log -1 --format=%s "$1" | grep -q -e "${hook_commit_regexp}" \
     && git rev-parse --verify --quiet "$1^1^2" > /dev/null
 }
 
@@ -879,13 +877,14 @@ is_hook_commit() {
 ## TREE, replaces it by two commits:  a merge of the same parents with the
 ## same message but with the tree TREE, and then a commit of the rest of the
 ## changes, whose message says that they are those of the hook HOOK, such as
-## "pre-commit", and has a trailer that distinguishes that commit from the
-## branch's own work (see ${hook_commit_trailer}).  So a reader can see what
-## the hook changed, which `git show` of a single merge commit would mix with
-## the merge's resolution of conflicts.  HEAD must be a commit that the caller just made and that nothing
-## has pushed, of the files as the hook left them.  TREE is the tree that the
-## merge had before the hook changed it, as a hash.  Neither the index nor the
-## working tree changes, because the second commit has the tree that HEAD had.
+## "pre-commit".  That message distinguishes the commit from the branch's own
+## work (see ${hook_commit_regexp}).  So a reader can see what the hook changed,
+## which `git show` of a single merge commit would mix with the merge's
+## resolution of conflicts.  HEAD must be a commit that the caller just made and
+## that nothing has pushed, of the files as the hook left them.  TREE is the
+## tree that the merge had before the hook changed it, as a hash.  Neither the
+## index nor the working tree changes, because the second commit has the tree
+## that HEAD had.
 ## No hook runs:  the hooks accepted the tree of the second commit when the
 ## caller committed it.  The commits are signed if `commit.gpgSign` is true.
 ## If the commits cannot be made, prints a notice and leaves HEAD unchanged.
@@ -916,8 +915,7 @@ split_merge_commit() {
     && split_merge_message="$(printf '%s\n' "${split_merge_object}" | sed -e '1,/^$/d')" \
     && split_merge_new="$(printf '%s\n' "${split_merge_message}" \
       | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} "$@" "${split_merge_tree}")" \
-    && split_merge_new="$(printf '%s\n\n%s\n' "Apply the changes of the ${split_merge_hook} hook" \
-      "${hook_commit_trailer}: ${split_merge_hook}" \
+    && split_merge_new="$(printf '%s\n' "Apply the changes of the ${split_merge_hook} hook" \
       | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} -p "${split_merge_new}" "${split_merge_old}^{tree}")" \
     && git update-ref -m "commit: apply the changes of the ${split_merge_hook} hook" \
       HEAD "${split_merge_new}" "${split_merge_old}"; then
