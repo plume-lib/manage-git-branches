@@ -611,6 +611,73 @@ if [ "${message}" != "Fix the build, which already failed at commit $(git -C "${
   fail "unpushed merge after a build that already failed: wrong message for the fix: ${message}"
 fi
 
+## The same is true when a pre-merge-commit hook reformatted the merge that
+## the second run made, so that a commit of the hook's changes follows the
+## merge.
+setup_case build-already-failed-hook build
+git -C "${main_dir}" reset -q --hard HEAD^
+git -C "${main_dir}" push -q --force
+echo "BROKEN" >> "${feature_dir}/other.txt"
+git -C "${feature_dir}" commit -q -a -m "Break the build and push"
+git -C "${feature_dir}" push -q
+broken_head="$(git -C "${feature_dir}" rev-parse HEAD)"
+feature_head="${broken_head}"
+push_to STUB_BUILD=fix good --llm
+check_not_pushed "reformatted merge after a build that already failed, first run"
+echo "main" > "${main_dir}/main.txt"
+git -C "${main_dir}" add main.txt
+git -C "${main_dir}" commit -q -m "Add main.txt"
+git -C "${main_dir}" push -q
+install_git_hook "${feature_dir}" pre-merge-commit \
+  'if grep -q MAIN main.txt; then exit 0; fi' \
+  'echo MAIN > main.txt' \
+  'exit 1'
+push_to STUB_BUILD=none good --llm
+check_not_pushed "reformatted merge after a build that already failed, second run"
+if [ "$(git -C "${feature_dir}" rev-parse HEAD^^1)" != "${broken_head}" ] \
+  || ! git -C "${feature_dir}" rev-parse --verify --quiet HEAD^^2 > /dev/null; then
+  fail "reformatted merge after a build that already failed: the second run left no merge of main before the hook's changes: $(git -C "${feature_dir}" log --oneline -3)"
+fi
+push_to STUB_BUILD=fix good --llm
+if [ "${push_status}" -ne 0 ]; then
+  fail "reformatted merge after a build that already failed: git-push-to failed: ${push_output}"
+fi
+if ! grep -q "the build of branch feature already failed at commit ${broken_head}, which no merge had broken" "${STUB_PROMPT}"; then
+  fail "reformatted merge after a build that already failed: the instructions do not say that the build already failed: $(cat "${STUB_PROMPT}")"
+fi
+
+## A pre-merge-commit hook's changes to a merge break the build.  The agent
+## is asked to fix it, and is told about the commit of the hook's changes,
+## even though the merge itself has the same files as feature, which already
+## contains a copy of main's commit.
+setup_case build-hook-breaks-merge build
+git -C "${main_dir}" reset -q --hard HEAD^
+echo "main" > "${main_dir}/main.txt"
+git -C "${main_dir}" add main.txt
+git -C "${main_dir}" commit -q -m "Add main.txt"
+git -C "${main_dir}" push -q --force
+echo "main" > "${feature_dir}/main.txt"
+git -C "${feature_dir}" add main.txt
+git -C "${feature_dir}" commit -q -m "Copy main.txt"
+git -C "${feature_dir}" push -q
+feature_head="$(git -C "${feature_dir}" rev-parse HEAD)"
+install_git_hook "${feature_dir}" pre-merge-commit \
+  'if grep -q BROKEN other.txt; then exit 0; fi' \
+  'echo BROKEN >> other.txt' \
+  'exit 1'
+push_to STUB_BUILD=fix good --llm
+if [ "${push_status}" -ne 0 ]; then
+  fail "hook that breaks the build of a merge: git-push-to failed: ${push_output}"
+fi
+if [ "$(git -C "${remote}" rev-parse refs/heads/feature^^^1)" != "${feature_head}" ] \
+  || [ "$(git -C "${remote}" rev-parse refs/heads/feature^^^2)" != "$(git -C "${main_dir}" rev-parse HEAD)" ]; then
+  fail "hook that breaks the build of a merge: the pushed commits are not a merge, the hook's changes, and a fix: $(git -C "${remote}" log --oneline -4 refs/heads/feature)"
+fi
+hook_commit="$(git -C "${remote}" rev-parse refs/heads/feature^)"
+if ! grep -q -F "Commit ${hook_commit} contains the changes that a git hook made to the merge." "${STUB_PROMPT}"; then
+  fail "hook that breaks the build of a merge: the instructions do not name the commit of the hook's changes: $(cat "${STUB_PROMPT}")"
+fi
+
 ## A merge that FROM_DIR's branch has but its remote lacks was not built, so
 ## the agent is asked to fix a build that it breaks, even when TO_DIR's
 ## branch fast-forwards to FROM_DIR's.  Main and feature are reset to the

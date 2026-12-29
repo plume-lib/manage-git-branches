@@ -593,9 +593,9 @@ merge_stops_at_conflicts() {
 ## resolve the conflicts.  Fetches the upstream branch first, into
 ## FETCH_HEAD.
 ##
-## A branch's own commits are the commits, other than merges, that are
-## reached by following only the first parent of each merge, other than a
-## commit of DEFAULT, the upstream repository's default branch, such as
+## A branch's own commits are the commits that are reached by following only
+## the first parent of each merge, other than a merge, a commit of a hook's
+## changes to a merge (see `split_merge_commit`), and a commit of DEFAULT, the upstream repository's default branch, such as
 ## "refs/remotes/upstream/master", if it is given.  So a commit that a merge
 ## of another branch brought in, as when `git-push-to` merges the branch of a
 ## prerequisite pull request, is not the branch's own.
@@ -624,8 +624,10 @@ refuse_conflicting_parallel_work() {
     || ! rcpw_fetched="$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')"; then
     return 0
   fi
-  rcpw_local="$(git rev-list --count --first-parent --no-merges HEAD "^${rcpw_fetched}" ${1:+"^$1"})" || return 0
-  rcpw_remote_only="$(git rev-list --count --first-parent --no-merges "${rcpw_fetched}" ^HEAD ${1:+"^$1"})" || return 0
+  rcpw_local="$(git rev-list --count --first-parent --no-merges \
+    --basic-regexp --invert-grep --grep="${hook_commit_regexp}" HEAD "^${rcpw_fetched}" ${1:+"^$1"})" || return 0
+  rcpw_remote_only="$(git rev-list --count --first-parent --no-merges \
+    --basic-regexp --invert-grep --grep="${hook_commit_regexp}" "${rcpw_fetched}" ^HEAD ${1:+"^$1"})" || return 0
   rcpw_status=1
   # shellcheck disable=SC2154 # `merge_conflicts` sets the variable.
   if [ "${rcpw_local}" -gt 0 ] && [ "${rcpw_remote_only}" -gt 0 ] \
@@ -854,6 +856,77 @@ hook_changes_state() {
   fi
 }
 
+## The key of the trailer that `split_merge_commit` writes in the message of a
+## commit of a hook's changes to a merge.  The trailer's value is the name of
+## the hook, as in "Merge-hook-changes: pre-commit".
+hook_commit_trailer=Merge-hook-changes
+
+## Matches, as a basic regular expression, the start of a line that is the
+## trailer that ${hook_commit_trailer} describes.
+hook_commit_regexp="^${hook_commit_trailer}: "
+
+## Usage: is_hook_commit COMMIT
+## Returns 0 if COMMIT contains a hook's changes to the merge that is its
+## parent, as a commit that `split_merge_commit` made does, and a nonzero
+## status otherwise, as when a rebase replayed COMMIT without the merge.
+is_hook_commit() {
+  git log -1 --format=%B "$1" | grep -q -e "${hook_commit_regexp}" \
+    && git rev-parse --verify --quiet "$1^1^2" > /dev/null
+}
+
+## Usage: split_merge_commit HOOK TREE
+## If HEAD, in the current directory, is a merge commit whose tree is not
+## TREE, replaces it by two commits:  a merge of the same parents with the
+## same message but with the tree TREE, and then a commit of the rest of the
+## changes, whose message says that they are those of the hook HOOK, such as
+## "pre-commit", and has a trailer that distinguishes that commit from the
+## branch's own work (see ${hook_commit_trailer}).  So a reader can see what
+## the hook changed, which `git show` of a single merge commit would mix with
+## the merge's resolution of conflicts.  HEAD must be a commit that the caller just made and that nothing
+## has pushed, of the files as the hook left them.  TREE is the tree that the
+## merge had before the hook changed it, as a hash.  Neither the index nor the
+## working tree changes, because the second commit has the tree that HEAD had.
+## No hook runs:  the hooks accepted the tree of the second commit when the
+## caller committed it.  The commits are signed if `commit.gpgSign` is true.
+## If the commits cannot be made, prints a notice and leaves HEAD unchanged.
+split_merge_commit() {
+  if ! split_merge_old="$(git rev-parse --verify --quiet HEAD)" \
+    || ! git rev-parse --verify --quiet 'HEAD^2' > /dev/null \
+    || [ "$(git rev-parse --verify --quiet 'HEAD^{tree}')" = "$2" ]; then
+    return 0
+  fi
+  split_merge_hook="$1"
+  split_merge_tree="$2"
+  # `git commit-tree` ignores `commit.gpgSign`.
+  if [ "$(git config --type=bool commit.gpgSign 2> /dev/null)" = true ]; then
+    split_merge_sign=-S
+  else
+    split_merge_sign=''
+  fi
+  # `git commit-tree` succeeds even if it receives no parents or an empty
+  # message, so this function checks the status of each command that reads them.
+  split_merge_parents="$(git rev-parse "${split_merge_old}^@")" || split_merge_parents=''
+  set --
+  for split_merge_parent in ${split_merge_parents}; do
+    set -- "$@" -p "${split_merge_parent}"
+  done
+  # The first empty line of a commit object ends its header.
+  if [ -n "${split_merge_parents}" ] \
+    && split_merge_object="$(git cat-file commit "${split_merge_old}")" \
+    && split_merge_message="$(printf '%s\n' "${split_merge_object}" | sed -e '1,/^$/d')" \
+    && split_merge_new="$(printf '%s\n' "${split_merge_message}" \
+      | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} "$@" "${split_merge_tree}")" \
+    && split_merge_new="$(printf '%s\n\n%s\n' "Apply the changes of the ${split_merge_hook} hook" \
+      "${hook_commit_trailer}: ${split_merge_hook}" \
+      | git commit-tree ${split_merge_sign:+"${split_merge_sign}"} -p "${split_merge_new}" "${split_merge_old}^{tree}")" \
+    && git update-ref -m "commit: apply the changes of the ${split_merge_hook} hook" \
+      HEAD "${split_merge_new}" "${split_merge_old}"; then
+    echo "${SCRIPT_NAME}: committed the ${split_merge_hook} hook's changes separately from the merge, in commit $(git rev-parse --short HEAD)" >&2
+  else
+    echo "${SCRIPT_NAME}: cannot commit the ${split_merge_hook} hook's changes separately; the merge commit $(git rev-parse --short "${split_merge_old}") includes them" >&2
+  fi
+}
+
 ## Usage: commit_staged_again HOOK MESSAGE TREE [COMMAND...]
 ## Commits again, with `git commit` and the message MESSAGE, in the current
 ## directory, the top level of a working tree, after the hook HOOK, such as
@@ -863,9 +936,11 @@ hook_changes_state() {
 ## hook that formats the whole project, such as one that runs
 ## `./gradlew spotlessApply`, can also change a file that the commit does not
 ## change, relative to HEAD, if that file was not formatted at HEAD; the
-## commit then includes the hook's changes to that file too.  If the commit
-## of the files as the hook left them succeeds, the hook accepted its
-## changes, so they need no review.
+## commit then includes the hook's changes to that file too.  If the commit is
+## a merge, this function then moves the hook's changes to a commit of their
+## own, which follows the merge (see `split_merge_commit`).  If the commit of
+## the files as the hook left them succeeds, the hook accepted its changes, so
+## they need no review.
 ## TREE is the tree that the rejected commit would have had, as a hash such
 ## as "4b825dc642cb6eb9a060e54bf8d69288fbee4904", or empty if it is not
 ## known.  This function stages the hook's changes only if
@@ -1003,6 +1078,7 @@ commit_staged_again() {
     review_unstaged_changes "${commit_again_hook}" "are not staged"
     return 1
   fi
+  split_merge_commit "${commit_again_hook}" "${commit_again_tree}"
   review_unstaged_changes "${commit_again_hook}" "are not committed"
   review_split_comments "${commit_again_tree}" HEAD
 }

@@ -136,6 +136,11 @@ push_to() {
 ## Checks that the command succeeded without reporting a problem merging, and
 ## pushed the merge of main into feature, with MERGE-MESSAGE as its message,
 ## and with ${cfile} consisting of the LINEs, or else of ${default_resolution}.
+## If ${hook_commit} is not empty, it is the name of a hook, such as
+## "pre-commit"; then checks instead that the pushed commit is a child of the
+## merge, that its message says that it contains that hook's changes and has
+## the trailer that marks such a commit, and that
+## ${cfile} has those contents in the pushed commit.
 check_resolved() {
   check_description="$1"
   check_message="$2"
@@ -154,12 +159,23 @@ check_resolved() {
   if [ "${remote_head}" != "$(git -C "${feature_dir}" rev-parse HEAD)" ]; then
     fail "${check_description}: the merge was not pushed"
   fi
+  check_final="${remote_head}"
+  if [ -n "${hook_commit:-}" ]; then
+    message="$(git -C "${remote}" log -1 --format=%B "${remote_head}")"
+    if [ "${message}" != "$(printf '%s\n\n%s' "Apply the changes of the ${hook_commit} hook" "Merge-hook-changes: ${hook_commit}")" ]; then
+      fail "${check_description}: the hook's changes are not in a commit of their own: ${message}"
+    fi
+    if git -C "${remote}" rev-parse --verify --quiet "${remote_head}^2" > /dev/null; then
+      fail "${check_description}: the commit of the hook's changes is a merge"
+    fi
+    remote_head="$(git -C "${remote}" rev-parse "${remote_head}^")"
+  fi
   if [ "$(git -C "${remote}" rev-parse "${remote_head}^1")" != "${feature_head}" ] \
     || [ "$(git -C "${remote}" rev-parse "${remote_head}^2")" != "$(git -C "${main_dir}" rev-parse HEAD)" ]; then
     fail "${check_description}: the pushed commit is not the merge of main into feature"
   fi
-  if [ "$(git -C "${remote}" show "${remote_head}:${cfile}")" != "$(printf '%s\n' "$@")" ]; then
-    fail "${check_description}: wrong merge result: $(git -C "${remote}" show "${remote_head}:${cfile}")"
+  if [ "$(git -C "${remote}" show "${check_final}:${cfile}")" != "$(printf '%s\n' "$@")" ]; then
+    fail "${check_description}: wrong merge result: $(git -C "${remote}" show "${check_final}:${cfile}")"
   fi
   message="$(git -C "${remote}" log -1 --format=%B "${remote_head}")"
   if [ "${message}" != "${check_message}" ]; then
@@ -423,15 +439,32 @@ hook_runs() {
   fi
 }
 
+## Usage: check_merge_content DESCRIPTION FILE LINE...
+## Checks that FILE consists of the LINEs in the merge whose child, the pushed
+## commit, contains a hook's changes, so that the merge has none of them.
+check_merge_content() {
+  cmc_description="$1"
+  cmc_file="$2"
+  shift 2
+  cmc_content="$(git -C "${remote}" show "refs/heads/feature^:${cmc_file}")"
+  if [ "${cmc_content}" != "$(printf '%s\n' "$@")" ]; then
+    fail "${cmc_description}: the merge has the hook's changes to ${cmc_file}: ${cmc_content}"
+  fi
+}
+
 ## A pre-commit hook that rejects the merge commit after reformatting the
-## merged file does not stop git-push-to, which commits the file as the hook
-## left it.
+## merged file does not stop git-push-to, which commits the merge and then, in
+## a commit of its own, the hook's changes.
 setup_case hook-reformats
 record_resolution false
 install_git_hook "${feature_dir}" pre-commit "${lowercase_hook}"
 push_to
+hook_commit=pre-commit
 check_resolved "a hook that reformats the merged file" "Merge branch 'main' into feature" \
   one two three four five six same seven-feature seven-main same2 eight nine
+hook_commit=''
+# shellcheck disable=SC2086 # Split the lines at spaces.
+check_merge_content "a hook that reformats the merged file" file.txt ${default_resolution}
 case "${push_output}" in
   *"the pre-commit hook changed file.txt"*) ;;
   *) fail "a hook that reformats the merged file: no diagnostic about the hook: ${push_output}" ;;
@@ -489,7 +522,10 @@ mv hook.tmp other.txt
 exit 1"
 summary="${case_dir}/summary.txt"
 push_to --summary "${summary}"
+hook_commit=pre-commit
 check_resolved "a hook that reformats another file" "Merge branch 'main' into feature"
+hook_commit=''
+check_merge_content "a hook that reformats another file" other.txt other
 if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != OTHER ]; then
   fail "a hook that reformats another file: the merge lacks the hook's change: $(git -C "${remote}" show refs/heads/feature:other.txt)"
 fi
@@ -562,7 +598,10 @@ install_git_hook "${feature_dir}" pre-commit 'echo hooked >> other.txt' \
   'exit 1'
 summary="${case_dir}/summary.txt"
 push_to --summary "${summary}"
+hook_commit=pre-commit
 check_resolved "a hook that changes another file again" "Merge branch 'main' into feature"
+hook_commit=''
+check_merge_content "a hook that changes another file again" other.txt other
 if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "$(printf '%s\n' other hooked)" ]; then
   fail "a hook that changes another file again: the merge lacks the hook's first change: $(git -C "${remote}" show refs/heads/feature:other.txt)"
 fi
@@ -608,13 +647,75 @@ setup_clean_case pre-merge-commit-reformats
 install_git_hook "${feature_dir}" pre-merge-commit "${lowercase_hook}"
 install_git_hook "${feature_dir}" pre-commit "${lowercase_hook}"
 push_to
+hook_commit=pre-merge-commit
 check_resolved "a pre-merge-commit hook that reformats the merged file" \
   "Merge branch 'main' into feature" \
   one two three four five six same seven-main same2 eight nine
+hook_commit=''
+check_merge_content "a pre-merge-commit hook that reformats the merged file" file.txt \
+  ONE two three four five six SAME SEVEN-main SAME2 eight nine
 case "${push_output}" in
   *"the pre-merge-commit hook changed file.txt"*) ;;
   *) fail "a pre-merge-commit hook that reformats the merged file: no diagnostic about the hook: ${push_output}" ;;
 esac
+
+## If `commit.gpgSign` is true, then both the merge and the commit of the
+## hook's changes are signed.
+setup_clean_case pre-merge-commit-reformats-signed
+install_git_hook "${feature_dir}" pre-merge-commit "${lowercase_hook}"
+# Signs nothing, but writes what git expects of `gpg`.
+cat > "${case_dir}/fake-gpg" << 'END'
+#!/bin/sh
+cat > /dev/null
+echo '[GNUPG:] SIG_CREATED ' >&2
+printf '%s\n' '-----BEGIN PGP SIGNATURE-----' '' 'fake' '-----END PGP SIGNATURE-----'
+END
+chmod +x "${case_dir}/fake-gpg"
+git -C "${feature_dir}" config gpg.program "${case_dir}/fake-gpg"
+git -C "${feature_dir}" config commit.gpgSign true
+push_to
+hook_commit=pre-merge-commit
+check_resolved "a hook that reformats a signed merge" "Merge branch 'main' into feature" \
+  one two three four five six same seven-main same2 eight nine
+hook_commit=''
+for signed_commit in HEAD HEAD^; do
+  if ! git -C "${feature_dir}" cat-file commit "${signed_commit}" | grep -q '^gpgsig'; then
+    fail "a hook that reformats a signed merge: ${signed_commit} is not signed"
+  fi
+done
+
+## If git-push-to cannot read the parents or the message of the merge, it
+## keeps the merge, which then contains the hook's changes.
+real_git="$(command -v git)"
+for unreadable in parents message; do
+  setup_clean_case "pre-merge-commit-reformats-no-${unreadable}"
+  install_git_hook "${feature_dir}" pre-merge-commit "${lowercase_hook}"
+  # Each value is a `case` pattern that matches the arguments of the `git`
+  # command that fails.
+  case "${unreadable}" in
+    parents) failing_arguments='"rev-parse "*"^@"' ;;
+    message) failing_arguments='"cat-file commit "*' ;;
+  esac
+  mkdir "${case_dir}/bin"
+  cat > "${case_dir}/bin/git" << END
+#!/bin/sh
+case "\$*" in
+  ${failing_arguments}) exit 127 ;;
+esac
+exec "${real_git}" "\$@"
+END
+  chmod +x "${case_dir}/bin/git"
+  original_path="${PATH}"
+  PATH="${case_dir}/bin:${PATH}"
+  push_to
+  PATH="${original_path}"
+  check_resolved "a merge whose ${unreadable} cannot be read" "Merge branch 'main' into feature" \
+    one two three four five six same seven-main same2 eight nine
+  case "${push_output}" in
+    *"cannot commit the pre-merge-commit hook's changes separately"*) ;;
+    *) fail "a merge whose ${unreadable} cannot be read: no diagnostic: ${push_output}" ;;
+  esac
+done
 
 ## A pre-merge-commit hook that rejects the files as it left them stops
 ## git-push-to.
@@ -683,9 +784,12 @@ mv hook.tmp sub/keep.txt
 exit 1"
 summary="${case_dir}/summary.txt"
 push_to --summary "${summary}"
+hook_commit=pre-merge-commit
 check_resolved "a pre-merge-commit hook that reformats another file" \
   "Merge branch 'main' into feature" \
   ONE two three four five six SAME SEVEN-main SAME2 eight nine
+hook_commit=''
+check_merge_content "a pre-merge-commit hook that reformats another file" sub/keep.txt keep
 if [ "$(git -C "${remote}" show refs/heads/feature:sub/keep.txt)" != KEEP ]; then
   fail "a pre-merge-commit hook that reformats another file: the merge lacks the hook's change: $(git -C "${remote}" show refs/heads/feature:sub/keep.txt)"
 fi
@@ -713,7 +817,7 @@ check_no_retry "a pre-merge-commit hook that deletes a file"
 
 ## A pre-merge-commit hook that rejects the commit of the merge that a pull
 ## makes, after reformatting the merged file, does not stop the pull, which
-## commits the file as the hook left it.  Feature has a commit that is not
+## commits the hook's changes after the merge.  Feature has a commit that is not
 ## pushed, and the remote's feature changes file.txt.  The later merge of
 ## main then has conflicts, which stop git-push-to.
 setup_case pre-merge-commit-pull
@@ -724,11 +828,11 @@ git -C "${feature_dir}" commit -q -a -m "Change other.txt on feature"
 local_feature="$(git -C "${feature_dir}" rev-parse HEAD)"
 install_git_hook "${feature_dir}" pre-merge-commit "${lowercase_hook}"
 push_to
-if [ "$(git -C "${feature_dir}" rev-parse HEAD^1)" != "${local_feature}" ] \
-  || [ "$(git -C "${feature_dir}" rev-parse HEAD^2)" != "${remote_feature}" ]; then
+if [ "$(git -C "${feature_dir}" rev-parse HEAD^^1)" != "${local_feature}" ] \
+  || [ "$(git -C "${feature_dir}" rev-parse HEAD^^2)" != "${remote_feature}" ]; then
   fail "a pre-merge-commit hook in a pull: the merge of the pull was not committed: ${push_output}"
 fi
-message="$(git -C "${feature_dir}" log -1 --format=%B HEAD)"
+message="$(git -C "${feature_dir}" log -1 --format=%B HEAD^)"
 if [ "${message}" != "Merge remote-tracking branch 'origin/feature' into feature" ]; then
   fail "a pre-merge-commit hook in a pull: wrong message for the merge of the pull: ${message}"
 fi

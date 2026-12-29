@@ -508,14 +508,17 @@ built_commits() {
 ##    the remote branches that the current branch pushes to and pulls from
 ##    (see `remote_branch_refs`), if any, and the commits in BUILT,
 ##  * that merge commit's tree differs from each of its parents' trees, so
-##    that the merge combined changes, and
+##    that the merge combined changes, where the tree of a merge that a commit
+##    of a hook's changes follows (see `split_merge_commit`) is that commit's
+##    tree, and
 ##  * the current branch's tree differs from those remote branches' and
 ##    BUILT's trees.
 ## Commits in BUILT that are not in the repository are ignored.  If it
 ## returns 0, it sets ${merge_fix_branch} to the current branch's name, such
 ## as "feature"; ${merge_fix_account} to an account, for an AI agent, of the
 ## merge commits that might have broken the build, of what each side of each
-## of them changed, and of the commands that show them; and
+## of them changed, of the commit of a hook's changes to each of them, if any,
+## and of the commands that show them; and
 ## ${merge_fix_message} to the message of a commit that fixes the build, such
 ## as "Fix the build after merging branch 'main'", which names a merge that a
 ## pull made without the pull's URL where it can (see `subject_without_url`).
@@ -601,14 +604,26 @@ has_unbuilt_merge() {
     echo "${SCRIPT_NAME}: cannot list the merge commits in $(pwd), so no AI agent is asked to fix the build" >&2
     return 1
   fi
+  # Lines "MERGE COMMIT", for each commit of a hook's changes to a merge.
+  # `merge-functions.sh` sets ${hook_commit_regexp}.
+  # shellcheck disable=SC2086,SC2154 # the other variables are lists of commits
+  if ! merge_fix_hook_commits="$(git log --no-merges --format='%P %H' \
+    --basic-regexp --grep="${hook_commit_regexp}" \
+    HEAD --not ${merge_fix_remotes} ${merge_fix_built} --)"; then
+    echo "${SCRIPT_NAME}: cannot list the commits of hooks' changes in $(pwd), so no AI agent is asked to fix the build" >&2
+    return 1
+  fi
   # The merges that combined changes:  their subjects, as the message of the
   # fix names them (see `subject_without_url`), and, one per merge, a line
   # "* ABBREVIATION SUBJECT" followed, for a merge of two commits that share
-  # history, by an indented account of what each side changed.
+  # history, by an indented account of what each side changed, and then, for a
+  # merge that a hook changed, by an indented line about the hook's changes.
   merge_fix_subjects=''
   merge_fix_list=''
   for merge_fix_commit in ${merge_fix_log}; do
-    if ! merge_fix_merge_tree="$(git rev-parse --verify --quiet "${merge_fix_commit}^{tree}")" \
+    merge_fix_hook_commit="$(printf '%s\n' "${merge_fix_hook_commits}" \
+      | sed -n -e "s/^${merge_fix_commit} //p" | sed -e 1q)"
+    if ! merge_fix_merge_tree="$(git rev-parse --verify --quiet "${merge_fix_hook_commit:-${merge_fix_commit}}^{tree}")" \
       || ! merge_fix_parents="$(git rev-parse "${merge_fix_commit}^@")"; then
       echo "${SCRIPT_NAME}: cannot read commit ${merge_fix_commit} in $(pwd), so no AI agent is asked to fix the build" >&2
       return 1
@@ -664,6 +679,10 @@ has_unbuilt_merge() {
           fi
           ;;
       esac
+      if [ -n "${merge_fix_hook_commit}" ]; then
+        merge_fix_list="${merge_fix_list}
+  Commit ${merge_fix_hook_commit} contains the changes that a git hook made to the merge.  \`git show ${merge_fix_hook_commit}\` shows them."
+      fi
     fi
   done
   merge_fix_excluded="${merge_fix_remotes}${merge_fix_remotes:+${merge_fix_built:+ }}${merge_fix_built}"
@@ -1705,14 +1724,16 @@ reformat_restore() {
 ## of the first commit, among COMMIT and the commits that its first parents
 ## reach through merges, whose build failed in the current directory with no
 ## merge to blame (see `build_failure_recorded`).  Follows the first parent
-## only of a merge that is not in the history of REMOTES, a space-separated
-## list of refs such as "refs/remotes/origin/feature", as of a merge that an
+## only of a merge, or of a commit of a hook's changes to a merge (see
+## `split_merge_commit`), that is not in the history of REMOTES, a
+## space-separated list of refs such as "refs/remotes/origin/feature", as of a merge that an
 ## earlier call made but did not push because its build failed.  Fails,
 ## printing nothing, if there is no such commit.
 failed_before_merges() {
   failed_before_commit="$1"
   while ! build_failure_recorded . "${failed_before_commit}"; do
-    if ! git rev-parse --verify --quiet "${failed_before_commit}^2" > /dev/null; then
+    if ! git rev-parse --verify --quiet "${failed_before_commit}^2" > /dev/null \
+      && ! is_hook_commit "${failed_before_commit}"; then
       return 1
     fi
     # shellcheck disable=SC2086 # the variable is a list of refs

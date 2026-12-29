@@ -308,9 +308,11 @@
 # Then it runs a pre-merge-commit hook again, which must change no file,
 # builds a fix to the build again, and commits once more, with `git commit`,
 # which runs the pre-commit hook again.  The commit includes the hook's
-# changes to the files that it would not otherwise change.  This script lists
-# each file that changed after it staged the hook's changes, as when the hook
-# changed the file again when it ran again.
+# changes to the files that it would not otherwise change.  But if the commit
+# is a merge, the hook's changes are in a separate commit that follows the
+# merge, with a subject such as "Apply the changes of the pre-commit hook".
+# This script lists each file that changed after it staged the hook's
+# changes, as when the hook changed the file again when it ran again.
 # If a condition does not hold, or if the hook, the build, or the second
 # commit fails, this script stops, with the merge still in progress or the
 # fix staged, and it lists the reason.
@@ -1203,8 +1205,10 @@ git_rebase_onto() {
 
   if [ "${squash}" -eq 1 ]; then
     # The message lists the messages of the branch's own commits, oldest
-    # first, as `git merge --squash` does.
+    # first, as `git merge --squash` does.  It omits the message of a commit
+    # of a hook's changes to a merge (see `split_merge_commit`).
     if ! squash_message="$(git log --reverse --no-merges --format='%B' \
+      --basic-regexp --invert-grep --grep="${hook_commit_regexp}" \
       "${replay_base}..HEAD")"; then
       echo "${SCRIPT_NAME}: cannot read the commit messages of ${to_branch} in $(pwd)" >&2
       return 1
