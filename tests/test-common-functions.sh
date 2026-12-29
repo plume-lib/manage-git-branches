@@ -1353,6 +1353,19 @@ if [ "$(remote_branch_refs "${WORK_DIR}/ibr/clone")" != refs/remotes/bare/main ]
   fail "remote_branch_refs: a bare repository's branch does not count as built: $(remote_branch_refs "${WORK_DIR}/ibr/clone")"
 fi
 
+## Tests of built_commits.  A pull that advances the directory's branch and
+## its remote-tracking branch past COMMIT does not affect the result for
+## COMMIT.
+built_remote_cache=''
+git clone -q "${WORK_DIR}/ibr/bare.git" "${WORK_DIR}/bc"
+bc_commit="$(git -C "${WORK_DIR}/bc" rev-parse HEAD)"
+git -C "${WORK_DIR}/bc" commit -q --allow-empty -m "A later commit"
+git -C "${WORK_DIR}/bc" update-ref refs/remotes/origin/main HEAD
+bc_actual="$(built_commits "${WORK_DIR}/bc" "${bc_commit}")"
+if [ "${bc_actual}" != "${bc_commit}" ]; then
+  fail "built_commits after a pull printed [${bc_actual}], not ${bc_commit}"
+fi
+
 ## Tests of recorded_built_head.  It prints the head that the latest
 ## `pull_resolving` fetched, even when `branch.main.remote` is a URL, which
 ## gives no remote-tracking branch, and even after a later fetch of another

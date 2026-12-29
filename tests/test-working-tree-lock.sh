@@ -12,9 +12,9 @@
 #  * Outside a git repository, `git-pull-upstream` says so.
 #  * `git-push-to` holds the lock of the directory that it pushes, as a
 #    pre-push hook sees, and releases every lock when it exits.
-#  * In a chain, `git-push-to` holds the lock of a directory only while the
-#    chain works there, and with --rebase until it has rebased the next
-#    directory onto it.
+#  * In a chain, `git-push-to` releases the lock of a directory once it has
+#    fetched the directory's branch into the next directory, and with
+#    --rebase once it has rebased the next directory onto it.
 #  * A chain refuses its first directory if another script changes the
 #    directory after the check of every directory, before any pull, and
 #    before the chain reaches the directory.
@@ -218,8 +218,9 @@ if [ -n "$(ls "${workdir}/tmp")" ]; then
 fi
 
 # In a chain of three directories, `git-push-to` holds the lock of a
-# directory only while the chain works there.  Branch third adds third.txt
-# to feature, so that merging feature into third has no conflicts.
+# directory only until it has fetched the directory's branch into the next
+# directory.  Branch third adds third.txt to feature, so that merging feature
+# into third has no conflicts.
 git -C "${workdir}/seed" fetch -q
 git -C "${workdir}/seed" checkout -q -b third origin/feature
 echo third > "${workdir}/seed/third.txt"
@@ -261,12 +262,13 @@ if ! TMPDIR="${workdir}/tmp" "${REPO_DIR}/git-push-to" --no-llm --nocompile --no
   > /dev/null 2> "${workdir}/errors"; then
   fail "git-push-to failed in a chain of three directories"
 fi
-# While the chain pushes chain-feature, it has not reached chain-third.
-if [ "$(hook_log_line feature 1)" != "main=locked feature=locked third=unlocked" ]; then
+# While the chain pushes chain-feature, it is done with chain-main and has
+# not reached chain-third.
+if [ "$(hook_log_line feature 1)" != "main=unlocked feature=locked third=unlocked" ]; then
   fail "while git-push-to pushed chain-feature, the locks were: $(hook_log_line feature 1)"
 fi
-# While the chain pushes chain-third, it is done with chain-main.
-if [ "$(hook_log_line third 1)" != "main=unlocked feature=locked third=locked" ]; then
+# While the chain pushes chain-third, it is done with the other directories.
+if [ "$(hook_log_line third 1)" != "main=unlocked feature=unlocked third=locked" ]; then
   fail "while git-push-to pushed chain-third, the locks were: $(hook_log_line third 1)"
 fi
 

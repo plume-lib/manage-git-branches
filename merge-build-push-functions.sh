@@ -481,17 +481,19 @@ remote_branch_refs() {
   printf '%s\n' "${remote_refs_list}"
 }
 
-## Usage: built_commits DIRECTORY
-## Prints, separated by spaces, the merge base of the branch checked out in
-## DIRECTORY with each remote-tracking branch that it pushes to and pulls
-## from (see `remote_branch_refs`), such as
-## "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".  The histories of those
-## commits were built where they were pushed.  The commits are in the
-## branch's history, so every repository that has the branch has them.
+## Usage: built_commits DIRECTORY COMMIT
+## Prints, separated by spaces, the merge base of COMMIT with each
+## remote-tracking branch that the branch checked out in DIRECTORY pushes to
+## and pulls from (see `remote_branch_refs`), such as
+## "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b".  COMMIT is a commit of that
+## branch, but not necessarily its head:  another script might have pulled
+## DIRECTORY since the caller read COMMIT.  The histories of the printed
+## commits were built where they were pushed.  The printed commits are in
+## COMMIT's history, so every repository that has COMMIT has them.
 built_commits() {
   built_list=''
   for built_ref in $(remote_branch_refs "$1"); do
-    if built_commit="$(git -C "$1" merge-base HEAD "${built_ref}")"; then
+    if built_commit="$(git -C "$1" merge-base "$2" "${built_ref}")"; then
       built_list="${built_list:+${built_list} }${built_commit}"
     fi
   done
@@ -1311,8 +1313,9 @@ duration_text() {
 ## of commits, separated by spaces, whose histories were built elsewhere,
 ## such as "refs/remotes/upstream/main" or the head that a pull of the
 ## current branch fetched (see `pull_resolving`), together with the
-## `built_commits` of DIRECTORY, a working tree such as the one that COMMIT
-## comes from, if DIRECTORY is given and not empty.  The merge commit can be
+## `built_commits` of DIRECTORY and COMMIT, if DIRECTORY is given and not
+## empty; DIRECTORY is the working tree that COMMIT comes from, which this
+## function's caller need not have locked.  The merge commit can be
 ## the one that this call made, one that a pull made, or one that an earlier
 ## call made but did not push, as when its build failed.
 ## If the build fails, and the agent does not fix it, prints a diagnostic,
@@ -1446,7 +1449,7 @@ merge_build_push() {
       fi
       merge_built="${7:-}"
       if [ -n "${8:-}" ]; then
-        merge_built="${merge_built}${merge_built:+ }$(built_commits "$8")"
+        merge_built="${merge_built}${merge_built:+ }$(built_commits "$8" "$1")"
       fi
       if ! has_unbuilt_merge "${merge_built}"; then
         if [ -n "${merge_fix_reason}" ]; then

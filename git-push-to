@@ -164,13 +164,19 @@
 #
 # This script locks each directory of a chain while it works in the
 # directory, so that other scripts can work in the chain's other directories
-# meanwhile.  Before it pushes anything, it locks each directory, checks the
-# directory for uncommitted changes, and releases the lock, so that the chain
-# fails at once if another script holds a lock.  Then, when the chain reaches
-# the directory, this script locks it again, and holds the lock until the
-# chain is done with the directory:  until it has pushed the directory into
-# the next one, or, with "--rebase", until it has rebased the next one onto
-# it, or, for the last directory, until the chain ends.  The chain still
+# meanwhile.  Before it pushes anything, it locks each directory that it
+# pulls (every directory, except the first with "--no-pull-first"), checks
+# the directory for uncommitted changes, and releases the lock, so that the
+# chain fails at once if another script holds a lock.  Then, when the chain
+# reaches a directory, even one that it does not pull, this script locks the
+# directory, and holds the lock until the chain is done with the directory:
+# until it has fetched the directory's branch into the next directory, before
+# the merge and the build there, or, with "--rebase", until it has rebased
+# the next directory's branch onto it, or, for the last directory, until the
+# chain ends.  This script locks a directory that it does not pull because
+# another script could otherwise be merging there, or could have committed a
+# merge there that it has not built yet, and because this script can change
+# AGENT-TODO.md there and can abort a redundant merge there.  The chain still
 # fails partway if another script takes a directory's lock after the check;
 # a rerun resumes the chain.  `git-pull-upstream` locks its directory until
 # it exits; `crreview-resolve-all` locks the directories of each of its
@@ -831,7 +837,9 @@ check_from_dir() {
 ## first if PULL_FROM is 1, and not if it is 0.  FIRST is 1 if FROM_DIR is
 ## the first directory of the chain, and 0 otherwise.  Sets ${push_step} to the
 ## step that it reached, such as "pulling DIR" or "building"; `push_chain`
-## reports it when this function fails.
+## reports it when this function fails.  Locks both directories.  If it
+## succeeds, TO_DIR is still locked, for the chain's next step, and FROM_DIR
+## is still locked only if ${rebase} is 1.
 git_push_to() {
 
   from="$1"
@@ -981,6 +989,12 @@ git_push_to() {
     return 1
   fi
   merge_head="${fetched_head}"
+  # The merge and the build use only ${merge_head}, so other scripts can work
+  # in FROM_DIR during them, which can take a long time.  A rebase, however,
+  # reads FROM_DIR's branch again.
+  if [ "${rebase}" -eq 0 ]; then
+    unlock_working_tree "${from_absolute}"
+  fi
 
   # FROM_DIR and TO_DIR are clones of one project, so the merge should read
   # the way it does when two branches of one clone are merged:
@@ -1410,12 +1424,6 @@ push_chain() {
       fi
       pull_from=1
       first_step=0
-      # The chain is done with the previous directory, unless the rebases
-      # below change it.  The current directory stays locked:  the next step
-      # pulls it and merges from it.
-      if [ "${rebase}" -eq 0 ]; then
-        unlock_working_tree "$(absolute_path "$prev")"
-      fi
     fi
     prev="$arg"
   done
