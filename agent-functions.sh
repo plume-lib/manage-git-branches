@@ -1668,7 +1668,8 @@ build_logged() {
 ## AGENT-TODO.md makes this function return 1 (see `agent_todo_appended`).
 ## If a pre-commit hook rejects the commit after changing files, builds
 ## again before committing the files as the hook left them (see
-## `commit_staged`).  Returns 1, after
+## `commit_staged`), and prints a notice for each comment that the hook's
+## changes left ragged (see `review_split_comments`).  Returns 1, after
 ## printing a diagnostic, if the build still fails or the changes cannot be
 ## committed; the agent's changes then remain, staged but not committed.
 ## Returns 3 instead if `run_agent` returned 3 for the first attempt:  the
@@ -1890,6 +1891,8 @@ $(tail -n 100 "${fix_log}")"
     return 1
   fi
   review_notice "${fix_with} fixed the build in commit $(git rev-parse --short HEAD); review it"
+  # shellcheck disable=SC2154 # set by `commit_staged`, in merge-functions.sh
+  review_split_comments "${commit_staged_tree}" HEAD
   return 0
 }
 
