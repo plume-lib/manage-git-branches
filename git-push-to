@@ -134,10 +134,12 @@
 # A run that updates several chains, each of which starts with the same
 # directory, such as a working copy of the upstream default branch, pulls that
 # directory only once.  So every chain merges the same commit of it, even if
-# its remote changes during the run.  Otherwise, a branch could merge a newer
-# upstream commit than a branch that it builds on has; the next merge of the
-# latter branch into the former would then be a criss-cross merge, which has
-# several merge bases.
+# its remote changes during the run, unless a person or another script changes
+# the directory during the run:  this script does not keep the directory
+# locked until the last chain has merged it.  If two chains merged different
+# commits of it, a branch could merge a newer upstream commit than a branch
+# that it builds on has; the next merge of the latter branch into the former
+# would then be a criss-cross merge, which has several merge bases.
 #
 # This script does so for the chains of slugs:  before the first chain that
 # starts with a directory, it pulls that directory, as it does given that
@@ -178,13 +180,13 @@
 # committed a merge there that it has not built yet, and because this script
 # can change AGENT-TODO.md there and can abort a redundant merge there.  The
 # chain still fails partway if another script takes a directory's lock after
-# the check; a rerun resumes the chain.  `git-pull-upstream` locks its directory until
-# it exits; `crreview-resolve-all` locks the directories of each of its
-# runs, until the run ends; and a script outside this package, such as
-# `fix-ci`, can lock a directory with `working-tree-lock`.  While another
-# script holds the lock of a directory, this script refuses that directory,
-# and the chain fails, with a diagnostic that names the other script's
-# process, such as
+# the check; a rerun resumes the chain.  `git-pull-upstream` locks its
+# directory until it exits; `crreview-resolve-all` locks the directories of
+# each of its runs, until the run ends; and a script outside this package,
+# such as `fix-ci`, can lock a directory with `working-tree-lock`.  While
+# another script holds the lock of a directory, this script refuses that
+# directory, and the chain fails, with a diagnostic that names the other
+# script's process, such as
 #   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
 # This script otherwise leaves a refused directory alone:  it does not abort
 # or finish a merge in progress there, and does not note anything about it in
@@ -953,8 +955,10 @@ git_push_to() {
   fi
 
   # Note: pwd=to_absolute
-  # Fetch before the work in TO_DIR, all of which uses only ${merge_head}, so
-  # that other scripts can work in FROM_DIR meanwhile.  That work can take a
+  # Fetch before the work in TO_DIR, so that other scripts can work in
+  # FROM_DIR meanwhile.  That work merges only ${merge_head} from FROM_DIR,
+  # unless TO_DIR's branch pulls from FROM_DIR's branch; then the pull also
+  # merges any commit made in FROM_DIR since the fetch.  That work can take a
   # long time, as when an AI agent resolves the conflicts of a pull or when
   # TO_DIR is built.  A rebase, however, reads FROM_DIR's branch again.
   push_step="fetching the branch of ${from}"
