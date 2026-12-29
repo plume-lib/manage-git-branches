@@ -878,13 +878,19 @@ hook_commits() {
 
 ## Usage: own_commits LOG_ARGUMENT...
 ## Prints the full hash, one per line, of each commit that
-## `git log --no-merges LOG_ARGUMENT...` lists, other than each commit whose
-## subject is that of a commit of a hook's changes to a merge (see
-## `split_merge_commit`).  Returns 1 if git fails.
+## `git log --no-merges LOG_ARGUMENT...` lists, other than each commit of a
+## hook's changes to a merge (see `is_hook_commit`).  Returns 1 if git fails.
 own_commits() {
   own_commits_log="$(git log --no-show-signature --no-merges --format='%H %s' "$@")" || return 1
-  printf '%s\n' "${own_commits_log}" \
-    | sed -e "/^[0-9a-f]* ${hook_commit_regexp}\$/d" -e '/^$/d' -e 's/ .*//'
+  # Call `is_hook_commit`, which runs several processes, only for a commit
+  # whose subject matches.
+  for own_commits_hook in $(printf '%s\n' "${own_commits_log}" \
+    | sed -n -e "s/^\([0-9a-f]*\) ${hook_commit_regexp}\$/\1/p"); do
+    if is_hook_commit "${own_commits_hook}"; then
+      own_commits_log="$(printf '%s\n' "${own_commits_log}" | sed -e "/^${own_commits_hook} /d")"
+    fi
+  done
+  printf '%s\n' "${own_commits_log}" | sed -e '/^$/d' -e 's/ .*//'
 }
 
 ## Usage: is_hook_commit COMMIT

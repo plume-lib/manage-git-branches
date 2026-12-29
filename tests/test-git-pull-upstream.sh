@@ -276,26 +276,32 @@ done
 
 # But a commit whose message quotes the message of such a commit is the
 # branch's own, as when GitHub squashed a pull request that contained one.
-git -C "${parallel}" pull -q --ff-only
-printf 'squashed\n' > "${parallel}/c.txt"
-git -C "${parallel}" commit -q -a -m 'Fix c.txt (#12)
+# So is a commit that has the subject of such a commit but whose parent is
+# not a merge.
+for own_message in 'Fix c.txt (#12)
 
 * Fix c.txt
 
 * Apply the changes of the pre-commit hook
 
-Apply the changes of the pre-commit hook'
-git -C "${parallel}" push -q origin feature
-commit_file "${fork}" c.txt 'local squashed'
-if pull_upstream_nocompile "${fork}" --no-llm; then
-  fail "squashed hook commit: succeeded"
-elif ! grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
-  fail "squashed hook commit: did not report parallel work: $(cat "${testdir}/errors")"
-fi
-git -C "${fork}" merge --abort 2> /dev/null || true
-git -C "${fork}" reset -q --hard "${before}"
-git -C "${fork}" pull -q --ff-only
-rm -f "${fork}/AGENT-TODO.md"
+Apply the changes of the pre-commit hook' \
+  'Apply the changes of the pre-commit hook'; do
+  git -C "${parallel}" pull -q --ff-only
+  printf 'work in: %s\n' "${own_message}" > "${parallel}/c.txt"
+  git -C "${parallel}" commit -q -a -m "${own_message}"
+  git -C "${parallel}" push -q origin feature
+  commit_file "${fork}" c.txt 'local work'
+  if pull_upstream_nocompile "${fork}" --no-llm; then
+    fail "own commit \"${own_message}\": succeeded"
+  elif ! grep -q 'each have commits that the other lacks' "${testdir}/errors"; then
+    fail "own commit \"${own_message}\": did not report parallel work: $(cat "${testdir}/errors")"
+  fi
+  git -C "${fork}" merge --abort 2> /dev/null || true
+  git -C "${fork}" reset -q --hard "${before}"
+  git -C "${fork}" pull -q --ff-only
+  before="$(git -C "${fork}" rev-parse HEAD)"
+  rm -f "${fork}/AGENT-TODO.md"
+done
 
 # With `merge.log` set, the merge message has the commit summaries that
 # `git merge` writes, but not the comment lines, such as "# By AUTHOR", that
