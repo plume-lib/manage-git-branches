@@ -238,12 +238,13 @@ check_redundant_stopped "redundant merge, resolution staged" "No conflicted file
 
 ## A merge whose upstream branch cannot be fetched, so that whether it is
 ## redundant is unknown, is not finished, although the agent could resolve
-## it.  A directory in place of FETCH_HEAD makes the fetch fail.
+## it.  An out-of-date remote-tracking branch that is locked makes the fetch
+## fail, but not the fetch of the other directory's branch.
 setup_case redundant-merge-unknown
 push_to good --no-llm
 check_not_resolved "merge, upstream branch not fetched"
-rm -f "${feature_dir}/.git/FETCH_HEAD"
-mkdir "${feature_dir}/.git/FETCH_HEAD"
+git -C "${feature_dir}" update-ref refs/remotes/origin/feature "${feature_head}^"
+: > "${feature_dir}/.git/refs/remotes/origin/feature.lock"
 : > "${STUB_LOG}"
 push_to good
 check_not_resolved "merge, upstream branch not fetched"

@@ -1281,7 +1281,7 @@ duration_text() {
   fi
 }
 
-## Usage: merge_build_push COMMIT DESCRIPTION SOURCE NOCOMPILE NOFORMAT [RESOLVER [BUILT [DIRECTORY]]]
+## Usage: merge_build_push COMMIT DESCRIPTION SOURCE NOCOMPILE NOFORMAT [RESOLVER [BUILT]]
 ## Merges COMMIT into the current branch, builds with `compile-project` unless
 ## NOCOMPILE is 1 or $MANAGE_GIT_BRANCHES_SKIP_COMPILE_PROJECT is set,
 ## reformats the files that the branch changes with `reformat_commit` unless
@@ -1309,12 +1309,11 @@ duration_text() {
 ## it, but only if a merge on the current branch might have broken the
 ## build, as `has_unbuilt_merge` determines.  Its argument is BUILT, a list
 ## of commits, separated by spaces, whose histories were built elsewhere,
-## such as "refs/remotes/upstream/main" or the head that a pull of the
-## current branch fetched (see `pull_resolving`), together with the
-## `built_commits` of DIRECTORY, a working tree such as the one that COMMIT
-## comes from, if DIRECTORY is given and not empty.  The merge commit can be
-## the one that this call made, one that a pull made, or one that an earlier
-## call made but did not push, as when its build failed.
+## such as "refs/remotes/upstream/main", the head that a pull of the
+## current branch fetched (see `pull_resolving`), or the `built_commits` of
+## the working tree that COMMIT comes from.  The merge commit can be the one
+## that this call made, one that a pull made, or one that an earlier call
+## made but did not push, as when its build failed.
 ## If the build fails, and the agent does not fix it, prints a diagnostic,
 ## which it also appends to the summary, that names the commit and a copy of
 ## the output of the last build, and that says why the agent was not asked to
@@ -1444,11 +1443,7 @@ merge_build_push() {
         merge_build_failed "commit ${merge_failed_commit}" ''
         return 1
       fi
-      merge_built="${7:-}"
-      if [ -n "${8:-}" ]; then
-        merge_built="${merge_built}${merge_built:+ }$(built_commits "$8")"
-      fi
-      if ! has_unbuilt_merge "${merge_built}"; then
+      if ! has_unbuilt_merge "${7:-}"; then
         if [ -n "${merge_fix_reason}" ]; then
           record_build_failure
         fi

@@ -714,6 +714,32 @@ if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "fine" ]; then
   fail "fast-forward to an unpushed merge: the build is not fixed"
 fi
 
+## Whether the agent is asked does not depend on what another script does in
+## FROM_DIR during the build, when FROM_DIR is not locked.  As above, feature
+## fast-forwards to an unpushed merge on main that breaks the build.  The
+## first build stands in for the other script:  it pushes main.
+setup_case build-from-dir-pushed build
+git -C "${feature_dir}" reset -q --hard HEAD^
+git -C "${feature_dir}" push -q --force
+git -C "${main_dir}" switch -q -c side
+echo "BROKEN" >> "${main_dir}/other.txt"
+git -C "${main_dir}" commit -q -a -m "Break the build on side"
+git -C "${main_dir}" switch -q main
+printf 'all:\n\t@git -C "%s" push -q origin main\n\t@if grep -n BROKEN other.txt; then exit 1; fi\n' \
+  "${main_dir}" > "${main_dir}/Makefile"
+git -C "${main_dir}" commit -q -a -m "Change main locally"
+git -C "${main_dir}" merge -q --no-ff --no-edit side
+push_to STUB_BUILD=fix good --llm
+if [ "$(git -C "${remote}" rev-parse refs/heads/main)" != "$(git -C "${main_dir}" rev-parse HEAD)" ]; then
+  fail "push of FROM_DIR during the build: the build did not push main: ${push_output}"
+fi
+if [ "${push_status}" -ne 0 ]; then
+  fail "push of FROM_DIR during the build: git-push-to failed: ${push_output}"
+fi
+if [ "$(cat "${STUB_LOG}")" != claude ]; then
+  fail "push of FROM_DIR during the build: expected claude to run once, but ran: $(cat "${STUB_LOG}")"
+fi
+
 ## The remote branch that the current branch pushes to is fetched before
 ## deciding whether a merge broke the build, if it is on a remote that the
 ## pull does not fetch.  Feature pushes to a fork.  A run with --no-llm
@@ -776,13 +802,13 @@ if [ "${message}" != "Fix the build after merging branch 'main'" ]; then
   fail "build fix with a URL remote: wrong message for the fix: ${message}"
 fi
 
-## A build that succeeds, or a run with --no-llm, does not fetch the remote
-## that FROM_DIR's branch pushes to.  Main pushes to a fork, whose main then
-## changes, and main's build succeeds.  Feature makes main's change to
-## file.txt too, so that the merge has no conflicts, which --no-llm would
-## leave unresolved.
-for llm_option in --llm --no-llm; do
-  setup_case "build-no-fetch${llm_option}" build
+## A run with --no-llm, or one that does not build, does not fetch the remote
+## that FROM_DIR's branch pushes to, because only an agent that fixes a build
+## needs it.  Main pushes to a fork, whose main then changes.  Feature makes
+## main's change to file.txt too, so that the merge has no conflicts, which
+## --no-llm would leave unresolved.
+for no_fetch_option in --nocompile --no-llm; do
+  setup_case "build-no-fetch${no_fetch_option}" build
   echo "fine" > "${main_dir}/other.txt"
   git -C "${main_dir}" commit -q -a -m "Fix the build on main"
   git -C "${main_dir}" push -q
@@ -800,15 +826,15 @@ for llm_option in --llm --no-llm; do
   write_file "${feature_dir}/file.txt" ONE two three four five six SEVEN-main eight nine
   git -C "${feature_dir}" commit -q -a -m "Change feature as main does"
   git -C "${feature_dir}" push -q
-  push_to STUB_BUILD=fix good "${llm_option}"
+  push_to STUB_BUILD=fix good --llm "${no_fetch_option}"
   if [ "${push_status}" -ne 0 ]; then
-    fail "successful build with ${llm_option}: git-push-to failed: ${push_output}"
+    fail "push with ${no_fetch_option}: git-push-to failed: ${push_output}"
   fi
   if [ "$(git -C "${main_dir}" rev-parse refs/remotes/fork/main)" != "${fork_head}" ]; then
-    fail "successful build with ${llm_option}: fetched the push remote of main"
+    fail "push with ${no_fetch_option}: fetched the push remote of main"
   fi
   if [ -s "${STUB_LOG}" ]; then
-    fail "successful build with ${llm_option}: an agent ran: $(cat "${STUB_LOG}")"
+    fail "push with ${no_fetch_option}: an agent ran: $(cat "${STUB_LOG}")"
   fi
 done
 
