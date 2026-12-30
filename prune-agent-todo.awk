@@ -1,4 +1,4 @@
-# Removes, from a file AGENT-TODO.md, the entries that no longer apply, as
+# Removes, from a file AGENTS-TODO.md, the entries that no longer apply, as
 # `prune_agent_todo` in agent-functions.sh describes.  Reads the file on
 # standard input.  Writes to standard output one line, "R K", in which R is
 # the number of entries removed and K is the number of entries kept, such as
@@ -31,7 +31,7 @@
 #                     again suffices, as `agent_rerun_advice` writes it, such
 #                     as ", so no person needs to."
 #
-# A file AGENT-TODO.md consists of a preamble (its title and explanation) and
+# A file AGENTS-TODO.md consists of a preamble (its title and explanation) and
 # then entries.  Each entry starts with a line that starts with "## ".  The
 # blank line that precedes a heading ends the previous entry or the preamble,
 # so removing an entry leaves one blank line between its neighbors.  A line

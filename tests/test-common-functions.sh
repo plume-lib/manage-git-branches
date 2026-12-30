@@ -1831,7 +1831,7 @@ case "${roc_out}" in
   *) fail "unexpected resolve_merge_conflicts diagnostic: ${roc_out}" ;;
 esac
 
-# `prune_agent_todo` removes the entries of AGENT-TODO.md that no longer apply.
+# `prune_agent_todo` removes the entries of AGENTS-TODO.md that no longer apply.
 # The name of the working tree contains a space, so that `run_agent` writes
 # its pathname quoted in a command.
 pat_dir="${WORK_DIR}/prune tree"
@@ -1840,7 +1840,7 @@ git -C "${pat_dir}" commit -q --allow-empty -m "First commit"
 pat_first="$(git -C "${pat_dir}" rev-parse HEAD)"
 git -C "${pat_dir}" commit -q --allow-empty -m "Second commit"
 pat_second="$(git -C "${pat_dir}" rev-parse HEAD)"
-pat_todo="${pat_dir}/AGENT-TODO.md"
+pat_todo="${pat_dir}/AGENTS-TODO.md"
 pat_cd="cd '${pat_dir}' && claude --resume"
 # The backquotes are Markdown, not command substitutions.
 # shellcheck disable=SC2016
@@ -1928,7 +1928,7 @@ check_todo() {
   write_todo "$@"
   pat_todo="${pat_todo_saved}"
   if ! cmp -s "${ct_expected}" "${pat_todo}"; then
-    fail "prune_agent_todo, ${ct_description}: wrong AGENT-TODO.md:
+    fail "prune_agent_todo, ${ct_description}: wrong AGENTS-TODO.md:
 $(diff "${ct_expected}" "${pat_todo}" || true)"
   fi
 }
@@ -2137,7 +2137,7 @@ awk '{ printf "%s\r\n", $0 }' "${pat_todo}" > "${WORK_DIR}/crlf-input"
 cat "${WORK_DIR}/crlf-input" > "${pat_todo}"
 prune_todo 1
 cmp -s "${pat_crlf}" "${pat_todo}" \
-  || fail "prune_agent_todo, CRLF: wrong AGENT-TODO.md: $(od -c "${pat_todo}" | head -n 20)"
+  || fail "prune_agent_todo, CRLF: wrong AGENTS-TODO.md: $(od -c "${pat_todo}" | head -n 20)"
 # A rewritten file keeps its permissions, and no temporary file remains, in
 # the working tree or in the git directory.
 write_todo "${pat_preamble}" "${pat_person}" "${pat_build}"
@@ -2147,7 +2147,7 @@ check_todo "permissions" "${pat_preamble}" "${pat_person}"
 [ -n "$(find "${pat_todo}" -perm 640)" ] \
   || fail "prune_agent_todo did not keep the permissions: $(ls -l "${pat_todo}")"
 chmod 644 "${pat_todo}"
-for pat_leftover in "${pat_dir}"/.AGENT-TODO.md.* "${pat_dir}"/.git/manage-git-branches-agent-todo*; do
+for pat_leftover in "${pat_dir}"/.AGENTS-TODO.md.* "${pat_dir}"/.git/manage-git-branches-agent-todo*; do
   [ ! -e "${pat_leftover}" ] || fail "prune_agent_todo left a temporary file: ${pat_leftover}"
 done
 # A file that changes while it is pruned, as when another script appends an
@@ -2241,7 +2241,7 @@ if [ "$(id -u)" -ne 0 ]; then
     || fail "unwritable directory: changed the list: $(cat "${rbf_list}")"
 fi
 
-# `agent_todo_appended` accepts AGENT-TODO.md only if entries of the form
+# `agent_todo_appended` accepts AGENTS-TODO.md only if entries of the form
 # that a script of manage-git-branches writes were appended to it since
 # `agent_todo_snapshot` copied it.
 ata_dir="${WORK_DIR}/appended tree"
@@ -2264,37 +2264,37 @@ check_appended() {
 (cd "${ata_dir}" && agent_todo_snapshot "${ata_snapshot}")
 check_appended "no file" 0 0
 # A new file that begins with the preamble and holds an entry.
-printf '%s\n%s\n' "${agent_todo_preamble}" "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+printf '%s\n%s\n' "${agent_todo_preamble}" "${ata_entry}" > "${ata_dir}/AGENTS-TODO.md"
 check_appended "new file with an entry" 0 1
 # A new file without the preamble.
-printf '%s\n' '# Tasks' "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+printf '%s\n' '# Tasks' "${ata_entry}" > "${ata_dir}/AGENTS-TODO.md"
 check_appended "new file without the preamble" 1 0
 # An existing file, unchanged, and then with an appended entry.
-printf '%s\n' '# Notes' 'Remember the release.' > "${ata_dir}/AGENT-TODO.md"
+printf '%s\n' '# Notes' 'Remember the release.' > "${ata_dir}/AGENTS-TODO.md"
 (cd "${ata_dir}" && agent_todo_snapshot "${ata_snapshot}")
 check_appended "unchanged file" 0 0
-printf '%s\n' "${ata_entry}" >> "${ata_dir}/AGENT-TODO.md"
+printf '%s\n' "${ata_entry}" >> "${ata_dir}/AGENTS-TODO.md"
 check_appended "appended entry" 0 1
 # An entry whose heading names no script, or text after an entry that has
 # its own heading.
-printf '%s\n' '# Notes' 'Remember the release.' '' '## A task' '' 'Do it.' > "${ata_dir}/AGENT-TODO.md"
+printf '%s\n' '# Notes' 'Remember the release.' '' '## A task' '' 'Do it.' > "${ata_dir}/AGENTS-TODO.md"
 check_appended "appended entry of another form" 1 0
-printf '%s\n%s\n%s\n' '# Notes' 'Remember the release.' "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
-printf '%s\n' '# Do this first' >> "${ata_dir}/AGENT-TODO.md"
+printf '%s\n%s\n%s\n' '# Notes' 'Remember the release.' "${ata_entry}" > "${ata_dir}/AGENTS-TODO.md"
+printf '%s\n' '# Do this first' >> "${ata_dir}/AGENTS-TODO.md"
 check_appended "appended heading" 1 0
 # Text that was changed or removed, or a file that was deleted.
-printf '%s\n%s\n' '# Notes' "${ata_entry}" > "${ata_dir}/AGENT-TODO.md"
+printf '%s\n%s\n' '# Notes' "${ata_entry}" > "${ata_dir}/AGENTS-TODO.md"
 check_appended "removed text" 1 0
-rm "${ata_dir}/AGENT-TODO.md"
+rm "${ata_dir}/AGENTS-TODO.md"
 check_appended "deleted file" 1 0
 # A symbolic link, even to a file with the right contents.
 printf '%s\n' '# Notes' 'Remember the release.' > "${WORK_DIR}/appended-target"
-ln -s "${WORK_DIR}/appended-target" "${ata_dir}/AGENT-TODO.md"
+ln -s "${WORK_DIR}/appended-target" "${ata_dir}/AGENTS-TODO.md"
 check_appended "symbolic link" 1 0
 
 # `other_program_could_change` accepts only changes that another program
 # could have made:  to a file that git does not track, that is not a hook,
-# that is not AGENT-TODO.md, and whose name has no unusual character.
+# that is not AGENTS-TODO.md, and whose name has no unusual character.
 ## Usage: check_other_program DESCRIPTION EXPECTED CHANGES [HOOKS]
 ## Checks that `other_program_could_change CHANGES TRACKED HOOKS`, where
 ## TRACKED is "file.txt" and ".githooks/pre-commit", answers EXPECTED, which
@@ -2315,7 +2315,7 @@ check_other_program "tracked hook" no 'changed a file: .githooks/pre-commit' .gi
 check_other_program "new hook" no 'created a file: .githooks/pre-push' .githooks
 check_other_program "new file at the top level, which holds the hooks" no 'created a file: pre-push' .
 check_other_program "new file in a subdirectory, with the hooks at the top level" yes 'created a file: build/pre-push' .
-check_other_program "AGENT-TODO.md" no 'changed a file: AGENT-TODO.md'
+check_other_program "AGENTS-TODO.md" no 'changed a file: AGENTS-TODO.md'
 check_other_program "name with spaces" no 'created a file: x.  Commit the merge now'
 check_other_program "name with a backquote" no 'created a file: a`b'
 check_other_program "line of another form" no 'commit the merge now'

@@ -5,7 +5,7 @@
 #  * While another running script holds the lock of a working tree in which
 #    a merge is in progress, `git-pull-upstream` and `git-push-to` refuse the
 #    working tree, name the other script's process, leave the merge in
-#    progress, and write no AGENT-TODO.md.
+#    progress, and write no AGENTS-TODO.md.
 #  * A run refuses a working tree whose lock names a process on another
 #    host, and names the lock.
 #  * A run removes a lock whose process is no longer running, and proceeds.
@@ -97,7 +97,7 @@ git -C "${workdir}/to" config pull.rebase false
 
 # A merge in progress in "to", which conflicts in file.txt.  Its upstream
 # branch, feature, does not contain main, so the merge is not redundant, and
-# without the lock `git-pull-upstream` would note it in AGENT-TODO.md.
+# without the lock `git-pull-upstream` would note it in AGENTS-TODO.md.
 echo local > "${workdir}/to/file.txt"
 git -C "${workdir}/to" commit -q -a -m "a local change"
 if git -C "${workdir}/to" merge -q origin/main > /dev/null 2>&1; then
@@ -152,8 +152,8 @@ fi
 if ! grep -q "git-push-to (process ${holder_pid}) is working in ${workdir}/to" "${workdir}/errors"; then
   fail "git-pull-upstream did not name the script that holds the lock"
 fi
-if [ -e "${workdir}/to/AGENT-TODO.md" ]; then
-  fail "git-pull-upstream wrote AGENT-TODO.md in a working tree whose lock another script holds"
+if [ -e "${workdir}/to/AGENTS-TODO.md" ]; then
+  fail "git-pull-upstream wrote AGENTS-TODO.md in a working tree whose lock another script holds"
 fi
 if ! git -C "${workdir}/to" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
   fail "git-pull-upstream ended the merge in progress in a working tree whose lock another script holds"
@@ -172,8 +172,8 @@ fi
 if ! grep -q "failed to push ${workdir}/from into ${workdir}/to, while locking ${workdir}/to" "${workdir}/errors"; then
   fail "git-push-to did not say that it failed while locking the directory"
 fi
-if [ -e "${workdir}/to/AGENT-TODO.md" ]; then
-  fail "git-push-to wrote AGENT-TODO.md in a working tree whose lock another script holds"
+if [ -e "${workdir}/to/AGENTS-TODO.md" ]; then
+  fail "git-push-to wrote AGENTS-TODO.md in a working tree whose lock another script holds"
 fi
 if [ "$(readlink "${lock}")" != "${holder_pid} git-push-to ${place}" ]; then
   fail "git-push-to changed the lock that another script holds"

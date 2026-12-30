@@ -1327,7 +1327,7 @@ duration_text() {
 ## message of its fix says so, as in "Fix the build, which already failed at
 ## commit 1a2b3c4 before merging branch 'main'".  After a successful build,
 ## removes HEAD from that record (see `forget_build_failure`).
-## After a successful build, removes the entries of AGENT-TODO.md that no
+## After a successful build, removes the entries of AGENTS-TODO.md that no
 ## longer apply, such as one about a failed build (see `prune_agent_todo`).
 ## After a successful push to a repository whose branches were built where
 ## they were pushed (see `is_built_remote`), records the pushed commit with
@@ -1781,7 +1781,7 @@ merge_build_failed() {
 ## For `merge_build_push`, when no AI agent tried to fix the build, or none
 ## did anything:  appends NOTE, one line that ends with the advice of
 ## `agent_rerun_advice`, to the summary (see `append_summary`), and to
-## AGENT-TODO.md, under a heading that gives TASK, such as "Fix the build
+## AGENTS-TODO.md, under a heading that gives TASK, such as "Fix the build
 ## after merging branch 'main'", after a line that names the working tree,
 ## as in "The build failed in /home/me/myrepo-branch-feature." (see
 ## `append_agent_note`).  First removes each earlier entry about the build

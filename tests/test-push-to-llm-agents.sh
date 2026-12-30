@@ -161,7 +161,7 @@ read_recorded_resolutions() {
 }
 
 ## A resolution that is identical to either side's version is accepted, and
-## AGENT-TODO.md is not written, but the script's output asks the user to
+## AGENTS-TODO.md is not written, but the script's output asks the user to
 ## review it, because it drops the other side's changes that git merged
 ## cleanly.  Here each side also adds other.txt, whose conflict the agent
 ## resolves by keeping both sides.
@@ -193,8 +193,8 @@ for side_mode in ours theirs; do
   case "${push_output}" in
     *"changed text outside the conflict regions"*) fail "${side_mode}: reported twice: ${push_output}" ;;
   esac
-  if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-    fail "${side_mode}: AGENT-TODO.md was written: $(cat "${feature_dir}/AGENT-TODO.md")"
+  if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+    fail "${side_mode}: AGENTS-TODO.md was written: $(cat "${feature_dir}/AGENTS-TODO.md")"
   fi
   # `git rerere` records the resolution of other.txt but not that of
   # file.txt, which a later merge with the same conflict would replay and
@@ -376,7 +376,7 @@ esac
 
 ## When the agent's work is rejected, the user is told how to continue its
 ## session.  The agent deletes the conflicted file, which no other program
-## would do, so the entry in AGENT-TODO.md asks for a person's help.
+## would do, so the entry in AGENTS-TODO.md asks for a person's help.
 setup_case session
 push_to delete-conflicted --llm
 check_not_resolved "rejected resolution"
@@ -392,19 +392,19 @@ case "${session_id}" in
       *"to continue the session of claude:  cd ${session_dir} && claude --resume ${session_id}"*) ;;
       *) fail "rejected resolution: no command to continue the session: ${push_output}" ;;
     esac
-    ## The command is also appended to AGENT-TODO.md, which starts with a
+    ## The command is also appended to AGENTS-TODO.md, which starts with a
     ## title.
-    todo="${feature_dir}/AGENT-TODO.md"
+    todo="${feature_dir}/AGENTS-TODO.md"
     if [ "$(head -n 1 "${todo}" 2> /dev/null)" != "# AI agent sessions to continue" ]; then
-      fail "rejected resolution: AGENT-TODO.md has no title: $(cat "${todo}" 2> /dev/null)"
+      fail "rejected resolution: AGENTS-TODO.md has no title: $(cat "${todo}" 2> /dev/null)"
     fi
     if ! grep -q -x "## Resolve the conflicts in the merge of .* (git-push-to, .*)" "${todo}" \
       || ! grep -q -x -F "cd ${session_dir} && claude --resume ${session_id}" "${todo}"; then
-      fail "rejected resolution: AGENT-TODO.md lacks the command: $(cat "${todo}")"
+      fail "rejected resolution: AGENTS-TODO.md lacks the command: $(cat "${todo}")"
     fi
     ## The entry tells an agent that reads it to get a person's help.
     if ! grep -q -x -F "claude, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${todo}"; then
-      fail "rejected resolution: AGENT-TODO.md does not ask for help: $(cat "${todo}")"
+      fail "rejected resolution: AGENTS-TODO.md does not ask for help: $(cat "${todo}")"
     fi
     ;;
 esac
@@ -420,67 +420,67 @@ esac
 
 ## A failing agent is reported.  (It is ready to run, so its failure is not
 ## taken for an outage, after which no session is reported.)  The command
-## that continues its session is appended to an existing AGENT-TODO.md, which
+## that continues its session is appended to an existing AGENTS-TODO.md, which
 ## gets no second title.
 setup_case fail
-printf '%s\n' '# AI agent sessions to continue' '' 'An earlier entry.' > "${feature_dir}/AGENT-TODO.md"
+printf '%s\n' '# AI agent sessions to continue' '' 'An earlier entry.' > "${feature_dir}/AGENTS-TODO.md"
 push_to STUB_READY=ok fail --llm
 check_not_resolved "failing agent"
 case "${push_output}" in
   *"claude failed with status 3"*"conflicted: file.txt"*"claude --resume "*) ;;
   *) fail "failing agent: wrong diagnostic: ${push_output}" ;;
 esac
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if [ "$(grep -c '^# ' "${todo}")" -ne 1 ] \
   || ! grep -q -x 'An earlier entry.' "${todo}" \
   || ! grep -q '^cd .* && claude --resume ' "${todo}"; then
-  fail "failing agent: AGENT-TODO.md was not appended to: $(cat "${todo}")"
+  fail "failing agent: AGENTS-TODO.md was not appended to: $(cat "${todo}")"
 fi
 
-## AGENT-TODO.md is not written through a symbolic link, which could point
+## AGENTS-TODO.md is not written through a symbolic link, which could point
 ## outside the working tree.
 setup_case todo-link
 echo "outside" > "${case_dir}/outside.txt"
-ln -s ../outside.txt "${feature_dir}/AGENT-TODO.md"
+ln -s ../outside.txt "${feature_dir}/AGENTS-TODO.md"
 push_to STUB_READY=ok fail --llm
-check_not_resolved "AGENT-TODO.md link"
+check_not_resolved "AGENTS-TODO.md link"
 case "${push_output}" in
-  *"claude --resume "*"did not write "*"AGENT-TODO.md, which is not a regular file with one link"*) ;;
-  *) fail "AGENT-TODO.md link: wrong diagnostic: ${push_output}" ;;
+  *"claude --resume "*"did not write "*"AGENTS-TODO.md, which is not a regular file with one link"*) ;;
+  *) fail "AGENTS-TODO.md link: wrong diagnostic: ${push_output}" ;;
 esac
 if [ "$(cat "${case_dir}/outside.txt")" != outside ]; then
-  fail "AGENT-TODO.md link: the link's target was changed: $(cat "${case_dir}/outside.txt")"
+  fail "AGENTS-TODO.md link: the link's target was changed: $(cat "${case_dir}/outside.txt")"
 fi
 
 ## Nor is it written through a hard link.
 setup_case todo-hard-link
 echo "outside" > "${case_dir}/outside.txt"
-ln "${case_dir}/outside.txt" "${feature_dir}/AGENT-TODO.md"
+ln "${case_dir}/outside.txt" "${feature_dir}/AGENTS-TODO.md"
 push_to STUB_READY=ok fail --llm
-check_not_resolved "AGENT-TODO.md hard link"
+check_not_resolved "AGENTS-TODO.md hard link"
 case "${push_output}" in
-  *"claude --resume "*"did not write "*"AGENT-TODO.md, which is not a regular file with one link"*) ;;
-  *) fail "AGENT-TODO.md hard link: wrong diagnostic: ${push_output}" ;;
+  *"claude --resume "*"did not write "*"AGENTS-TODO.md, which is not a regular file with one link"*) ;;
+  *) fail "AGENTS-TODO.md hard link: wrong diagnostic: ${push_output}" ;;
 esac
 if [ "$(cat "${case_dir}/outside.txt")" != outside ]; then
-  fail "AGENT-TODO.md hard link: the link's target was changed: $(cat "${case_dir}/outside.txt")"
+  fail "AGENTS-TODO.md hard link: the link's target was changed: $(cat "${case_dir}/outside.txt")"
 fi
 
 ## Nor is it written if git tracks it.
 setup_case todo-tracked
-echo "# Tracked" > "${feature_dir}/AGENT-TODO.md"
-git -C "${feature_dir}" add AGENT-TODO.md
-git -C "${feature_dir}" commit -q -m "Add AGENT-TODO.md"
+echo "# Tracked" > "${feature_dir}/AGENTS-TODO.md"
+git -C "${feature_dir}" add AGENTS-TODO.md
+git -C "${feature_dir}" commit -q -m "Add AGENTS-TODO.md"
 git -C "${feature_dir}" push -q
 feature_head="$(git -C "${feature_dir}" rev-parse HEAD)"
 push_to STUB_READY=ok fail --llm
-check_not_resolved "tracked AGENT-TODO.md"
+check_not_resolved "tracked AGENTS-TODO.md"
 case "${push_output}" in
-  *"claude --resume "*"did not write AGENT-TODO.md, which git tracks"*) ;;
-  *) fail "tracked AGENT-TODO.md: wrong diagnostic: ${push_output}" ;;
+  *"claude --resume "*"did not write AGENTS-TODO.md, which git tracks"*) ;;
+  *) fail "tracked AGENTS-TODO.md: wrong diagnostic: ${push_output}" ;;
 esac
-if [ "$(cat "${feature_dir}/AGENT-TODO.md")" != "# Tracked" ]; then
-  fail "tracked AGENT-TODO.md: the file was changed: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ "$(cat "${feature_dir}/AGENTS-TODO.md")" != "# Tracked" ]; then
+  fail "tracked AGENTS-TODO.md: the file was changed: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## The command that continues Codex's session names the session that Codex
@@ -492,12 +492,12 @@ case "${push_output}" in
   *"codex failed with status 3"*"to continue the session of codex:  cd "*" && codex resume 01a19ac9-dab5-7570-93b6-6ba41bf65093"*) ;;
   *) fail "failing codex: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -q -x 'cd .* && codex resume 01a19ac9-dab5-7570-93b6-6ba41bf65093' "${feature_dir}/AGENT-TODO.md"; then
-  fail "failing codex: AGENT-TODO.md lacks the command: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if ! grep -q -x 'cd .* && codex resume 01a19ac9-dab5-7570-93b6-6ba41bf65093' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "failing codex: AGENTS-TODO.md lacks the command: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 
 ## If Codex prints no session id, the user is told that its session cannot be
-## continued, and AGENT-TODO.md notes the merge in progress but gives no
+## continued, and AGENTS-TODO.md notes the merge in progress but gives no
 ## command.
 setup_case codex-no-session
 push_to STUB_NO_SESSION=1 fail --codex
@@ -509,10 +509,10 @@ esac
 case "${push_output}" in
   *"codex resume"*) fail "codex without a session id: a command to continue the session: ${push_output}" ;;
 esac
-if grep -q 'codex resume' "${feature_dir}/AGENT-TODO.md" 2> /dev/null \
-  || ! grep -q -x 'The merge of commit .* is in progress in .*' "${feature_dir}/AGENT-TODO.md" 2> /dev/null \
-  || ! grep -q -x -F "codex, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once codex can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${feature_dir}/AGENT-TODO.md"; then
-  fail "codex without a session id: wrong AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if grep -q 'codex resume' "${feature_dir}/AGENTS-TODO.md" 2> /dev/null \
+  || ! grep -q -x 'The merge of commit .* is in progress in .*' "${feature_dir}/AGENTS-TODO.md" 2> /dev/null \
+  || ! grep -q -x -F "codex, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once codex can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${feature_dir}/AGENTS-TODO.md"; then
+  fail "codex without a session id: wrong AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 
 ## The work of an agent that fails is checked too.
@@ -527,8 +527,8 @@ esac
 if [ "$(cat "${STUB_LOG}")" != claude ]; then
   fail "failing agent that changes an untracked file: expected claude to run once, but ran: $(cat "${STUB_LOG}")"
 fi
-if ! grep -q -x -F "claude, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${feature_dir}/AGENT-TODO.md"; then
-  fail "failing agent that changes an untracked file: AGENT-TODO.md does not ask for help: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if ! grep -q -x -F "claude, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${feature_dir}/AGENTS-TODO.md"; then
+  fail "failing agent that changes an untracked file: AGENTS-TODO.md does not ask for help: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 
 ## A failing agent that changes the index or HEAD, but no file, is not run
@@ -559,7 +559,7 @@ fi
 
 ## An agent that fails without changing any file, as when its service is
 ## unavailable, is run again, twice.  It is then not ready to run, so
-## AGENT-TODO.md gives no command to continue a session, which did nothing,
+## AGENTS-TODO.md gives no command to continue a session, which did nothing,
 ## and says that running git-push-to again suffices; a rerun does resolve the
 ## conflicts.
 setup_case fail-unchanged
@@ -572,11 +572,11 @@ case "${push_output}" in
   *"claude changed nothing; running it again in 0 seconds"*"claude is not ready to run"*"It said: Service unavailable"*"claude failed before changing anything in "*) ;;
   *) fail "agent that fails without changing any file: wrong diagnostic: ${push_output}" ;;
 esac
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if ! grep -q -x -F "claude, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${todo}" \
   || grep -q 'Ask a person' "${todo}" \
   || grep -q 'claude --resume ' "${todo}"; then
-  fail "agent that fails without changing any file: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that fails without changing any file: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 : > "${STUB_LOG}"
 push_to good --llm
@@ -598,10 +598,10 @@ case "${push_output}" in
   *"claude is not ready to run"*"It said: ${limit_message}"*"claude failed before changing anything in "*", and it is not run again"*) ;;
   *) fail "agent that has reached a usage limit: wrong diagnostic: ${push_output}" ;;
 esac
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if ! grep -q -x -F "claude, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"${limit_message}\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${todo}" \
   || grep -q 'claude --resume ' "${todo}"; then
-  fail "agent that has reached a usage limit: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that has reached a usage limit: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 
 ## An agent that fails once without changing any file succeeds when it is
@@ -684,7 +684,7 @@ esac
 
 ## An agent that fails without changing any file each time, but that is
 ## then ready to run, as when it rejects an option that the script passes,
-## makes AGENT-TODO.md ask a person for help.
+## makes AGENTS-TODO.md ask a person for help.
 setup_case fail-ready
 push_to STUB_READY=ok fail --llm
 check_not_resolved "agent that fails but is ready"
@@ -695,14 +695,14 @@ case "${push_output}" in
   *"claude failed before changing anything in "*", although it is ready to run"*) ;;
   *) fail "agent that fails but is ready: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -q -x -F "claude, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${feature_dir}/AGENT-TODO.md" \
-  || grep -q 'no person needs to' "${feature_dir}/AGENT-TODO.md"; then
-  fail "agent that fails but is ready: wrong AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if ! grep -q -x -F "claude, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${feature_dir}/AGENTS-TODO.md" \
+  || grep -q 'no person needs to' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "agent that fails but is ready: wrong AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 
 ## A run stops at a merge in progress in the first directory, whose pull
 ## then refuses to start, so if the agent was not ready to resolve that
-## merge's conflicts, AGENT-TODO.md says to abort the merge before running
+## merge's conflicts, AGENTS-TODO.md says to abort the merge before running
 ## git-push-to again.  A rerun without the abort refuses to start and keeps
 ## that advice.  A run after the abort removes the entry and does resolve
 ## the conflicts.
@@ -718,10 +718,10 @@ if [ "${push_status}" -eq 0 ] \
   || ! git -C "${main_dir}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
   fail "agent that is not ready for the first directory's pull: no merge in progress there: ${push_output}"
 fi
-todo="${main_dir}/AGENT-TODO.md"
+todo="${main_dir}/AGENTS-TODO.md"
 abort_line="claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, abort the merge with \`git merge --abort\`; then running the same command again asks claude to resolve the conflicts, so no person needs to."
 if ! grep -q -x -F "${abort_line}" "${todo}"; then
-  fail "agent that is not ready for the first directory's pull: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that is not ready for the first directory's pull: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 push_to good --llm
 if [ "${push_status}" -eq 0 ] \
@@ -730,7 +730,7 @@ if [ "${push_status}" -eq 0 ] \
 fi
 if ! grep -q -x -F "${abort_line}" "${todo}" \
   || [ "$(grep -c '^The merge of commit ' "${todo}")" -ne 1 ]; then
-  fail "rerun without aborting the first directory's pull: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "rerun without aborting the first directory's pull: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 git -C "${main_dir}" merge --abort
 push_to good --llm
@@ -741,11 +741,11 @@ if [ "$(cat "${STUB_LOG}")" != "$(printf '%s\n' claude claude)" ]; then
   fail "rerun after aborting the first directory's pull: expected claude to run twice, but ran: $(cat "${STUB_LOG}")"
 fi
 if [ -e "${todo}" ]; then
-  fail "rerun after aborting the first directory's pull: AGENT-TODO.md remains: $(cat "${todo}")"
+  fail "rerun after aborting the first directory's pull: AGENTS-TODO.md remains: $(cat "${todo}")"
 fi
 
 ## An agent that is not ready to run, as when it is not logged in, is not
-## asked to resolve the conflicts.  AGENT-TODO.md says that running
+## asked to resolve the conflicts.  AGENTS-TODO.md says that running
 ## git-push-to again suffices; a rerun, once the agent is ready, does
 ## resolve the conflicts.
 setup_case not-ready
@@ -763,15 +763,15 @@ esac
 if [ "$(cat "${STUB_LOG}.ready")" != claude ]; then
   fail "agent that is not ready: expected 1 check that claude is ready, but got: $(cat "${STUB_LOG}.ready" 2> /dev/null)"
 fi
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${todo}" \
   || grep -q 'Ask a person' "${todo}"; then
-  fail "agent that is not ready: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that is not ready: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 push_to good --llm
 check_resolved claude "rerun after an agent that was not ready"
 if [ -e "${todo}" ]; then
-  fail "rerun after an agent that was not ready: AGENT-TODO.md remains: $(cat "${todo}")"
+  fail "rerun after an agent that was not ready: AGENTS-TODO.md remains: $(cat "${todo}")"
 fi
 
 ## A check that the agent is ready to run, which fails as when the agent's
@@ -787,8 +787,8 @@ case "${push_output}" in
   *"checking again in 0 seconds whether claude is ready to run"*) ;;
   *) fail "agent that is never ready: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${feature_dir}/AGENT-TODO.md"; then
-  fail "agent that is never ready: wrong AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once claude can run, running the same command again asks it to resolve the conflicts, so no person needs to." "${feature_dir}/AGENTS-TODO.md"; then
+  fail "agent that is never ready: wrong AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 
 ## An agent whose check fails once, as when its service is briefly
@@ -800,8 +800,8 @@ check_resolved claude "agent that is not ready once"
 if [ "$(cat "${STUB_LOG}.ready")" != "$(printf '%s\n' claude claude)" ]; then
   fail "agent that is not ready once: expected 2 checks that claude is ready, but got: $(cat "${STUB_LOG}.ready" 2> /dev/null)"
 fi
-if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-  fail "agent that is not ready once: AGENT-TODO.md exists: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+  fail "agent that is not ready once: AGENTS-TODO.md exists: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## A malformed pause stops the checks after the first one.
@@ -825,16 +825,16 @@ esac
 setup_case not-ready-then-fail
 echo "notes" > "${feature_dir}/notes.txt"
 push_to STUB_READY=fail good --codex
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if ! grep -q 'no person needs to' "${todo}"; then
-  fail "agent that is not ready, then fails: the first run's AGENT-TODO.md is wrong: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that is not ready, then fails: the first run's AGENTS-TODO.md is wrong: $(cat "${todo}" 2> /dev/null)"
 fi
 push_to STUB_NO_SESSION=1 fail-untracked --codex
 check_not_resolved "agent that is not ready, then fails"
 if grep -q 'no person needs to' "${todo}" \
   || ! grep -q -x -F "codex, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${todo}" \
   || [ "$(grep -c -x 'The merge of commit .* is in progress in .*' "${todo}")" -ne 1 ]; then
-  fail "agent that is not ready, then fails: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that is not ready, then fails: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 ## A later entry about the same merge does not replace one that asks a
 ## person for help.
@@ -842,7 +842,7 @@ push_to STUB_READY=fail good --codex
 check_not_resolved "agent that fails, then is not ready"
 if grep -q 'no person needs to' "${todo}" \
   || ! grep -q -x -F "codex, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge." "${todo}"; then
-  fail "agent that fails, then is not ready: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "agent that fails, then is not ready: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 
 ## An agent that a signal ends, as when the user interrupts it, is not run

@@ -99,7 +99,7 @@ mkdir "${HOME}"
 # first writes the file in which `crreview-resolve --print-comments` records
 # the printed comments, as the crreview-resolve skill would by running that
 # command.  If ${FAKE_CLAUDE_TODO} is set, it appends it to the file
-# AGENT-todo.md in its directory, as the skill does with a question.  If
+# AGENTS-todo.md in its directory, as the skill does with a question.  If
 # ${FAKE_CLAUDE_COMMIT} is set, it commits a file fix.txt, whose contents
 # are ${FAKE_CLAUDE_FIX} (by default, "A fix"), in the directory
 # ${scan}/${FAKE_CLAUDE_COMMIT}.  If ${FAKE_CLAUDE_COMMIT_ALL} is
@@ -252,7 +252,7 @@ fi
 echo '{}' > "\$(git rev-parse --absolute-git-dir)/crreview-resolve-printed.json"
 echo session >> "${work}/hooks.log"
 if [ -n "\${FAKE_CLAUDE_TODO:-}" ]; then
-  echo "\${FAKE_CLAUDE_TODO}" >> AGENT-todo.md
+  echo "\${FAKE_CLAUDE_TODO}" >> AGENTS-todo.md
 fi
 if [ -n "\${FAKE_CLAUDE_COMMIT:-}" ]; then
   echo "\${FAKE_CLAUDE_FIX:-A fix}" > "${scan}/\${FAKE_CLAUDE_COMMIT}/fix.txt"
@@ -835,7 +835,7 @@ cd ${scan}/proj-branch-dependent-refuses && claude /crreview-resolve") ;;
   *) fail "the standard error does not report the failed session and the command to retry it: ${errors}" ;;
 esac
 
-# A session that writes a question to AGENT-todo.md is reported as a
+# A session that writes a question to AGENTS-todo.md is reported as a
 # failure, but a file that the session left unchanged is not.
 output="$(FAKE_CLAUDE_TODO="A question" "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
 run_status="$?"
@@ -844,7 +844,7 @@ if [ "${run_status}" -ne 1 ]; then
 fi
 case "${output}" in
   *"the session left questions or errors in:
-${scan}/proj-branch-dependent-refuses/AGENT-todo.md
+${scan}/proj-branch-dependent-refuses/AGENTS-todo.md
 "*"failed in:
 proj-branch-dependent-refuses
 "*) ;;
@@ -855,7 +855,7 @@ run_status="$?"
 if [ "${run_status}" -ne 0 ]; then
   fail "the exit status is ${run_status}, not 0, although the session wrote no question: ${output}"
 fi
-rm -f "${scan}/proj-branch-dependent-refuses/AGENT-todo.md"
+rm -f "${scan}/proj-branch-dependent-refuses/AGENTS-todo.md"
 
 # After a session of the skill, this command builds the session's commits,
 # in a sandbox, and continues the session to fix a failed build.  The
@@ -897,7 +897,7 @@ for arg in --unshare-all --clearenv --die-with-parent; do
   fi
 done
 case "$(cat "${work}/claude-prompt")" in
-  *"You cannot build the project, run its tests, or run its pre-commit hooks, so do not try."*"the program that started you compiles the project and runs the repository's pre-commit hooks on your commits"*"do not report it, and do not write it to AGENT-TODO.md."*) ;;
+  *"You cannot build the project, run its tests, or run its pre-commit hooks, so do not try."*"the program that started you compiles the project and runs the repository's pre-commit hooks on your commits"*"do not report it, and do not write it to AGENTS-TODO.md."*) ;;
   *) fail "the prompt does not say that the session cannot build: $(cat "${work}/claude-prompt")" ;;
 esac
 pushed_wt="$(git -C "${work}/remote/someone/proj" rev-parse wt)"
@@ -930,7 +930,7 @@ fi
 pushed_wt="$(git -C "${work}/remote/someone/proj" rev-parse wt)"
 
 # A build that the continued session does not fix:  nothing is pushed, no
-# review thread is resolved, and AGENT-TODO.md in the directory of the
+# review thread is resolved, and AGENTS-TODO.md in the directory of the
 # session says why and how to continue the session.
 : > "${work}/resolve.log"
 : > "${work}/claude-sessions.log"
@@ -954,10 +954,10 @@ fi
 if [ -s "${work}/resolve.log" ]; then
   fail "review threads were resolved although the build still fails"
 fi
-todo="${scan}/proj-branch-dependent-refuses/AGENT-TODO.md"
+todo="${scan}/proj-branch-dependent-refuses/AGENTS-TODO.md"
 case "$(cat "${todo}" 2> /dev/null)" in
   *"## Fix the build or hooks after addressing CodeRabbit comments (crreview-resolve-all, "*"pushed nothing and resolved no review threads"*"crreview-resolve-all-build.log"*"cd ${scan}/proj-branch-dependent-refuses && claude --resume ${session}"*) ;;
-  *) fail "AGENT-TODO.md does not report the build that still fails: $(cat "${todo}" 2> /dev/null)" ;;
+  *) fail "AGENTS-TODO.md does not report the build that still fails: $(cat "${todo}" 2> /dev/null)" ;;
 esac
 if ! grep -q 'fix.txt is broken' \
   "$(git -C "${scan}/proj-branch-dependent-refuses" rev-parse --absolute-git-dir)/crreview-resolve-all-build.log"; then
@@ -1013,7 +1013,7 @@ rm -rf "${scan}/proj-branch-wt/Makefile" "${HOME}/secret.txt" "${HOME}/.gradle"
 
 # Commits that an earlier run of crreview-resolve left without pushing them,
 # which make `crreview-resolve --print-comments` refuse to run, are checked,
-# built, and pushed before the session, or else reported in AGENT-TODO.md,
+# built, and pushed before the session, or else reported in AGENTS-TODO.md,
 # with no session.  The Makefile of the directory of the session fails if
 # leftover.txt says "broken".
 dependent_dir="${scan}/proj-branch-dependent-refuses"
@@ -1059,7 +1059,7 @@ fi
 pushed_dependent="$(git -C "${work}/remote/someone/proj" rev-parse dependent)"
 
 # Leftover commits that change a hook's configuration, or that do not build,
-# are not pushed, no session runs, and AGENT-TODO.md says why.
+# are not pushed, no session runs, and AGENTS-TODO.md says why.
 for leftover in "prek.toml:# A hook:change these configuration files" \
   "leftover.txt:A broken fix:The build or the pre-commit hooks fail"; do
   leftover_file="${leftover%%:*}"
@@ -1077,17 +1077,17 @@ for leftover in "prek.toml:# A hook:change these configuration files" \
   if grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
     fail "the session ran although the leftover commit of ${leftover_file} fails a check"
   fi
-  case "$(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" in
+  case "$(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" in
     *"## Check the commits that crreview-resolve did not push (crreview-resolve-all, "*"${leftover_rest#*:}"*) ;;
-    *) fail "AGENT-TODO.md does not report the leftover commit of ${leftover_file}: $(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" ;;
+    *) fail "AGENTS-TODO.md does not report the leftover commit of ${leftover_file}: $(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" ;;
   esac
-  rm -f "${dependent_dir}/AGENT-TODO.md"
+  rm -f "${dependent_dir}/AGENTS-TODO.md"
   git -C "${dependent_dir}" reset -q --hard "${pushed_dependent}"
 done
 
 # Leftover commits that the push fails for, because the remote branch has a
 # commit that the local branch lacks, are not pushed, no session runs, and
-# AGENT-TODO.md says why.
+# AGENTS-TODO.md says why.
 remote_dependent="$(git -C "${work}/remote/someone/proj" commit-tree -p "${pushed_dependent}" \
   -m "Someone else's commit" "${pushed_dependent}^{tree}")"
 git -C "${work}/remote/someone/proj" update-ref refs/heads/dependent "${remote_dependent}"
@@ -1104,11 +1104,11 @@ fi
 if grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
   fail "the session ran although the push of the leftover commits fails"
 fi
-case "$(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" in
+case "$(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" in
   *"## Check the commits that crreview-resolve did not push (crreview-resolve-all, "*"cannot push them"*) ;;
-  *) fail "AGENT-TODO.md does not report the failed push of the leftover commits: $(cat "${dependent_dir}/AGENT-TODO.md" 2> /dev/null)" ;;
+  *) fail "AGENTS-TODO.md does not report the failed push of the leftover commits: $(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" ;;
 esac
-rm -f "${dependent_dir}/AGENT-TODO.md"
+rm -f "${dependent_dir}/AGENTS-TODO.md"
 git -C "${work}/remote/someone/proj" update-ref refs/heads/dependent "${pushed_dependent}"
 git -C "${dependent_dir}" reset -q --hard "${pushed_dependent}"
 
