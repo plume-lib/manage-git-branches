@@ -494,10 +494,13 @@ count_unlanded() {
 # Prints one line for each of the first 10 of COMMITS, full hashes in the
 # repository of DIRECTORY, one per line:  two spaces, the abbreviated hash,
 # the commit date, the subject, and, in parentheses, a ref that holds the
-# commit, as `git name-rev` names it, such as "side" or "stash~1".  If COMMITS
-# has more than 10 lines, a last line says how many more there are.  Prints
-# nothing if COMMITS is empty.  The lines let a person decide whether the
-# commits are worth keeping before waiving a refusal with --force-unpushed.
+# commit, as `git name-rev` names it, such as "side" or "stash~1".  The ref is
+# never a remote-tracking ref:  one that holds a commit that the removal would
+# lose is stale, and naming it would suggest that the remote has the commit.
+# If COMMITS has more than 10 lines, a last line says how many more there are.
+# Prints nothing if COMMITS is empty.  The lines let a person decide whether
+# the commits are worth keeping before waiving a refusal with
+# --force-unpushed.
 describe_commits() {
   describe_commits_total="$(line_count "$2")"
   printf '%s\n' "$2" | sed -e '/^$/d' -e 10q \
@@ -505,7 +508,8 @@ describe_commits() {
       describe_commits_line="$(git -C "$1" log -1 --format='%h %ad %s' \
         --date=short "${describe_commits_hash}" 2> /dev/null)" || continue
       describe_commits_ref="$(git -C "$1" name-rev --name-only --no-undefined \
-        "${describe_commits_hash}" 2> /dev/null)" || describe_commits_ref=''
+        --exclude='refs/remotes/*' "${describe_commits_hash}" \
+        2> /dev/null)" || describe_commits_ref=''
       printf '  %s%s\n' "${describe_commits_line}" \
         "${describe_commits_ref:+ (${describe_commits_ref})}"
     done

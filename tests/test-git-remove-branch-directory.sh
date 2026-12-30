@@ -577,6 +577,13 @@ check_message 'a stale remote-tracking ref' \
 # The note about the ref follows the refusal, whose commits it mentions.
 check_last_line 'a stale remote-tracking ref' \
   "git-remove-branch-directory: ${deletedunlanded}: remote-tracking ref(s) origin/deletedunlanded hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+# The list names a commit by a local branch, not by the stale ref, even though
+# the stale ref points at the commit and the branch is 1 commit ahead of it.
+stale_commit_line="  $(git -C "${deletedunlanded}" log -1 --format='%h %ad %s' --date=short HEAD) (deletedunlanded~1)"
+echo "more work" >> "${deletedunlanded}/unlanded.txt"
+git -C "${deletedunlanded}" commit -q -a -m "More work that never landed"
+run_command 'a commit at a stale remote-tracking ref' 1 "${deletedunlanded}"
+check_line 'a commit at a stale remote-tracking ref' "${stale_commit_line}"
 run_command 'a stale remote-tracking ref, waived' 0 --force-unpushed \
   "${deletedunlanded}"
 check_gone 'a stale remote-tracking ref, waived' "${deletedunlanded}"
