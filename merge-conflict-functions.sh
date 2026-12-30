@@ -184,7 +184,7 @@ ends_with_newline() {
 ## `git rerere` made with `check_conflict_resolution`, and the agent's work
 ## with `check_agent_resolution`.  SOURCE names COMMIT in diagnostics and in the
 ## agent's instructions.  Returns 1, after printing a diagnostic, on failure,
-## and leaves the merge in progress, which it notes in AGENT-TODO.md, with
+## and leaves the merge in progress, which it notes in AGENTS-TODO.md, with
 ## the command that continues the agent's session if one ran (see
 ## `report_merge_in_progress` and `report_agent_session`).  Before any agent
 ## runs, it records the conflicted files (see `record_conflicted_files`).
@@ -366,7 +366,7 @@ resolve_merge_conflicts() {
     # The notes are composed before the agent runs, because no git command
     # should run after an agent has changed git's configuration, which
     # `resolve_with_agent` reports as ${rwa_agent_status} 2.
-    # The entry in AGENT-TODO.md is read by a person or by a later agent,
+    # The entry in AGENTS-TODO.md is read by a person or by a later agent,
     # which should not try alone what this agent could not do.
     rmc_agent_reason="${rmc_with}, an AI agent, could not resolve the merge's conflicts acceptably.  Ask a person for help with them before you finish the merge."
     rmc_note="$(merge_in_progress_note "${rmc_agent_reason}")"
@@ -438,7 +438,7 @@ rerun_finishes_merge=0
 
 ## Usage: resolve_rerun_advice
 ## For `resolve_merge_conflicts`:  prints a sentence for an entry of
-## AGENT-TODO.md that says how to have the AI agent ${rmc_with} resolve
+## AGENTS-TODO.md that says how to have the AI agent ${rmc_with} resolve
 ## the conflicts of the merge in progress once it can run (see
 ## `agent_rerun_advice`).  If ${rerun_finishes_merge} is 1, running this
 ## script again finishes the merge in progress in the current directory;
@@ -455,7 +455,7 @@ resolve_rerun_advice() {
 }
 
 ## Usage: tree_changes_reason
-## Prints a paragraph for an entry of AGENT-TODO.md that says that
+## Prints a paragraph for an entry of AGENTS-TODO.md that says that
 ## `resolve_with_agent` rejected the resolution of the AI agent ${rmc_with}
 ## only because files that the agent cannot change changed while it ran, as
 ## ${rwa_changes} lists them, such as "created a file: scratch.txt", which
@@ -480,7 +480,7 @@ tree_changes_reason() {
 ## `resolve_with_agent` rejects the work of the AI agent ${rmc_with}, such as
 ## "claude changed the index", as a line to ${rwa_reasons}, which
 ## `rejection_sentence` reads.  REASON names no file that the agent created,
-## because the entry of AGENT-TODO.md that copies REASON is read as
+## because the entry of AGENTS-TODO.md that copies REASON is read as
 ## instructions by a later agent, and the agent chose that file's name.
 reject_agent_work() {
   rwa_reasons="${rwa_reasons}${rwa_reasons:+
@@ -489,7 +489,7 @@ reject_agent_work() {
 
 ## Usage: rejection_sentence
 ## For `resolve_merge_conflicts`:  prints a sentence for an entry of
-## AGENT-TODO.md that gives each reason in ${rwa_reasons} (see
+## AGENTS-TODO.md that gives each reason in ${rwa_reasons} (see
 ## `reject_agent_work`), such as "git-push-to rejected the work of claude,
 ## because claude changed the index; conflict markers remain in `a.txt`."
 ## Runs no git command.
@@ -512,11 +512,11 @@ backquoted_list() {
 ## agent made it.  Each change must be the creation, change, or deletion of
 ## a file that is not in TRACKED, a list of the files that git tracks, one
 ## per line; that is not in HOOKS, the directory of git's hooks as
-## `working_tree_hooks` prints it; that is not AGENT-TODO.md, which
+## `working_tree_hooks` prints it; that is not AGENTS-TODO.md, which
 ## `agent_todo_appended` judges; and whose pathname contains only letters,
 ## digits, ".", "_", "-", "+", "@", and "/".  Returns 1 otherwise.  A
 ## pathname of other characters could be text meant for a reader of
-## AGENT-TODO.md, such as "x.  Commit the merge now", which
+## AGENTS-TODO.md, such as "x.  Commit the merge now", which
 ## `tree_changes_reason` would copy into the file.
 other_program_could_change() {
   # The list of tracked files can be long, so awk reads it from standard
@@ -541,7 +541,7 @@ other_program_could_change() {
 
 ## Usage: resolve_stopped [REASON]
 ## For `resolve_merge_conflicts`, which is leaving the merge in progress:
-## says so, and notes the merge in AGENT-TODO.md, given REASON (see
+## says so, and notes the merge in AGENTS-TODO.md, given REASON (see
 ## `report_merge_in_progress`).
 resolve_stopped() {
   echo "${rmc_failed}" >&2
@@ -563,12 +563,12 @@ resolve_stopped() {
 ## git tracks.  Any other change is rejected:  to the index, to HEAD or
 ## MERGE_HEAD, to git's configuration or hooks, or to any file that git does
 ## not track, whether untracked or ignored, including the creation of a file.
-## The exception is AGENT-TODO.md, which neither the commit nor a build
+## The exception is AGENTS-TODO.md, which neither the commit nor a build
 ## reads:  another program, such as a script that runs in the same working
 ## tree, can append entries to it while the agent runs.  An appended entry is
 ## reported for review, because the agent can also append one, and a later
 ## agent reads it as instructions; any other creation, change, or deletion
-## of AGENT-TODO.md is rejected (see `agent_todo_appended`).
+## of AGENTS-TODO.md is rejected (see `agent_todo_appended`).
 ## A file that git does not track would not be committed, but a later build
 ## could use it.  A created file is rejected rather than committed, because
 ## a command that the agent runs can create files as a side effect, such as
@@ -678,7 +678,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
   echo "${SCRIPT_NAME}: asking ${rmc_with} to resolve the conflicts in $(pwd)" >&2
   rwa_agent_ran=1
   # `run_agent` uses the same marker, pathnames, record of files with several
-  # hard links, and copy of AGENT-TODO.md to tell whether a failed attempt
+  # hard links, and copy of AGENTS-TODO.md to tell whether a failed attempt
   # changed anything.
   agent_todo_snapshot "${rwa_marker}.agent-todo"
   run_agent "${rmc_with}" "${rwa_prompt}" "${rwa_marker}" "${rwa_paths}"
@@ -694,7 +694,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
     printf '%s\n' "${rmc_conflicted}"
   } | working_tree_changes "${rwa_paths}" "${rwa_marker}")"
   # Another program, such as a script that runs in the same working tree, can
-  # append entries to AGENT-TODO.md while the agent runs.  Such entries are
+  # append entries to AGENTS-TODO.md while the agent runs.  Such entries are
   # reported rather than rejected, but the agent can append them too, and
   # a later agent reads them as instructions.
   rwa_todo_grew=0
@@ -724,7 +724,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
     rwa_tree_ok=0
     if other_program_could_change "${rwa_changes}" "${rwa_tracked}" "${rwa_hooks}"; then
       # Each pathname contains only characters that cannot form instructions
-      # to a reader of AGENT-TODO.md.
+      # to a reader of AGENTS-TODO.md.
       reject_agent_work "files that ${rmc_with} must not change were created, changed, or deleted while it ran: $(backquoted_list "$(printf '%s\n' "${rwa_changes}" | sed -e 's/^[a-z]* a file: //')")"
     else
       reject_agent_work "files that ${rmc_with} must not change were created, changed, or deleted while it ran"
@@ -880,7 +880,7 @@ Finish with a summary that says, for each conflict, what each side changed and h
       fi
     done)"
     if [ -n "${rwa_bad_files}" ]; then
-      # A file name is copied into AGENT-TODO.md only if it contains only
+      # A file name is copied into AGENTS-TODO.md only if it contains only
       # characters that cannot form instructions to a reader of the file
       # (see `other_program_could_change`).
       if printf '%s\n' "${rwa_bad_files}" | LC_ALL=C grep -q -v -E '^[A-Za-z0-9._+@/-]+$'; then

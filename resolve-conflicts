@@ -66,7 +66,7 @@
 #   * myrepo-branch-part2 myrepo-branch-part3 (skipped)
 #       its first directory, myrepo-branch-part2, was not updated (an earlier chain failed to push myrepo-branch-feature into myrepo-branch-part2, while building)
 #   * myrepo-branch-other (an AI agent is working on its merge in progress)
-#       The merge of commit 1a2b3c4 (Merge branch 'main' into other) is in progress, with conflicts in README.md.  claude (process 4242, in terminal pts/3) is working there.  See /home/me/myrepo-branch-other/AGENT-TODO.md.
+#       The merge of commit 1a2b3c4 (Merge branch 'main' into other) is in progress, with conflicts in README.md.  claude (process 4242, in terminal pts/3) is working there.  See /home/me/myrepo-branch-other/AGENTS-TODO.md.
 #       These chains stopped there:
 #         myrepo-branch-main myrepo-branch-other myrepo-branch-part4
 #   * myrepo-branch-fix (another script holds its lock)
@@ -237,7 +237,7 @@ run_git_push_to() {
 ## there (see `agent_processes_in`), as in "The merge of commit 1a2b3c4
 ## (Merge branch 'main' into other) is in progress, with conflicts in
 ## README.md.  claude (process 4242, in terminal pts/3) is working there.  See
-## /home/me/myrepo-branch-other/AGENT-TODO.md."  `process_description`
+## /home/me/myrepo-branch-other/AGENTS-TODO.md."  `process_description`
 ## says which terminal it names.  Prints nothing, and returns 1, if
 ## DIRECTORY is not in a working tree, if no merge is in progress there, or
 ## if no AI agent is known to be working there; `git-push-to` then

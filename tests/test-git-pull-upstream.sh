@@ -82,7 +82,7 @@ commit_file "${fork}" subdir/b.txt 'b1'
 git -C "${fork}" push -q -u origin feature
 
 # The fork's branch already contains the default branch of `upstream`.  The
-# run, which has nothing to merge or push, still deletes AGENT-TODO.md, whose
+# run, which has nothing to merge or push, still deletes AGENTS-TODO.md, whose
 # only entry is about a merge that is no longer in progress.
 before="$(git -C "${fork}" rev-parse HEAD)"
 # The backquotes are Markdown, not command substitutions.
@@ -96,15 +96,15 @@ printf '%s\n' '# AI agent sessions to continue' '' \
   '## Finish the merge in progress (git-pull-upstream, 2026-11-09 08:23:59)' '' \
   "The merge of commit ${before} is in progress in ${fork}." \
   'Finish it (resolve its conflicts and commit it), or abort it with `git merge --abort`; then delete this entry.' \
-  > "${fork}/AGENT-TODO.md"
+  > "${fork}/AGENTS-TODO.md"
 if ! pull_upstream "${fork}"; then
   fail "up to date: failed: $(cat "${testdir}/errors")"
 elif [ "$(git -C "${fork}" rev-parse HEAD)" != "${before}" ]; then
   fail "up to date: changed HEAD"
-elif [ -e "${fork}/AGENT-TODO.md" ]; then
-  fail "up to date: did not delete AGENT-TODO.md: $(cat "${testdir}/errors")"
+elif [ -e "${fork}/AGENTS-TODO.md" ]; then
+  fail "up to date: did not delete AGENTS-TODO.md: $(cat "${testdir}/errors")"
 fi
-rm -f "${fork}/AGENT-TODO.md"
+rm -f "${fork}/AGENTS-TODO.md"
 
 # A new commit in `upstream` is merged and pushed, even when this command is
 # run in a subdirectory.
@@ -128,7 +128,7 @@ fi
 # If the fork's branch and its upstream branch each have a commit of their
 # own that the other lacks, and the two conflict, as when two sessions changed
 # the branch in parallel, this command stops without pulling, and notes the
-# problem in AGENT-TODO.md.  After a person combines the two, it merges and
+# problem in AGENTS-TODO.md.  After a person combines the two, it merges and
 # pushes.
 parallel="${testdir}/parallel"
 git clone -q -b feature "${fork_remote}" "${parallel}"
@@ -146,16 +146,16 @@ elif git -C "${fork}" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
   fail "parallel work: left a merge in progress"
 elif ! grep -q 'each have commits that the other lacks, and merging them has conflicts in c.txt' "${testdir}/errors"; then
   fail "parallel work: wrong diagnostic: $(cat "${testdir}/errors")"
-elif ! grep -q '^## Combine parallel work on the branch (git-pull-upstream, ' "${fork}/AGENT-TODO.md" \
-  || ! grep -q '^Parallel work on branch feature is in .* has 1 commits of its own' "${fork}/AGENT-TODO.md"; then
-  fail "parallel work: no entry in AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md" 2> /dev/null)"
+elif ! grep -q '^## Combine parallel work on the branch (git-pull-upstream, ' "${fork}/AGENTS-TODO.md" \
+  || ! grep -q '^Parallel work on branch feature is in .* has 1 commits of its own' "${fork}/AGENTS-TODO.md"; then
+  fail "parallel work: no entry in AGENTS-TODO.md: $(cat "${fork}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 
 # Another run stops in the same way, and does not add a second entry.
 if pull_upstream_nocompile "${fork}"; then
   fail "parallel work, again: succeeded"
-elif [ "$(grep -c '^## Combine parallel work on the branch ' "${fork}/AGENT-TODO.md")" -ne 1 ]; then
-  fail "parallel work, again: not exactly 1 entry in AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md")"
+elif [ "$(grep -c '^## Combine parallel work on the branch ' "${fork}/AGENTS-TODO.md")" -ne 1 ]; then
+  fail "parallel work, again: not exactly 1 entry in AGENTS-TODO.md: $(cat "${fork}/AGENTS-TODO.md")"
 fi
 
 # While a person is combining the two, a run reports the merge in progress,
@@ -178,10 +178,10 @@ elif [ "$(cat "${fork}/a.txt")" != 'a-parallel' ]; then
   fail "parallel work, combined: did not merge a.txt"
 elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
   fail "parallel work, combined: did not push"
-elif [ -e "${fork}/AGENT-TODO.md" ]; then
-  fail "parallel work, combined: did not delete AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md")"
+elif [ -e "${fork}/AGENTS-TODO.md" ]; then
+  fail "parallel work, combined: did not delete AGENTS-TODO.md: $(cat "${fork}/AGENTS-TODO.md")"
 fi
-rm -f "${fork}/AGENT-TODO.md"
+rm -f "${fork}/AGENTS-TODO.md"
 
 # If `git rerere` recorded how a person combined the parallel work, this
 # command reuses the resolution rather than stopping.
@@ -202,11 +202,11 @@ elif [ "$(cat "${fork}/c.txt")" != 'combined rerere' ]; then
   fail "parallel work, rerere: wrong c.txt: $(cat "${fork}/c.txt")"
 elif [ "$(pushed_head)" != "$(git -C "${fork}" rev-parse HEAD)" ]; then
   fail "parallel work, rerere: did not push"
-elif [ -e "${fork}/AGENT-TODO.md" ]; then
-  fail "parallel work, rerere: wrote AGENT-TODO.md: $(cat "${fork}/AGENT-TODO.md")"
+elif [ -e "${fork}/AGENTS-TODO.md" ]; then
+  fail "parallel work, rerere: wrote AGENTS-TODO.md: $(cat "${fork}/AGENTS-TODO.md")"
 fi
 git -C "${fork}" config --unset rerere.enabled
-rm -f "${fork}/AGENT-TODO.md"
+rm -f "${fork}/AGENTS-TODO.md"
 
 # A commit that a merge of another branch, such as the branch of a
 # prerequisite pull request, brought into the current branch is not parallel
@@ -232,7 +232,7 @@ fi
 git -C "${fork}" merge --abort
 git -C "${fork}" reset -q --hard "${before}"
 git -C "${fork}" pull -q --ff-only
-rm -f "${fork}/AGENT-TODO.md"
+rm -f "${fork}/AGENTS-TODO.md"
 
 # Nor is a commit of a hook's changes to a merge, which has the subject that
 # `split_merge_commit` writes, whether the current branch or its upstream
@@ -271,7 +271,7 @@ for hook_side in local remote; do
   git -C "${fork}" reset -q --hard "${before}"
   git -C "${fork}" pull -q --ff-only
   before="$(git -C "${fork}" rev-parse HEAD)"
-  rm -f "${fork}/AGENT-TODO.md"
+  rm -f "${fork}/AGENTS-TODO.md"
 done
 
 # But a commit whose message quotes the message of such a commit is the
@@ -300,7 +300,7 @@ Apply the changes of the pre-commit hook' \
   git -C "${fork}" reset -q --hard "${before}"
   git -C "${fork}" pull -q --ff-only
   before="$(git -C "${fork}" rev-parse HEAD)"
-  rm -f "${fork}/AGENT-TODO.md"
+  rm -f "${fork}/AGENTS-TODO.md"
 done
 
 # With `merge.log` set, the merge message has the commit summaries that

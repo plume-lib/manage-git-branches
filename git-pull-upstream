@@ -40,24 +40,24 @@
 #    (this replaces a `REMOTE/HEAD` that was set by hand with
 #    `git remote set-head`), and fetch it; for the parent's URL, fetch the
 #    parent's HEAD into `refs/fork-upstream/ORG/PROJ`,
-#  * delete the entries of the file AGENT-TODO.md at the top level of the
+#  * delete the entries of the file AGENTS-TODO.md at the top level of the
 #    working tree that are about a merge that is no longer in progress (see
 #    `git-push-to`, under "Asking an AI agent"),
-#  * stop, noting the problem in AGENT-TODO.md, if the current branch and its
+#  * stop, noting the problem in AGENTS-TODO.md, if the current branch and its
 #    upstream branch each have commits of their own that the other lacks,
 #    other than merges and the commits that merges of other branches brought
 #    in, and merging them would have conflicts that `git rerere` does not
 #    resolve:  two people or sessions probably changed the branch in
 #    parallel, and combining their work takes a person's judgment rather than
 #    an AI agent's resolution of conflicts (a later run that finds no such
-#    conflict deletes the entry of AGENT-TODO.md),
+#    conflict deletes the entry of AGENTS-TODO.md),
 #  * pull the current branch from its upstream branch,
 #  * merge the upstream repository's default branch into the current branch,
 #    first merging the final version of each pull request that landed in it
 #    and of which the current branch merged an earlier version, if that
 #    avoids conflicts (see `git-push-to`, under "Conflicts"),
 #  * build using `compile-project` (see its documentation), and, if the build
-#    succeeds, delete the entries of AGENT-TODO.md about a failed build,
+#    succeeds, delete the entries of AGENTS-TODO.md about a failed build,
 #  * reformat the files that the current branch changes, and build and commit
 #    any changes, as `git-push-to` does,
 #  * push the current branch if the build, and any build after reformatting,
@@ -457,7 +457,7 @@ if [ "${allow_dependent}" -eq 0 ] && ! git merge-base --is-ancestor "${upstream_
   find_dependence "${checked_out_branch}"
 fi
 
-# Remove the entries of AGENT-TODO.md that no longer apply, such as one about
+# Remove the entries of AGENTS-TODO.md that no longer apply, such as one about
 # a merge that a person finished or aborted (see `prune_agent_todo`), even if
 # this run stops below because there is nothing to merge and nothing to push.
 prune_agent_todo 0

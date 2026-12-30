@@ -1,7 +1,7 @@
 # shellcheck shell=sh
 
 # Functions that run an AI agent, such as Claude or Codex; that record, in the
-# file AGENT-TODO.md, the agent sessions and merges that a person needs to
+# file AGENTS-TODO.md, the agent sessions and merges that a person needs to
 # continue; and that ask an agent to fix a failed build.
 #
 # `common-functions.sh` sources this file.  A script uses these functions by
@@ -11,7 +11,7 @@
 ## Succeeds if the command AGENT, "claude" or "codex", can be found and is
 ## ready to run (see `agent_ready`).  Otherwise prints a diagnostic and
 ## returns 1, after setting ${agent_unavailable_reason} to a sentence for an
-## entry of AGENT-TODO.md that says why, such as "claude, an AI agent, did
+## entry of AGENTS-TODO.md that says why, such as "claude, an AI agent, did
 ## not run, because it was not ready to run:  it exited with status 1 and
 ## said "Not logged in".", or to the empty string if AGENT is not on the
 ## PATH, as when the user does not use it.  Skips the check of `agent_ready`
@@ -96,7 +96,7 @@ agent_ready_record() {
 }
 
 ## Usage: agent_rerun_advice AGENT TASK [STEP]
-## Prints a sentence for an entry of AGENT-TODO.md that says that running
+## Prints a sentence for an entry of AGENTS-TODO.md that says that running
 ## the same command again, once the AI agent AGENT can run, asks it to do
 ## TASK, such as "resolve the conflicts", so that no person needs to.  If
 ## STEP is given, such as "abort the merge with `git merge --abort`", the
@@ -115,7 +115,7 @@ agent_rerun_advice() {
 }
 
 ## Usage: agent_unchanged_reason AGENT
-## Prints a sentence for an entry of AGENT-TODO.md that says that the AI
+## Prints a sentence for an entry of AGENTS-TODO.md that says that the AI
 ## agent AGENT failed without changing anything and is not ready to run, as
 ## `run_agent` reports with status 3, and why the last check of `agent_ready`
 ## failed, as ${agent_ready_message} says.
@@ -135,7 +135,7 @@ agent_unchanged_reason() {
 ## keeping a session.  Otherwise sets ${agent_ready_diagnostic} to a
 ## diagnostic, which includes the agent's own message, and prints it unless
 ## --quiet is given, after setting ${agent_ready_message} to a phrase for
-## an entry of AGENT-TODO.md that says how the request failed, such as "it
+## an entry of AGENTS-TODO.md that says how the request failed, such as "it
 ## exited with status 1 and said "Not logged in"" (see
 ## `agent_ready_summary`).  Then returns 2 if a request made soon would fail
 ## too:  if the agent's output says that it is not logged in, that it has
@@ -328,7 +328,7 @@ agent_read_dir=''
 ## of the working tree, even one that git ignores, did no work that anyone
 ## must review, and it might succeed if it is run again, as when its service
 ## was briefly unavailable.  Entries of the form that a script of
-## manage-git-branches appends to AGENT-TODO.md, as another program can
+## manage-git-branches appends to AGENTS-TODO.md, as another program can
 ## while the agent runs, do not count as a change (see
 ## `agent_todo_appended`).  It is run again, up to ${agent_retries} more
 ## times, each after a pause of ${MANAGE_GIT_BRANCHES_LLM_RETRY_PAUSE}
@@ -355,7 +355,7 @@ agent_read_dir=''
 ## `agent_todo_snapshot MARKER.agent-todo`; see `resolve_with_agent`.  This
 ## function then uses them too, and leaves MARKER, MARKER.linked, and
 ## MARKER.agent-todo in place.  Otherwise, it writes a marker, a record of
-## the files with several hard links, and a copy of AGENT-TODO.md of its
+## the files with several hard links, and a copy of AGENTS-TODO.md of its
 ## own, waits, and lists the pathnames, before the first attempt.  An
 ## attempt that changed nothing leaves them valid for the next attempt.
 ##
@@ -373,7 +373,7 @@ agent_read_dir=''
 ## is AGENT; ${agent_session_command}, the command that continues a session
 ## given its UUID, "claude --resume" or "codex resume"; ${agent_session_dir},
 ## the current directory; and ${agent_session_todo}, the pathname of the file
-## AGENT-TODO.md at the top level of the working tree, or the empty string if
+## AGENTS-TODO.md at the top level of the working tree, or the empty string if
 ## that file must not be written because git tracks it or the top level is
 ## unknown.  It is computed before the agent runs, because no git command
 ## should run after the agent has changed git's configuration.
@@ -672,7 +672,7 @@ run_agent_remove_marker() {
 ##
 ## Runs no git command, because the agent might have changed git's
 ## configuration.
-agent_todo_file=AGENT-TODO.md
+agent_todo_file=AGENTS-TODO.md
 report_agent_session() {
   if [ -z "${agent_session_ids:-}" ]; then
     return 0
@@ -741,7 +741,7 @@ is_unsafe_to_write() {
 }
 
 # The title and the explanation with which `append_agent_todo` starts a file
-# AGENT-TODO.md.
+# AGENTS-TODO.md.
 # The backquotes are Markdown, not command substitutions.
 # shellcheck disable=SC2016
 agent_todo_preamble='# AI agent sessions to continue
@@ -751,7 +751,7 @@ here when an AI agent fails, when the script rejects its work, or when
 the script leaves a merge in progress.  An entry'"'"'s command continues the
 agent'"'"'s session interactively.  Delete the entry once you have dealt with
 it.'
-# Another title and explanation that a file AGENT-TODO.md can start with,
+# Another title and explanation that a file AGENTS-TODO.md can start with,
 # which do not mention a merge in progress.  `prune_agent_todo` treats them
 # as it treats ${agent_todo_preamble}.
 # shellcheck disable=SC2016
@@ -764,7 +764,7 @@ entry once you have dealt with it.'
 
 ## Usage: append_agent_todo FILE ENTRY
 ## Appends ENTRY, Markdown text that begins with a blank line and a heading,
-## to FILE, the pathname of a file AGENT-TODO.md, which this function creates,
+## to FILE, the pathname of a file AGENTS-TODO.md, which this function creates,
 ## starting with ${agent_todo_preamble}, if it does not exist.  Returns 1, after
 ## printing a diagnostic, if it did not write FILE:  because FILE is empty, as
 ## `agent_todo_path` leaves it if the file must not be written; because FILE
@@ -796,9 +796,9 @@ append_agent_todo() {
 }
 
 ## Usage: agent_todo_path
-## Prints the pathname of the file AGENT-TODO.md at the top level of the
+## Prints the pathname of the file AGENTS-TODO.md at the top level of the
 ## working tree that contains the current directory, such as
-## "/home/me/myrepo/AGENT-TODO.md".  Prints nothing, and returns 1, if that
+## "/home/me/myrepo/AGENTS-TODO.md".  Prints nothing, and returns 1, if that
 ## file must not be written, because git tracks it or because the current
 ## directory is not in a working tree.
 agent_todo_path() {
@@ -811,12 +811,12 @@ agent_todo_path() {
 }
 
 ## Usage: agent_todo_snapshot SNAPSHOT
-## Copies the file AGENT-TODO.md in the current directory, the top level of a
+## Copies the file AGENTS-TODO.md in the current directory, the top level of a
 ## working tree, to SNAPSHOT, a pathname in the git directory, which no AI
 ## agent can write, such as "/home/me/myrepo/.git/manage-git-branches-
-## agent-start.agent-todo".  Removes SNAPSHOT instead if AGENT-TODO.md does
+## agent-start.agent-todo".  Removes SNAPSHOT instead if AGENTS-TODO.md does
 ## not exist or is unsafe to write (see `is_unsafe_to_write`).
-## `agent_todo_appended SNAPSHOT` later compares AGENT-TODO.md with SNAPSHOT.
+## `agent_todo_appended SNAPSHOT` later compares AGENTS-TODO.md with SNAPSHOT.
 agent_todo_snapshot() {
   rm -f -- "$1"
   if [ -f "${agent_todo_file}" ] && ! is_unsafe_to_write "${agent_todo_file}"; then
@@ -825,19 +825,19 @@ agent_todo_snapshot() {
 }
 
 ## Usage: agent_todo_appended SNAPSHOT
-## Returns 0 if the file AGENT-TODO.md in the current directory, the top
+## Returns 0 if the file AGENTS-TODO.md in the current directory, the top
 ## level of a working tree, is what it was when `agent_todo_snapshot SNAPSHOT`
 ## ran, followed by nothing but entries of the form that a script of
 ## manage-git-branches appends:  each one a blank line, a heading that ends
 ## with the script's name and a time, as in "## Fix the build after merges
 ## (git-push-to, 2026-11-10 07:51:59)", and text without a heading.  If
-## SNAPSHOT does not exist, then AGENT-TODO.md must either not exist or begin
+## SNAPSHOT does not exist, then AGENTS-TODO.md must either not exist or begin
 ## with ${agent_todo_preamble} or ${agent_todo_preamble_without_merge}, as
-## `append_agent_todo` writes it.  Returns 1 otherwise:  if AGENT-TODO.md was
+## `append_agent_todo` writes it.  Returns 1 otherwise:  if AGENTS-TODO.md was
 ## deleted, if any of its text was changed or removed, if text other than
 ## such entries was added to it, or if it is unsafe to write (see
 ## `is_unsafe_to_write`).  Sets ${agent_todo_grew} to 1 if it returns 0 and
-## AGENT-TODO.md has entries that SNAPSHOT lacks, and to 0 otherwise.
+## AGENTS-TODO.md has entries that SNAPSHOT lacks, and to 0 otherwise.
 ##
 ## An AI agent that runs in the working tree can append such an entry as
 ## easily as another program can, so a caller reports an appended entry for
@@ -852,7 +852,7 @@ agent_todo_appended() {
     return 1
   fi
   if [ -f "$1" ]; then
-    # The number of bytes of SNAPSHOT, which AGENT-TODO.md must begin with.
+    # The number of bytes of SNAPSHOT, which AGENTS-TODO.md must begin with.
     appended_size="$(wc -c < "$1")" || return 1
     appended_size=$((appended_size))
     if ! head -c "${appended_size}" -- "${agent_todo_file}" | cmp -s - "$1"; then
@@ -872,7 +872,7 @@ agent_todo_appended() {
 
 ## Usage: without_agent_todo_change
 ## Copies standard input, an output of `working_tree_changes`, to standard
-## output, without the line that says that AGENT-TODO.md at the top level was
+## output, without the line that says that AGENTS-TODO.md at the top level was
 ## created or changed.  A caller uses it after `agent_todo_appended` returned
 ## 0.
 without_agent_todo_change() {
@@ -913,7 +913,7 @@ agent_todo_entries_only() {
 }
 
 ## Usage: prune_agent_todo BUILT [RERUN]
-## Removes, from the file AGENT-TODO.md at the top level of the working tree
+## Removes, from the file AGENTS-TODO.md at the top level of the working tree
 ## that contains the current directory (see `agent_todo_path`), each entry
 ## that a script of this package wrote about that working tree and that no
 ## longer applies.  The heading of such an entry ends with the script's name
@@ -941,7 +941,7 @@ agent_todo_entries_only() {
 ## level.  Each other entry is kept:  one with a heading of another form, such
 ## as one that a person wrote; one of another kind, such as an entry of
 ## `fix-renovate-prs`; one about another working tree, as in the copy of
-## AGENT-TODO.md that `git-new-branch` makes along with the rest of a working
+## AGENTS-TODO.md that `git-new-branch` makes along with the rest of a working
 ## tree; and one to which a person added text, such as a note after its
 ## command.  Lines that follow the last entry belong to it.
 ##
@@ -1075,7 +1075,7 @@ prune_agent_todo() {
 }
 
 ## Usage: merge_in_progress_note [REASON [UPSTREAM]]
-## Prints a paragraph for an entry of AGENT-TODO.md that says that a merge is
+## Prints a paragraph for an entry of AGENTS-TODO.md that says that a merge is
 ## in progress in the current directory, the top level of a working tree.
 ## Its first line identifies the merge, as in "The merge of commit
 ## 1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b is in progress in
@@ -1176,7 +1176,7 @@ merge_note() {
 }
 
 ## Usage: report_merge_in_progress [REASON [UPSTREAM [ADVICE]]]
-## Appends to AGENT-TODO.md an entry that says that a merge is in progress in
+## Appends to AGENTS-TODO.md an entry that says that a merge is in progress in
 ## the current directory, the top level of a working tree, as
 ## `merge_in_progress_note` writes it, given REASON and UPSTREAM (see
 ## `append_agent_note`).  First removes each entry about a merge that is no
@@ -1224,7 +1224,7 @@ report_merge_in_progress() {
 }
 
 ## Usage: append_agent_note FILE TASK NOTE
-## Appends to FILE, a file AGENT-TODO.md (see `append_agent_todo`), an entry
+## Appends to FILE, a file AGENTS-TODO.md (see `append_agent_todo`), an entry
 ## under a heading that gives the first line of TASK, such as "Finish the
 ## merge in progress", and the time, whose text is NOTE, a paragraph such as
 ## `merge_in_progress_note` prints.  Returns 1, after printing a diagnostic,
@@ -1246,7 +1246,7 @@ $3
 ## `redundant_merge_upstream`):  DIAGNOSTIC does not say what
 ## to do, and this function then prints a diagnostic that says that the
 ## merge is probably redundant and should be aborted.  Otherwise DIAGNOSTIC
-## says what to do.  Notes the merge in AGENT-TODO.md, with REASON, such as
+## says what to do.  Notes the merge in AGENTS-TODO.md, with REASON, such as
 ## "No conflicted file remains.", and with UPSTREAM (see
 ## `report_merge_in_progress`).
 stop_at_merge() {
@@ -1663,9 +1663,9 @@ build_logged() {
 ## commits the agent's changes, if any, with the message MESSAGE, such as
 ## "Fix the build after merging branch 'main'", and prints a notice that
 ## names the commit, for review (see `review_notice`).  An entry that
-## another program, or the agent, appends to AGENT-TODO.md while the agent
+## another program, or the agent, appends to AGENTS-TODO.md while the agent
 ## runs is reported for review and not committed; any other change to
-## AGENT-TODO.md makes this function return 1 (see `agent_todo_appended`).
+## AGENTS-TODO.md makes this function return 1 (see `agent_todo_appended`).
 ## If a pre-commit hook rejects the commit after changing files, builds
 ## again before committing the files as the hook left them (see
 ## `commit_staged`), and prints a notice for each comment that the hook's
@@ -1793,7 +1793,7 @@ Finish with a brief summary of the cause of the failure and of your fix.
 The end of the build output:
 
 $(tail -n 100 "${fix_log}")"
-    # AGENT-TODO.md, unless git tracks it, is compared with its copy after
+    # AGENTS-TODO.md, unless git tracks it, is compared with its copy after
     # the agent runs (see `agent_todo_appended`).
     fix_todo_snapshot=''
     if agent_todo_path > /dev/null \
@@ -1803,7 +1803,7 @@ $(tail -n 100 "${fix_log}")"
     echo "${SCRIPT_NAME}: asking ${fix_with} to fix the build in $(pwd) (attempt ${fix_attempt} of ${build_fix_attempts})" >&2
     run_agent "${fix_with}" "${fix_prompt}"
     fix_agent_status=$?
-    # Another program can append entries to AGENT-TODO.md while the agent
+    # Another program can append entries to AGENTS-TODO.md while the agent
     # runs, and the agent can too.  Neither is staged, and both are reported.
     # Any other change to the file is rejected.
     fix_todo_ok=1
@@ -1947,7 +1947,7 @@ $(tail -n 100 "${fix_log}")"
 ## deletion of a file, even one in a directory that git ignores; or a change
 ## to a file that git does not track or ignores (see
 ## `hook_fix_untracked_changes`), even by another program while the agent
-## runs.  The exception is AGENT-TODO.md, to which the agent or another
+## runs.  The exception is AGENTS-TODO.md, to which the agent or another
 ## program can append entries, as for `fix_failed_build`.
 ##
 ## Once a commit succeeds, prints a notice that names it, for review (see
@@ -2143,7 +2143,7 @@ Finish with a brief summary of the problems and of your fix.
 The end of the output of the hooks:
 
 $(tail -n 100 "${hook_fix_log}")"
-    # AGENT-TODO.md, unless git tracks it, is compared with its copy after
+    # AGENTS-TODO.md, unless git tracks it, is compared with its copy after
     # the agent runs, as in `fix_failed_build_attempts`.
     hook_fix_todo_snapshot=''
     if agent_todo_path > /dev/null \
@@ -2248,7 +2248,7 @@ $(tail -n 100 "${hook_fix_log}")"
 
 ## Usage: hook_fix_files COMMAND
 ## Prints the output of COMMAND, `untracked_files` or `ignored_each_file`,
-## without the lines that name AGENT-TODO.md, to which the agent or another
+## without the lines that name AGENTS-TODO.md, to which the agent or another
 ## program can append entries, or a file in ${fix_log_dir}, which is not part
 ## of a fix (see `without_fix_log_dir`).  Returns the exit status of COMMAND.
 hook_fix_files() {
@@ -2272,7 +2272,7 @@ ignored_each_file() {
 ## directory, that git does not track and whose status changed -- by a
 ## write, a rename, or a change of its permissions -- after the file MARKER
 ## was last modified, without the files that `unchanged_linked_files MARKER`
-## prints, AGENT-TODO.md, and the files in ${fix_log_dir}
+## prints, AGENTS-TODO.md, and the files in ${fix_log_dir}
 ## (see `hook_fix_files`).  So it finds a change that an AI agent made to an
 ## existing file that git ignores or does not track, which a hook might read
 ## or run; it also finds a change that another program made meanwhile.  The

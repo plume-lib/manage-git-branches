@@ -208,7 +208,7 @@ The commands are:
   `git-pull-upstream` can when `fix-ci` runs it, unless the holder is
   `git-push-to` or `git-pull-upstream`, whose AI agent must not run a script
   that works on the merge that the agent resolves.  `git-push-to` changes
-  nothing in a refused directory, not even AGENT-TODO.md.  The next run that
+  nothing in a refused directory, not even AGENTS-TODO.md.  The next run that
   finds a lock whose process is no longer running removes the lock.  A run
   on another host, or in another PID namespace such as a container's, cannot
   tell whether the process is running, so it refuses the directory and
@@ -449,7 +449,7 @@ The commands are:
   Maven, and other tools, and discards every file that it writes.  If the
   build or the hooks fail, this command continues the session with their
   output, up to 2 times, and if they still fail, it pushes nothing and
-  appends to the directory's `AGENT-TODO.md` a command that continues the
+  appends to the directory's `AGENTS-TODO.md` a command that continues the
   session.  Without bubblewrap, it neither builds nor runs the hooks, and
   the pull request's CI checks the commits.  Then this command pushes the
   commits, merges each fix into the branch of the pull request and into
@@ -459,8 +459,8 @@ The commands are:
   refuse to run, this command first checks those commits as
   `crreview-resolve` would, builds them and runs the hooks on them in the
   sandbox, and pushes them; if they fail, it runs no session and says why
-  in `AGENT-TODO.md`.
-  A session that writes a question or an error to a file `AGENT-todo.md`
+  in `AGENTS-TODO.md`.
+  A session that writes a question or an error to a file `AGENTS-todo.md`
   counts as failed.  Where the session or the steps after it
   fail, this command prints a command that runs the skill in an interactive
   Claude Code session.  With `--agent codex`, it prints a command that runs

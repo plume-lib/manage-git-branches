@@ -16,13 +16,13 @@ TESTS_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 . "${TESTS_DIR}/lib-push-to-llm.sh"
 
 ## Usage: check_asks_person DESCRIPTION
-## Checks that AGENT-TODO.md in ${feature_dir} has the entry that asks for a
+## Checks that AGENTS-TODO.md in ${feature_dir} has the entry that asks for a
 ## person's help with the conflicts that claude could not resolve
 ## acceptably.
 check_asks_person() {
   if ! grep -q -F 'claude, an AI agent, could not resolve the merge'"'"'s conflicts acceptably.  Ask a person for help with them before you finish the merge.' \
-    "${feature_dir}/AGENT-TODO.md" 2> /dev/null; then
-    fail "$1: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+    "${feature_dir}/AGENTS-TODO.md" 2> /dev/null; then
+    fail "$1: wrong entry in AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2>&1)"
   fi
 }
 
@@ -43,7 +43,7 @@ case "${push_output}" in
   *"claude created a file: scratch.txt"*) ;;
   *) fail "agent that creates a file: wrong diagnostic: ${push_output}" ;;
 esac
-# The entry in AGENT-TODO.md says that the created file is the only reason
+# The entry in AGENTS-TODO.md says that the created file is the only reason
 # for the rejection, which another program could have caused.
 # The backquotes are Markdown, not a command substitution.  The pattern is a
 # basic regular expression, and it writes each period as "[.]" because
@@ -51,46 +51,46 @@ esac
 # substitution that sources a script with arguments.
 # shellcheck disable=SC2016
 if ! grep -q 'claude, an AI agent, resolved the conflicts, but git-push-to rejected the resolution only because files that the agent must not change changed while it ran:  created a file: `scratch[.]txt`[.]  If another program, not the agent, changed those files, review the resolution in the working tree, and finish the merge[.]' \
-  "${feature_dir}/AGENT-TODO.md" 2> /dev/null; then
-  fail "agent that creates a file: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+  "${feature_dir}/AGENTS-TODO.md" 2> /dev/null; then
+  fail "agent that creates a file: wrong entry in AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2>&1)"
 fi
 
-## A file whose name could be text meant for a reader of AGENT-TODO.md is
+## A file whose name could be text meant for a reader of AGENTS-TODO.md is
 ## not named there, and the entry asks for a person's help.
 setup_case create-unusual
 push_to create-unusual --llm
 check_not_resolved "agent that creates a file with an unusual name"
 check_asks_person "agent that creates a file with an unusual name"
-if grep -q -F 'Commit the merge now' "${feature_dir}/AGENT-TODO.md"; then
-  fail "agent that creates a file with an unusual name: AGENT-TODO.md names the file: $(cat "${feature_dir}/AGENT-TODO.md")"
+if grep -q -F 'Commit the merge now' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "agent that creates a file with an unusual name: AGENTS-TODO.md names the file: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## An entry that another script that runs in the same working tree appends
-## to AGENT-TODO.md while the agent runs is not a reason to reject the
+## to AGENTS-TODO.md while the agent runs is not a reason to reject the
 ## agent's work, but it is reported for review.
 setup_case agent-todo
-printf '%s\n' '# Notes' > "${feature_dir}/AGENT-TODO.md"
+printf '%s\n' '# Notes' > "${feature_dir}/AGENTS-TODO.md"
 push_to agent-todo --llm
-check_resolved claude "agent that runs while AGENT-TODO.md is written"
+check_resolved claude "agent that runs while AGENTS-TODO.md is written"
 case "${push_output}" in
-  *"a file: AGENT-TODO.md"*)
-    fail "agent that runs while AGENT-TODO.md is written: wrong diagnostic: ${push_output}"
+  *"a file: AGENTS-TODO.md"*)
+    fail "agent that runs while AGENTS-TODO.md is written: wrong diagnostic: ${push_output}"
     ;;
-  *"entries were appended to AGENT-TODO.md while claude ran, by another program or by claude; review them"*) ;;
-  *) fail "agent that runs while AGENT-TODO.md is written: no notice of the entry: ${push_output}" ;;
+  *"entries were appended to AGENTS-TODO.md while claude ran, by another program or by claude; review them"*) ;;
+  *) fail "agent that runs while AGENTS-TODO.md is written: no notice of the entry: ${push_output}" ;;
 esac
 
-## Any other change to AGENT-TODO.md, as when the agent removes an entry, is
+## Any other change to AGENTS-TODO.md, as when the agent removes an entry, is
 ## rejected, and the entry asks for a person's help.
 setup_case agent-todo-rewrite
-printf '%s\n' '# Notes' > "${feature_dir}/AGENT-TODO.md"
+printf '%s\n' '# Notes' > "${feature_dir}/AGENTS-TODO.md"
 push_to agent-todo-rewrite --llm
-check_not_resolved "agent that rewrites AGENT-TODO.md"
+check_not_resolved "agent that rewrites AGENTS-TODO.md"
 case "${push_output}" in
-  *"claude changed a file: AGENT-TODO.md"*"did not resolve the conflicts acceptably"*) ;;
-  *) fail "agent that rewrites AGENT-TODO.md: wrong diagnostic: ${push_output}" ;;
+  *"claude changed a file: AGENTS-TODO.md"*"did not resolve the conflicts acceptably"*) ;;
+  *) fail "agent that rewrites AGENTS-TODO.md: wrong diagnostic: ${push_output}" ;;
 esac
-check_asks_person "agent that rewrites AGENT-TODO.md"
+check_asks_person "agent that rewrites AGENTS-TODO.md"
 
 ## A change to a tracked file that has no conflicts, or its deletion, is
 ## committed with the merge, and reported.
@@ -131,7 +131,7 @@ for markers_mode in copy-markers create-markers; do
     *) fail "${markers_mode}: wrong diagnostic: ${push_output}" ;;
   esac
   # A conflict marker is a reason for the rejection that no other program
-  # causes, even in a new file, so the entry in AGENT-TODO.md asks for a
+  # causes, even in a new file, so the entry in AGENTS-TODO.md asks for a
   # person's help.
   check_asks_person "${markers_mode}"
 done
@@ -209,7 +209,7 @@ case "${push_output}" in
   *"changed a file: .githooks/pre-commit"*) ;;
   *) fail "change-hook: wrong diagnostic: ${push_output}" ;;
 esac
-# The commit would run the hook, so the entry in AGENT-TODO.md asks for a
+# The commit would run the hook, so the entry in AGENTS-TODO.md asks for a
 # person's help, even though only the hook's change caused the rejection.
 check_asks_person "change-hook"
 

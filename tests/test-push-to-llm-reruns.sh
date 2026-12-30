@@ -1,7 +1,7 @@
 #!/bin/sh
 
 # Tests that a rerun of `git-push-to` finishes a merge that an earlier run
-# left in progress, that it notes such a merge in AGENT-TODO.md, that it
+# left in progress, that it notes such a merge in AGENTS-TODO.md, that it
 # aborts or stops at a redundant merge, and that it handles staged, ignored,
 # and rerere-resolved changes and conflicts in a pull.
 #
@@ -60,31 +60,31 @@ if [ -s "${STUB_LOG}" ]; then
 fi
 
 ## Usage: check_todo_merge DESCRIPTION
-## Checks that ${feature_dir}/AGENT-TODO.md says exactly once that the merge
+## Checks that ${feature_dir}/AGENTS-TODO.md says exactly once that the merge
 ## in progress in ${feature_dir} is in progress.
 check_todo_merge() {
   todo_merge_head="$(git -C "${feature_dir}" rev-parse MERGE_HEAD)"
   todo_count="$(grep -c -x "The merge of commit ${todo_merge_head} is in progress in .*/myrepo-branch-feature\." \
-    "${feature_dir}/AGENT-TODO.md" 2> /dev/null)" || true
+    "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)" || true
   if [ "${todo_count}" != 1 ]; then
-    fail "$1: AGENT-TODO.md does not note the merge exactly once: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+    fail "$1: AGENTS-TODO.md does not note the merge exactly once: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
   fi
 }
 
 ## A run that leaves a merge in progress without running an agent notes the
-## merge in AGENT-TODO.md, and a rerun that stops at the same merge does not
+## merge in AGENTS-TODO.md, and a rerun that stops at the same merge does not
 ## note it again.  So does a run whose agent was rejected, in the entry that
 ## gives the command to continue the agent's session.
 setup_case todo-no-llm
 push_to good --no-llm
-check_not_resolved "AGENT-TODO.md without an agent"
-if ! grep -q -x '## Finish the merge in progress (git-push-to, .*)' "${feature_dir}/AGENT-TODO.md"; then
-  fail "AGENT-TODO.md without an agent: no entry: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+check_not_resolved "AGENTS-TODO.md without an agent"
+if ! grep -q -x '## Finish the merge in progress (git-push-to, .*)' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "AGENTS-TODO.md without an agent: no entry: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
-check_todo_merge "AGENT-TODO.md without an agent"
+check_todo_merge "AGENTS-TODO.md without an agent"
 push_to good --no-llm
-check_not_resolved "AGENT-TODO.md without an agent, rerun"
-check_todo_merge "AGENT-TODO.md without an agent, rerun"
+check_not_resolved "AGENTS-TODO.md without an agent, rerun"
+check_todo_merge "AGENTS-TODO.md without an agent, rerun"
 # Once a person finishes the merge, a rerun that pushes deletes the entry,
 # and with it the file, which holds nothing else.
 git -C "${feature_dir}" diff --name-only --diff-filter=U -z \
@@ -92,10 +92,10 @@ git -C "${feature_dir}" diff --name-only --diff-filter=U -z \
 git -C "${feature_dir}" commit -q -a --no-edit
 push_to good --no-llm
 if [ "${push_status}" -ne 0 ]; then
-  fail "AGENT-TODO.md without an agent, merge finished: git-push-to failed: ${push_output}"
+  fail "AGENTS-TODO.md without an agent, merge finished: git-push-to failed: ${push_output}"
 fi
-if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-  fail "AGENT-TODO.md without an agent, merge finished: the file was not deleted: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+  fail "AGENTS-TODO.md without an agent, merge finished: the file was not deleted: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## Usage: push_same_merge
@@ -132,8 +132,8 @@ fi
 if [ "$(git -C "${feature_dir}" rev-parse HEAD)" != "$(git -C "${case_dir}/other-clone" rev-parse HEAD)" ]; then
   fail "redundant merge: the branch was not fast-forwarded to the other clone's merge"
 fi
-if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-  fail "redundant merge: AGENT-TODO.md was not deleted: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+  fail "redundant merge: AGENTS-TODO.md was not deleted: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## A redundant merge that somebody has worked on is left in progress, but the
@@ -161,20 +161,20 @@ fi
 if [ "$(cat "${feature_dir}/file.txt")" != "$(printf '%s\n' ONE two three four five six SEVEN-feature eight nine)" ]; then
   fail "touched redundant merge: file.txt was changed: $(cat "${feature_dir}/file.txt")"
 fi
-# The first run noted the merge in AGENT-TODO.md before it was redundant, so
+# The first run noted the merge in AGENTS-TODO.md before it was redundant, so
 # this run appended a second entry, which says that it is redundant.
-if [ "$(grep -c -x 'It is probably redundant:  origin/feature, the upstream branch, already contains both of its sides.' "${feature_dir}/AGENT-TODO.md")" -ne 1 ]; then
-  fail "touched redundant merge: AGENT-TODO.md does not say once that the merge is redundant: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ "$(grep -c -x 'It is probably redundant:  origin/feature, the upstream branch, already contains both of its sides.' "${feature_dir}/AGENTS-TODO.md")" -ne 1 ]; then
+  fail "touched redundant merge: AGENTS-TODO.md does not say once that the merge is redundant: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 # The backquotes are Markdown, not command substitutions.
 # shellcheck disable=SC2016
-if ! grep -F -x -q 'Unless its resolution has changes that origin/feature lacks, abort it with `git merge --abort`, and run `git-push-to` again; then delete this entry.' "${feature_dir}/AGENT-TODO.md"; then
-  fail "touched redundant merge: AGENT-TODO.md does not say to abort the merge: $(cat "${feature_dir}/AGENT-TODO.md")"
+if ! grep -F -x -q 'Unless its resolution has changes that origin/feature lacks, abort it with `git merge --abort`, and run `git-push-to` again; then delete this entry.' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "touched redundant merge: AGENTS-TODO.md does not say to abort the merge: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 # Another run appends no third entry.
 push_to good --no-llm
-if [ "$(grep -c '^## ' "${feature_dir}/AGENT-TODO.md")" -ne 2 ]; then
-  fail "touched redundant merge, run again: AGENT-TODO.md does not have exactly 2 entries: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ "$(grep -c '^## ' "${feature_dir}/AGENTS-TODO.md")" -ne 2 ]; then
+  fail "touched redundant merge, run again: AGENTS-TODO.md does not have exactly 2 entries: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 # Once the person aborts the merge, a run removes both entries, and with them
 # the file, which holds nothing else.
@@ -183,8 +183,8 @@ push_to good --no-llm
 if [ "${push_status}" -ne 0 ]; then
   fail "touched redundant merge, aborted: git-push-to failed: ${push_output}"
 fi
-if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-  fail "touched redundant merge, aborted: AGENT-TODO.md was not deleted: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+  fail "touched redundant merge, aborted: AGENTS-TODO.md was not deleted: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## Usage: check_redundant_stopped DESCRIPTION DIAGNOSTIC
@@ -370,8 +370,8 @@ case "${push_output}" in
   *"the merge is probably redundant:  origin/main, the upstream branch, already contains both of its sides"*) ;;
   *) fail "touched redundant merge in the first directory: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -F -x -q 'It is probably redundant:  origin/main, the upstream branch, already contains both of its sides.' "${main_dir}/AGENT-TODO.md"; then
-  fail "touched redundant merge in the first directory: AGENT-TODO.md does not say that the merge is redundant: $(cat "${main_dir}/AGENT-TODO.md" 2>&1)"
+if ! grep -F -x -q 'It is probably redundant:  origin/main, the upstream branch, already contains both of its sides.' "${main_dir}/AGENTS-TODO.md"; then
+  fail "touched redundant merge in the first directory: AGENTS-TODO.md does not say that the merge is redundant: $(cat "${main_dir}/AGENTS-TODO.md" 2>&1)"
 fi
 
 ## Without the pull of the first directory, a redundant merge in progress
@@ -407,8 +407,8 @@ case "${push_output}" in
   *"cannot fetch origin/main, so whether the merge in progress in "*" is redundant is unknown"*"a merge is in progress in "*"; finish it, or abort it with \`git merge --abort\`"*) ;;
   *) fail "unfetchable merge in the first directory, --no-pull-first: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -F -q "It was in progress when \`git-push-to\` was about to merge from it." "${main_dir}/AGENT-TODO.md"; then
-  fail "unfetchable merge in the first directory, --no-pull-first: AGENT-TODO.md lacks the reason: $(cat "${main_dir}/AGENT-TODO.md" 2>&1)"
+if ! grep -F -q "It was in progress when \`git-push-to\` was about to merge from it." "${main_dir}/AGENTS-TODO.md"; then
+  fail "unfetchable merge in the first directory, --no-pull-first: AGENTS-TODO.md lacks the reason: $(cat "${main_dir}/AGENTS-TODO.md" 2>&1)"
 fi
 
 ## `git-pull-upstream` aborts a redundant merge in progress that nobody has
@@ -435,19 +435,19 @@ fi
 
 setup_case todo-agent
 push_to none --llm
-check_not_resolved "AGENT-TODO.md with an agent"
-check_todo_merge "AGENT-TODO.md with an agent"
-if ! grep -q '^cd .* && claude --resume ' "${feature_dir}/AGENT-TODO.md"; then
-  fail "AGENT-TODO.md with an agent: no command: $(cat "${feature_dir}/AGENT-TODO.md")"
+check_not_resolved "AGENTS-TODO.md with an agent"
+check_todo_merge "AGENTS-TODO.md with an agent"
+if ! grep -q '^cd .* && claude --resume ' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "AGENTS-TODO.md with an agent: no command: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 # The backquotes are Markdown, not a command substitution.
 # shellcheck disable=SC2016
 if ! grep -q -x -F 'git-push-to rejected the work of claude, because conflict markers remain in, or claude deleted, these conflicted files: `file.txt`.' \
-  "${feature_dir}/AGENT-TODO.md"; then
-  fail "AGENT-TODO.md with an agent: no reason for the rejection: $(cat "${feature_dir}/AGENT-TODO.md")"
+  "${feature_dir}/AGENTS-TODO.md"; then
+  fail "AGENTS-TODO.md with an agent: no reason for the rejection: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 push_to good --no-llm
-check_todo_merge "AGENT-TODO.md with an agent, rerun"
+check_todo_merge "AGENTS-TODO.md with an agent, rerun"
 
 ## A rerun leaves alone a merge whose conflicted files changed after it
 ## stopped, as when the agent's work was rejected, even if the files have no
@@ -529,8 +529,8 @@ case "${push_output}" in
   *) fail "rerun after an unrecorded change: wrong diagnostic: ${push_output}" ;;
 esac
 if ! grep -q -F 'but no script of this package recorded them, so who changed them is unknown:  file.txt.' \
-  "${feature_dir}/AGENT-TODO.md"; then
-  fail "rerun after an unrecorded change: AGENT-TODO.md lacks the reason: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+  "${feature_dir}/AGENTS-TODO.md"; then
+  fail "rerun after an unrecorded change: AGENTS-TODO.md lacks the reason: $(cat "${feature_dir}/AGENTS-TODO.md" 2>&1)"
 fi
 if [ -s "${STUB_LOG}" ]; then
   fail "rerun after an unrecorded change: an agent ran: $(cat "${STUB_LOG}")"
