@@ -1001,8 +1001,15 @@ printf '%s\n' 'all:' \
   '	@if [ -e "$$HOME/secret.txt" ] || grep -q secret "$$HOME/.gradle/gradle.properties" || [ -n "$${FAKE_TOKEN:-}" ]; then echo "secret visible" >&2; exit 1; fi' \
   '	@grep -q -x org.gradle.jvmargs=-Xmx1g "$$HOME/.gradle/gradle.properties" || { echo "org.gradle property not visible" >&2; exit 1; }' \
   > "${scan}/proj-branch-wt/Makefile"
-if PATH="${path_with_real_bwrap}" command -v bwrap > /dev/null 2>&1 \
-  && bwrap --unshare-all --ro-bind / / --tmpfs /tmp -- /bin/sh -c : > /dev/null 2>&1; then
+# The sandbox needs a bubblewrap that can make an overlay, which one older
+# than version 0.11 cannot.  This names the real `bwrap` by its path, because
+# the fake `bwrap`, which is first on the PATH, always succeeds.
+mkdir -p "${work}/probe/lower" "${work}/probe/upper" "${work}/probe/work"
+if real_bwrap="$(PATH="${path_with_real_bwrap}" command -v bwrap)" \
+  && "${real_bwrap}" --unshare-all --ro-bind / / --tmpfs /run --tmpfs /tmp --tmpfs "${HOME}" \
+    --overlay-src "${work}/probe/lower" \
+    --overlay "${work}/probe/upper" "${work}/probe/work" "${HOME}/probe" \
+    -- /bin/sh -c : > /dev/null 2>&1; then
   : > "${work}/claude-sessions.log"
   output="$(PATH="${path_with_real_bwrap}" GRADLE_USER_HOME="${HOME}/.gradle" FAKE_TOKEN=token \
     FAKE_CLAUDE_COMMIT=proj-branch-wt \
@@ -1011,6 +1018,11 @@ if PATH="${path_with_real_bwrap}" command -v bwrap > /dev/null 2>&1 \
   if [ "${run_status}" -ne 0 ]; then
     fail "the exit status is ${run_status}, not 0, for a build in the sandbox: ${output}"
   fi
+  # If the command cannot make a sandbox, it succeeds without building.
+  case "${output}" in
+    *"building the session's commits in ${scan}/proj-branch-wt"*) ;;
+    *) fail "the build did not run in the sandbox: ${output}" ;;
+  esac
   if grep -q '^resume ' "${work}/claude-sessions.log"; then
     fail "the build in the sandbox failed: ${output}
 The output of the build:
@@ -1027,6 +1039,9 @@ org.gradle.jvmargs=-Xmx1g" ]; then
 else
   echo "${SCRIPT_NAME}: skipping the test of the real sandbox, because bubblewrap cannot make one here"
 fi
+# The kernel makes a directory in the overlay's work directory that nobody can
+# read or write.  Let `cleanup` remove it.
+chmod -R u+rwx -- "${work}/probe"
 rm -rf "${scan}/proj-branch-wt/Makefile" "${HOME}/secret.txt" "${HOME}/.gradle"
 
 # Commits that an earlier run of crreview-resolve left without pushing them,
