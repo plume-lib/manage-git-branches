@@ -680,6 +680,10 @@ The commands are:
   clone, so a ref whose branch was deleted holds nothing that survives.
   When the command cannot ask a remote, as when the computer is offline, only
   the remote's default branch counts.
+  When the removal would lose commits, the command lists the first 10 of
+  them, each with a local ref that holds it, such as `side` or `stash`, so
+  that you can decide whether to keep them; with `--force-unpushed`, it
+  lists the commits that it deletes.
 
   If it cannot remove all files, as when a container running as root
   created files in the directory, it moves what remains to a new directory in
