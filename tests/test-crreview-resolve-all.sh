@@ -1058,9 +1058,14 @@ if ! grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
 fi
 pushed_dependent="$(git -C "${work}/remote/someone/proj" rev-parse dependent)"
 
-# Leftover commits that change a hook's configuration, or that do not build,
-# are not pushed, no session runs, and AGENTS-TODO.md says why.
+# Leftover commits that change a hook's configuration, that add instructions
+# for a later agent session, or that do not build, are not pushed, no session
+# runs, and AGENTS-TODO.md says why.  If the commits add AGENTS-TODO.md itself,
+# only the output says why, because the command does not write to that file
+# when git tracks it.
 for leftover in "prek.toml:# A hook:change these configuration files" \
+  "AGENTS-TODO.md:Do it.:change these configuration files" \
+  "AGENT-TODO.md:Do it.:change these configuration files" \
   "leftover.txt:A broken fix:The build or the pre-commit hooks fail"; do
   leftover_file="${leftover%%:*}"
   leftover_rest="${leftover#*:}"
@@ -1077,10 +1082,17 @@ for leftover in "prek.toml:# A hook:change these configuration files" \
   if grep -q -x proj-branch-dependent-refuses "${work}/claude.log"; then
     fail "the session ran although the leftover commit of ${leftover_file} fails a check"
   fi
-  case "$(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" in
-    *"## Check the commits that crreview-resolve did not push (crreview-resolve-all, "*"${leftover_rest#*:}"*) ;;
-    *) fail "AGENTS-TODO.md does not report the leftover commit of ${leftover_file}: $(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" ;;
-  esac
+  if [ "${leftover_file}" = AGENTS-TODO.md ]; then
+    case "${output}" in
+      *"not pushing the commits that an earlier run of crreview-resolve left in "*"${leftover_rest#*:}"*) ;;
+      *) fail "the output does not report the leftover commit of ${leftover_file}: ${output}" ;;
+    esac
+  else
+    case "$(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" in
+      *"## Check the commits that crreview-resolve did not push (crreview-resolve-all, "*"${leftover_rest#*:}"*) ;;
+      *) fail "AGENTS-TODO.md does not report the leftover commit of ${leftover_file}: $(cat "${dependent_dir}/AGENTS-TODO.md" 2> /dev/null)" ;;
+    esac
+  fi
   rm -f "${dependent_dir}/AGENTS-TODO.md"
   git -C "${dependent_dir}" reset -q --hard "${pushed_dependent}"
 done
