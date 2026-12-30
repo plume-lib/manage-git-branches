@@ -120,7 +120,7 @@ for branch in clean dirty merging applying picking reverting \
   chmodded localsaved submodulesaved manytags savedcommit reverted copied \
   overwritten partlysavedcommits stashsaved stashuntracked subignored \
   deletedunlanded deletedsquashed otherdeleted unaskable unaskableclean \
-  unaskablesquashed stalelanded; do
+  unaskablesquashed stalelanded manyunpushed; do
   git -C "${work}/seed" push -q origin "main:refs/heads/${branch}"
 done
 
@@ -477,10 +477,13 @@ check_gone 'a subdirectory with saved changes' "${inside}/saved"
 
 unpushed="$(make_clone unpushed)"
 add_unpushed_commit "${unpushed}"
+# The refusal lists each commit that it protects, and a ref that holds it.
+unpushed_commit_line="  $(git -C "${unpushed}" log -1 --format='%h %ad %s' --date=short side) (side)"
 run_command 'unpushed commits' 1 "${unpushed}"
 check_present 'unpushed commits' "${unpushed}"
 check_message 'unpushed commits' \
   "refusing to remove ${unpushed}: 1 commit(s) are on no remote-tracking ref or tag; re-run with --force-unpushed"
+check_line 'unpushed commits are listed' "${unpushed_commit_line}"
 
 # Each flag waives exactly one check.
 run_command 'unpushed commits, with the other flag' 1 \
@@ -490,6 +493,22 @@ run_command 'unpushed commits waived' 0 --force-unpushed "${unpushed}"
 check_gone 'unpushed commits waived' "${unpushed}"
 check_line 'unpushed commits waived' \
   "git-remove-branch-directory: ${unpushed}: --force-unpushed: deleting 1 commit(s) that are on no remote-tracking ref or tag"
+check_line 'deleted commits are listed' "${unpushed_commit_line}"
+
+# The refusal lists at most 10 commits, and says how many more there are.
+manyunpushed="$(make_clone manyunpushed)"
+for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  echo "${n}" > "${manyunpushed}/many.txt"
+  git -C "${manyunpushed}" add many.txt
+  git -C "${manyunpushed}" commit -q -m "Unpushed commit ${n}"
+done
+run_command 'many unpushed commits' 1 "${manyunpushed}"
+check_message 'many unpushed commits' \
+  "refusing to remove ${manyunpushed}: 12 commit(s) are on no remote-tracking ref or tag; re-run with --force-unpushed"
+check_line 'many unpushed commits: the newest is listed' \
+  "  $(git -C "${manyunpushed}" log -1 --format='%h %ad %s' --date=short HEAD) (manyunpushed)"
+check_no_message 'many unpushed commits: the oldest is not listed' 'Unpushed commit 2'
+check_line 'many unpushed commits: the rest are counted' '  ... and 2 more'
 
 # A directory that fails both checks needs both waivers, which is what
 # `--force` is.
@@ -558,6 +577,13 @@ check_message 'a stale remote-tracking ref' \
 # The note about the ref follows the refusal, whose commits it mentions.
 check_last_line 'a stale remote-tracking ref' \
   "git-remove-branch-directory: ${deletedunlanded}: remote-tracking ref(s) origin/deletedunlanded hold some of those commits, but no remote that still has their branches was found, and removing the directory deletes the refs"
+# The list names a commit by a local branch, not by the stale ref, even though
+# the stale ref points at the commit and the branch is 1 commit ahead of it.
+stale_commit_line="  $(git -C "${deletedunlanded}" log -1 --format='%h %ad %s' --date=short HEAD) (deletedunlanded~1)"
+echo "more work" >> "${deletedunlanded}/unlanded.txt"
+git -C "${deletedunlanded}" commit -q -a -m "More work that never landed"
+run_command 'a commit at a stale remote-tracking ref' 1 "${deletedunlanded}"
+check_line 'a commit at a stale remote-tracking ref' "${stale_commit_line}"
 run_command 'a stale remote-tracking ref, waived' 0 --force-unpushed \
   "${deletedunlanded}"
 check_gone 'a stale remote-tracking ref, waived' "${deletedunlanded}"

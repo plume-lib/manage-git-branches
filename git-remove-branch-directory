@@ -286,6 +286,10 @@ fi
 # shellcheck source=common-functions.sh
 . "${SCRIPT_DIR}/common-functions.sh"
 
+# A newline, which separates the lines of a variable such as ${refusal_commits}.
+newline='
+'
+
 # Without this, every check below would ask about whatever repository the
 # caller happened to be working in, rather than about the directory that
 # `rm -rf` is about to take:  a directory with uncommitted changes and unpushed
@@ -412,6 +416,7 @@ count_unlanded() {
   count_unlanded_lost=''
   count_unlanded_saved=0
   count_unlanded_saved_list=''
+  count_unlanded_lost_list=''
   count_unlanded_graph=''
   if count_unlanded_listed="$(git -C "${count_unlanded_dir}" rev-list \
     --count "$@" 2> /dev/null)"; then
@@ -478,9 +483,42 @@ count_unlanded() {
     "${count_unlanded_graph}" "$@")"
   count_unlanded_saved="$(line_count "${count_unlanded_saved_list}")"
   count_unlanded_lost=$((count_unlanded_lost - count_unlanded_saved))
+  # The commits of the graph, newest first, that are not saved.
+  count_unlanded_lost_list="$({ printf '%s\n' "${count_unlanded_saved_list}" | sed 's/^/S /'
+      printf '%s\n' "${count_unlanded_graph}" | sed 's/^/G /'; } \
+    | awk '$1 == "S" && NF > 1 { saved[$2] = 1; next }
+           $1 == "G" && NF > 1 && !($2 in saved) { print $2 }')"
 }
 
-# Usage: report_unlanded DIRECTORY LISTED LOST HOLDERS [RECOVERY [PLACE [SAVED]]]
+# Usage: describe_commits DIRECTORY COMMITS
+# Prints one line for each of the first 10 of COMMITS, full hashes in the
+# repository of DIRECTORY, one per line:  two spaces, the abbreviated hash,
+# the commit date, the subject, and, in parentheses, a ref that holds the
+# commit, as `git name-rev` names it, such as "side" or "stash~1".  The ref is
+# never a remote-tracking ref:  one that holds a commit that the removal would
+# lose is stale, and naming it would suggest that the remote has the commit.
+# If COMMITS has more than 10 lines, a last line says how many more there are.
+# Prints nothing if COMMITS is empty.  The lines let a person decide whether
+# the commits are worth keeping before waiving a refusal with
+# --force-unpushed.
+describe_commits() {
+  describe_commits_total="$(line_count "$2")"
+  printf '%s\n' "$2" | sed -e '/^$/d' -e 10q \
+    | while IFS= read -r describe_commits_hash; do
+      describe_commits_line="$(git -C "$1" log -1 --format='%h %ad %s' \
+        --date=short "${describe_commits_hash}" 2> /dev/null)" || continue
+      describe_commits_ref="$(git -C "$1" name-rev --name-only --no-undefined \
+        --exclude='refs/remotes/*' "${describe_commits_hash}" \
+        2> /dev/null)" || describe_commits_ref=''
+      printf '  %s%s\n' "${describe_commits_line}" \
+        "${describe_commits_ref:+ (${describe_commits_ref})}"
+    done
+  if [ "${describe_commits_total}" -gt 10 ]; then
+    printf '  ... and %s more\n' "$((describe_commits_total - 10))"
+  fi
+}
+
+# Usage: report_unlanded DIRECTORY LISTED LOST HOLDERS [RECOVERY [PLACE [SAVED [DESCRIPTION]]]]
 # Reports the commits that removing DIRECTORY would delete, if any of them
 # are not on a branch whose changes have landed and do not have their
 # changes saved, and sets ${remove_refusals} to 1 if the removal must not
@@ -499,7 +537,8 @@ count_unlanded() {
 # removal that --force-unpushed lets proceed; used for diagnostics.  PLACE,
 # such as "submodule(s) sub, lib", names the repositories that hold the
 # commits, where they are not the repository of DIRECTORY itself; used for
-# diagnostics.
+# diagnostics.  DESCRIPTION, such as `describe_commits` prints, lists the
+# commits that LOST counts, and follows the message; used for diagnostics.
 #
 # The message counts first the commits that are on none of HOLDERS, on no
 # branch whose changes have landed, and without saved changes, and then the
@@ -529,8 +568,12 @@ report_unlanded() {
   if [ "${force_unpushed}" -eq 0 ]; then
     refuse "$1" "${report_unlanded_commits} are on no $4${report_unlanded_note}" \
       --force-unpushed
+    refusal_commits="${refusal_commits}${refusal_commits:+${newline}}${8:-}"
   else
     echo "${SCRIPT_NAME}: $1: --force-unpushed: deleting ${report_unlanded_commits} that are on no $4${report_unlanded_note}${5:-}" >&2
+    if [ -n "${8:-}" ]; then
+      printf '%s\n' "$8" >&2
+    fi
   fi
 }
 
@@ -592,6 +635,7 @@ forget_refusals() {
   refusal_reasons=''
   refusal_flags=''
   refusal_unwaivable=0
+  refusal_commits=''
   refusal_note=''
 }
 
@@ -600,7 +644,8 @@ forget_refusals() {
 # error one line that gives each reason and each option that waives one, such
 # as "refusing to remove DIR: 2 tracked file(s) have uncommitted changes; 1
 # commit(s) are on no remote-tracking ref or tag; re-run with
-# --force-uncommitted --force-unpushed", then prints ${refusal_note} if it is
+# --force-uncommitted --force-unpushed", then prints ${refusal_commits}, the
+# commits that `report_unlanded` describes, and ${refusal_note}, each if it is
 # not empty, and then forgets the refusals.  If no option waives one of the
 # reasons, the line names no option, because a removal with the options that
 # waive the other reasons would be refused too.
@@ -610,6 +655,9 @@ report_refusals() {
       refusal_flags=''
     fi
     echo "${SCRIPT_NAME}: refusing to remove ${refusal_directory}: ${refusal_reasons}${refusal_flags:+; re-run with ${refusal_flags}}" >&2
+    if [ -n "${refusal_commits}" ]; then
+      printf '%s\n' "${refusal_commits}" >&2
+    fi
     if [ -n "${refusal_note}" ]; then
       echo "${refusal_note}" >&2
     fi
@@ -1813,7 +1861,8 @@ check_worktree_unpushed() {
   report_unlanded "${check_worktree_unpushed_dir}" "${count_unlanded_listed}" \
     "${count_unlanded_lost}" 'other branch, remote-tracking ref, or tag' \
     "; until \`git gc\` runs, \`git fsck --lost-found\` can recover them" '' \
-    "${count_unlanded_saved}"
+    "${count_unlanded_saved}" \
+    "$(describe_commits "$1" "${count_unlanded_lost_list}")"
 }
 
 # Asks each checked-out submodule of the working tree $1, recursively, the
@@ -2734,7 +2783,8 @@ remove_branch_directory() {
       --not ${remove_surviving} ${pull_holders_result}
     report_unlanded "${remove_dir}" "${count_unlanded_listed}" \
       "${count_unlanded_lost}" 'remote-tracking ref or tag' '' '' \
-      "${count_unlanded_saved}"
+      "${count_unlanded_saved}" \
+      "$(describe_commits "${remove_dir}" "${count_unlanded_lost_list}")"
     if [ -n "${count_unlanded_lost}" ] && [ "${count_unlanded_lost}" -gt 0 ]; then
       report_stale_tracking_refs "${remove_dir}"
     fi
