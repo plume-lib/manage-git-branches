@@ -597,10 +597,14 @@ sandboxed_run() {
     --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /var/tmp \
     --tmpfs "${HOME}" --setenv HOME "${HOME}" --setenv TMPDIR /tmp
   # The variables that the tools and `compile-project` read.  A variable
-  # that holds a credential, such as GH_TOKEN, is not passed.  The names
-  # need no quoting.
+  # that holds a credential, such as GH_TOKEN, is not passed.  Neither is
+  # GIT_CONFIG_PARAMETERS, in which disable_git_hooks sets `core.hooksPath`
+  # to /dev/null:  a build that installs git hooks would fail, because `prek
+  # install` refuses to run if that setting comes from outside the
+  # repository.  A git hook that runs in the sandbox can do no more than the
+  # build can.  The names need no quoting.
   for sandbox_var in PATH USER LOGNAME LANG LC_ALL LC_CTYPE TERM JAVA_HOME \
-    MAKE_FLAGS GIT_CONFIG_PARAMETERS; do
+    MAKE_FLAGS; do
     if eval "[ -n \"\${${sandbox_var}+set}\" ]"; then
       sandbox_value=''
       eval "sandbox_value=\"\${${sandbox_var}}\""

@@ -896,6 +896,11 @@ for arg in --unshare-all --clearenv --die-with-parent; do
     fail "the arguments of bwrap lack ${arg}: $(cat "${work}/bwrap-args" 2> /dev/null)"
   fi
 done
+# The sandbox does not get the setting that turns off git hooks, with which
+# a build that installs git hooks fails.
+if grep -q -F -e GIT_CONFIG_PARAMETERS -e core.hooksPath "${work}/bwrap-args"; then
+  fail "the arguments of bwrap turn off git hooks: $(cat "${work}/bwrap-args")"
+fi
 case "$(cat "${work}/claude-prompt")" in
   *"You cannot build the project, run its tests, or run its pre-commit hooks, so do not try."*"the program that started you compiles the project and runs the repository's pre-commit hooks on your commits"*"do not report it, and do not write it to AGENT-TODO.md."*) ;;
   *) fail "the prompt does not say that the session cannot build: $(cat "${work}/claude-prompt")" ;;
@@ -971,9 +976,11 @@ git -C "${scan}/proj-branch-wt" reset -q --hard "${pushed_wt}"
 # environment, and the file that it writes in the working copy directory
 # does not last.  The Gradle user home is ${HOME}/.gradle, whatever
 # GRADLE_USER_HOME is outside the test, and the build can read only the
-# `org.gradle.*` properties of its `gradle.properties`.  The build fails,
-# which would make the session continue, if it can read a secret or cannot
-# read the `org.gradle.*` property.
+# `org.gradle.*` properties of its `gradle.properties`.  The build can find
+# the repository's directory of git hooks, as a build that installs git
+# hooks does.  The build fails, which would make the session continue, if it
+# can read a secret, cannot read the `org.gradle.*` property, or cannot find
+# the directory of git hooks.
 mkdir -p "${HOME}/.gradle"
 echo "secret" > "${HOME}/secret.txt"
 printf '%s\n' "password=secret" "org.gradle.jvmargs=-Xmx1g" > "${HOME}/.gradle/gradle.properties"
@@ -982,6 +989,7 @@ printf '%s\n' 'all:' \
   '	@echo planted > planted.txt' \
   '	@if [ -e "$$HOME/secret.txt" ] || grep -q secret "$$HOME/.gradle/gradle.properties" || [ -n "$${FAKE_TOKEN:-}" ]; then echo "secret visible" >&2; exit 1; fi' \
   '	@grep -q -x org.gradle.jvmargs=-Xmx1g "$$HOME/.gradle/gradle.properties" || { echo "org.gradle property not visible" >&2; exit 1; }' \
+  '	@case "$$(git rev-parse --git-path hooks)" in */hooks) ;; *) echo "git hooks directory not visible" >&2; exit 1 ;; esac' \
   > "${scan}/proj-branch-wt/Makefile"
 if PATH="${path_with_real_bwrap}" command -v bwrap > /dev/null 2>&1 \
   && bwrap --unshare-all --ro-bind / / --tmpfs /tmp -- /bin/sh -c : > /dev/null 2>&1; then
