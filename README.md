@@ -446,7 +446,8 @@ The commands are:
   (`bwrap`) makes, because they run code that the session could have
   written:  the sandbox has no network, hides your home directory except
   the directories of the `PATH`, `JAVA_HOME`, and the caches of Gradle,
-  Maven, and other tools, and discards every file that it writes.  If the
+  Maven, and other tools, hides `/run`, which holds the sockets of programs
+  such as systemd and Docker, and discards every file that it writes.  If the
   build or the hooks fail, this command continues the session with their
   output, up to 2 times, and if they still fail, it pushes nothing and
   appends to the directory's `AGENT-TODO.md` a command that continues the

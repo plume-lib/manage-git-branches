@@ -891,6 +891,11 @@ if ! grep -q -x 'session-id [0-9a-f-]*' "${work}/claude-sessions.log" \
   || grep -q '^resume ' "${work}/claude-sessions.log"; then
   fail "the sessions after a build that succeeded are: $(cat "${work}/claude-sessions.log")"
 fi
+# The sandbox hides /run, which holds the sockets of programs outside it.
+if ! awk 'previous == "--tmpfs" && $0 == "/run" { found = 1 } { previous = $0 }
+  END { exit !found }' "${work}/bwrap-args"; then
+  fail "the arguments of bwrap do not hide /run: $(cat "${work}/bwrap-args" 2> /dev/null)"
+fi
 for arg in --unshare-all --clearenv --die-with-parent; do
   if ! grep -q -F -x -e "${arg}" "${work}/bwrap-args" 2> /dev/null; then
     fail "the arguments of bwrap lack ${arg}: $(cat "${work}/bwrap-args" 2> /dev/null)"
@@ -966,9 +971,11 @@ fi
 rm -f "${todo}"
 git -C "${scan}/proj-branch-wt" reset -q --hard "${pushed_wt}"
 
-# The real sandbox, if bubblewrap can make one here.  The build can neither
-# read a file of the home directory nor reach a variable of the
-# environment, and the file that it writes in the working copy directory
+# The real sandbox, if bubblewrap can make one here.  The build can
+# neither read a file of the home directory, nor find a socket in /run
+# (through which it could talk to a program outside the sandbox, such as
+# systemd), nor reach a variable of the environment.  The build fails if it
+# finds such a socket.  The file that it writes in the working copy directory
 # does not last.  The Gradle user home is ${HOME}/.gradle, whatever
 # GRADLE_USER_HOME is outside the test, and the build can read only the
 # `org.gradle.*` properties of its `gradle.properties`.  The build fails,
@@ -979,6 +986,7 @@ echo "secret" > "${HOME}/secret.txt"
 printf '%s\n' "password=secret" "org.gradle.jvmargs=-Xmx1g" > "${HOME}/.gradle/gradle.properties"
 # shellcheck disable=SC2016 # The shell that make runs expands the variables.
 printf '%s\n' 'all:' \
+  '	@if [ -n "$$(find /run -type s 2> /dev/null)" ]; then echo "socket visible in /run" >&2; exit 1; fi' \
   '	@echo planted > planted.txt' \
   '	@if [ -e "$$HOME/secret.txt" ] || grep -q secret "$$HOME/.gradle/gradle.properties" || [ -n "$${FAKE_TOKEN:-}" ]; then echo "secret visible" >&2; exit 1; fi' \
   '	@grep -q -x org.gradle.jvmargs=-Xmx1g "$$HOME/.gradle/gradle.properties" || { echo "org.gradle property not visible" >&2; exit 1; }' \
