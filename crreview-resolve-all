@@ -825,7 +825,7 @@ push_leftover_commits() {
     return 1
   fi
   if leftover_files="$(tr '\0' '\n' < "${work}/leftover-changed" \
-    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$')"; then
+    | grep -E '(^|/)\.git(ignore|attributes)$|^\.gitmodules$|^\.(github|husky|circleci)/|^\.pre-commit-config\.ya?ml$|^prek\.toml$|^lefthook\.ya?ml$|^\.gitlab-ci\.yml$|^\.travis\.yml$|^azure-pipelines\.yml$|(^|/)\.(agents|claude|codex)/|(^|/)(AGENTS?|CLAUDE)[^/]*\.md$|(^|/)\.mcp\.json$|^\.lfsconfig$')"; then
     note_leftover_failure "$1" "They change these configuration files, which a person must check:  $(printf '%s' "${leftover_files}" | tr '\n' ' ')"
     return 1
   fi
