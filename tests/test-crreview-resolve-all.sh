@@ -896,6 +896,16 @@ if ! awk 'previous == "--tmpfs" && $0 == "/run" { found = 1 } { previous = $0 }
   END { exit !found }' "${work}/bwrap-args"; then
   fail "the arguments of bwrap do not hide /run: $(cat "${work}/bwrap-args" 2> /dev/null)"
 fi
+# After hiding /run, the sandbox exposes all of /run/current-system, where
+# NixOS keeps its programs and the files that they need.
+if ! awk '
+  previous == "--tmpfs" && $0 == "/run" { hidden = 1 }
+  hidden && before_previous == "--ro-bind-try" && previous == "/run/current-system" \
+    && $0 == "/run/current-system" { found = 1 }
+  { before_previous = previous; previous = $0 }
+  END { exit !found }' "${work}/bwrap-args"; then
+  fail "the arguments of bwrap do not expose /run/current-system: $(cat "${work}/bwrap-args" 2> /dev/null)"
+fi
 for arg in --unshare-all --clearenv --die-with-parent; do
   if ! grep -q -F -x -e "${arg}" "${work}/bwrap-args" 2> /dev/null; then
     fail "the arguments of bwrap lack ${arg}: $(cat "${work}/bwrap-args" 2> /dev/null)"

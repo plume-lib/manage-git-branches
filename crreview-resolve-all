@@ -472,14 +472,14 @@ skill_fix_attempts=2
 #  * The sandbox's processes, such as a Gradle daemon, die with it, and none
 #    of them can talk over a network to a process outside it, such as a
 #    Gradle daemon that this user started earlier.
-#  * The sandbox's `/run` is empty, except for the directories of PATH in
-#    `/run/current-system`, where NixOS keeps its programs.  `/run` holds
-#    the sockets of the programs that would run a command outside the
-#    sandbox for this user, such as systemd, D-Bus, and Docker.  Neither a
-#    read-only mount nor the lack of a network prevents a process from
-#    connecting to a socket that it can see in the file system.  The sandbox
-#    does not hide a socket elsewhere, such as one in `/var` that a system
-#    service opens to every user.
+#  * The sandbox's `/run` is empty, except for `/run/current-system`, where
+#    NixOS keeps its programs and the files that they need, and which holds
+#    no socket.  The rest of `/run` holds the sockets of the programs that
+#    would run a command outside the sandbox for this user, such as systemd,
+#    D-Bus, and Docker.  Neither a read-only mount nor the lack of a network
+#    prevents a process from connecting to a socket that it can see in the
+#    file system.  The sandbox does not hide a socket elsewhere, such as one
+#    in `/var` that a system service opens to every user.
 # Without a network, a build that must download a dependency that is not in
 # its cache fails; so does a build that reads a file in the home directory
 # that sandbox_dirs does not list.  The session then reads the failure and
@@ -499,10 +499,10 @@ gradle_user_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
 # directories that the file $1 lists, as run_skill writes ${skill_wcs}.
 # Outside the home directory and `/run`, each of which the sandbox replaces
 # by an empty directory, the sandbox exposes the whole file system
-# read-only, so this function lists only directories in the home directory
-# or in `/run/current-system`, and the working copy directories and their
-# git directories wherever they are.  A parent precedes its subdirectories,
-# so that the sandbox mounts it first.
+# read-only, so this function lists only directories in the home directory,
+# and the working copy directories and their git directories wherever they
+# are.  A parent precedes its subdirectories, so that the sandbox mounts it
+# first.
 sandbox_dirs() {
   {
     # Each directory of PATH, and JAVA_HOME, which hold the build's tools.
@@ -541,12 +541,10 @@ sandbox_dirs() {
       fi
     done < "$1"
   } | awk -F "${tab}" -v home="${HOME}" '
-    # Keep a directory only if it is in the home directory, is in
-    # /run/current-system, or is writable, such as a working copy directory,
-    # and only once.  A writable entry comes after the read-only entry of
-    # the same directory, so it wins.
-    ($1 == "overlay" || index($2, home "/") == 1 \
-      || index($2, "/run/current-system/") == 1) && !seen[$1, $2]++' \
+    # Keep a directory only if it is in the home directory or is writable,
+    # such as a working copy directory, and only once.  A writable entry
+    # comes after the read-only entry of the same directory, so it wins.
+    ($1 == "overlay" || index($2, home "/") == 1) && !seen[$1, $2]++' \
     | LC_ALL=C sort -t "${tab}" -k 2,2 -k 1,1r
 }
 
@@ -606,7 +604,8 @@ sandboxed_run() {
   remove_sandbox_overlays || return 1
   sandbox_dirs "$2" > "${work}/sandbox-dirs" || return 1
   set -- --die-with-parent --new-session --unshare-all --clearenv \
-    --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /tmp --tmpfs /var/tmp \
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /run \
+    --ro-bind-try /run/current-system /run/current-system --tmpfs /tmp --tmpfs /var/tmp \
     --tmpfs "${HOME}" --setenv HOME "${HOME}" --setenv TMPDIR /tmp
   # The variables that the tools and `compile-project` read.  A variable
   # that holds a credential, such as GH_TOKEN, is not passed.  The names
