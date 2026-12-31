@@ -444,7 +444,7 @@ merge_work() {
 ## merge in progress there in a session that a script of this package
 ## printed a command to resume, or if the current directory of a running AI
 ## agent cannot be read, so that it might be working in DIRECTORY; it then
-## leaves the merge in progress, and notes it in AGENT-TODO.md with REASON,
+## leaves the merge in progress, and notes it in AGENTS-TODO.md with REASON,
 ## which is empty or ends with a sentence, and with UPSTREAM (see
 ## `stop_at_merge`).  Returns 0 otherwise.  If `agent_processes_in` cannot
 ## tell at all whether an AI agent is working in DIRECTORY (see
@@ -491,7 +491,7 @@ stop_for_agents() {
 ## contains both of its sides (see `redundant_merge_upstream`), as when
 ## another clone of the repository made the same merge and pushed it, and
 ## nobody has worked on it (see `merge_work`), aborts it, and removes the
-## entries of AGENT-TODO.md about it (see `prune_agent_todo`).  Aborting it
+## entries of AGENTS-TODO.md about it (see `prune_agent_todo`).  Aborting it
 ## loses nothing, and a pull of DIRECTORY then fast-forwards the branch.
 ##
 ## Returns 0 if no merge is in progress in DIRECTORY when this function
@@ -499,7 +499,7 @@ stop_for_agents() {
 ## to refuse:  one that is not redundant, or, if FINISH is 0, one whose
 ## upstream branch cannot be fetched, so that whether it is redundant is
 ## unknown.  Returns 1, after printing a diagnostic, and leaves the merge in
-## progress, which it notes in AGENT-TODO.md with REASON, such as "It was in
+## progress, which it notes in AGENTS-TODO.md with REASON, such as "It was in
 ## progress when `git-push-to` tried to pull.", followed by a sentence that
 ## says why (see `stop_at_merge`), in these cases:
 ##  * An AI agent is working in DIRECTORY, or might be (see
@@ -561,7 +561,7 @@ settle_merge_in_progress() {
 ## tree, without committing it, and then aborts it, so no merge can be in
 ## progress already, and the tracked files must have no uncommitted changes.
 ## Returns 2, after printing a diagnostic and noting the merge in
-## AGENT-TODO.md, if it cannot abort the merge.
+## AGENTS-TODO.md, if it cannot abort the merge.
 merge_stops_at_conflicts() {
   # `rerere.autoUpdate` true stages each file that `git rerere` resolves, so
   # only the unresolved files remain unmerged.
@@ -582,7 +582,7 @@ merge_stops_at_conflicts() {
 
 ## Usage: refuse_conflicting_parallel_work [DEFAULT]
 ## Returns 1, after printing a diagnostic and noting the problem in the file
-## AGENT-TODO.md, if the current branch, such as "feature", and its upstream
+## AGENTS-TODO.md, if the current branch, such as "feature", and its upstream
 ## branch, such as "origin/feature", each have a commit of their own that the
 ## other lacks, and if merging the upstream branch into the current branch
 ## would have conflicts that `git rerere` does not resolve.  That
@@ -600,7 +600,7 @@ merge_stops_at_conflicts() {
 ## of another branch brought in, as when `git-push-to` merges the branch of a
 ## prerequisite pull request, is not the branch's own.
 ##
-## Does not append an entry to AGENT-TODO.md if the file already has an entry
+## Does not append an entry to AGENTS-TODO.md if the file already has an entry
 ## about parallel work on the current branch in this working tree.  Removes
 ## such an entry if there is no longer such work (see `prune_agent_todo`).
 ##
@@ -673,13 +673,13 @@ Two people or sessions probably changed the branch in parallel.  Decide how to c
 ## or if the index of DIRECTORY has unmerged files, as after a cherry-pick, a
 ## revert, or a `git stash apply` that stopped at conflicts.  `git pull`
 ## refuses to run in either case.  Returns 0 otherwise.  A merge that remains
-## in progress is noted in AGENT-TODO.md with REASON, such as "It was in
+## in progress is noted in AGENTS-TODO.md with REASON, such as "It was in
 ## progress when `git-push-to` tried to pull.":  by
 ## `settle_merge_in_progress`, followed by a sentence that says why, if it
 ## stopped at the merge, as when an AI agent is working there or when the
 ## merge is redundant but somebody has worked on it; and otherwise by
 ## `report_merge_in_progress_in`, as when the merge is not redundant or the
-## upstream branch cannot be fetched, keeping an entry of AGENT-TODO.md that
+## upstream branch cannot be fetched, keeping an entry of AGENTS-TODO.md that
 ## says that running the script again suffices (see `agent_rerun_advice`).
 refuse_merge_in_progress() {
   if git -C "$1" rev-parse --verify --quiet MERGE_HEAD > /dev/null; then
@@ -1144,7 +1144,7 @@ commit_rejected_merge() {
 ## that the changes of the hooks and of that agent left ragged (see
 ## `review_split_comments`).  Returns 1, after printing a diagnostic, on
 ## failure, and leaves the merge in progress, which it notes in
-## AGENT-TODO.md, as `resolve_merge_conflicts` does.  The note gives the end
+## AGENTS-TODO.md, as `resolve_merge_conflicts` does.  The note gives the end
 ## of the hooks' output, if the agent ran.
 commit_resolved_merge() {
   if [ -z "$(git ls-files --unmerged)" ]; then
@@ -1167,7 +1167,7 @@ commit_resolved_merge() {
     review_split_comments "${commit_rejected_tree}" HEAD
   fi
   forget_conflicted_files
-  # The entries of AGENT-TODO.md about the merge are out of date.
+  # The entries of AGENTS-TODO.md about the merge are out of date.
   prune_agent_todo 0
   return 0
 }
@@ -1178,7 +1178,7 @@ commit_resolved_merge() {
 ## what a hook rejected, if it is not empty and if ${commit_again_fixable}
 ## is 1 (see `commit_staged_again`), and then commits the merge (see
 ## `fix_rejected_commit`).  Returns 0 if the commit succeeded.  Otherwise
-## prints a diagnostic, notes the merge in progress in AGENT-TODO.md, with
+## prints a diagnostic, notes the merge in progress in AGENTS-TODO.md, with
 ## the end of the hooks' output if the agent ran, and returns 1.
 fix_rejected_merge() {
   fix_merge_failed="${SCRIPT_NAME}: cannot commit the merge of $3 in $(pwd); the merge is in progress; finish it with \`git commit\`, or abort it with \`git merge --abort\`"

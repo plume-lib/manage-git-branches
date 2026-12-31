@@ -5,7 +5,7 @@
 # accepts it; that it rejects an agent's change to a file that the hook's
 # output does not name or that configures the hooks; and that, when the
 # agent does not fix the files, or no agent runs, it leaves the merge in
-# progress and notes it in AGENT-TODO.md.
+# progress and notes it in AGENTS-TODO.md.
 #
 # `lib-push-to-llm.sh` describes the stub agents that stand in for `claude`
 # and `codex`.
@@ -55,7 +55,7 @@ setup_hook_case() {
 ## Checks that git-push-to succeeded and pushed the merge of main into
 ## feature, whose lint.txt lacks the line that the hook rejects, that the
 ## stub agent ran AGENT-RUNS times, that the agent's instructions name
-## lint.txt, and that AGENT-TODO.md does not exist.
+## lint.txt, and that AGENTS-TODO.md does not exist.
 check_fixed() {
   if [ "${push_status}" -ne 0 ]; then
     fail "$1: git-push-to failed: ${push_output}"
@@ -77,8 +77,8 @@ check_fixed() {
   if ! grep -q 'lint.txt: a line contains BAD' "${STUB_PROMPT}"; then
     fail "$1: the instructions lack the hook's output: $(cat "${STUB_PROMPT}")"
   fi
-  if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-    fail "$1: AGENT-TODO.md exists: $(cat "${feature_dir}/AGENT-TODO.md")"
+  if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+    fail "$1: AGENTS-TODO.md exists: $(cat "${feature_dir}/AGENTS-TODO.md")"
   fi
   case "${push_output}" in
     *"claude fixed what the "*" hook rejected, in commit "*) ;;
@@ -88,7 +88,7 @@ check_fixed() {
 
 ## Usage: check_hook_not_fixed DESCRIPTION DIAGNOSTIC
 ## Checks that git-push-to failed, pushed nothing, left the merge in
-## progress, printed DIAGNOSTIC, and noted the merge in AGENT-TODO.md, with
+## progress, printed DIAGNOSTIC, and noted the merge in AGENTS-TODO.md, with
 ## the end of the hook's output, indented.
 check_hook_not_fixed() {
   check_not_pushed "$1"
@@ -99,9 +99,9 @@ check_hook_not_fixed() {
     *"$2"*) ;;
     *) fail "$1: wrong diagnostic: ${push_output}" ;;
   esac
-  if ! grep -q -F 'did not fix what the hooks reported' "${feature_dir}/AGENT-TODO.md" 2> /dev/null \
-    || ! grep -q -x -F '    lint.txt: a line contains BAD (configured in prek.toml)' "${feature_dir}/AGENT-TODO.md"; then
-    fail "$1: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+  if ! grep -q -F 'did not fix what the hooks reported' "${feature_dir}/AGENTS-TODO.md" 2> /dev/null \
+    || ! grep -q -x -F '    lint.txt: a line contains BAD (configured in prek.toml)' "${feature_dir}/AGENTS-TODO.md"; then
+    fail "$1: wrong entry in AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2>&1)"
   fi
 }
 
@@ -145,14 +145,14 @@ case "${push_output}" in
 esac
 
 ## An agent that changes nothing leaves the merge in progress, and the entry
-## in AGENT-TODO.md gives the hook's output and the command that continues
+## in AGENTS-TODO.md gives the hook's output and the command that continues
 ## the agent's session.
 setup_hook_case conflict-none
 push_to STUB_HOOK=none good --llm
 check_hook_not_fixed "agent that does not fix what the hook rejected" \
   "claude did not fix what the pre-commit hook rejected"
-if ! grep -q 'claude --resume' "${feature_dir}/AGENT-TODO.md"; then
-  fail "agent that does not fix what the hook rejected: no command to continue the session: $(cat "${feature_dir}/AGENT-TODO.md")"
+if ! grep -q 'claude --resume' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "agent that does not fix what the hook rejected: no command to continue the session: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 
 ## An agent that changes a file that the hook's output does not name is
@@ -189,9 +189,9 @@ case "${push_output}" in
   *"names no file that git tracks, so claude is not asked to fix it"*) ;;
   *) fail "output that names no file: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -q -F 'because the output of the failed commit names no file that git tracks' "${feature_dir}/AGENT-TODO.md" 2> /dev/null \
-  || ! grep -q -x -F '    the commit is rejected' "${feature_dir}/AGENT-TODO.md"; then
-  fail "output that names no file: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+if ! grep -q -F 'because the output of the failed commit names no file that git tracks' "${feature_dir}/AGENTS-TODO.md" 2> /dev/null \
+  || ! grep -q -x -F '    the commit is rejected' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "output that names no file: wrong entry in AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2>&1)"
 fi
 
 ## Without an agent, git-push-to stops as before, without running the hook
@@ -207,9 +207,9 @@ if [ -s "${STUB_LOG}" ]; then
 fi
 # The backquotes are Markdown, not a command substitution.
 # shellcheck disable=SC2016
-if ! grep -q -F '`git-push-to` could not commit it.' "${feature_dir}/AGENT-TODO.md" 2> /dev/null \
-  || grep -q 'lint.txt: a line contains BAD' "${feature_dir}/AGENT-TODO.md"; then
-  fail "no agent: wrong entry in AGENT-TODO.md: $(cat "${feature_dir}/AGENT-TODO.md" 2>&1)"
+if ! grep -q -F '`git-push-to` could not commit it.' "${feature_dir}/AGENTS-TODO.md" 2> /dev/null \
+  || grep -q 'lint.txt: a line contains BAD' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "no agent: wrong entry in AGENTS-TODO.md: $(cat "${feature_dir}/AGENTS-TODO.md" 2>&1)"
 fi
 
 echo "${SCRIPT_NAME}: all tests passed"

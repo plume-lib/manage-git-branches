@@ -85,7 +85,7 @@ if ! grep -q -F -e "\"${codex_log_dir}\" = \"read\"" "${STUB_ARGS}"; then
   fail "build fix with codex: the directory ${codex_log_dir} of the build output is not readable: $(cat "${STUB_ARGS}")"
 fi
 
-## AGENT-TODO.md, which another script that runs in the same working tree can
+## AGENTS-TODO.md, which another script that runs in the same working tree can
 ## create while the agent fixes the build, is neither committed nor a
 ## reason to reject the fix, but its entry is reported for review.
 setup_case build-fix-agent-todo build
@@ -93,17 +93,17 @@ setup_case build-fix-agent-todo build
 todo_preamble="$(SCRIPT_NAME=git-push-to SCRIPT_DIR="${COMMANDS_DIR}" sh -c '. "${SCRIPT_DIR}/common-functions.sh" && printf "%s\n" "${agent_todo_preamble}"')"
 push_to STUB_BUILD=fix-todo STUB_TODO_PREAMBLE="${todo_preamble}" good --llm
 if [ "${push_status}" -ne 0 ]; then
-  fail "build fix with AGENT-TODO.md: git-push-to failed: ${push_output}"
+  fail "build fix with AGENTS-TODO.md: git-push-to failed: ${push_output}"
 fi
-if git -C "${remote}" cat-file -e refs/heads/feature:AGENT-TODO.md 2> /dev/null; then
-  fail "build fix with AGENT-TODO.md: AGENT-TODO.md was committed"
+if git -C "${remote}" cat-file -e refs/heads/feature:AGENTS-TODO.md 2> /dev/null; then
+  fail "build fix with AGENTS-TODO.md: AGENTS-TODO.md was committed"
 fi
 if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "fine" ]; then
-  fail "build fix with AGENT-TODO.md: the fix was not committed"
+  fail "build fix with AGENTS-TODO.md: the fix was not committed"
 fi
 case "${push_output}" in
-  *"entries were appended to AGENT-TODO.md while claude ran, by another program or by claude; review them"*) ;;
-  *) fail "build fix with AGENT-TODO.md: no notice of the entry: ${push_output}" ;;
+  *"entries were appended to AGENTS-TODO.md while claude ran, by another program or by claude; review them"*) ;;
+  *) fail "build fix with AGENTS-TODO.md: no notice of the entry: ${push_output}" ;;
 esac
 
 ## A pre-commit hook that, like a formatter's, rejects the commit of the fix
@@ -191,18 +191,18 @@ case "${push_output}" in
   *"claude did not fix the build"*"claude --resume "*) ;;
   *) fail "build not fixed: wrong diagnostic: ${push_output}" ;;
 esac
-if ! grep -q -x "## Fix the build after merging branch 'main' (git-push-to, .*)" "${feature_dir}/AGENT-TODO.md"; then
-  fail "build not fixed: AGENT-TODO.md lacks the entry: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if ! grep -q -x "## Fix the build after merging branch 'main' (git-push-to, .*)" "${feature_dir}/AGENTS-TODO.md"; then
+  fail "build not fixed: AGENTS-TODO.md lacks the entry: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 # The copy of the build's output that the agent read is gone, so the entry
 # names the saved output, for a session that continues the agent's work.
-saved_log="$(sed -n -e 's/.*; the output of the failed build is in \(.*\)\.$/\1/p' "${feature_dir}/AGENT-TODO.md")"
+saved_log="$(sed -n -e 's/.*; the output of the failed build is in \(.*\)\.$/\1/p' "${feature_dir}/AGENTS-TODO.md")"
 case "${saved_log}" in
   */manage-git-branches-build-failed-*.log) ;;
-  *) fail "build not fixed: AGENT-TODO.md does not name the saved build output: $(cat "${feature_dir}/AGENT-TODO.md")" ;;
+  *) fail "build not fixed: AGENTS-TODO.md does not name the saved build output: $(cat "${feature_dir}/AGENTS-TODO.md")" ;;
 esac
 if ! grep -q 'other.txt is broken' "${saved_log}" 2> /dev/null; then
-  fail "build not fixed: the file ${saved_log} that AGENT-TODO.md names does not hold the build output"
+  fail "build not fixed: the file ${saved_log} that AGENTS-TODO.md names does not hold the build output"
 fi
 if [ "$(wc -l < "${STUB_LOG}")" -ne 2 ]; then
   fail "build not fixed: expected claude to run twice, but ran: $(cat "${STUB_LOG}")"
@@ -215,13 +215,13 @@ push_to good --no-llm
 if [ "${push_status}" -ne 0 ]; then
   fail "build fixed by hand: git-push-to failed: ${push_output}"
 fi
-if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-  fail "build fixed by hand: AGENT-TODO.md was not deleted: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+  fail "build fixed by hand: AGENTS-TODO.md was not deleted: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 # The diagnostic names the file by a physical path, as on macOS, where the
 # temporary directory is under a symbolic link.
 case "${push_output}" in
-  *"deleted $(cd "${feature_dir}" && pwd -P)/AGENT-TODO.md, whose entries no longer apply"*) ;;
+  *"deleted $(cd "${feature_dir}" && pwd -P)/AGENTS-TODO.md, whose entries no longer apply"*) ;;
   *) fail "build fixed by hand: wrong diagnostic: ${push_output}" ;;
 esac
 
@@ -253,9 +253,9 @@ case "${push_output}" in
   *"to continue session 1 of 3 of claude:  cd "*"to continue session 2 of 3 of claude:  cd "*"to continue session 3 of 3 of claude:  cd "*) ;;
   *) fail "bad build fix: no command to continue each attempt's session: ${push_output}" ;;
 esac
-if [ "$(grep -c '^cd .* && claude --resume ' "${feature_dir}/AGENT-TODO.md")" -ne 3 ] \
-  || ! grep -q -x 'Session 3 of 3:' "${feature_dir}/AGENT-TODO.md"; then
-  fail "bad build fix: AGENT-TODO.md lacks a command per attempt: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ "$(grep -c '^cd .* && claude --resume ' "${feature_dir}/AGENTS-TODO.md")" -ne 3 ] \
+  || ! grep -q -x 'Session 3 of 3:' "${feature_dir}/AGENTS-TODO.md"; then
+  fail "bad build fix: AGENTS-TODO.md lacks a command per attempt: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 if ! git -C "${feature_dir}" diff --cached --name-only | grep -q -x notes.txt; then
   fail "bad build fix: the agent's changes are not staged"
@@ -276,7 +276,7 @@ fi
 ## earlier attempt changed files, is run again, twice, and is then not ready
 ## to run.  Because the earlier attempt's changes remain staged, a person
 ## must deal with them:  the earlier attempt's session can be continued, and
-## AGENT-TODO.md does not say that running git-push-to again suffices.
+## AGENTS-TODO.md does not say that running git-push-to again suffices.
 setup_case build-fail-later build
 push_to STUB_BUILD=once-fail good --llm
 check_not_pushed "build-fixing agent that fails on its second attempt"
@@ -287,17 +287,17 @@ case "${push_output}" in
   *"attempt 2 of 3"*"claude failed before changing anything in "*"to continue the session of claude:  cd "*) ;;
   *) fail "build-fixing agent that fails on its second attempt: wrong diagnostic: ${push_output}" ;;
 esac
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if [ "$(grep -c '^cd .* && claude --resume ' "${todo}")" != 1 ] \
   || grep -q 'no person needs to' "${todo}"; then
-  fail "build-fixing agent that fails on its second attempt: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "build-fixing agent that fails on its second attempt: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 if ! git -C "${feature_dir}" diff --cached --name-only | grep -q -x notes.txt; then
   fail "build-fixing agent that fails on its second attempt: the first attempt's changes are not staged"
 fi
 
 ## An agent that fails to fix the build without changing any file is run
-## again, twice.  AGENT-TODO.md then says that running git-push-to again
+## again, twice.  AGENTS-TODO.md then says that running git-push-to again
 ## suffices; a rerun does fix the build.
 setup_case build-fail-unchanged build
 push_to STUB_BUILD=fail good --llm
@@ -305,12 +305,12 @@ check_not_pushed "build-fixing agent that fails without changing any file"
 if [ "$(cat "${STUB_LOG}")" != "$(printf '%s\n' claude claude claude claude)" ]; then
   fail "build-fixing agent that fails without changing any file: expected claude to run 4 times, but ran: $(cat "${STUB_LOG}")"
 fi
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 if ! grep -q -x -F "claude, an AI agent, failed before changing anything, and it is not ready to run:  it exited with status 1 and said \"Service unavailable\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to." "${todo}" \
   || grep -q 'claude --resume ' "${todo}"; then
-  fail "build-fixing agent that fails without changing any file: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "build-fixing agent that fails without changing any file: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
-## A rerun while the agent is not ready to run notes that in AGENT-TODO.md.
+## A rerun while the agent is not ready to run notes that in AGENTS-TODO.md.
 : > "${STUB_LOG}"
 push_to STUB_READY=fail STUB_BUILD=fix good --llm
 check_not_pushed "build fix while the agent is not ready"
@@ -320,7 +320,7 @@ fi
 if ! grep -q -x -F "claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to." "${todo}" \
   || grep -q 'failed before changing anything' "${todo}" \
   || [ "$(grep -c '^## Fix the build' "${todo}")" -ne 1 ]; then
-  fail "build fix while the agent is not ready: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "build fix while the agent is not ready: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 : > "${STUB_LOG}"
 push_to STUB_BUILD=fix good --llm
@@ -331,11 +331,11 @@ if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "fine" ]; then
   fail "rerun after a build-fixing agent that failed without changing any file: the build was not fixed"
 fi
 if [ -e "${todo}" ]; then
-  fail "rerun after a build-fixing agent that failed without changing any file: AGENT-TODO.md remains: $(cat "${todo}")"
+  fail "rerun after a build-fixing agent that failed without changing any file: AGENTS-TODO.md remains: $(cat "${todo}")"
 fi
 
 ## An agent that is not ready to run is not asked to fix the build.
-## AGENT-TODO.md says that running git-push-to again suffices; a rerun while
+## AGENTS-TODO.md says that running git-push-to again suffices; a rerun while
 ## the agent is still not ready replaces that entry, and a rerun once it is
 ## ready fixes the build and removes the entry.  The merge has no conflicts.
 setup_case build-not-ready build
@@ -345,7 +345,7 @@ git -C "${feature_dir}" add feature.txt
 git -C "${feature_dir}" commit -q -a -m "Change feature as main does"
 git -C "${feature_dir}" push -q
 feature_head="$(git -C "${feature_dir}" rev-parse HEAD)"
-todo="${feature_dir}/AGENT-TODO.md"
+todo="${feature_dir}/AGENTS-TODO.md"
 not_ready_line="claude, an AI agent, did not run, because it was not ready to run:  it exited with status 1 and said \"Not logged in\".  Once claude can run, running the same command again asks it to fix the build, so no person needs to."
 ## The directory is a physical path, as on macOS, where the temporary
 ## directory is under a symbolic link.
@@ -357,12 +357,12 @@ if [ -s "${STUB_LOG}" ]; then
 fi
 if ! grep -q -x -F "${not_ready_line}" "${todo}" \
   || ! grep -q -x -F "${build_failed_line}" "${todo}"; then
-  fail "build fix while the agent is not ready: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "build fix while the agent is not ready: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 push_to STUB_READY=fail STUB_BUILD=fix good --llm
 check_not_pushed "build fix while the agent is still not ready"
 if [ "$(grep -c '^## Fix the build' "${todo}")" != 1 ]; then
-  fail "build fix while the agent is still not ready: wrong AGENT-TODO.md: $(cat "${todo}" 2> /dev/null)"
+  fail "build fix while the agent is still not ready: wrong AGENTS-TODO.md: $(cat "${todo}" 2> /dev/null)"
 fi
 : > "${STUB_LOG}"
 push_to STUB_BUILD=fix good --llm
@@ -373,7 +373,7 @@ if [ "$(git -C "${remote}" show refs/heads/feature:other.txt)" != "fine" ]; then
   fail "rerun once the agent is ready to fix the build: the build was not fixed"
 fi
 if [ -e "${todo}" ]; then
-  fail "rerun once the agent is ready to fix the build: AGENT-TODO.md remains: $(cat "${todo}")"
+  fail "rerun once the agent is ready to fix the build: AGENTS-TODO.md remains: $(cat "${todo}")"
 fi
 
 ## Uncommitted changes are refused before the merge, which leaves no merge
@@ -1230,7 +1230,7 @@ check_pull_fixed "git-pull-upstream after a pull that breaks the build" \
   "Fix the build after merging ${pull_description}"
 
 ## Run in a subdirectory, `git-pull-upstream` runs the agent that fails to fix
-## the build at the top level of the working tree, so that AGENT-TODO.md
+## the build at the top level of the working tree, so that AGENTS-TODO.md
 ## gives a command that starts there.  Once a person fixes the build, a rerun
 ## in the subdirectory deletes the entry, and with it the file.
 setup_pull_breaks pull-upstream-build-subdir
@@ -1242,8 +1242,8 @@ if pull_upstream_output="$(cd "${feature_dir}/sub" && STUB_BUILD=none PATH="${WO
 fi
 session_id="$(sed -n -e '/^--session-id$/{n;p;}' "${STUB_ARGS}")"
 session_dir="$(cd "${feature_dir}" && pwd -P)"
-if ! grep -q -x -F "cd ${session_dir} && claude --resume ${session_id}" "${feature_dir}/AGENT-TODO.md"; then
-  fail "git-pull-upstream in a subdirectory, build not fixed: AGENT-TODO.md lacks the command that starts at the top level: $(cat "${feature_dir}/AGENT-TODO.md" 2> /dev/null)"
+if ! grep -q -x -F "cd ${session_dir} && claude --resume ${session_id}" "${feature_dir}/AGENTS-TODO.md"; then
+  fail "git-pull-upstream in a subdirectory, build not fixed: AGENTS-TODO.md lacks the command that starts at the top level: $(cat "${feature_dir}/AGENTS-TODO.md" 2> /dev/null)"
 fi
 echo "fine" > "${feature_dir}/other.txt"
 git -C "${feature_dir}" commit -q -a -m "Fix the build by hand"
@@ -1251,8 +1251,8 @@ if ! pull_upstream_output="$(cd "${feature_dir}/sub" && MANAGE_GIT_BRANCHES_SKIP
   "${COMMANDS_DIR}/git-pull-upstream" --no-llm 2>&1)"; then
   fail "git-pull-upstream in a subdirectory, build fixed by hand: failed: ${pull_upstream_output}"
 fi
-if [ -e "${feature_dir}/AGENT-TODO.md" ]; then
-  fail "git-pull-upstream in a subdirectory, build fixed by hand: AGENT-TODO.md was not deleted: $(cat "${feature_dir}/AGENT-TODO.md")"
+if [ -e "${feature_dir}/AGENTS-TODO.md" ]; then
+  fail "git-pull-upstream in a subdirectory, build fixed by hand: AGENTS-TODO.md was not deleted: $(cat "${feature_dir}/AGENTS-TODO.md")"
 fi
 build=0
 

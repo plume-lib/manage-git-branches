@@ -503,12 +503,12 @@ done
 
 # The command to continue a failed session is written in the directory that
 # holds the working copy directories, not in the branch directory.
-case "$(cat "${scan}/AGENT-TODO.md" 2> /dev/null)" in
+case "$(cat "${scan}/AGENTS-TODO.md" 2> /dev/null)" in
   *"cd ${scan}/proj-branch-renovate-nocommit && claude --resume "*) ;;
-  *) fail "${scan}/AGENT-TODO.md does not have the command: $(cat "${scan}/AGENT-TODO.md" 2> /dev/null)" ;;
+  *) fail "${scan}/AGENTS-TODO.md does not have the command: $(cat "${scan}/AGENTS-TODO.md" 2> /dev/null)" ;;
 esac
-if [ -e "${scan}/proj-branch-renovate-nocommit/AGENT-TODO.md" ]; then
-  fail "AGENT-TODO.md was written in the branch directory"
+if [ -e "${scan}/proj-branch-renovate-nocommit/AGENTS-TODO.md" ]; then
+  fail "AGENTS-TODO.md was written in the branch directory"
 fi
 
 # --dry-run runs nothing.

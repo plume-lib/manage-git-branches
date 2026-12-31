@@ -5,7 +5,7 @@
 # not executable.  This file defines the functions that the others build on,
 # and it sources the files that define the rest:
 #  * agent-functions.sh:  running AI agents, and recording their sessions in
-#    the file AGENT-TODO.md.
+#    the file AGENTS-TODO.md.
 #  * clone-functions.sh:  clones, forks, branch directories, and the GitHub
 #    repositories of pull requests.
 #  * deleted-branch-functions.sh:  whether a branch was deleted in its remote.
@@ -357,7 +357,7 @@ process_place() {
 ## diagnostic, if another running script holds the lock; if a script that
 ## runs in another place holds it, because this function cannot tell whether
 ## that script is running; or if the lock cannot be created.  It then changes
-## nothing, in particular not AGENT-TODO.md:  the script that holds the lock
+## nothing, in particular not AGENTS-TODO.md:  the script that holds the lock
 ## owns any merge in progress in the working tree, and records that merge
 ## itself if it leaves it in progress.  `init_working_tree_locks` must have
 ## run.
@@ -568,7 +568,7 @@ append_merge_note_summary() {
 ## `review_split_comments`),
 ## each merge left in progress and each agent session that can be continued
 ## (which `report_merge_in_progress` and `report_agent_session` also note in
-## AGENT-TODO.md), each build that failed, with a copy of its output (see
+## AGENTS-TODO.md), each build that failed, with a copy of its output (see
 ## `merge_build_failed`), and the step that failed.  `git-push-to --summary` sets
 ## ${summary_file}.  A failure to write the summary goes unreported, because
 ## the same information is printed as a diagnostic.

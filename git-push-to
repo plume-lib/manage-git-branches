@@ -39,7 +39,7 @@
 # refilling the rest of the comment's paragraph, as in
 #   in /home/me/myrepo-branch-feature: src/A.java:12: the formatter split a comment line here; refill the comment's paragraph
 # each merge left in progress and each agent session that can be continued,
-# which are also noted in AGENT-TODO.md, each build that failed, with a copy
+# which are also noted in AGENTS-TODO.md, each build that failed, with a copy
 # of its output that later builds do not overwrite and, if no merge might have
 # broken the build, why the agent was not asked to fix it, as in
 #   in /home/me/myrepo-branch-feature: the build of commit 1a2b3c4 failed; claude was not asked to fix it, because refs/remotes/origin/feature has the same files, so no merge broke the build; its output is in /home/me/myrepo-branch-feature/.git/manage-git-branches-build-failed-1a2b3c4.log
@@ -178,7 +178,7 @@
 # until the chain ends.  This script locks a directory that it does not pull
 # because another script could otherwise be merging there, or could have
 # committed a merge there that it has not built yet, and because this script
-# can change AGENT-TODO.md there and can abort a redundant merge there.  The
+# can change AGENTS-TODO.md there and can abort a redundant merge there.  The
 # chain still fails partway if another script takes a directory's lock after
 # the check; a rerun resumes the chain.  `git-pull-upstream` locks its
 # directory until it exits; `crreview-resolve-all` locks the directories of
@@ -190,7 +190,7 @@
 #   git-push-to: git-pull-upstream (process 4242) is working in /home/me/myrepo-branch-feature; run `git-push-to` again after it finishes
 # This script otherwise leaves a refused directory alone:  it does not abort
 # or finish a merge in progress there, and does not note anything about it in
-# AGENT-TODO.md, because the run that holds the lock is working on that
+# AGENTS-TODO.md, because the run that holds the lock is working on that
 # merge, perhaps with an AI agent.  Without the lock, that run would find the
 # note that this script wrote, which is a file that its agent did not
 # create, and so would reject the agent's resolution of the conflicts.
@@ -258,7 +258,7 @@
 # describes the check.  Otherwise, this script stops with the merge still in
 # progress, for the user to finish or to abort with `git merge --abort`.
 # Whenever this script stops with a merge in progress, it appends an entry
-# that says so to the file AGENT-TODO.md at the top level of the working tree
+# that says so to the file AGENTS-TODO.md at the top level of the working tree
 # (see "Asking an AI agent" below), unless the file already has one that notes
 # that merge and says what to do about it in the same way.  So a merge that an
 # entry notes gets a second entry once it becomes redundant (see below), which
@@ -295,7 +295,7 @@
 # has worked on it since git, `git rerere`, and this script left it; the pull
 # then fast-forwards the branch.  If somebody has worked on it, this script
 # does not touch it, but stops and says that the merge is probably
-# redundant, as does the entry in AGENT-TODO.md.  If the upstream branch
+# redundant, as does the entry in AGENTS-TODO.md.  If the upstream branch
 # cannot be fetched, so that whether the merge is redundant is unknown, this
 # script also stops.  The same holds for a merge in progress in the first
 # directory, whether or not this script pulls it; any other merge in
@@ -345,7 +345,7 @@
 # does not make it again if the agent said that it is not logged in or has
 # reached a usage limit.  After all those requests fail, this script makes
 # only one request for each later directory that needs the agent.  The
-# entry of AGENT-TODO.md about an agent that was not ready to run (see
+# entry of AGENTS-TODO.md about an agent that was not ready to run (see
 # below) gives the exit status and the output of the last request.
 # The agent runs in a sandbox, which requires a recent version of it:
 # Claude Code with the `--restricted` option and the setting
@@ -390,11 +390,11 @@
 # automatic merge of the rest can combine changes that do not fit together,
 # such as a call to a method that the other side renamed.  It can also
 # delete files, but it cannot create one:  a command that it runs can create
-# files as a side effect, which would then be committed.  AGENT-TODO.md is an
+# files as a side effect, which would then be committed.  AGENTS-TODO.md is an
 # exception:  another program, such as a script that runs in the same
 # directory, can append entries to it while the agent runs.  This script
 # reports such entries for review, because the agent can append them too,
-# and it rejects any other creation, change, or deletion of AGENT-TODO.md.
+# and it rejects any other creation, change, or deletion of AGENTS-TODO.md.
 # The agent cannot change a hook in the working tree, as with
 # `core.hooksPath` ".githooks", unless the hook has conflicts, because this
 # script's commit would run it outside the agent's sandbox.  It can, however, change a tracked file that a hook or the
@@ -461,7 +461,7 @@
 # you can ask the agent about its work, or tell it to finish in a way that
 # its instructions forbade, such as by creating a file.
 # Then commit the merge or the fix yourself, and run this script again.
-# This script also appends the command to the file AGENT-TODO.md at
+# This script also appends the command to the file AGENTS-TODO.md at
 # the top level of the working tree, where you are less likely to overlook
 # it; delete the entry once you have dealt with it.  A later run deletes an
 # entry that no longer applies, unless you added text to it:  one about a
@@ -729,7 +729,7 @@ fetch_branch() {
 ## merge if it is redundant and nobody has worked on it.
 ##
 ## Returns 1, after printing a diagnostic, and leaves the merge in progress,
-## which it notes in AGENT-TODO.md (see `report_merge_in_progress`), if
+## which it notes in AGENTS-TODO.md (see `report_merge_in_progress`), if
 ## `settle_merge_in_progress` fails, as when an AI agent is working in
 ## DIRECTORY or the merge is redundant but somebody has worked on it; if no
 ## conflicted file remains; if its conflicted files cannot be listed; if a
@@ -889,7 +889,7 @@ git_push_to() {
   if ! lock_working_tree "${from_absolute}"; then
     return 1
   fi
-  # Remove the entries of AGENT-TODO.md that no longer apply, such as one
+  # Remove the entries of AGENTS-TODO.md that no longer apply, such as one
   # about a merge that a person finished or aborted (see `prune_agent_todo`).
   (cd -- "${from_absolute}" && prune_agent_todo 0)
 
