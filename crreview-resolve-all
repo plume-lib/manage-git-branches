@@ -479,15 +479,17 @@ skill_fix_attempts=2
 #    D-Bus, and Docker.  Neither a read-only mount nor the lack of a network
 #    prevents a process from connecting to a socket that it can see in the
 #    file system.  The sandbox does not hide a socket elsewhere, such as one
-#    in `/var` that a system service opens to every user.
+#    in `/var` that a system service opens to every user or to a group that
+#    this user is in.
 # Without a network, a build that must download a dependency that is not in
 # its cache fails; so does a build that reads a file in the home directory
-# that sandbox_dirs does not list.  The session then reads the failure and
-# reports that it cannot fix it.  So that Gradle and Maven use the cached
-# version of a changing dependency, such as a SNAPSHOT version, instead of
-# trying to download a newer one, the sandbox passes `--offline` to Gradle
-# and `-o` to Maven, through the variables GRADLE_ASSEMBLE_FLAGS and
-# MVN_COMPILE_FLAGS that `compile-project` reads.
+# that sandbox_dirs does not list, and so does a build or a hook that uses
+# Docker, whose socket the sandbox hides.  The session then reads the
+# failure and reports that it cannot fix it.  So that Gradle and Maven use
+# the cached version of a changing dependency, such as a SNAPSHOT version,
+# instead of trying to download a newer one, the sandbox passes `--offline`
+# to Gradle and `-o` to Maven, through the variables GRADLE_ASSEMBLE_FLAGS
+# and MVN_COMPILE_FLAGS that `compile-project` reads.
 
 # The Gradle user home, which holds Gradle's caches and its
 # `gradle.properties`.
