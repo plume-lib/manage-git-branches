@@ -1392,6 +1392,15 @@ class GhaLogFailedTest(unittest.TestCase):
         )
         self.assertEqual(waits, [rerun_failed_ci.GHA_LOG_RETRY_WAIT])
 
+    def test_gh_lacks_option(self) -> None:
+        """If `gh` rejects --allow-escape-sequences, it is run without that option, at once."""
+        # What `gh` 2.96.0 prints begins with these lines.
+        error = "unknown flag: --allow-escape-sequences\n\nUsage:  gh api <endpoint> [flags]\n"
+        log, waits = self.unserved_log([error])
+        self.assertEqual(log.text, "1\tbuild\t2026-12-06T01:51:20.1Z line 1\n")
+        self.assertIsNone(log.unread_reason)
+        self.assertEqual(waits, [])
+
     def test_no_retry(self) -> None:
         """A request is not retried if its error would recur or if it timed out."""
         for error in (
@@ -1400,7 +1409,6 @@ class GhaLogFailedTest(unittest.TestCase):
             "gh: HTTP 404",
             "gh: Bad credentials (HTTP 401)",
             "gh: Resource not accessible by integration (HTTP 403)",
-            "unknown flag: --allow-escape-sequences",
             subprocess.TimeoutExpired(["gh", "api"], 300),
             ValueError("Expecting value: line 1 column 1 (char 0)"),
         ):
