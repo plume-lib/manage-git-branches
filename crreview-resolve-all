@@ -456,8 +456,9 @@ skill_fix_attempts=2
 #    `gradle.properties` except the `org.gradle.*` properties, such as
 #    `org.gradle.jvmargs`, which the build needs.  Outside the home
 #    directory, the sandbox sees the file system as this command does,
-#    except that the Gradle user home is writable even when it is outside
-#    the home directory.
+#    except that the temporary directories and `/run` are empty, and that
+#    the Gradle user home is writable even when it is outside the home
+#    directory.
 #  * Every directory that the sandbox can write is an overlay whose writes
 #    vanish when the sandbox exits, so its code cannot plant a file, such as
 #    a git hook, a `.git/config` setting, or a build output, that a program
@@ -469,16 +470,26 @@ skill_fix_attempts=2
 #  * The sandbox's environment holds only the variables that sandboxed_run
 #    passes, so that no token in this command's environment reaches it.
 #  * The sandbox's processes, such as a Gradle daemon, die with it, and none
-#    of them can talk to a process outside it, such as a Gradle daemon that
-#    this user started earlier.
+#    of them can talk over a network to a process outside it, such as a
+#    Gradle daemon that this user started earlier.
+#  * The sandbox's `/run` is empty, except for `/run/current-system`, where
+#    NixOS keeps its programs and the files that they need, and which holds
+#    no socket.  The rest of `/run` holds the sockets of the programs that
+#    would run a command outside the sandbox for this user, such as systemd,
+#    D-Bus, and Docker.  Neither a read-only mount nor the lack of a network
+#    prevents a process from connecting to a socket that it can see in the
+#    file system.  The sandbox does not hide a socket elsewhere, such as one
+#    in `/var` that a system service opens to every user or to a group that
+#    this user is in.
 # Without a network, a build that must download a dependency that is not in
 # its cache fails; so does a build that reads a file in the home directory
-# that sandbox_dirs does not list.  The session then reads the failure and
-# reports that it cannot fix it.  So that Gradle and Maven use the cached
-# version of a changing dependency, such as a SNAPSHOT version, instead of
-# trying to download a newer one, the sandbox passes `--offline` to Gradle
-# and `-o` to Maven, through the variables GRADLE_ASSEMBLE_FLAGS and
-# MVN_COMPILE_FLAGS that `compile-project` reads.
+# that sandbox_dirs does not list, and so does a build or a hook that uses
+# Docker, whose socket the sandbox hides.  The session then reads the
+# failure and reports that it cannot fix it.  So that Gradle and Maven use
+# the cached version of a changing dependency, such as a SNAPSHOT version,
+# instead of trying to download a newer one, the sandbox passes `--offline`
+# to Gradle and `-o` to Maven, through the variables GRADLE_ASSEMBLE_FLAGS
+# and MVN_COMPILE_FLAGS that `compile-project` reads.
 
 # The Gradle user home, which holds Gradle's caches and its
 # `gradle.properties`.
@@ -488,11 +499,12 @@ gradle_user_home="${GRADLE_USER_HOME:-${HOME}/.gradle}"
 # exposes, each preceded by "ro" (read-only) or "overlay" (writable through
 # an overlay whose writes vanish) and a tab, for the session's working copy
 # directories that the file $1 lists, as run_skill writes ${skill_wcs}.
-# Outside the home directory, which the sandbox replaces by an empty one,
-# the sandbox exposes the whole file system read-only, so this function
-# lists only directories in the home directory, and the working copy
-# directories and their git directories wherever they are.  A parent
-# precedes its subdirectories, so that the sandbox mounts it first.
+# Outside the home directory and `/run`, each of which the sandbox replaces
+# by an empty directory, the sandbox exposes the whole file system
+# read-only, so this function lists only directories in the home directory,
+# and the working copy directories and their git directories wherever they
+# are.  A parent precedes its subdirectories, so that the sandbox mounts it
+# first.
 sandbox_dirs() {
   {
     # Each directory of PATH, and JAVA_HOME, which hold the build's tools.
@@ -578,7 +590,7 @@ sandbox_usable() {
   mkdir -p "${sandbox_probe}/lower" "${sandbox_probe}/upper" "${sandbox_probe}/work" \
     || return 1
   bwrap --die-with-parent --new-session --unshare-all --clearenv \
-    --ro-bind / / --tmpfs /tmp --tmpfs "${HOME}" \
+    --ro-bind / / --tmpfs /run --tmpfs /tmp --tmpfs "${HOME}" \
     --overlay-src "${sandbox_probe}/lower" \
     --overlay "${sandbox_probe}/upper" "${sandbox_probe}/work" "${HOME}/probe" \
     -- /bin/sh -c : < /dev/null > /dev/null 2>&1
@@ -625,7 +637,8 @@ sandboxed_run() {
   remove_sandbox_overlays || return 1
   sandbox_dirs "$2" > "${work}/sandbox-dirs" || return 1
   set -- --die-with-parent --new-session --unshare-all --clearenv \
-    --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /var/tmp \
+    --ro-bind / / --dev /dev --proc /proc --tmpfs /run \
+    --ro-bind-try /run/current-system /run/current-system --tmpfs /tmp --tmpfs /var/tmp \
     --tmpfs "${HOME}" --setenv HOME "${HOME}" --setenv TMPDIR /tmp
   # The variables that the tools and `compile-project` read.  A variable
   # that holds a credential, such as GH_TOKEN, is not passed.  Neither is
