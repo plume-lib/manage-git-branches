@@ -304,6 +304,16 @@ exec "\$@"
 EOF
 chmod +x "${work}/bin/gh" "${work}/bin/crreview-resolve" "${work}/bin/claude" \
   "${work}/bin/build-slot" "${work}/fake-bwrap/bwrap"
+# Two directories of the PATH are symbolic links in another directory of the
+# PATH, ${HOME}/tools.  One leads to a directory in the home directory, which
+# the sandbox must expose.  The other leads to a directory outside it, which
+# the sandbox already exposes.
+mkdir "${HOME}/tools" "${HOME}/linked-tools" "${work}/outside-tools"
+ln -s "${HOME}/linked-tools" "${HOME}/tools/link-inside"
+ln -s "${work}/outside-tools" "${HOME}/tools/link-outside"
+printf '#!/bin/sh\n' > "${HOME}/linked-tools/linked-tool"
+chmod +x "${HOME}/linked-tools/linked-tool"
+PATH="${PATH}:${HOME}/tools:${HOME}/tools/link-inside:${HOME}/tools/link-outside"
 # The PATH without the fake `bwrap`, for the test of the real sandbox.
 path_with_real_bwrap="${work}/bin:${PATH}"
 PATH="${work}/bin:${work}/fake-bwrap:${PATH}"
@@ -896,6 +906,18 @@ for arg in --unshare-all --clearenv --die-with-parent; do
     fail "the arguments of bwrap lack ${arg}: $(cat "${work}/bwrap-args" 2> /dev/null)"
   fi
 done
+# bubblewrap cannot mount a directory on a symbolic link, so the sandbox
+# exposes the directory to which the link leads.
+for dir in "${HOME}/tools" "${HOME}/linked-tools"; do
+  if ! grep -q -F -x -e "${dir}" "${work}/bwrap-args"; then
+    fail "the arguments of bwrap do not expose ${dir}: $(cat "${work}/bwrap-args")"
+  fi
+done
+for dir in "${HOME}/tools/link-inside" "${HOME}/tools/link-outside"; do
+  if grep -q -F -x -e "${dir}" "${work}/bwrap-args"; then
+    fail "the arguments of bwrap mount a directory on the symbolic link ${dir}: $(cat "${work}/bwrap-args")"
+  fi
+done
 # The sandbox does not get the setting that turns off git hooks, with which
 # a build that installs git hooks fails.
 if grep -q -F -e GIT_CONFIG_PARAMETERS -e core.hooksPath "${work}/bwrap-args"; then
@@ -989,6 +1011,7 @@ printf '%s\n' 'all:' \
   '	@echo planted > planted.txt' \
   '	@if [ -e "$$HOME/secret.txt" ] || grep -q secret "$$HOME/.gradle/gradle.properties" || [ -n "$${FAKE_TOKEN:-}" ]; then echo "secret visible" >&2; exit 1; fi' \
   '	@grep -q -x org.gradle.jvmargs=-Xmx1g "$$HOME/.gradle/gradle.properties" || { echo "org.gradle property not visible" >&2; exit 1; }' \
+  '	@linked-tool' \
   '	@case "$$(git rev-parse --git-path hooks)" in */hooks) ;; *) echo "git hooks directory not visible" >&2; exit 1 ;; esac' \
   > "${scan}/proj-branch-wt/Makefile"
 if PATH="${path_with_real_bwrap}" command -v bwrap > /dev/null 2>&1 \
