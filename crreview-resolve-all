@@ -530,12 +530,43 @@ sandbox_dirs() {
         printf 'ro\t%s\n' "${sandbox_parent}"
       fi
     done < "$1"
-  } | awk -F "${tab}" -v home="${HOME}" '
-    # Keep a directory only if it is in the home directory or is writable,
-    # such as a working copy directory, and only once.  A writable entry
-    # comes after the read-only entry of the same directory, so it wins.
-    ($1 == "overlay" || index($2, home "/") == 1) && !seen[$1, $2]++' \
-    | LC_ALL=C sort -t "${tab}" -k 2,2 -k 1,1r
+  } > "${work}/sandbox-candidates" || return 1
+  # bubblewrap cannot mount a directory on a symbolic link.  Therefore, for a
+  # directory that the sandbox can already see because it is outside the home
+  # directory or in another directory that the sandbox exposes, print the
+  # pathname without symbolic links.  For example, if `~/bin` and
+  # `~/bin/share` are on the PATH and `~/bin/share` is a symbolic link to
+  # `~/share`, print `~/bin` and `~/share`.  In the sandbox, the symbolic link
+  # leads to the directory that the sandbox exposes.
+  #
+  # The first pass over the file collects the directories to expose:  each
+  # one that is in the home directory or is writable, such as a working copy
+  # directory.  The second pass prints each of them, after 1 if the sandbox
+  # can already see its pathname and 0 otherwise.
+  awk -F "${tab}" -v OFS="${tab}" -v home="${HOME}" '
+    { sub(/\/+$/, "", $2) }
+    NR == FNR {
+      if ($1 == "overlay" || index($2, home "/") == 1) exposed[$2]
+      next
+    }
+    $2 in exposed {
+      visible = (index($2, home "/") != 1)
+      for (dir in exposed) if (index($2, dir "/") == 1) visible = 1
+      print visible, $1, $2
+    }' "${work}/sandbox-candidates" "${work}/sandbox-candidates" \
+    | while IFS="${tab}" read -r sandbox_visible sandbox_mode sandbox_dir; do
+      if [ "${sandbox_visible}" = 1 ]; then
+        sandbox_dir="$(CDPATH='' cd -- "${sandbox_dir}" 2> /dev/null && pwd -P)" || continue
+      fi
+      # The sandbox already exposes, read-only, a directory outside the home
+      # directory.
+      case "${sandbox_mode}:${sandbox_dir}" in
+        overlay:* | ro:"${HOME}"/*) printf '%s\t%s\n' "${sandbox_mode}" "${sandbox_dir}" ;;
+      esac
+    done \
+    | LC_ALL=C sort -u -t "${tab}" -k 2,2 -k 1,1r
+  # A writable entry comes after the read-only entry of the same directory,
+  # so it wins.
 }
 
 # Return 0 if bubblewrap can make the sandbox that sandboxed_run uses on
