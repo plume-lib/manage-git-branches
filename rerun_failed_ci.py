@@ -683,12 +683,16 @@ by the line in which `git-clone-related` (from https://github.com/plume-lib/git-
 and it learns the commit from the later line in which `git-clone-related` reports the
 commit that the clone's directory is at.  If the log shows no such later line, then the
 line names the repository's branch instead of its commit, as in "typetools/jdk (branch
-master)".  If the file that the job's error names is in the directory of one of those
-clones, as an absolute file name such as "/tmp/plume-util/src/A.java" is in a clone into
-"/tmp/plume-util", then a line says so, as in "    error is in a file of
-plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
-this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
-only the log of the job's failed steps.
+master)".  `git-clone-related` clones the branch that has the same name as the pull
+request's branch, if there is one, and such a branch can lag behind the upstream
+repository's default branch.  If a clone of such a branch lacks commits of that default
+branch, then a line says so, as in "    mernst/jdk at 6ddee177d lacks 2 commits of
+typetools/jdk's default branch, master".  If the file that the job's error names is in
+the directory of one of those clones, as an absolute file name such as
+"/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then a line says so,
+as in "    error is in a file of plume-lib/plume-util at 31627429c, which the job
+cloned".  For a GitHub Actions job, this command reads the job's whole log; for an Azure
+Pipelines or CircleCI job, it reads only the log of the job's failed steps.
 
 The code on the default branch can be broken, and then a job fails for every pull
 request.  So, for a job that did not fail transiently and that built a GitHub
@@ -1489,6 +1493,8 @@ GIT_CLONE_VALUE_OPTIONS = frozenset(
 GITHUB_REPOSITORY_URL_RE = re.compile(
     r"(?:https?://|ssh://git@|git@)github\.com[/:](?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?"
 )
+# Matches a GitHub slug, such as "plume-lib/plume-util".
+GITHUB_SLUG_RE = re.compile(r"[\w-]+/[\w.-]+")
 # How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
 # pipelines on the default branch gha_default_branch_job_results,
 # azure_default_branch_job_results, and circleci_default_branch_job_results search for the
@@ -4869,6 +4875,65 @@ class ClonedRepository(NamedTuple):
         return self.repository
 
 
+class PrBranch(NamedTuple):
+    """The branch of a pull request.
+
+    Attributes:
+        head_branch: the name of the pull request's branch, such as "fix-timeout".
+        base_owner: the owner of the repository that the pull request is in, such as
+            "typetools" for a pull request of "typetools/checker-framework".
+    """
+
+    head_branch: str
+    base_owner: str
+
+
+@functools.cache
+def clone_behind_line(clone: ClonedRepository, pr: PrBranch) -> str | None:
+    """Return the line that says how many upstream commits `clone` lacks.
+
+    The upstream repository is `clone`'s repository if its owner is pr.base_owner, as when
+    both "typetools/checker-framework" and "typetools/jdk" have a branch for the pull
+    request.  Otherwise, it is the parent of `clone`'s repository, if that repository is a
+    fork.  The line counts the commits that the upstream repository's default branch holds
+    now, which can include commits that landed after the job ran.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        clone: a repository that a CI job cloned.
+        pr: the pull request that the job tested.
+
+    Returns:
+        The line, such as "mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's
+        default branch, master"; or None if the clone lacks no commit, if the commit that
+        the clone holds is unknown, if its branch is not named pr.head_branch, if its
+        repository is not on GitHub, or if it has no upstream repository or is a clone of
+        the upstream repository's default branch.
+    """
+    if (
+        clone.commit is None
+        or clone.branch != pr.head_branch
+        or not GITHUB_SLUG_RE.fullmatch(clone.repository)
+    ):
+        return None
+    upstream = request_util.gh_api(f"repos/{clone.repository}")
+    if clone.repository.split("/")[0].lower() == pr.base_owner.lower():
+        if clone.branch == upstream["default_branch"]:
+            return None
+    else:
+        upstream = upstream.get("parent")
+        if upstream is None:
+            return None
+    slug, branch = upstream["full_name"], upstream["default_branch"]
+    path = f"repos/{slug}/compare/{urllib.parse.quote(branch)}...{clone.commit}?per_page=1"
+    behind = request_util.gh_api(path)["behind_by"]
+    if not behind:
+        return None
+    commits = "1 commit" if behind == 1 else f"{behind} commits"
+    return f"{clone.description()} lacks {commits} of {slug}'s default branch, {branch}"
+
+
 def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     """Return the repository that a `git clone` command clones, and the clone's directory.
 
@@ -7429,6 +7494,9 @@ class Rerunner:
             pr_base_commit returns it, or None if no pull request's checks are being
             examined.  It is called only for a compiler's diagnostic that `ci-lint-diff`
             printed, because it costs a request.  The function caches its result.
+        pr_branch: a function of no arguments that returns the branch of the pull request
+            whose checks are being examined, as pr_head_branch returns it, or None if no
+            pull request's checks are being examined.  The function caches its result.
         omitted_cancelled: the number of cancelled jobs of the build that is being
             examined whose lines omit_blocked_cancellation omitted.
         omitted_started_after: the number of jobs of the build that is being examined,
@@ -7506,6 +7574,7 @@ class Rerunner:
         self.pr_blocked: Callable[[], bool] | None = None
         self.pr_blocked_quietly: Callable[[], bool] | None = None
         self.pr_base: Callable[[], str | None] | None = None
+        self.pr_branch: Callable[[], PrBranch | None] | None = None
         self.omitted_cancelled = 0
         self.omitted_started_after = 0
         self.withheld = False
@@ -7729,7 +7798,9 @@ class Rerunner:
         ClonedRepository.description returns it, separated by ", ", as in "    cloned:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
-        the job built, made the job fail.  If the file that examination.error names is
+        the job built, made the job fail.  If pr_branch is not None, then the line that
+        clone_behind_line returns for each of those clones follows, after "    ", if there
+        is one.  If the file that examination.error names is
         in the directory of one of those clones, as clone_containing determines, then a
         line follows that starts with "    error is in a file of " and gives that
         repository's description, followed by ", which the job cloned", as in "    error
@@ -7852,6 +7923,17 @@ class Rerunner:
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
+            pr = self.pr_branch() if self.pr_branch is not None else None
+            for clone in cloned if pr is not None else []:
+                try:
+                    line = clone_behind_line(clone, pr)
+                except request_util.REQUEST_ERRORS as e:
+                    line = (
+                        f"cannot compare {clone.description()} with its upstream repository:"
+                        f" {request_util.failure(e)}"
+                    )
+                if line is not None:
+                    print(f"    {line}")
             if error_clone:
                 print(
                     f"    error is in a file of {error_clone.description()}, which the job cloned"
@@ -8150,10 +8232,10 @@ class Rerunner:
         A job is not to be rerun if not_rerun or warn was called since the previous
         call to this.  If a rerun request fails, this makes no further reruns.  This
         discards the deferred reruns and the reason that a job is not to be rerun, and it
-        sets stopped to False and pr_blocked, pr_blocked_quietly, and pr_base to None, so
-        that the next call considers only the builds that are examined after this one.  If
-        pr_blocked says that the pull request is blocked, this makes no rerun, and prints
-        so for each deferred rerun.
+        sets stopped to False and pr_blocked, pr_blocked_quietly, pr_base, and pr_branch to
+        None, so that the next call considers only the builds that are examined after this
+        one.  If pr_blocked says that the pull request is blocked, this makes no rerun, and
+        prints so for each deferred rerun.
         """
         deferred, self.deferred = self.deferred, []
         reason, self.not_all_transient = self.not_all_transient, None
@@ -8161,6 +8243,7 @@ class Rerunner:
         pr_blocked, self.pr_blocked = self.pr_blocked, None
         self.pr_blocked_quietly = None
         self.pr_base = None
+        self.pr_branch = None
         if not deferred:
             return
         if reason is not None:
@@ -9579,6 +9662,7 @@ class Rerunner:
         self.pr_blocked = pr_blocked
         self.pr_blocked_quietly = pr_blocked_quietly
         self.pr_base = functools.cache(lambda: pr_base_commit(pr))
+        self.pr_branch = functools.cache(lambda: pr_head_branch(pr))
         self.examine_checks(failed)
         # A caller that fixes the failed jobs needs to know whether the pull request is
         # blocked, so that it does not try to fix or rerun a cancelled job.  If
@@ -9706,6 +9790,28 @@ def pr_base_commit(pr: str | None) -> str | None:
 # and captures its repository's GitHub slug, such as "ORG/REPO", as "gh" and its number,
 # such as "123", as "number".
 PR_URL_RE = re.compile(r"https://github\.com/(?P<gh>[^/]+/[^/]+)/pull/(?P<number>\d+)")
+
+
+def pr_head_branch(pr: str | None) -> PrBranch | None:
+    """Return the branch of pull request `pr`, and the owner of its base repository.
+
+    Args:
+        pr: a pull request (a number, URL, or branch), or None for the pull request of
+            the current branch.
+
+    Returns:
+        The branch and the owner, or None if `gh pr view` fails.
+    """
+    try:
+        view = json.loads(
+            request_util.run(
+                ["gh", "pr", "view", *([pr] if pr else []), "--json", "headRefName,url"]
+            )
+        )
+    except request_util.REQUEST_ERRORS:
+        return None
+    match = PR_URL_RE.match(view["url"])
+    return PrBranch(view["headRefName"], match["gh"].split("/")[0]) if match else None
 
 
 def moved_on_lines(commit: str) -> list[str]:
