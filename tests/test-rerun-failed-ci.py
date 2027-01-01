@@ -5955,6 +5955,29 @@ class ExamineLogTest(unittest.TestCase):
             rerun_failed_ci.examine_log(a + b).not_transient_suffix(),
         )
 
+    def test_rejected_dependency_and_transient(self) -> None:
+        """Only a transient failure after Gradle's report of a rejection makes a job transient."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        transient = "curl: (56) Recv failure: Connection reset by peer"
+        # Gradle reports another failure after the rejection, as it does with `--continue`.
+        both = rejection.replace(
+            "BUILD FAILED",
+            f"* What went wrong:\n> {transient}\n\n* Try:\n> Run it.\n\nBUILD FAILED",
+        )
+        # The log ends before Gradle's report does.
+        unfinished = rejection.partition("* Try:")[0]
+        for log, expected in [
+            (f"{transient}\n{rejection}", None),
+            (both, None),
+            (f"{transient}\n{unfinished}", None),
+            (f"{rejection}{transient}\n", transient),
+            (f"{rejection}BUILD SUCCESSFUL in 27s\n{transient}\n", transient),
+            (f"{rejection}{transient}\n{rejection}", None),
+            (f"{transient}\n", transient),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).transient, expected)
+
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
         compiler_error = (
@@ -11262,6 +11285,16 @@ class SameFailureTest(RerunTestCase):
             ),
             output,
         )
+
+    def test_rejected_dependency_not_rerun(self) -> None:
+        """A job is not rerun if its log shows a transient failure before a rejection."""
+        log = "curl: (56) Recv failure: Connection reset by peer\n" + rejected_dependency_log(
+            "org.example:a:1.0"
+        )
+        self.serve(log, log)
+        output = self.assert_reruns([], "5")
+        self.assertIn("  job21: not transient; Gradle rejected org.example:a:1.0 ", output)
+        self.assertIn("In 2 jobs, Gradle rejected org.example:a:1.0, which", output)
 
     def test_rejected_dependencies_beyond_truncation(self) -> None:
         """Jobs whose rejected dependencies differ only after the truncation differ."""

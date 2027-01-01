@@ -884,9 +884,11 @@ The commands are:
   If a job failed because Gradle rejected a dependency that requires a newer
   version of Java than the build targets, then the job's line names the
   dependency and both versions, as in "; Gradle rejected org.example:a:1.0
-  (requires Java 21, but the build targets Java 17)".  If Gradle rejected a
-  dependency in at least 2 jobs, then a line at the end of the output says so,
-  as in "In 18 jobs, Gradle rejected org.example:a:1.0, which requires Java 21".
+  (requires Java 21, but the build targets Java 17)".  Such a job did not fail
+  transiently, unless a line after Gradle's report of the failure shows a
+  transient failure.  If Gradle rejected a dependency in at least 2 jobs, then
+  a line at the end of the output says so, as in "In 18 jobs, Gradle rejected
+  org.example:a:1.0, which requires Java 21".
   For a job that did not fail transiently and whose name contains a JDK
   version, a line names each job of the same build that succeeded and whose
   name differs only in that version, as in "    jobs for other JDKs that

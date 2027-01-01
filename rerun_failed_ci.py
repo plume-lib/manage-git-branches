@@ -614,7 +614,12 @@ If the log shows that Gradle rejected a dependency that requires a newer version
 than the build targets, then the job's line includes, before the suffix about the Gradle
 task, "; Gradle rejected " and the dependency, as in "; Gradle rejected
 org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
-targets Java 17)".  Such a failure recurs until the dependency or the build changes.
+targets Java 17)".  Such a failure recurs until the dependency or the build changes, so
+the job did not fail transiently, even if a line of its log before the end of Gradle's
+report of the failure shows a transient failure, as when a download failed and a retry of
+the download succeeded.  A transient failure after the report makes the job transient,
+because that failure can be what failed the job, as when a script ignores the failure of
+the build and then continues.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -3893,6 +3898,28 @@ def rejected_dependencies(lines: list[str]) -> tuple[RejectedDependency, ...]:
     return tuple(dependencies)
 
 
+def rejection_report_end(lines: list[str]) -> int:
+    """Return the index in `lines` of the line after the last report of a rejected dependency.
+
+    The report is that of a build in which Gradle rejected a dependency, and it ends with the
+    line that BUILD_FAILED_RE matches.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The index of the line after the report; len(lines) if the log ends before the report
+        does; or 0 if rejected_dependencies returns no dependency for `lines`.
+    """
+    if not rejected_dependencies(lines):
+        return 0
+    last = max(i for i, line in enumerate(lines) if REJECTED_DEPENDENCY_RE.match(line))
+    return next(
+        (i + 1 for i in range(last, len(lines)) if BUILD_FAILED_RE.search(lines[i])), len(lines)
+    )
+
+
 class GradleTest(NamedTuple):
     """A test that a build by Gradle reports in a line that GRADLE_TEST_RESULT_RE matches."""
 
@@ -4870,10 +4897,13 @@ def examine_log(log: str) -> LogExamination:
     shows no transient failure before the first report of the crash, because the Checker
     Framework crashes the same way when the job is rerun; a transient failure after the
     report can be what failed the job, as when a script such as the Checker Framework's
-    `wpi.sh` prints the log of a project whose checking crashed and then continues.  The
-    lines that `examined_lines` omits are ignored, except that shell trace lines show
-    which lines `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can
-    be part of a test's failure message.
+    `wpi.sh` prints the log of a project whose checking crashed and then continues.
+    Likewise, a log that shows that Gradle rejected a dependency shows no transient failure
+    before the end of Gradle's last report of a rejection, as rejection_report_end returns
+    it, because Gradle rejects the dependency again when the job is rerun.  The lines that
+    `examined_lines` omits are ignored, except that shell trace lines show which lines
+    `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can be part of a
+    test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -4941,10 +4971,10 @@ def examine_log(log: str) -> LogExamination:
         )
     ):
         transient = None
-    elif crash_report := checker_framework_crash_report(lines):
-        transient = transient_reason(lines[crash_report.stop :])
     else:
-        transient = transient_reason(lines)
+        crash_report = checker_framework_crash_report(lines)
+        recurring_end = max(crash_report.stop if crash_report else 0, rejection_report_end(lines))
+        transient = transient_reason(lines[recurring_end:])
     hooks = failed_hooks(lines)
     test_failures = (
         first_test_failures([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
