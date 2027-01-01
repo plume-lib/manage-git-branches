@@ -8241,6 +8241,26 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.root[:10]} (Add A) added line 3",
         )
 
+    def test_crash(self) -> None:
+        """The description is for the line that the Checker Framework visited last."""
+        crash = (
+            "Checker Framework crashed: Compilation unit: {}; Last visited tree at line 2"
+            " column 1: a2 changed; java.lang.NullPointerException"
+        )
+        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
+        self.assertEqual(self.last_change(crash.format("src/A.java")), expected)
+        self.assertEqual(
+            self.last_change(crash.format("/checkout/src/A.java")), f"{expected} of src/A.java"
+        )
+        for no_location in [
+            "Checker Framework crashed",
+            "Checker Framework crashed: Compilation unit: src/A.java",
+            "Checker Framework crashed: Last visited tree at line 2 column 1: a2 changed",
+            crash.format("src/Absent.java"),
+        ]:
+            with self.subTest(crash=no_location):
+                self.assertIsNone(self.last_change(no_location))
+
     def test_added_line(self) -> None:
         """The description says "added" for a line that a commit inserted into a file."""
         (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
@@ -8850,6 +8870,52 @@ class LastChangeRerunTest(RerunTestCase):
         s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
         output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
         self.assertIn(f"  a: {self.expected}", output)
+
+    def test_crash(self) -> None:
+        """A job's line names the commit that last changed the line of a crash.
+
+        The commit follows the crash's key lines and precedes the failed Gradle task.
+        """
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        run["head_sha"] = self.repo.built
+        run["event"] = "push"
+        url = "https://github.com/org/repo/actions/runs/100"
+        crash = (
+            "  ; The Checker Framework crashed.  Please report the crash.\n"
+            "  Compilation unit: {}/src/A.java\n"
+            "  Last visited tree at line 2 column 1:\n"
+            "  a2 changed\n"
+            "  Exception: java.lang.NullPointerException; java.lang.NullPointerException\n"
+            "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+            "Execution failed for task ':test'.\n> There were failing tests.\n\n* Try:\n"
+        )
+        summary = (
+            "  a: not transient; Checker Framework crashed: Compilation unit: {}/src/A.java;"
+            " Last visited tree at line 2 column 1: a2 changed; java.lang.NullPointerException"
+        )
+        gradle = "; Gradle task :test failed: There were failing tests."
+        commit = f"; commit {self.repo.change[:10]} (Change a2) last changed line 2 of src/A.java"
+        s.gha_job(101, crash.format("/checkout"))
+        output = self.assert_reruns([], url)
+        self.assertIn(f"{summary.format('/checkout')}{commit}{gradle}", output)
+        # If the log also shows a compiler's error, the commit is the one that last changed
+        # the error's line.
+        s.gha_job(101, f"src/A.java:3: error: x\n{crash.format('/checkout')}")
+        output = self.assert_reruns([], url)
+        self.assertIn(
+            f"error: src/A.java:3: error: x; commit {self.repo.root[:10]} (Add A) added line 3;"
+            " Checker Framework crashed: ",
+            output,
+        )
+        self.assertNotIn(commit, output)
+        # The crash is in a file of a repository that the job cloned.
+        s.gh["repos/org/repo/actions/jobs/101/logs"] = "\n".join(CLONE_LINES)
+        s.gha_job(101, crash.format("/tmp/plume-util"))
+        output = self.assert_reruns([], url)
+        self.assertIn(f"{summary.format('/tmp/plume-util')}{gradle}", output)
+        self.assertIn("    error is in a file of plume-lib/plume-util at 31627429c", output)
 
     def test_error_in_clone(self) -> None:
         """A job's report names no commit or path of this repository for an error in a clone."""

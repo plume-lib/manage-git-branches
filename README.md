@@ -829,6 +829,9 @@ The commands are:
   the crash report:  the compilation unit, the last visited tree and its
   line of source code, the exception, and the first stack frame in the
   Checker Framework.
+  If the log shows no compiler's error, the line also names the commit that
+  last changed or added that line of source code, in the same form as for
+  the line of a compiler's error.
   If a job failed because Gradle did not find a snapshot, such as
   org.plumelib:plume-util:2.1.0-SNAPSHOT, and Maven Central's snapshot
   repository, which deletes old snapshots, still does not hold it, a line
