@@ -64,12 +64,6 @@
 # deleted after they started, as by an upgrade of the JDK, this command stops
 # those daemons, which cannot start processes, and runs the Gradle command once
 # more.  It recognizes such daemons only where /proc exists, as on Linux.
-# If a Gradle command fails because a process of Gradle's was killed, as by
-# the out-of-memory killer or by another program -- that is, if it writes
-# "Gradle build daemon disappeared unexpectedly" or "Process '...' finished
-# with non-zero exit value 137" (SIGKILL) or "143" (SIGTERM) to standard
-# error -- and the command itself was not stopped by a signal, this command
-# runs the Gradle command once more.
 # If a Gradle command fails only because the Checker Framework issued
 # `slow.typechecking` warnings and the compiler ran with `-Werror`, this
 # command waits until the machine is less busy, and then runs the Gradle
@@ -77,6 +71,12 @@
 # can cause it.  The machine is less busy when the load average over 1 minute
 # is less than the number of processors.  This command waits at most
 # $SLOW_TYPECHECKING_WAIT_SECONDS seconds (default 1800).
+# If a Gradle command fails because a process of Gradle's was killed, as by
+# the out-of-memory killer or by another program -- that is, if it writes
+# "Gradle build daemon disappeared unexpectedly" or "Process '...' finished
+# with non-zero exit value 137" (SIGKILL) or "143" (SIGTERM) to standard
+# error -- and the command itself was not stopped by a signal, this command
+# runs the Gradle command once more.
 # If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw compile` or `mvn compile`.
 # If variable MAKE_FLAGS is defined, it is passed to `make`.
 # If variable ERR_IF_NO_BUILDFILE is non-empty, the script fails if no buildfile is found.
