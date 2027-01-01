@@ -3,7 +3,8 @@
 # Compiles the project that contains the current or given directory, or, with
 # --format, reformats its source code.
 #
-# Supports Gradle, Maven, and Make projects.  If no buildfile is found
+# Supports Gradle, Maven, and Make projects.  For Gradle and Maven, this also
+# compiles the project's tests, but does not run them.  If no buildfile is found
 # at the top level, searches at (only) the next level down.
 #
 # Prints nothing unless a build fails, or writes to standard error, or no
@@ -58,6 +59,7 @@
 # the exit status is success.  The flag variables below are not passed to a
 # formatter.
 # If variable GRADLE_ASSEMBLE_FLAGS is defined, it is passed to `gradlew assemble` or `gradle assemble`.
+# For example, `-x testClasses` keeps Gradle from compiling the tests.
 # If a Gradle command fails, writing "Failed to exec spawn helper" to standard
 # error, and was not stopped by a signal, and some of the user's idle Gradle
 # daemons of the command's Gradle version run a Java executable that was
@@ -70,7 +72,8 @@
 # with non-zero exit value 137" (SIGKILL) or "143" (SIGTERM) to standard
 # error -- and the command itself was not stopped by a signal, this command
 # runs the Gradle command once more.
-# If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw compile` or `mvn compile`.
+# If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw test-compile` or `mvn test-compile`.
+# For example, `-Dmaven.test.skip=true` keeps Maven from compiling the tests.
 # If variable MAKE_FLAGS is defined, it is passed to `make`.
 # If variable ERR_IF_NO_BUILDFILE is non-empty, the script fails if no buildfile is found.
 #
@@ -118,7 +121,7 @@ if [ "$#" -ge 1 ]; then
   esac
 fi
 
-# SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 SCRIPT_NAME="$(basename -- "$0")"
 
 # Prints the top level of the git repository that contains directory $1.
@@ -431,28 +434,28 @@ compile_in_directory() {
       run_gradle "$dir/gradlew" "$dir" clean -q || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    run_gradle "$dir/gradlew" "$dir" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
+    run_gradle "$dir/gradlew" "$dir" --init-script "${SCRIPT_DIR}/compile-tests.gradle" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
     return $?
   elif [ -f "$dir/build.gradle" ] || [ -f "$dir/build.gradle.kts" ]; then
     if [ -n "$CLEAN" ]; then
       run_gradle gradle "$dir" clean -q || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    run_gradle gradle "$dir" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
+    run_gradle gradle "$dir" --init-script "${SCRIPT_DIR}/compile-tests.gradle" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
     return $?
   elif [ -f "$dir/mvnw" ]; then
     if [ -n "$CLEAN" ]; then
       (cd "$dir" && ./mvnw -q clean) || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    (cd "$dir" && ./mvnw -q compile ${MVN_COMPILE_FLAGS})
+    (cd "$dir" && ./mvnw -q test-compile ${MVN_COMPILE_FLAGS})
     return $?
   elif [ -f "$dir/pom.xml" ]; then
     if [ -n "$CLEAN" ]; then
       (cd "$dir" && mvn -q clean) || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    (cd "$dir" && mvn -q compile ${MVN_COMPILE_FLAGS})
+    (cd "$dir" && mvn -q test-compile ${MVN_COMPILE_FLAGS})
     return $?
   elif [ -f "$dir/Makefile" ]; then
     if [ -n "$CLEAN" ]; then

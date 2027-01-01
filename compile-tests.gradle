@@ -1,0 +1,12 @@
+// A Gradle init script that makes task `assemble` of each project that has Java tests also
+// compile the tests.  `compile-project` uses it, because `assemble` alone does not report an
+// error in a test, and because naming the task `testClasses` on the command line fails if no
+// project has that task.
+
+allprojects {
+  pluginManager.withPlugin("java") {
+    tasks.matching { it.name == "assemble" }.configureEach {
+      dependsOn("testClasses")
+    }
+  }
+}

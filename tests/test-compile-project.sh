@@ -355,6 +355,32 @@ EOF
   fi
 fi
 
+# Gradle and Maven compile the tests too.  The fake Gradle prints the init script
+# that it is given, which makes `assemble` depend on `testClasses`.
+compiletests="${tmpdir}/compiletests"
+mkdir -p "${compiletests}/gradle" "${compiletests}/maven"
+cat > "${compiletests}/gradle/gradlew" << 'EOF'
+#!/bin/sh
+echo "arguments: $*"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--init-script" ]; then cat "$2"; fi
+  shift
+done
+exit 1
+EOF
+printf '#!/bin/sh\necho "arguments: $*"\nexit 1\n' > "${compiletests}/maven/mvnw"
+chmod +x "${compiletests}/gradle/gradlew" "${compiletests}/maven/mvnw"
+compiletests_output="$("${COMPILE_PROJECT}" "${compiletests}/gradle" 2>&1)"
+case "${compiletests_output}" in
+  *"arguments: "*" assemble "*'dependsOn("testClasses")'*) ;;
+  *) fail "Gradle was not told to compile the tests: ${compiletests_output}" ;;
+esac
+compiletests_output="$("${COMPILE_PROJECT}" "${compiletests}/maven" 2>&1)"
+case "${compiletests_output}" in
+  *"arguments: -q test-compile"*) ;;
+  *) fail "Maven was not told to compile the tests: ${compiletests_output}" ;;
+esac
+
 # A Gradle build that fails because a process of Gradle's was killed is run
 # once more.  The fake `gradlew` fails so on its first run only.
 killed="${tmpdir}/killed"

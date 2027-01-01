@@ -1005,6 +1005,7 @@ The commands are:
 * [`compile-project`](compile-project) `[--clean | --format] [DIRECTORY]`:
   Runs a Gradle, Maven, or Make command to compile the project that contains
   the given directory, which defaults to the current directory.
+  For Gradle and Maven, it also compiles the project's tests.
   With `--format`, it instead reformats the project with the formatter that
   the buildfile configures:  Spotless's `spotlessApply` for Gradle or
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
@@ -1038,9 +1039,11 @@ These environment variables customize the behavior of the commands.  Each one
 takes effect when it is set to a non-empty value.
 
 * `GRADLE_ASSEMBLE_FLAGS`: `compile-project` passes this to `gradlew assemble`
-  or `gradle assemble`.
-* `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw compile` or
-  `mvn compile`.
+  or `gradle assemble`.  For example, `-x testClasses` keeps Gradle from
+  compiling the tests.
+* `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw test-compile` or
+  `mvn test-compile`.  For example, `-Dmaven.test.skip=true` keeps Maven from
+  compiling the tests.
 * `MAKE_FLAGS`: `compile-project` passes this to `make`.
 * `ERR_IF_NO_BUILDFILE`: `compile-project` fails if it finds no buildfile.
   Otherwise, `compile-project` succeeds when it finds no buildfile.
