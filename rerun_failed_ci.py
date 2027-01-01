@@ -696,7 +696,10 @@ repository, a line gives the result of the latest job of the same name on the
 repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed builds of
 the same pipeline (for Azure Pipelines), the latest DEFAULT_BRANCH_RUNS pipelines (for
 CircleCI), or the latest DEFAULT_BRANCH_RUNS completed runs of the same workflow (for
-GitHub Actions) there.  The line ignores a job that failed transiently.  If the job
+GitHub Actions) there.  A cancelled build, pipeline, or run does not count toward that
+number, because a burst of commits to the default branch can cancel many consecutive ones,
+but this command searches at most the latest DEFAULT_BRANCH_SEARCHED_RUNS, including those
+that were cancelled.  The line ignores a job that failed transiently.  If the job
 succeeded there, the line is like "    on master, the latest systemTest_jdk25 succeeded
 (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command compares the two
 failures, as for the note "; same failure as JOB in BUILD" below, but ignoring line
@@ -746,12 +749,13 @@ repository is on GitHub, then after those lines, a line follows for each job tha
 run and whose latest result on the default branch is a failure, among the latest
 DEFAULT_BRANCH_RUNS pipelines there, as in "    on master, the latest plume_lib_jdk25
 failed (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".
-As above, this ignores a job that failed transiently.
+As above, a cancelled pipeline does not count, and this ignores a job that failed
+transiently.
 
 Likewise, a job that did not run can already fail on the tested branch, and then a fix of
 the failed jobs reveals its failure.  So, a line also follows for each job that did not run
 but whose latest result in the earlier pipelines of the same branch, among the latest
-DEFAULT_BRANCH_SEARCHED_RUNS pipelines there, is a failure, as in "    plume_lib_jdk25 failed
+TESTED_BRANCH_SEARCHED_PIPELINES pipelines there, is a failure, as in "    plume_lib_jdk25 failed
 in an earlier pipeline (commit f123fec00, 2026-12-22); error: src/A.java:512: error: cannot
 find symbol".  A later commit might have fixed the failure.  This too ignores a job that
 failed transiently.  If the latest result is instead a success, then the job is named in a
@@ -1508,19 +1512,24 @@ GIT_CLONE_VALUE_OPTIONS = frozenset(
 GITHUB_REPOSITORY_URL_RE = re.compile(
     r"(?:https?://|ssh://git@|git@)github\.com[/:](?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?"
 )
-# How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
-# pipelines on the default branch gha_default_branch_job_results,
-# azure_default_branch_job_results, and circleci_default_branch_job_results search for the
-# latest job of the same name as a failed job.  circleci_latest_failure_line searches the
-# same CircleCI pipelines for the latest job of the same name as a job that did not run.
+# In how many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
+# pipelines on the default branch gha_branch_job_results, azure_branch_job_results, and
+# circleci_branch_job_results search for the latest job of the same name as a failed job.
+# circleci_latest_failure_line searches the same CircleCI pipelines for the latest job of the
+# same name as a job that did not run.  This number does not count a run that was cancelled,
+# because many consecutive runs can be cancelled, as when several pull requests land at about
+# the same time.
 DEFAULT_BRANCH_RUNS = 5
-# How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
-# pipelines on the default branch gha_default_branch_job_results,
-# azure_default_branch_job_results, and circleci_default_branch_job_results search for one of
-# a particular commit.  This is the number of pipelines in one response of CircleCI.
-# circleci_earlier_result_lines searches as many pipelines of the tested branch, which need not
-# be the default branch.
-DEFAULT_BRANCH_SEARCHED_RUNS = 20
+# The most of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
+# pipelines on the default branch, including those that were cancelled, that the procedures
+# named above search for the latest job of the same name as a failed job or for one of a
+# particular commit.  GitHub Actions and Azure Pipelines return this many in one response;
+# CircleCI returns 20 pipelines in one response.
+DEFAULT_BRANCH_SEARCHED_RUNS = 100
+# In how many of the latest CircleCI pipelines of the tested branch
+# circleci_earlier_result_lines searches for the latest result of each job that did not run.
+# This is the number of pipelines in one response of CircleCI.
+TESTED_BRANCH_SEARCHED_PIPELINES = 20
 # The outcome of a job on the default branch that failed in the same way as the job of the
 # same name that is being examined.
 FAILED_THE_SAME_WAY = "failed the same way"
@@ -10391,8 +10400,9 @@ def azure_branch_job_results(
 
     The builds are those that azure_branch_builds returns for the pipeline of
     `build_json`, other than `build_json` itself:  the ones of `commit`, or if `commit` is
-    None, the latest DEFAULT_BRANCH_RUNS ones.  This omits a job that failed
-    transiently or that neither succeeded nor failed, as azure_job_failed determines.
+    None, the latest ones, until DEFAULT_BRANCH_RUNS of them were not cancelled.  This omits
+    a job that failed transiently or that neither succeeded nor failed, as azure_job_failed
+    determines.
     This reads a build only when the caller reaches it.
 
     If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
@@ -10410,10 +10420,16 @@ def azure_branch_job_results(
         The results, latest first.  The outcome is "failed" if the log of the job on
         `branch` cannot be read and the errors that the job reports are not transient.
     """
-    branch_builds = azure_branch_builds(builds, build_json["definition"]["id"], branch)
-    for build in branch_builds[:DEFAULT_BRANCH_RUNS] if commit is None else branch_builds:
+    # The number of builds read so far that were not cancelled.
+    counted = 0
+    for build in azure_branch_builds(builds, build_json["definition"]["id"], branch):
+        if commit is None and counted == DEFAULT_BRANCH_RUNS:
+            return
         if build["id"] == build_json["id"] or commit not in {None, build.get("sourceVersion")}:
             continue
+        # A job of a cancelled build can have finished before the cancellation.
+        if build.get("result") != AZURE_CANCELLED:
+            counted += 1
         api = f"{builds}/{build['id']}"
         records = azure_build_records(api)
         record = next((r for r in records if r["type"] == "Job" and r["name"] == job), None)
@@ -10777,7 +10793,9 @@ def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
 
 
 @functools.cache
-def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], ...]:
+def circleci_branch_pipelines(
+    slug: str, branch: str, limit: int = DEFAULT_BRANCH_SEARCHED_RUNS
+) -> tuple[dict[str, Any], ...]:
     """Return the latest CircleCI pipelines of a branch.
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
@@ -10785,21 +10803,18 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
     Args:
         slug: a project slug, such as "gh/ORG/REPO".
         branch: a branch of the project's repository, such as "master".
+        limit: the most pipelines to return, such as 20.
 
     Returns:
-        At most DEFAULT_BRANCH_SEARCHED_RUNS pipelines, latest first, each as a dict parsed from
-        the CircleCI API's JSON, with keys such as "id", "number", "vcs", and "created_at".  A
+        At most `limit` pipelines, latest first, each as a dict parsed from the CircleCI
+        API's JSON, with keys such as "id", "number", "vcs", and "created_at".  A
         pipeline of a pull request from a fork is not a pipeline of the pull request's
         base branch, nor of the branch of the fork, because CircleCI calls its branch
         "pull/N".
     """
     query = urllib.parse.urlencode({"branch": branch})
-    page = request_util.request_object(
-        "GET",
-        f"{ci_build.CIRCLECI_API}/v2/project/{slug}/pipeline?{query}",
-        ci_build.circleci_headers(),
-    )
-    return tuple(page["items"][:DEFAULT_BRANCH_SEARCHED_RUNS])
+    pipelines = ci_build.circleci_items(f"/v2/project/{slug}/pipeline", query)
+    return tuple(itertools.islice(pipelines, limit))
 
 
 @functools.cache
@@ -10830,6 +10845,49 @@ def circleci_pipeline_jobs(pipeline: str, workflow_name: str) -> list[dict[str, 
     if workflow is None:
         return []
     return list(ci_build.circleci_items(f"/v2/workflow/{workflow['id']}/job"))
+
+
+def circleci_finished_jobs(
+    workflow_name: str, pipelines: Iterable[dict[str, Any]], job: str, limit: int | None
+) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Yield each job named `job` of `pipelines` that succeeded or failed, and its pipeline.
+
+    This omits a job whose infrastructure failed.  This reads a pipeline only when the caller
+    reaches it.
+
+    If the jobs of a pipeline cannot be read, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        workflow_name: the name of a workflow, such as "build".  This searches only the
+            latest workflow of that name in each pipeline.
+        pipelines: pipelines of a project, latest first, each as in the result of
+            circleci_branch_pipelines.
+        job: the name of a job of the workflow, such as "systemTest-jdk25".
+        limit: the number of pipelines to search, such as 5, or None to search them all.  A
+            pipeline counts toward the limit unless it has a job named `job` and no such job
+            succeeded or failed, as when the job was cancelled or has not finished.
+
+    Yields:
+        Pairs of an element of `pipelines` and a job, as in the result of
+        circleci_pipeline_jobs, in the order of `pipelines`.
+    """
+    counted = 0
+    for pipeline in pipelines:
+        if counted == limit:
+            return
+        jobs = [
+            j for j in circleci_pipeline_jobs(pipeline["id"], workflow_name) if j["name"] == job
+        ]
+        finished = [
+            j
+            for j in jobs
+            if j["status"] in {"success", *CIRCLECI_FAILED} - {"infrastructure_fail"}
+        ]
+        if finished or not jobs:
+            counted += 1
+        for j in finished:
+            yield pipeline, j
 
 
 def circleci_default_branch_job_results(
@@ -10878,9 +10936,9 @@ def circleci_branch_job_results(
 
     The pipelines are those that circleci_branch_pipelines returns for the project of
     `workflow_json`, other than the pipeline of `workflow_json` itself:  the ones of
-    `commit`, or if `commit` is None, the latest DEFAULT_BRANCH_RUNS ones.  This omits a job
-    that failed transiently or that neither succeeded nor failed.  This reads a pipeline
-    only when the caller reaches it.
+    `commit`, or if `commit` is None, the latest ones, until DEFAULT_BRANCH_RUNS of them
+    count, as circleci_finished_jobs counts them.  This omits a job that failed transiently or
+    that neither succeeded nor failed.  This reads a pipeline only when the caller reaches it.
 
     If the pipelines or their jobs cannot be read, this raises one of
     request_util.REQUEST_ERRORS.
@@ -10897,26 +10955,27 @@ def circleci_branch_job_results(
         `branch` cannot be read.
     """
     slug = workflow_json["project_slug"]
-    pipelines = circleci_branch_pipelines(slug, branch)
-    for pipeline in pipelines[:DEFAULT_BRANCH_RUNS] if commit is None else pipelines:
-        revision = (pipeline.get("vcs") or {}).get("revision")
-        if pipeline["id"] == workflow_json["pipeline_id"] or commit not in {None, revision}:
-            continue
-        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
-            if j["name"] != job:
-                continue
-            outcome = None
-            if j["status"] == "success":
-                outcome = "succeeded"
-            elif j["status"] in CIRCLECI_FAILED and j["status"] != "infrastructure_fail":
-                try:
-                    log = circleci_job_output(slug, j["job_number"]).log
-                except request_util.REQUEST_ERRORS:
-                    outcome = "failed"
-                else:
-                    outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
-            if outcome is not None:
-                yield BranchJobResult(outcome, revision or "", pipeline.get("created_at") or "")
+    pipelines = [
+        pipeline
+        for pipeline in circleci_branch_pipelines(slug, branch)
+        if pipeline["id"] != workflow_json["pipeline_id"]
+        and commit in {None, (pipeline.get("vcs") or {}).get("revision")}
+    ]
+    limit = DEFAULT_BRANCH_RUNS if commit is None else None
+    for pipeline, j in circleci_finished_jobs(workflow_json["name"], pipelines, job, limit):
+        outcome: str | None
+        if j["status"] == "success":
+            outcome = "succeeded"
+        else:
+            try:
+                log = circleci_job_output(slug, j["job_number"]).log
+            except request_util.REQUEST_ERRORS:
+                outcome = "failed"
+            else:
+                outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
+        if outcome is not None:
+            revision = (pipeline.get("vcs") or {}).get("revision") or ""
+            yield BranchJobResult(outcome, revision, pipeline.get("created_at") or "")
 
 
 def circleci_not_run_failure_lines(
@@ -10955,8 +11014,9 @@ def circleci_latest_failure_line(
     """Return the line that says that the latest result of `job` on `branch` is a failure.
 
     The latest result is that of the latest job named `job` that succeeded, or that failed
-    for a reason that is not transient, in the latest DEFAULT_BRANCH_RUNS pipelines that
-    circleci_branch_pipelines returns for the project of `workflow_json`.
+    for a reason that is not transient, in the latest pipelines that
+    circleci_branch_pipelines returns for the project of `workflow_json`, until
+    DEFAULT_BRANCH_RUNS of them count, as circleci_finished_jobs counts them.
 
     If GitHub or CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS,
     except that if only the log of the failed job cannot be read, the line omits the
@@ -10974,14 +11034,17 @@ def circleci_latest_failure_line(
         or None if the latest result is a success or if there is no result.
     """
     pipelines = circleci_branch_pipelines(workflow_json["project_slug"], branch)
-    latest = circleci_latest_result(workflow_json, pipelines[:DEFAULT_BRANCH_RUNS], job)
+    latest = circleci_latest_result(workflow_json, pipelines, job, DEFAULT_BRANCH_RUNS)
     if latest is None or latest.succeeded:
         return None
     return latest.result.latest_line(branch, job) + latest.error
 
 
 def circleci_latest_result(
-    workflow_json: dict[str, Any], pipelines: Iterable[dict[str, Any]], job: str
+    workflow_json: dict[str, Any],
+    pipelines: Iterable[dict[str, Any]],
+    job: str,
+    limit: int | None = None,
 ) -> LatestResult | None:
     """Return the latest result of `job` in `pipelines`.
 
@@ -10997,41 +11060,37 @@ def circleci_latest_result(
         pipelines: pipelines of the project of `workflow_json`, latest first, each as in the
             result of circleci_branch_pipelines.
         job: the name of a job of the workflow, such as "plume_lib_jdk25".
+        limit: the number of pipelines to search, as for circleci_finished_jobs.
 
     Returns:
         The result, or None if there is none.
     """
-    for pipeline in pipelines:
+    for pipeline, j in circleci_finished_jobs(workflow_json["name"], pipelines, job, limit):
         commit = (pipeline.get("vcs") or {}).get("revision") or ""
         created = pipeline.get("created_at") or ""
-        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
-            if j["name"] != job:
+        if j["status"] == "success":
+            return LatestResult(BranchJobResult("succeeded", commit, created), "")
+        error = ""
+        try:
+            output = circleci_job_output(workflow_json["project_slug"], j["job_number"])
+            examination = examine_log(output.log)
+        except request_util.REQUEST_ERRORS:
+            pass
+        else:
+            if examination.transient is not None:
                 continue
-            if j["status"] == "success":
-                return LatestResult(BranchJobResult("succeeded", commit, created), "")
-            if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
-                continue
-            error = ""
-            try:
-                output = circleci_job_output(workflow_json["project_slug"], j["job_number"])
-                examination = examine_log(output.log)
-            except request_util.REQUEST_ERRORS:
-                pass
-            else:
-                if examination.transient is not None:
-                    continue
-                error = examination.not_transient_suffix()
-            outcome = "timed out" if j["status"] == "timedout" else "failed"
-            return LatestResult(BranchJobResult(outcome, commit, created), error)
+            error = examination.not_transient_suffix()
+        outcome = "timed out" if j["status"] == "timedout" else "failed"
+        return LatestResult(BranchJobResult(outcome, commit, created), error)
     return None
 
 
 def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
     """Yield lines that give the latest result of each job of `jobs` in earlier pipelines.
 
-    The earlier pipelines are those that circleci_branch_pipelines returns for the branch of
-    `workflow_json` and that precede the pipeline of `workflow_json`.  The latest result is as
-    circleci_latest_result defines it.  It is not necessarily the job's most recent result,
+    The earlier pipelines are those, among the latest TESTED_BRANCH_SEARCHED_PIPELINES of the
+    branch of `workflow_json`, that precede the pipeline of `workflow_json`.  The latest result
+    is as circleci_latest_result defines it.  It is not necessarily the job's most recent result,
     because this does not read a workflow that was later rerun in the same pipeline.
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, after
@@ -11065,10 +11124,11 @@ def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]
     branch = (pipeline_json.get("vcs") or {}).get("branch")
     if not branch:
         return
+    pipelines = circleci_branch_pipelines(
+        workflow_json["project_slug"], branch, TESTED_BRANCH_SEARCHED_PIPELINES
+    )
     earlier = [
-        pipeline
-        for pipeline in circleci_branch_pipelines(workflow_json["project_slug"], branch)
-        if pipeline["number"] < workflow_json["pipeline_number"]
+        pipeline for pipeline in pipelines if pipeline["number"] < workflow_json["pipeline_number"]
     ]
     # Maps each result that is a success to the names of the jobs that have it.
     succeeded: dict[BranchJobResult, list[str]] = {}
@@ -11925,8 +11985,9 @@ def gha_branch_job_results(
     """Yield the results of the jobs named `job` in runs of the default branch.
 
     The runs are those that gha_default_branch_runs returns for the workflow of
-    `run_json`:  the ones of `commit`, or if `commit` is None, the latest
-    DEFAULT_BRANCH_RUNS ones.  This omits `run_json` itself and each run that did not test
+    `run_json`:  the ones of `commit`, or if `commit` is None, the latest ones, until
+    DEFAULT_BRANCH_RUNS of them that this does not omit were not cancelled.  This omits
+    `run_json` itself and each run that did not test
     a commit of the default branch of `repo` itself:  a run that did is for an event of
     GITHUB_EVENTS_BUILDING_HEAD, and its head repository is `repo`.  This also omits a job
     that failed transiently or that neither succeeded nor failed.  A job that GitHub
@@ -11948,8 +12009,11 @@ def gha_branch_job_results(
         The results, latest first.  The outcome is "failed" if the log of the job on the
         default branch cannot be read and the job did not run longer than its time limit.
     """
-    runs = gha_default_branch_runs(repo, run_json["workflow_id"])
-    for run in runs[:DEFAULT_BRANCH_RUNS] if commit is None else runs:
+    # The number of runs read so far that were not cancelled.
+    counted = 0
+    for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
+        if commit is None and counted == DEFAULT_BRANCH_RUNS:
+            return
         if (
             run["id"] == run_json["id"]
             or commit not in {None, run.get("head_sha")}
@@ -11957,6 +12021,9 @@ def gha_branch_job_results(
             or (run.get("head_repository") or {}).get("full_name") != repo
         ):
             continue
+        # A job of a cancelled run can have finished before the cancellation.
+        if run.get("conclusion") != GITHUB_CANCELLED:
+            counted += 1
         for j in gha_finished_run_jobs(repo, run["id"]):
             if j["name"] != job:
                 continue
