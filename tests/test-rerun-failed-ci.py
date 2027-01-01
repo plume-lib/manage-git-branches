@@ -11535,6 +11535,82 @@ class ClonedRerunTest(RerunTestCase):
         )
 
 
+class OtherJdksTest(RerunTestCase):
+    """Tests for the line that names the jobs for other JDKs that succeeded."""
+
+    LINE = "    jobs for other JDKs that succeeded: test_jdk11, test_jdk25\n"
+
+    def test_other_jdks_line(self) -> None:
+        """other_jdks_line names each job that differs from the failed job only in its JDK."""
+        for job, succeeded, expected in [
+            # The jobs are in increasing order of their JDK versions.
+            ("t_jdk17", ["t_jdk25", "t_jdk8", "t_jdk11"], "t_jdk8, t_jdk11, t_jdk25"),
+            # The version need not end the name, and its prefix can be written in other ways.
+            ("t_jdk8_part1", ["t_jdk25_part1", "t_jdk25_part2"], "t_jdk25_part1"),
+            ("test (Java 8, macos)", ["test (Java 21, macos)"], "test (Java 21, macos)"),
+            ("test-java-8", ["test-java-21"], "test-java-21"),
+            # Another job for the same JDK, or for another JDK, is a different job.
+            ("t_jdk8", ["misc", "u_jdk8", "u_jdk25"], None),
+            # A number that is not a JDK's version distinguishes different jobs.
+            ("part1", ["part2"], None),
+            ("t_jdk8", [], None),
+        ]:
+            with self.subTest(job=job, succeeded=succeeded):
+                self.assertEqual(
+                    rerun_failed_ci.other_jdks_line(job, succeeded),
+                    expected and f"jobs for other JDKs that succeeded: {expected}",
+                )
+
+    def test_azure(self) -> None:
+        """The line follows that of a failed Azure Pipelines job."""
+        s = self.server
+        s.azure_build(500, "completed", "failed")
+        s.azure_timeline(
+            500,
+            ("s1", 1, "test_jdk25", "succeeded", ""),
+            ("s1", 1, "test_jdk8", "failed", "Test failed"),
+            ("s1", 1, "test_jdk11", "succeededWithIssues", ""),
+            ("s1", 1, "test_jdk17", "skipped", ""),
+            ("s1", 1, "misc", "succeeded", ""),
+        )
+        output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
+        self.assertIn(f"  test_jdk8: not transient\n{self.LINE}", output)
+
+    def test_circleci(self) -> None:
+        """The line follows that of a failed CircleCI job."""
+        s = self.server
+        s.circleci_workflow(4, "failed")
+        s.circleci_jobs(
+            4, [(41, "success"), (42, "failed"), (43, "success"), (44, "not_run"), (45, "success")]
+        )
+        names = ["test_jdk25", "test_jdk8", "test_jdk11", "test_jdk17", "misc"]
+        for job, name in zip(
+            s.urls[f"{CIRCLECI}/v2/workflow/{uuid(4)}/job"]["items"], names, strict=True
+        ):
+            job["name"] = name
+        s.circleci_job(42, "Test failed")
+        output = self.assert_reruns([], f"https://app.circleci.com/workflow/{uuid(4)}")
+        self.assertIn(f"  test_jdk8: not transient\n{self.LINE}", output)
+
+    def test_github_actions(self) -> None:
+        """The line follows that of a failed GitHub Actions job."""
+        s = self.server
+        s.gha_run(
+            "completed",
+            "failure",
+            [
+                (101, "test_jdk25", "success"),
+                (102, "test_jdk8", "failure"),
+                (103, "test_jdk11", "success"),
+                (104, "test_jdk17", "skipped"),
+                (105, "misc", "success"),
+            ],
+        )
+        s.gha_job(102, "Test failed")
+        output = self.assert_reruns([], ClonedRerunTest.URL)
+        self.assertIn(f"  test_jdk8: not transient\n{self.LINE}", output)
+
+
 class DefaultBranchTest(RerunTestCase):
     """Tests for the line that compares a failure to the job's results on the default branch.
 

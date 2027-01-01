@@ -656,6 +656,16 @@ failure of another test class: SideEffectsOnlyTest > run[...]: java.lang.Asserti
 146 out of 146 expected diagnostics were found. 1 unexpected diagnostic was found:
 UnrepresentableArgument.java:41: error: [assignment] ...".
 
+A CI configuration can run the same job on several JDKs, and then a failure on only some
+of them usually comes from a difference between JDK versions.  So, for a job that did not
+fail transiently, if the job's name contains a JDK version, as in "nonSystemTest_jdk8", and
+some job of the same build, workflow, or workflow run whose name differs only in that
+version succeeded, then this command prints a line that names each such job, as in
+"    jobs for other JDKs that succeeded: nonSystemTest_jdk11, nonSystemTest_jdk25".  The
+line depends only on the jobs' names and results.  In particular, it does not show that
+each of those jobs ran a test that failed, because a log need not name the tests that
+passed.
+
 A job can clone other repositories, such as downstream projects or dependencies, and a
 new commit in one of them, rather than the change under test, can make the job fail.  So,
 if the log of a job that did not fail transiently shows that the job cloned other
@@ -5735,6 +5745,45 @@ TEST_FAILURE_METHOD_RE = re.compile(
 )
 
 
+# Matches the version of a JDK in the name of a CI job, as in "systemTest_jdk25",
+# "test-java-8", or "build (JDK 21)".  Group 1 is the text before the version's number, as in
+# "jdk", and group 2 is the number, as in "25".
+JOB_JDK_VERSION_RE = re.compile(r"((?:jdk|java)[-_ ]?)(\d+)", re.IGNORECASE)
+
+
+def other_jdks_line(job: str, succeeded: Iterable[str]) -> str | None:
+    """Return the line that names the jobs of `succeeded` that are `job` for another JDK.
+
+    Args:
+        job: the name of a failed job, such as "nonSystemTest_jdk8".
+        succeeded: the names of the jobs of the same build that succeeded, such as
+            ["misc", "nonSystemTest_jdk25", "nonSystemTest_jdk11"].
+
+    Returns:
+        "jobs for other JDKs that succeeded: " and each name in `succeeded` that differs
+        from `job` only in the numbers that JOB_JDK_VERSION_RE matches, in increasing order
+        of those numbers, as in "jobs for other JDKs that succeeded: nonSystemTest_jdk11,
+        nonSystemTest_jdk25"; or None if there is no such name.
+    """
+
+    def without_versions(name: str) -> str:
+        """Return `name` without the numbers that JOB_JDK_VERSION_RE matches.
+
+        Args:
+            name: the name of a job, such as "nonSystemTest_jdk8".
+
+        Returns:
+            The name without the numbers, as in "nonSystemTest_jdk".
+        """
+        return JOB_JDK_VERSION_RE.sub(r"\1", name)
+
+    others = [s for s in succeeded if s != job and without_versions(s) == without_versions(job)]
+    if not others:
+        return None
+    others.sort(key=lambda name: [int(m[2]) for m in JOB_JDK_VERSION_RE.finditer(name)])
+    return f"jobs for other JDKs that succeeded: {', '.join(others)}"
+
+
 def test_added_line(
     test_failure: str,
     commit: str,
@@ -7538,6 +7587,7 @@ class Rerunner:
         clone_log: str | Callable[[], str | None] | None = None,
         merge_parents: Callable[[], str | None] | None = None,
         compare_default_branch: Callable[[ReportedFailure], list[str]] | None = None,
+        succeeded: Iterable[str] = (),
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -7553,8 +7603,10 @@ class Rerunner:
         and of LogExamination.print_test_failures follow, if any; if `commit` is not None and
         test_added_line, or else input_file_added_line, returns a line for a test failure,
         `commit`, `get_merged_base`, and pr_base, that line follows the line of the test
-        failure, after "    ".  If `last_success`
-        returns a line, it follows on another line, after "    ", as in "    last
+        failure, after "    ".  If other_jdks_line returns a line for `job` and `succeeded`,
+        it follows, after "    ", as in "    jobs for other JDKs that succeeded:
+        nonSystemTest_jdk11, nonSystemTest_jdk25".  If `last_success` returns a line, it
+        follows on another line, after "    ", as in "    last
         succeeded at commit 2b7f55687 (2 tested commits earlier; skipped or cancelled at
         the tested commit since)".  If `last_success` raises one of request_util.REQUEST_ERRORS,
         the line is instead "    cannot read the earlier runs of the branch: " and the
@@ -7627,6 +7679,8 @@ class Rerunner:
                 they failed in the same way as its argument, the failure of the given
                 job, as azure_default_branch_job_results returns them; or None if the CI
                 service is not supported.
+            succeeded: the names of the jobs of the given job's build, workflow, or workflow
+                run that succeeded, such as ["misc", "nonSystemTest_jdk25"].
         """
         if get_merged_base is not None:
             # This procedure and several procedures that it calls can call it.
@@ -7661,6 +7715,9 @@ class Rerunner:
                 else None
             )
         )
+        other_jdks = other_jdks_line(job, succeeded)
+        if other_jdks is not None:
+            print(f"    {other_jdks}")
         if commit and examination.error and not error_clone:
             undone = undone_change_line(
                 examination.error,
@@ -8221,6 +8278,11 @@ class Rerunner:
                         build_json,
                         job["name"],
                     ),
+                    succeeded=[
+                        r["name"]
+                        for r in records
+                        if r["type"] == "Job" and r["result"] in AZURE_SUCCEEDED
+                    ],
                 )
                 self.record_failed_steps(
                     job["name"],
@@ -8586,6 +8648,7 @@ class Rerunner:
                             job["name"],
                             details.get("vcs_revision"),
                         ),
+                        succeeded=[j["name"] for j in jobs if j["status"] == "success"],
                     )
                     self.record_failed_steps(
                         job["name"],
@@ -9077,6 +9140,7 @@ class Rerunner:
                             commit,
                             get_merged_base,
                         ),
+                        [j["name"] for j in latest_jobs if j["conclusion"] == "success"],
                     )
                     record_job_failed_steps()
                     if self.stopped:

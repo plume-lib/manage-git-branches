@@ -868,6 +868,11 @@ The commands are:
   If a job failed because Gradle did not find an artifact, then the job's
   line names the artifact, as in "; Gradle did not find
   org.plumelib:plume-util:2.1.0-SNAPSHOT".
+  For a job that did not fail transiently and whose name contains a JDK
+  version, a line names each job of the same build that succeeded and whose
+  name differs only in that version, as in "    jobs for other JDKs that
+  succeeded: nonSystemTest_jdk11, nonSystemTest_jdk25", because a failure on
+  only some JDKs usually comes from a difference between JDK versions.
   For a job that did not fail transiently, a line gives the result of the
   latest job of the same name on the repository's default branch and compares
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
