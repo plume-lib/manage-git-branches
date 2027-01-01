@@ -6747,6 +6747,16 @@ class ExamineLogTest(unittest.TestCase):
                 "/Users/runner/work/1/s/a.c:3:5: error: unknown type name 'foo'",
                 "a.c:3:5: error: unknown type name 'foo'",
             ),
+            # Azure Pipelines, in a container.
+            (
+                "/__w/1/s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            # A file of another repository that an Azure Pipelines job cloned.
+            (
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+            ),
             # CircleCI, in its own image, in Docker images whose users are root and gradle,
             # on macOS, and on Windows.
             (
@@ -9141,9 +9151,14 @@ class LastChangeRerunTest(RerunTestCase):
         s = self.server
         s.azure_build(500, "completed", "failed")
         s.urls[f"{AZURE}/500"]["sourceVersion"] = self.repo.built
-        s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
-        output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
-        self.assertIn(f"  a: {self.expected}", output)
+        # The second directory is that of a job that runs in a container.
+        for workspace in ["/home/vsts/work/1/s/", "/__w/1/s/"]:
+            with self.subTest(workspace=workspace):
+                s.azure_timeline(500, ("s1", 1, "a", "failed", f"{workspace}{self.ERROR}"))
+                output = self.assert_reruns(
+                    [], "https://dev.azure.com/org/proj/_build/results?buildId=500"
+                )
+                self.assertIn(f"  a: {self.expected}", output)
 
     def test_error_in_clone(self) -> None:
         """A job's report names no commit or path of this repository for an error in a clone."""
