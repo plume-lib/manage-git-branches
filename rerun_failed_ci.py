@@ -5766,18 +5766,22 @@ def other_jdks_line(job: str, succeeded: Iterable[str]) -> str | None:
         nonSystemTest_jdk25"; or None if there is no such name.
     """
 
-    def without_versions(name: str) -> str:
-        """Return `name` without the numbers that JOB_JDK_VERSION_RE matches.
+    def generalize_versions(name: str) -> str:
+        """Return `name` with "#" in place of each number that JOB_JDK_VERSION_RE matches.
+
+        The "#" distinguishes a name that contains a version, such as "test_jdk8", from a
+        name that does not, such as "test_jdk".
 
         Args:
             name: the name of a job, such as "nonSystemTest_jdk8".
 
         Returns:
-            The name without the numbers, as in "nonSystemTest_jdk".
+            The name with "#" in place of each number, as in "nonSystemTest_jdk#".
         """
-        return JOB_JDK_VERSION_RE.sub(r"\1", name)
+        return JOB_JDK_VERSION_RE.sub(r"\1#", name)
 
-    others = [s for s in succeeded if s != job and without_versions(s) == without_versions(job)]
+    general_job = generalize_versions(job)
+    others = [s for s in succeeded if s != job and generalize_versions(s) == general_job]
     if not others:
         return None
     others.sort(key=lambda name: [int(m[2]) for m in JOB_JDK_VERSION_RE.finditer(name)])
