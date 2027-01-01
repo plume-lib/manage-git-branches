@@ -264,7 +264,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'git-push-to --claude myrepo
   fail "several: the first directory was not pulled exactly once, before the chains: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review:' \
   '* myrepo-branch-main no such dir (failed)' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: counts of dependency chains:' \
@@ -291,7 +291,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c 'no such directory: no such 
   fail "unpulled: the pull was not tried exactly once: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review:' \
   '* no such first myrepo-branch-feature (skipped)' \
   '    its first directory could not be pulled' \
   '* no such first myrepo-branch-main (skipped)' \
@@ -344,7 +344,7 @@ if [ "${resolve_status}" -eq 0 ]; then
   fail "skipped: resolve-conflicts succeeded: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review:' \
   '* no such dir other dir (skipped)' \
   '    its first directory, no such dir, was not updated (an earlier chain failed to push myrepo-branch-main into no such dir, while checking the directories)' \
   '* other dir myrepo-branch-feature (skipped)' \
@@ -405,6 +405,81 @@ expected="$(printf '%s\n' \
   '* 1 skipped because it would push into a branch whose build is already broken')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
+fi
+
+## A chain stops before a directory of a failed chain whose build failed
+## although no merge broke it, if that directory comes after the chain's
+## second one.  Extra has already merged main, feature has already merged
+## extra, and feature has pushed a commit that breaks its build, so the first
+## chain's merges change nothing and the build of feature fails.  The
+## second chain runs only from other into mid.  The third chain runs nothing,
+## because the first chain already pushed main into extra.  The fourth chain
+## runs, because the second chain updated its first directory, mid.
+setup_case broken-later
+git -C "${case_dir}/seed" fetch -q
+git -C "${case_dir}/seed" checkout -q --no-track -b other origin/main
+printf 'all:\n\t@true\n' > "${case_dir}/seed/Makefile"
+git -C "${case_dir}/seed" add Makefile
+git -C "${case_dir}/seed" commit -q -m "Add a build file"
+git -C "${case_dir}/seed" push -q origin other other:refs/heads/extra other:refs/heads/mid other:refs/heads/last
+echo "other line" > "${case_dir}/seed/from-other.txt"
+git -C "${case_dir}/seed" add from-other.txt
+git -C "${case_dir}/seed" commit -q -m "Change other"
+git -C "${case_dir}/seed" push -q origin other
+for branch in other extra mid last; do
+  git clone -q -b "${branch}" "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-${branch}"
+  git -C "${case_dir}/myrepo-branch-${branch}" config pull.rebase false
+done
+feature_dir="${case_dir}/myrepo-branch-feature"
+git -C "${feature_dir}" fetch -q
+git -C "${feature_dir}" merge -q -s ours --no-edit origin/extra
+printf 'all:\n\t@if grep BROKEN other.txt; then exit 1; fi\n' > "${feature_dir}/Makefile"
+echo BROKEN > "${feature_dir}/other.txt"
+git -C "${feature_dir}" add Makefile other.txt
+git -C "${feature_dir}" commit -q -m "Break the build"
+git -C "${feature_dir}" push -q
+feature_head="$(git -C "${feature_dir}" rev-parse HEAD)"
+STUB_CHAINS="$(printf '%s\n' \
+  "$(printf 'myrepo-branch-main\tmyrepo-branch-extra\tmyrepo-branch-feature')" \
+  "$(printf 'myrepo-branch-other\tmyrepo-branch-mid\tmyrepo-branch-feature')" \
+  "$(printf 'myrepo-branch-main\tmyrepo-branch-extra\tmyrepo-branch-feature\tmyrepo-branch-last')" \
+  "$(printf 'myrepo-branch-mid\tmyrepo-branch-last')")"
+MANAGE_GIT_BRANCHES_SKIP_COMPILE_PROJECT=''
+resolve_conflicts
+MANAGE_GIT_BRANCHES_SKIP_COMPILE_PROJECT=1
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "broken-later: resolve-conflicts succeeded: ${resolve_output}"
+fi
+expected="$(printf '%s\n' \
+  'myrepo-branch-main myrepo-branch-extra myrepo-branch-feature' \
+  'myrepo-branch-other myrepo-branch-mid' \
+  'myrepo-branch-mid myrepo-branch-last')"
+if [ "$(printf '%s\n' "${resolve_output}" | sed -n -e 's/^resolve-conflicts: .*git-push-to --claude --no-pull-first //p')" != "${expected}" ]; then
+  fail "broken-later: wrong chains ran: ${resolve_output}"
+fi
+for branch in mid last; do
+  if [ "$(git -C "${case_dir}/myrepo.git" show "refs/heads/${branch}:from-other.txt")" != "other line" ]; then
+    fail "broken-later: the change to other was not pushed into ${branch}: ${resolve_output}"
+  fi
+done
+if [ "$(git -C "${case_dir}/myrepo.git" rev-parse refs/heads/feature)" != "${feature_head}" ]; then
+  fail "broken-later: feature changed: ${resolve_output}"
+fi
+# The comparison omits the line that starts with "in", as above.
+expected="$(printf '%s\n' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review:' \
+  '* myrepo-branch-other myrepo-branch-mid myrepo-branch-feature (stopped before myrepo-branch-feature)' \
+  '    the build of myrepo-branch-feature already failed at its current commit, although no merge broke it' \
+  '* myrepo-branch-main myrepo-branch-extra myrepo-branch-feature myrepo-branch-last (stopped before myrepo-branch-feature)' \
+  '    the build of myrepo-branch-feature already failed at its current commit, although no merge broke it' \
+  '* myrepo-branch-main myrepo-branch-extra myrepo-branch-feature (failed)' \
+  '    failed to push myrepo-branch-extra into myrepo-branch-feature, while building' \
+  'resolve-conflicts: counts of dependency chains:' \
+  '* 1 succeeded' \
+  '* 1 failed' \
+  '* 2 stopped before a branch whose build is already broken')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 12 | grep -v '^    in ')" != "${expected}" ]; then
+  fail "broken-later: wrong summary: ${resolve_output}"
 fi
 
 ## A chain's directory is passed literally, not expanded as a pattern, and a
@@ -613,7 +688,7 @@ else
   fi
   merge_head="$(git -C "${other_dir}" rev-parse --short MERGE_HEAD)"
   expected="$(printf '%s\n' \
-    'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
+    'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
     '* myrepo-branch-part myrepo-branch-feature (skipped)' \
     '    its first directory, myrepo-branch-part, was not updated (an AI agent is working on the merge in progress in myrepo-branch-other)' \
     '* myrepo-branch-other (an AI agent is working on its merge in progress)' \
@@ -684,7 +759,7 @@ if [ "$(printf '%s\n' "${resolve_output}" | grep -c "git-pull-upstream (process 
   fail "locked: the locked directory was not reported exactly once: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
   '* myrepo-branch-fix (another script holds its lock)' \
   "    git-pull-upstream (process ${holder_pid}${holder_where}) holds the lock of the directory." \
   '    These chains stopped there:' \
@@ -752,7 +827,7 @@ if ! printf '%s\n' "${resolve_output}" \
   fail "locked-elsewhere: the lock on another host was not reported: ${resolve_output}"
 fi
 expected="$(printf '%s\n' \
-  'resolve-conflicts: the dependency chains and pulls that were skipped, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
+  'resolve-conflicts: the dependency chains and pulls that were skipped or stopped early, that failed, or that have changes to review, and the directories that other scripts or AI agents are working in:' \
   '* myrepo-branch-fix (another script holds its lock)' \
   "    git-pull-upstream (process 4242 on another-host) holds the lock of the directory.  This script cannot tell whether that process is running, because it runs on another host or in another PID namespace.  If it is no longer running, remove the lock ${holder_lock}." \
   '    These chains stopped there:' \
