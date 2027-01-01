@@ -10689,6 +10689,33 @@ class PullRequestTest(RerunTestCase):
         self.assertIn("other: skipping a check from an unsupported CI service", output)
         self.assertIn("approve: skipping a check that requires action, such as approval", output)
 
+    def test_pending_circleci_check(self) -> None:
+        """A pending check of a CircleCI workflow is examined if the workflow has a failed job."""
+        s = self.server
+        s.circleci_workflow(3, "failing")
+        s.circleci_jobs(3, [(31, "failed"), (32, "running")])
+        s.circleci_job(31, "Test failed")
+        s.pr_checks["6"] = [
+            {"name": "build", "bucket": "pending", "link": f"https://app.circleci.com/workflow/{uuid(3)}"},
+            {"name": "other", "bucket": "pending", "link": "https://example.com/build/1"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn("It has not finished (its status is failing)", output)
+        self.assertIn("job31: not transient", output)
+        self.assertNotIn("other", output)
+        # A job that failed transiently is not rerun while the workflow is in progress.
+        s.circleci_job(31, "Connection reset")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6")
+        self.assertIn("job31: transient", output)
+        # A workflow that has no failed job is not examined, nor is one whose jobs cannot be read.
+        s.circleci_workflow(3, "running")
+        s.circleci_jobs(3, [(31, "success"), (32, "running")])
+        output = self.assert_reruns([], "6")
+        self.assertIn("No failed checks for pull request 6.", output)
+        del s.urls[f"{CIRCLECI}/v2/workflow/{uuid(3)}/job"]
+        output = self.assert_reruns([], "6")
+        self.assertIn("No failed checks for pull request 6.", output)
+
     def test_cancelled_check(self) -> None:
         """A cancelled check is examined, because its runner might have shut down."""
         s = self.server

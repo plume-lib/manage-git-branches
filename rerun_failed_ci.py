@@ -27,10 +27,13 @@ warning says whether the branch is on the remote that `git push` pushes the bran
 for the current branch: no pull requests found for branch "feature"; branch feature is
 not on remote origin'.  For each failed check of that pull request, this command examines every
 failed job of the check's build, workflow, or workflow run, so that the jobs of
-one workflow are rerun together.  A URL of an Azure Pipelines build or of one of its
-jobs names every failed job of the build.  A URL of a CircleCI job or workflow, or of a
-GitHub Actions job or workflow run, names the failed jobs to examine:  the given job,
-or every failed job of the given workflow or run.
+one workflow are rerun together.  CircleCI reports one check for a whole workflow, and
+GitHub shows the check as pending until every job of the workflow finishes.  So this
+command also examines a pending check of a CircleCI workflow that has a failed job.
+A URL of an Azure Pipelines build or of one of its jobs names every failed job of the
+build.  A URL of a CircleCI job or workflow, or of a GitHub Actions job or workflow run,
+names the failed jobs to examine:  the given job, or every failed job of the given
+workflow or run.
 
 The supported CI services are Azure Pipelines, CircleCI, and GitHub Actions.  A failed
 check from any other service is reported and skipped.
@@ -9528,7 +9531,7 @@ class Rerunner:
             checks = request_util.run(
                 ["gh", "pr", "checks", *([pr] if pr else []), "--json", "name,bucket,state,link"]
             )
-            failed = [c for c in json.loads(checks) if c["bucket"] in PR_CHECK_FAILED]
+            all_checks = json.loads(checks)
         except request_util.REQUEST_ERRORS as e:
             if is_no_checks_error(e):
                 print(f"No checks for pull request {description}.")
@@ -9559,6 +9562,12 @@ class Rerunner:
                 f"cannot read the checks of pull request {description}: {request_util.failure(e)}"
             )
             return
+        failed = [
+            c
+            for c in all_checks
+            if c["bucket"] in PR_CHECK_FAILED
+            or (c["bucket"] == "pending" and circleci_workflow_has_failed_job(c["link"]))
+        ]
         if not failed:
             print(f"No failed checks for pull request {description}.")
             return
@@ -9618,7 +9627,8 @@ class Rerunner:
         With stop_if_not_transient, this examines no more checks once stopped is True.
 
         Args:
-            failed: the failed or cancelled checks of a pull request, each as a dict parsed
+            failed: the failed or cancelled checks of a pull request, and its pending
+                checks of a CircleCI workflow that has a failed job, each as a dict parsed
                 from the JSON of `gh pr checks`, with keys such as "name" and "link".
         """
         for check in failed:
@@ -10472,6 +10482,30 @@ def azure_earlier_run(api: str, timeline_id: str | None, record_id: str | None) 
     if record.get("result") in AZURE_SUCCEEDED:
         return JobRun("succeeded", None, examined=True)
     return JobRun.unexamined(f"result {record.get('result')}")
+
+
+def circleci_workflow_has_failed_job(url: str) -> bool:
+    """Return True if `url` names a CircleCI workflow that has a failed job.
+
+    Args:
+        url: the link of a pull request's check, such as
+            "https://app.circleci.com/workflow/ecc46ce8-...".
+
+    Returns:
+        True if `url` is the URL of a CircleCI workflow, or of a job of one, and some job
+        of the workflow failed.  False if the workflow or its jobs cannot be read.
+    """
+    parsed = ci_build.CircleciUrlParts.from_url(url)
+    if parsed is None:
+        return False
+    try:
+        workflow = parsed.lookup_workflow()
+        return workflow is not None and any(
+            job["status"] in CIRCLECI_FAILED
+            for job in ci_build.circleci_items(f"/v2/workflow/{workflow}/job")
+        )
+    except request_util.REQUEST_ERRORS:
+        return False
 
 
 def circleci_pipeline_commit(pipeline: str) -> str | None:

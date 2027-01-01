@@ -925,6 +925,8 @@ The commands are:
   transiently.
   It reruns no job of a build that is still in progress, but it examines
   the build's completed failed and cancelled jobs.
+  For a PR or BRANCH, it does so for a CircleCI workflow even while GitHub
+  shows the workflow's check as pending, if some job of the workflow failed.
   With `--verbose`, for each failed or cancelled job that it would rerun if
   nothing prevented a rerun, it prints the evidence for rerunning the job,
   such as the line of the job's log that shows a transient failure.  It
