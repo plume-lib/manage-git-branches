@@ -782,6 +782,17 @@ own build has the same name, as when a GitHub Actions workflow runs on both push
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
 
+One mistake can make jobs of different names fail in different files, as when a change to a
+type-checker makes it issue the same false positive warning in several projects.  So, if jobs
+of two or more names that tested the same commit did not fail transiently, and the first
+compiler's errors in their logs have the same message, then a line at the end of the output
+names the jobs, as in "These jobs report the same error message, possibly for the same
+reason: daikon_part2_jdk25, guava_part1_jdk25, plume_lib_jdk25; error:
+[value:assignment] incompatible types in assignment."  The comparison ignores the file and
+the position of each error and, for an error that the Checker Framework reports, all but the
+first of several checker names, such as "allcheckers" in "[[value, allcheckers]:assignment]".
+Two unrelated errors can have the same message, such as "cannot find symbol".
+
 If the first failed test of a job, or the first failed test of another test class, is a
 test that the pull request added, then a line follows the "    first test failure: " or
 "    first failure of another test class: " line that names the commit of the pull
@@ -1325,6 +1336,12 @@ COMPILER_ERROR_PATTERNS = [
 COMPILER_ERROR_RES = [
     re.compile(rf"\s*(?:##\[error\])?(?P<diagnostic>{p})") for p in COMPILER_ERROR_PATTERNS
 ]
+# Matches the start of a compiler's error message that begins with the names of several
+# checkers that the Checker Framework accepts in a warning suppression, as in "[[value,
+# allcheckers]:assignment] incompatible types in assignment.", up to the colon.  The group
+# "checker" is the first name.  The Checker Framework prints only the first name, as in
+# "[value:assignment] ...", or several, depending on its command-line options.
+SEVERAL_CHECKERS_RE = re.compile(r"\[\[(?P<checker>\w+)(?:, \w+)+\]:")
 # Matches the start of a line in which javac (or a checker that runs in javac), gcc, or
 # clang reports a warning in a source file, as in "src/A.java:12: warning:
 # [nullness:argument] ..." or "a.c:3:5: warning: unused variable 'x'", after the line's
@@ -4353,6 +4370,28 @@ def compiler_error(line: str) -> str:
     workspace = CI_WORKSPACE_RE.match(line, start)
     rest = line[workspace.end() :] if workspace else line[start:]
     return (line[match.start("diagnostic") : start] + rest)[:200]
+
+
+def compiler_error_message(error: str) -> str | None:
+    """Return the message of a compiler's error, without the error's file and position.
+
+    Args:
+        error: a line in which a compiler reports a diagnostic, as compiler_error returns
+            it, such as "src/A.java:12: error: cannot find symbol".
+
+    Returns:
+        The message, such as "cannot find symbol".  If the message starts with several
+        checker names, as SEVERAL_CHECKERS_RE describes, the result has only the first, as
+        in "[value:assignment] incompatible types in assignment." for "[ERROR]
+        /src/A.java:[96,58] error: [[value, allcheckers]:assignment] incompatible types in
+        assignment."  None if `error` is a warning or has no message.
+    """
+    match = compiler_error_match(error)
+    if match is None:
+        return None
+    # Maven's prefix, which is the match, precedes javac's "error: ".
+    message = error[match.end() :].lstrip(": ").removeprefix("error: ")
+    return SEVERAL_CHECKERS_RE.sub(r"[\g<checker>:", message, count=1) or None
 
 
 def checker_framework_crash_report(lines: list[str]) -> range | None:
@@ -7427,6 +7466,12 @@ class Rerunner:
         reported_failures: for each SHA of a commit and name of a job, as in ("02722dbcd...",
             "build"), each job of that name, of a build that tested that commit, that
             report_real_failure reported, in the order in which it reported them.
+        error_messages: for each SHA of a commit and message of a compiler's error, as
+            compiler_error_message returns it, as in ("02722dbcd...", "cannot find
+            symbol"), the name of each job, of a build that tested that commit, that
+            report_real_failure reported and whose first error has that message.  The names
+            are the keys of a dict whose values are None, in the order in which
+            report_real_failure reported them.
         deferred: the reruns that only_if_all_transient defers until every build of the
             current pull request or URL is examined.
         not_all_transient: why some job, build, or check that was examined since the
@@ -7520,6 +7565,7 @@ class Rerunner:
         self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
+        self.error_messages: dict[tuple[str, str], dict[str, None]] = {}
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
@@ -7824,6 +7870,9 @@ class Rerunner:
                     self.pr_base,
                 )
             )
+        message = compiler_error_message(examination.error) if examination.error else None
+        if self.commit is not None and message is not None:
+            self.error_messages.setdefault((self.commit, message), {})[job] = None
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
@@ -7940,6 +7989,20 @@ class Rerunner:
         if same.has_excerpt():
             return f"; same failure as {job} in {build}"
         return f"; {job} in {build} also failed, possibly in the same way"
+
+    def print_shared_error_messages(self) -> None:
+        """Print a line for each element of error_messages that has two or more job names.
+
+        The line names the jobs, as in "These jobs report the same error message, possibly for
+        the same reason: daikon_part2_jdk25, plume_lib_jdk25; error: [value:assignment]
+        incompatible types in assignment."
+        """
+        for (_, message), jobs in self.error_messages.items():
+            if len(jobs) > 1:
+                print(
+                    "These jobs report the same error message, possibly for the same reason:"
+                    f" {', '.join(jobs)}; error: {message}"
+                )
 
     def record_failed_steps(
         self, job: str, url: str, steps: Callable[[], list[FailedStep]]
@@ -12856,6 +12919,7 @@ def main() -> int:
             if not rerunner.url_rerun_failed(arg):
                 rerunner.pr_rerun_failed(arg)
             rerunner.rerun_deferred()
+        rerunner.print_shared_error_messages()
     finally:
         rerunner.prefetcher.close()
     if args.failed_steps_file is not None:

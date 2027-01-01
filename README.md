@@ -844,6 +844,12 @@ The commands are:
   such as "@3c918156"), so that a reader needs to read only one of the
   logs.  If neither line shows an error, the job's line ends with
   "; JOB in BUILD also failed, possibly in the same way".
+  If the first compiler's errors of jobs of different names have the same
+  message, whatever their files, a line at the end of the output names the
+  jobs, as in "These jobs report the same error message, possibly for the
+  same reason: daikon_part2_jdk25, plume_lib_jdk25; error:
+  [value:assignment] incompatible types in assignment.", because one mistake
+  can make several jobs fail.
   For a GitHub Actions job that did not fail transiently, it also names the
   latest earlier commit of the branch at which a job of the same name
   succeeded, ignoring the runs that skipped or cancelled the job, as in

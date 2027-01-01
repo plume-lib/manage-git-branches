@@ -11153,6 +11153,67 @@ class SameFailureTest(RerunTestCase):
             output,
         )
 
+    SHARED = "These jobs report the same error message, possibly for the same reason: "
+    """The start of the line that names the jobs whose errors have the same message."""
+
+    def serve_errors(self, *errors: str) -> None:
+        """Serve a pull request with a CircleCI workflow, each of whose jobs failed.
+
+        Args:
+            errors: the log of each job.  The jobs are job21, job22, and so on.
+        """
+        s = self.server
+        s.circleci_workflow(2, "failed")
+        s.circleci_jobs(2, [(21 + i, "failed") for i in range(len(errors))])
+        for i, error in enumerate(errors):
+            s.circleci_job(21 + i, error)
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-2"] = {"vcs": {"revision": self.COMMIT}}
+        s.pr_checks["5"] = [
+            {"name": "c", "bucket": "fail", "link": f"https://app.circleci.com/workflow/{uuid(2)}"}
+        ]
+
+    def test_shared_error_message(self) -> None:
+        """A line at the end names the jobs whose errors differ only in file and position."""
+        self.serve_errors(
+            "/tmp/clean/src/Clean.java:212: error: [value:assignment] incompatible types.",
+            "src/B.java:5: error: cannot find symbol",
+            "[ERROR] /root/guava/Escapers.java:[96,58] error: [[value, allcheckers]:assignment]"
+            " incompatible types.",
+            "src/C.java:5: error: [index:assignment] incompatible types.",
+            "Test failed",
+        )
+        output = self.assert_reruns([], "5")
+        self.assertTrue(
+            output.endswith(
+                f"\n{self.SHARED}job21, job23; error: [value:assignment] incompatible types.\n"
+            ),
+            output,
+        )
+        self.assertEqual(output.count(self.SHARED), 1)
+
+    def test_shared_error_message_of_one_job_name(self) -> None:
+        """No line names a job that failed in two builds, because its own line does."""
+        self.serve(
+            "src/A.java:12: error: cannot find symbol", "src/B.java:5: error: cannot find symbol"
+        )
+        self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
+
+    def test_compiler_error_message(self) -> None:
+        """compiler_error_message omits the file, the position, and all but one checker name."""
+        for error, message in [
+            ("src/A.java:12: error: cannot find symbol", "cannot find symbol"),
+            ("a.c:1:10: fatal error: a.h: No such file", "a.h: No such file"),
+            ("[ERROR] /src/A.java:[12,5] cannot find symbol", "cannot find symbol"),
+            ("e: file:///src/A.kt:3:5 Unresolved reference: foo", "Unresolved reference: foo"),
+            ("e: src/A.kt: (3, 5): Unresolved reference: foo", "Unresolved reference: foo"),
+            ("A.java:1: error: [[value, allcheckers]:argument] m", "[value:argument] m"),
+            ("A.java:1: error: [[a, b]] m", "[[a, b]] m"),
+            ("A.java:1: error:", None),
+            ("A.java:1: warning: [deprecation] m", None),
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(rerun_failed_ci.compiler_error_message(error), message)
+
     def test_same_test_failure_except_hash_code(self) -> None:
         """Test failures that differ only in the hash codes of objects are the same failure."""
 
