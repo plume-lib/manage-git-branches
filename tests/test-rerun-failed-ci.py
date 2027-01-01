@@ -295,9 +295,6 @@ class FakeServer:
         pr_bases: a map from a pull request, as for pr_checks, to the full hash of the
             head commit of its base branch, which `gh pr view` reports as "baseRefOid".
             If a pull request is absent, `gh pr view` fails for it.
-        pr_branches: a map from a pull request, as for pr_checks, to its branch, such as
-            "feature", which `gh pr view` reports as "headRefName", and its URL.  If a
-            pull request is absent, `gh pr view` fails for it.
         pr_base_requests: the pull requests, as for pr_checks, for which `gh pr view`
             was asked for "baseRefOid", in order.
         blocked: the lowercase URLs of the blocked pull requests, such as
@@ -327,7 +324,6 @@ class FakeServer:
         self.repo: dict[str, Any] = {"owner": {"login": "org"}, "parent": None}
         self.pr_urls: dict[str, str | None] = {}
         self.pr_bases: dict[str, str] = {}
-        self.pr_branches: dict[str, tuple[str, str]] = {}
         self.pr_base_requests: list[str] = []
         self.blocked: set[str] = set()
         self.reruns: list[str] = []
@@ -451,11 +447,6 @@ class FakeServer:
                 if pr not in self.pr_bases:
                     raise subprocess.CalledProcessError(1, cmd, "", "no pull request")
                 return json.dumps({"baseRefOid": self.pr_bases[pr]})
-            if cmd[-2:] == ["--json", "headRefName,url"]:
-                if pr not in self.pr_branches:
-                    raise subprocess.CalledProcessError(1, cmd, "", "no pull request")
-                branch, url = self.pr_branches[pr]
-                return json.dumps({"headRefName": branch, "url": url})
             return json.dumps({"url": self.pr_urls[pr]})
         if cmd == ["git", "branch", "--show-current"]:
             return self.branch + "\n"
@@ -11382,6 +11373,26 @@ class ClonedRepositoriesTest(unittest.TestCase):
             [self.PLUME_UTIL, self.JDK],
         )
 
+    def test_upstream(self) -> None:
+        """A clone's upstream repository is that of the line that names its directory."""
+        url = "https://github.com/typetools/jdk.git"
+        for line, expected in [
+            (f"git-clone-related: upstream repository of ../jdk is {url}", "typetools/jdk"),
+            (f"git-clone-related: upstream repository of ../jdk/ is {url}\r", "typetools/jdk"),
+            (f"git-clone-related: upstream repository of ../other is {url}", None),
+            ("git-clone-related: upstream repository of ../jdk is https://gitlab.com/a/b", None),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories("\n".join([*CLONE_LINES, line])),
+                    [self.PLUME_UTIL, self.JDK._replace(upstream=expected)],
+                )
+                # The line precedes the clone's command.
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories("\n".join([line, *CLONE_LINES])),
+                    [self.PLUME_UTIL, self.JDK],
+                )
+
     def test_shell_operators(self) -> None:
         """A clone's command ends at the first shell operator."""
         commit = "0123456789abcdef0123456789abcdef01234567"
@@ -11623,113 +11634,100 @@ class CloneBehindTest(RerunTestCase):
     """Tests for the line that says how many upstream commits a clone lacks."""
 
     COMMIT = "6ddee177d64fc8967bef1ecb8ca5809a3d68ecd2"
-    CLONE = rerun_failed_ci.ClonedRepository("mernst/jdk", "feature", COMMIT)
-    PR = rerun_failed_ci.PrBranch("feature", "typetools")
-    UPSTREAM: ClassVar[dict[str, str]] = {
-        "full_name": "typetools/jdk",
-        "default_branch": "master",
-    }
+    CLONE = rerun_failed_ci.ClonedRepository("mernst/jdk", "feature", COMMIT, "typetools/jdk")
     LINE = "mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's default branch, master"
 
     def setUp(self) -> None:
-        """Serve an upstream repository and a fork of it."""
+        """Serve an upstream repository."""
         super().setUp()
-        s = self.server
-        # Like typetools/jdk, the upstream repository is itself a fork.
-        s.gh["repos/typetools/jdk"] = self.UPSTREAM | {
-            "parent": {"full_name": "openjdk/jdk", "default_branch": "master"}
-        }
-        s.gh["repos/mernst/jdk"] = {
-            "full_name": "mernst/jdk",
-            "default_branch": "master",
-            "parent": self.UPSTREAM,
-        }
-        self.serve_behind(2)
+        self.serve_behind("typetools/jdk", 2)
 
-    def serve_behind(self, behind: int) -> None:
-        """Serve the comparison of COMMIT with the upstream repository's default branch.
+    def serve_behind(self, upstream: str, behind: int) -> None:
+        """Serve an upstream repository and the comparison of COMMIT with its default branch.
 
         Args:
+            upstream: the GitHub slug of the upstream repository, such as "typetools/jdk".
             behind: the number of commits that COMMIT lacks.
         """
-        path = f"repos/typetools/jdk/compare/master...{self.COMMIT}?per_page=1"
-        self.server.gh[path] = {"behind_by": behind}
+        s = self.server
+        s.gh[f"repos/{upstream}"] = {"default_branch": "master"}
+        s.gh[f"repos/{upstream}/compare/master...{self.COMMIT}?per_page=1"] = {"behind_by": behind}
 
     def test_behind(self) -> None:
         """The line counts the commits of the upstream repository's default branch."""
-        self.assertEqual(rerun_failed_ci.clone_behind_line(self.CLONE, self.PR), self.LINE)
-        clear_caches()
-        self.serve_behind(1)
-        self.assertEqual(
-            rerun_failed_ci.clone_behind_line(self.CLONE, self.PR),
-            self.LINE.replace("2 commits", "1 commit"),
-        )
-        clear_caches()
-        self.serve_behind(0)
-        self.assertIsNone(rerun_failed_ci.clone_behind_line(self.CLONE, self.PR))
+        for behind, expected in [
+            (2, self.LINE),
+            (1, self.LINE.replace("2 commits", "1 commit")),
+            (0, None),
+        ]:
+            with self.subTest(behind=behind):
+                clear_caches()
+                self.serve_behind("typetools/jdk", behind)
+                self.assertEqual(rerun_failed_ci.clone_behind_line(self.CLONE), expected)
 
-    def test_branch_of_upstream(self) -> None:
-        """A branch of the upstream repository is compared with that repository, not its parent."""
-        self.assertEqual(
-            rerun_failed_ci.clone_behind_line(
-                self.CLONE._replace(repository="typetools/jdk"), self.PR
-            ),
-            self.LINE.replace("mernst/jdk", "typetools/jdk"),
-        )
+    def test_upstream(self) -> None:
+        """A clone is compared with the upstream repository that the job's log names."""
+        self.serve_behind("eisop/jdk", 2)
+        self.serve_behind("plume-lib/plume-util", 2)
+        for repository, upstream in [
+            # GitHub says that the parent of mernst/jdk is typetools/jdk.
+            ("mernst/jdk", "eisop/jdk"),
+            # A branch of an upstream repository that is not a fork.
+            ("plume-lib/plume-util", "plume-lib/plume-util"),
+            # A branch of an upstream repository that is itself a fork, of openjdk/jdk.
+            ("typetools/jdk", "typetools/jdk"),
+        ]:
+            with self.subTest(repository=repository, upstream=upstream):
+                clone = self.CLONE._replace(repository=repository, upstream=upstream)
+                self.assertEqual(
+                    rerun_failed_ci.clone_behind_line(clone),
+                    f"{repository} at 6ddee177d lacks 2 commits of {upstream}'s default"
+                    " branch, master",
+                )
 
     def test_default_branches(self) -> None:
         """A fork's default branch can be behind, but the upstream repository's cannot."""
-        pr = self.PR._replace(head_branch="master")
         clone = self.CLONE._replace(branch="master")
-        self.assertEqual(rerun_failed_ci.clone_behind_line(clone, pr), self.LINE)
+        self.assertEqual(rerun_failed_ci.clone_behind_line(clone), self.LINE)
         self.assertIsNone(
-            rerun_failed_ci.clone_behind_line(clone._replace(repository="typetools/jdk"), pr)
+            rerun_failed_ci.clone_behind_line(clone._replace(repository="typetools/jdk"))
         )
 
     def test_not_compared(self) -> None:
-        """No request is made for a clone that is not of the pull request's branch on GitHub."""
-        for clone in [
-            self.CLONE._replace(branch="master"),
-            self.CLONE._replace(branch=None),
-            self.CLONE._replace(commit=None),
-            self.CLONE._replace(repository="https://gitlab.com/mernst/jdk.git"),
-        ]:
+        """No request is made for a clone whose commit or upstream repository is unknown."""
+        for clone in [self.CLONE._replace(commit=None), self.CLONE._replace(upstream=None)]:
             with self.subTest(clone=clone):
-                self.assertIsNone(rerun_failed_ci.clone_behind_line(clone, self.PR))
+                self.assertIsNone(rerun_failed_ci.clone_behind_line(clone))
         self.assertEqual(self.server.gh_requests, [])
 
-    def test_no_parent(self) -> None:
-        """A repository that is not a fork, and is not the base owner's, has no upstream."""
-        del self.server.gh["repos/mernst/jdk"]["parent"]
-        self.assertIsNone(rerun_failed_ci.clone_behind_line(self.CLONE, self.PR))
-
     def test_report(self) -> None:
-        """The report of a pull request's failed job has the line, or says why it lacks it."""
+        """The report of a failed job has the line, or says why it lacks the line."""
         s = self.server
         s.gha_run("completed", "failure", [(101, "a", "failure")])
         s.gha_job(101, "Test failed")
-        s.gh["repos/org/repo/actions/jobs/101/logs"] = (
+        command = (
             "git-clone-related: About to run: git clone -q -b feature --depth 1"
             " https://github.com/mernst/jdk.git ../jdk\n"
-            f"git-clone-related: ../jdk is at {self.COMMIT}\n"
         )
+        upstream = (
+            "git-clone-related: upstream repository of ../jdk is"
+            " https://github.com/typetools/jdk.git\n"
+        )
+        commit = f"git-clone-related: ../jdk is at {self.COMMIT}\n"
+        log = "repos/org/repo/actions/jobs/101/logs"
         cloned = "    cloned: mernst/jdk at 6ddee177d\n"
         url = "https://github.com/org/repo/actions/runs/100"
-        s.pr_checks["6"] = [
-            {"name": "a", "bucket": "fail", "state": "FAILURE", "link": f"{url}/job/101"}
-        ]
-        # `gh pr view` fails.
-        output = self.assert_reruns([], "6")
+        # An old version of git-clone-related does not report the upstream repository.
+        s.gh[log] = command + commit
+        output = self.assert_reruns([], url)
         self.assertIn(cloned, output)
         self.assertNotIn("lacks", output)
-        s.pr_branches["6"] = ("feature", "https://github.com/typetools/checker-framework/pull/6")
-        self.assertIn(f"{cloned}    {self.LINE}\n", self.assert_reruns([], "6"))
-        # No pull request is examined.
-        self.assertNotIn("lacks", self.assert_reruns([], url))
-        del s.gh["repos/mernst/jdk"]
+        s.gh[log] = command + upstream + commit
+        self.assertIn(f"{cloned}    {self.LINE}\n", self.assert_reruns([], url))
+        del s.gh["repos/typetools/jdk"]
         self.assertIn(
             f"{cloned}    cannot compare mernst/jdk at 6ddee177d with its upstream repository:",
-            self.assert_reruns([], "6"),
+            self.assert_reruns([], url),
         )
 
 
