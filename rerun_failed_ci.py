@@ -1408,7 +1408,8 @@ JAVAC_ERROR_ITEM_RE = re.compile(
 # "/__w/REPO/REPO/" (a GitHub Actions job that runs in a container),
 # "/home/USER/actions-runner/_work/REPO/REPO/" or "C:\actions-runner\_work\REPO\REPO\" (a
 # self-hosted GitHub Actions runner), "/home/vsts/work/1/s/" (Azure Pipelines on Linux; on
-# macOS and Windows, Azure Pipelines uses "/Users/runner/work/1/s/" and "D:\a\1\s\"), or
+# macOS and Windows, Azure Pipelines uses "/Users/runner/work/1/s/" and "D:\a\1\s\"),
+# "/__w/1/s/" (an Azure Pipelines job that runs in a container), or
 # the directory "project" in the home directory of any user (CircleCI's default directory
 # "~/project"), such as "/home/circleci/project/" (CircleCI's own images and its Linux
 # machine executor), "/root/project/" (a Docker image whose user is root),
@@ -1422,7 +1423,7 @@ CI_WORKSPACE_RE = re.compile(
     r"/(?P<repo>[^/]+)/(?P=repo)/"
     r"|/?[A-Za-z]:[\\/](?:a|(?:[^\s:]*[\\/])?_work)"
     r"[\\/](?P<windows_repo>[^\\/]+)[\\/](?P=windows_repo)[\\/]"
-    r"|(?:/home/vsts/work|/Users/runner/work)/\d+/s/"
+    r"|(?:/home/vsts/work|/Users/runner/work|/__w)/\d+/s/"
     r"|/?[A-Za-z]:[\\/]a[\\/]\d+[\\/]s[\\/]"
     r"|/(?:home/[^/\s:]+|Users/[^/\s:]+|root)/project/"
     r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
