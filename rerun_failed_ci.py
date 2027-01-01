@@ -614,12 +614,14 @@ If the log shows that Gradle rejected a dependency that requires a newer version
 than the build targets, then the job's line includes, before the suffix about the Gradle
 task, "; Gradle rejected " and the dependency, as in "; Gradle rejected
 org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
-targets Java 17)".  Such a failure recurs until the dependency or the build changes, so
-the job did not fail transiently, even if a line of its log before the end of Gradle's
-report of the failure shows a transient failure, as when a download failed and a retry of
-the download succeeded.  A transient failure after the report makes the job transient,
-because that failure can be what failed the job, as when a script ignores the failure of
-the build and then continues.
+targets Java 17)".  Gradle also rejects a plugin that requires a newer version of Java than
+the one that runs Gradle, as in "; Gradle rejected org.example:plugin:1.0 (requires Java
+21, but Gradle runs on Java 17)".  Such a failure recurs until the dependency or the build
+changes, so the job did not fail transiently, even if a line of its log before the end of
+Gradle's report of the failure shows a transient failure, as when a download failed and a
+retry of the download succeeded.  A transient failure after the report makes the job
+transient, because that failure can be what failed the job, as when a script ignores the
+failure of the build and then continues.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -1668,6 +1670,21 @@ REJECTED_DEPENDENCY_RE = re.compile(
     r" (?P<target>\d+), but '(?P<dependency>[^']+)' is only compatible with JVM runtime version"
     r" (?P<required>\d+) or newer\b"
 )
+# Matches the line in which Gradle reports that it rejected a plugin, or a dependency of a
+# plugin, because the plugin requires a newer version of Java than the one that runs Gradle,
+# such as "> Dependency requires at least JVM runtime version 21. This build uses a Java 17
+# JVM.".  Group "required" is the version that the plugin requires, such as "21", and group
+# "running" is the version that runs Gradle, such as "17".  The line does not name the
+# plugin; the nearest earlier line that UNRESOLVED_DEPENDENCY_RE matches does.
+REJECTED_PLUGIN_RE = re.compile(
+    r"\s*> Dependency requires at least JVM runtime version (?P<required>\d+)\."
+    r" This build uses a Java (?P<running>\d+) JVM\."
+)
+# Matches the line in which Gradle names one dependency that it could not resolve, such as
+# "> Could not resolve org.example:a:1.0.".  Group 1 is the dependency, such as
+# "org.example:a:1.0".  It does not match a line that COULD_NOT_RESOLVE_RE matches, such as
+# "> Could not resolve all files for configuration ':compileClasspath'.".
+UNRESOLVED_DEPENDENCY_RE = re.compile(r"\s*> Could not resolve (?!all )(.+)\.\s*")
 # Matches the timestamp and build number at the end of a dependency that is a snapshot, such
 # as ":20261229.201611-2" in "org.example:a:1.0-SNAPSHOT:20261229.201611-2".  They differ
 # each time that somebody publishes the snapshot.
@@ -3852,15 +3869,16 @@ def missing_artifacts(lines: list[str]) -> str | None:
 
 
 class RejectedDependency(NamedTuple):
-    """A dependency that Gradle rejected because it requires a newer Java version."""
+    """A library or plugin that Gradle rejected because it requires a newer Java version."""
 
     dependency: str
     """The dependency, as Gradle names it, such as "org.example:a:1.0" or
     "org.example:a:1.0-SNAPSHOT:20261229.201611-2"."""
     required: str
     """The Java version that the dependency requires, such as "21"."""
-    target: str
-    """The Java version that the build targets, such as "17"."""
+    provided: str
+    """The Java version that the build provides, as a clause:  "the build targets Java 17" for
+    a library, or "Gradle runs on Java 17" for a plugin."""
 
     def without_timestamp(self) -> RejectedDependency:
         """Return this without the timestamp of a snapshot.
@@ -3876,11 +3894,13 @@ def rejected_dependencies(lines: list[str]) -> tuple[RejectedDependency, ...]:
     """Return the dependencies that Gradle rejected because they require a newer Java version.
 
     Gradle rejected a dependency if a line of a block that failure_blocks returns matches
-    REJECTED_DEPENDENCY_RE.  Like missing_artifacts, this examines every build of the last
-    run of Gradle by `gradlew-retry`, as last_gradle_run returns it, because a script can
-    run Gradle again after a build fails, and the later build can succeed.  Unlike a missing
-    artifact, a dependency that one build rejected is in the result even if a later build
-    succeeded, because a retry of the build rejects the dependency again.
+    REJECTED_DEPENDENCY_RE, or if it matches REJECTED_PLUGIN_RE and an earlier line of the
+    block matches UNRESOLVED_DEPENDENCY_RE.  Like missing_artifacts, this examines every
+    build of the last run of Gradle by `gradlew-retry`, as last_gradle_run returns it,
+    because a script can run Gradle again after a build fails, and the later build can
+    succeed.  Unlike a missing artifact, a dependency that one build rejected is in the
+    result even if a later build succeeded, because a retry of the build rejects the
+    dependency again.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -3892,9 +3912,23 @@ def rejected_dependencies(lines: list[str]) -> tuple[RejectedDependency, ...]:
     # A dict whose values are None, which keeps the dependencies in the order of the log.
     dependencies: dict[RejectedDependency, None] = {}
     for block in failure_blocks(last_gradle_run(lines)):
+        # The dependency that the nearest earlier line of the block says is unresolved.
+        unresolved: str | None = None
         for line in block:
-            if match := REJECTED_DEPENDENCY_RE.match(line):
-                dependencies[RejectedDependency(**match.groupdict())] = None
+            if match := UNRESOLVED_DEPENDENCY_RE.fullmatch(line):
+                unresolved = match[1]
+            elif match := REJECTED_DEPENDENCY_RE.match(line):
+                rejected = RejectedDependency(
+                    match["dependency"],
+                    match["required"],
+                    f"the build targets Java {match['target']}",
+                )
+                dependencies[rejected] = None
+            elif unresolved and (match := REJECTED_PLUGIN_RE.match(line)):
+                rejected = RejectedDependency(
+                    unresolved, match["required"], f"Gradle runs on Java {match['running']}"
+                )
+                dependencies[rejected] = None
     return tuple(dependencies)
 
 
@@ -3914,7 +3948,11 @@ def rejection_report_end(lines: list[str]) -> int:
     """
     if not rejected_dependencies(lines):
         return 0
-    last = max(i for i, line in enumerate(lines) if REJECTED_DEPENDENCY_RE.match(line))
+    last = max(
+        i
+        for i, line in enumerate(lines)
+        if REJECTED_DEPENDENCY_RE.match(line) or REJECTED_PLUGIN_RE.match(line)
+    )
     return next(
         (i + 1 for i in range(last, len(lines)) if BUILD_FAILED_RE.search(lines[i])), len(lines)
     )
@@ -4836,8 +4874,7 @@ class LogExamination(NamedTuple):
         missing = f"; {self.missing_artifacts}" if self.missing_artifacts else ""
         if self.rejected_dependencies:
             dependencies = ", ".join(
-                f"{r.dependency} (requires Java {r.required}, but the build targets Java"
-                f" {r.target})"
+                f"{r.dependency} (requires Java {r.required}, but {r.provided})"
                 for r in self.rejected_dependencies
             )
             rejected = f"; {truncate(f'Gradle rejected {dependencies}', 300)}"
@@ -7998,7 +8035,7 @@ class Rerunner:
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
         # Count the job only once for a dependency that several of its projects use, even if the
-        # projects target different Java versions.  A dict, unlike a set, keeps the order of the
+        # projects provide different Java versions.  A dict, unlike a set, keeps the order of the
         # log.
         for rejection in dict.fromkeys(
             f"{r.without_timestamp().dependency}, which requires Java {r.required}"
