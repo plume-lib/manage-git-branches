@@ -614,9 +614,7 @@ If the log shows that Gradle rejected a dependency that requires a newer version
 than the build targets, then the job's line includes, before the suffix about the Gradle
 task, "; Gradle rejected " and the dependency, as in "; Gradle rejected
 org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
-targets Java 17)".  Such a failure recurs until the dependency or the build changes.  When
-several projects use the dependency, Gradle can name any of their tasks first, so this
-command ignores the task when it determines whether two such jobs failed the same way.
+targets Java 17)".  Such a failure recurs until the dependency or the build changes.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -778,7 +776,12 @@ other job.  The note is "; same failure as JOB in BUILD", as in
 same failure as plume_lib_jdk25 in GitHub Actions workflow run CI", if the two jobs
 failed the same way:  each job's line, apart from the "; commit " suffix and the note,
 is the same, as are the lines that name the first test failures and that follow each
-job's line, if any.  A reader then needs to read the log of only one of the jobs.
+job's line, if any.  As an exception, if Gradle rejected a dependency in each job (see
+"; Gradle rejected " above), then the two lines can differ in the order of the rejected
+dependencies, in the timestamp of a snapshot, such as ":20261229.201611-2", and in a
+"; Gradle task " suffix that says that Gradle could not resolve a task's dependencies:
+when several projects use a dependency, Gradle can name any of their tasks first.  A
+reader then needs to read the log of only one of the jobs.
 If each job's line is just "  JOB: not transient" (or "  JOB: timed out, not
 transient"), then this command extracted no error from either log, so it cannot tell
 whether the jobs failed the same way, and the note is "; JOB in BUILD also failed,
@@ -789,12 +792,13 @@ own build has the same name, as when a GitHub Actions workflow runs on both push
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
 
-One rejected dependency can make every job that compiles the code fail.  So, if at least 2
-jobs of any names failed because Gradle rejected the same dependencies, then the last lines
-of the output include "N jobs failed for the same reason:  " and the text about the
-dependencies, as in "18 jobs failed for the same reason:  Gradle rejected
-org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
-targets Java 17)".
+One rejected dependency can make every job that compiles the code fail.  So, for each
+dependency that Gradle rejected in at least 2 jobs of any names that did not fail
+transiently, the last lines of the output include a line such as "In 18 jobs, Gradle
+rejected org.plumelib:plume-util:2.1.0-SNAPSHOT, which requires Java 21".  The line omits
+the timestamp of a snapshot and the Java version that the build targets, because each can
+differ among the jobs.  The line does not say that the dependency is the only reason that
+each job failed.
 
 If the first failed test of a job, or the first failed test of another test class, is a
 test that the pull request added, then a line follows the "    first test failure: " or
@@ -1659,6 +1663,10 @@ REJECTED_DEPENDENCY_RE = re.compile(
     r" (?P<target>\d+), but '(?P<dependency>[^']+)' is only compatible with JVM runtime version"
     r" (?P<required>\d+) or newer\b"
 )
+# Matches the timestamp and build number at the end of a dependency that is a snapshot, such
+# as ":20261229.201611-2" in "org.example:a:1.0-SNAPSHOT:20261229.201611-2".  They differ
+# each time that somebody publishes the snapshot.
+SNAPSHOT_TIMESTAMP_RE = re.compile(r"(?<=-SNAPSHOT):\d{8}\.\d{6}-\d+$")
 # Matches the line in which Gradle reports that no version satisfies a dynamic version
 # such as "2.+", as in "> Could not find any version that matches com.example:foo:2.+."
 # or "> Could not find any matches for com.example:foo:2.+ as no versions of
@@ -3838,7 +3846,28 @@ def missing_artifacts(lines: list[str]) -> str | None:
     return truncate(f"Gradle did not find {', '.join(artifacts)}", 300) if artifacts else None
 
 
-def rejected_dependencies(lines: list[str]) -> str | None:
+class RejectedDependency(NamedTuple):
+    """A dependency that Gradle rejected because it requires a newer Java version."""
+
+    dependency: str
+    """The dependency, as Gradle names it, such as "org.example:a:1.0" or
+    "org.example:a:1.0-SNAPSHOT:20261229.201611-2"."""
+    required: str
+    """The Java version that the dependency requires, such as "21"."""
+    target: str
+    """The Java version that the build targets, such as "17"."""
+
+    def without_timestamp(self) -> RejectedDependency:
+        """Return this without the timestamp of a snapshot.
+
+        Returns:
+            a copy of this whose dependency lacks the text that SNAPSHOT_TIMESTAMP_RE
+            matches, if any, as in "org.example:a:1.0-SNAPSHOT".
+        """
+        return self._replace(dependency=SNAPSHOT_TIMESTAMP_RE.sub("", self.dependency))
+
+
+def rejected_dependencies(lines: list[str]) -> tuple[RejectedDependency, ...]:
     """Return the dependencies that Gradle rejected because they require a newer Java version.
 
     Gradle rejected a dependency if a line of a block that failure_blocks returns matches
@@ -3853,21 +3882,15 @@ def rejected_dependencies(lines: list[str]) -> str | None:
             returns them.
 
     Returns:
-        "Gradle rejected " and the dependencies, each once and in the order of the log, with
-        the Java versions, separated by ", ", as in "Gradle rejected org.example:a:1.0
-        (requires Java 21, but the build targets Java 17)"; truncated to 300 characters by
-        truncate; or None if there is no such dependency.
+        the dependencies, each once and in the order of the log.
     """
     # A dict whose values are None, which keeps the dependencies in the order of the log.
-    dependencies: dict[str, None] = {}
+    dependencies: dict[RejectedDependency, None] = {}
     for block in failure_blocks(last_gradle_run(lines)):
         for line in block:
             if match := REJECTED_DEPENDENCY_RE.match(line):
-                dependencies[
-                    f"{match['dependency']} (requires Java {match['required']}, but the build"
-                    f" targets Java {match['target']})"
-                ] = None
-    return truncate(f"Gradle rejected {', '.join(dependencies)}", 300) if dependencies else None
+                dependencies[RejectedDependency(**match.groupdict())] = None
+    return tuple(dependencies)
 
 
 class GradleTest(NamedTuple):
@@ -4638,7 +4661,7 @@ class LogExamination(NamedTuple):
             None.
         rejected_dependencies: the dependencies that Gradle rejected because they require a
             newer Java version than the build targets, as the function rejected_dependencies
-            returns them, or None if the log shows no such dependency.
+            returns them.
     """
 
     transient: str | None
@@ -4658,7 +4681,7 @@ class LogExamination(NamedTuple):
     lint_diff_others: tuple[str, ...] = ()
     missing_artifacts: str | None = None
     missing_snapshots: tuple[str, ...] = ()
-    rejected_dependencies: str | None = None
+    rejected_dependencies: tuple[RejectedDependency, ...] = ()
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -4742,9 +4765,12 @@ class LogExamination(NamedTuple):
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
             crash, if crash is not None, followed by "; " and missing_artifacts, if
-            missing_artifacts is not None, followed by "; " and rejected_dependencies, if
-            rejected_dependencies is not None, followed by "; " and gradle, if gradle is not
-            None, followed by "; " and tests, if tests is not None, as in "; formatting
+            missing_artifacts is not None, followed by "; Gradle rejected " and
+            rejected_dependencies, separated by ", ", if rejected_dependencies is not empty,
+            as in "; Gradle rejected org.example:a:1.0 (requires Java 21, but the build
+            targets Java 17)", where truncate truncates the text after "; " to 300
+            characters, followed by "; " and gradle, if gradle is not None, followed by
+            "; " and tests, if tests is not None, as in "; formatting
             check failed: The following files had format violations:; error:
             src/A.java:12: error: cannot find symbol", "; error: src/A.java:12: error:
             cannot find symbol; commit d3cf9464bf (Fix a bug) last changed line 12", ";
@@ -4756,7 +4782,8 @@ class LogExamination(NamedTuple):
             file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
             check failed: hook gradle-spotless modified files; failed hooks:
             gradle-spotless"; or "" if formatting, hooks, error, crash,
-            missing_artifacts, rejected_dependencies, gradle, and tests are None.
+            missing_artifacts, gradle, and tests are None and rejected_dependencies is
+            empty.
         """
         if not self.formatting:
             formatting = ""
@@ -4780,7 +4807,15 @@ class LogExamination(NamedTuple):
             )
         crash = f"; {self.crash}" if self.crash else ""
         missing = f"; {self.missing_artifacts}" if self.missing_artifacts else ""
-        rejected = f"; {self.rejected_dependencies}" if self.rejected_dependencies else ""
+        if self.rejected_dependencies:
+            dependencies = ", ".join(
+                f"{r.dependency} (requires Java {r.required}, but the build targets Java"
+                f" {r.target})"
+                for r in self.rejected_dependencies
+            )
+            rejected = f"; {truncate(f'Gradle rejected {dependencies}', 300)}"
+        else:
+            rejected = ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
         return (
@@ -7255,13 +7290,19 @@ class ReportedFailure(NamedTuple):
             build's, because the header includes the build's URL.
         timed_out: True if the job ran longer than its time limit.
         suffix: the text that follows "not transient" in the job's line, as
-            LogExamination.not_transient_suffix returns it, but without the "; commit "
-            suffix, which can differ for two jobs that built the same commit, as when
-            one built a merge commit; such as "; error: src/A.java:12: error: cannot
-            find symbol", or "" if the job's log shows no error that this command
-            extracts.  If Gradle rejected a dependency, suffix also lacks a "; Gradle task "
-            suffix that says only that Gradle could not resolve a task's dependencies,
-            because Gradle can name a different task in each job.
+            LogExamination.not_transient_suffix returns it, but without the
+            "; Gradle rejected " suffix, which rejected_dependencies represents, and
+            without the "; commit " suffix, which can differ for two jobs that built the
+            same commit, as when one built a merge commit; such as "; error:
+            src/A.java:12: error: cannot find symbol", or "" if the job's log shows no
+            other error that this command extracts.  If Gradle rejected a dependency,
+            suffix also lacks a "; Gradle task " suffix that says only that Gradle could
+            not resolve a task's dependencies, because Gradle can name a different task in
+            each job.
+        rejected_dependencies: the dependencies that Gradle rejected, as
+            LogExamination.rejected_dependencies, but without the timestamp of any
+            snapshot.  This is a set because Gradle can report the dependencies in a
+            different order in each job.
         test_failure: the first test that failed, as LogExamination.test_failure, or
             None if no test failed.
         other_class_failures: the first failed test of each other class, as
@@ -7273,6 +7314,7 @@ class ReportedFailure(NamedTuple):
     header: str
     timed_out: bool
     suffix: str
+    rejected_dependencies: frozenset[RejectedDependency]
     test_failure: str | None
     other_class_failures: tuple[str, ...]
     shows_cause: bool
@@ -7291,7 +7333,7 @@ class ReportedFailure(NamedTuple):
         Returns:
             The failure.
         """
-        compared = examination._replace(last_change=None)
+        compared = examination._replace(last_change=None, rejected_dependencies=())
         if (
             examination.rejected_dependencies
             and examination.gradle
@@ -7302,6 +7344,7 @@ class ReportedFailure(NamedTuple):
             header,
             timed_out,
             compared.not_transient_suffix(),
+            frozenset(r.without_timestamp() for r in examination.rejected_dependencies),
             examination.test_failure,
             examination.other_class_failures,
             examination.shows_cause(),
@@ -7392,9 +7435,10 @@ class ReportedFailure(NamedTuple):
         """Return True if the job's line shows more than that the job did not fail transiently.
 
         Returns:
-            True if suffix is not "" or test_failure is not None.
+            True if suffix is not "", rejected_dependencies is not empty, or test_failure is
+            not None.
         """
-        return bool(self.suffix or self.test_failure)
+        return bool(self.suffix or self.rejected_dependencies or self.test_failure)
 
 
 # The result of a function that a Prefetcher calls.
@@ -7518,8 +7562,10 @@ class Rerunner:
         reported_failures: for each SHA of a commit and name of a job, as in ("02722dbcd...",
             "build"), each job of that name, of a build that tested that commit, that
             report_real_failure reported, in the order in which it reported them.
-        rejections: for each text that the function rejected_dependencies returned for a job
-            that report_real_failure reported, the number of such jobs.
+        rejections: for each dependency that Gradle rejected in a job that
+            report_real_failure reported, the number of such jobs.  Each key is the
+            dependency, without the timestamp of a snapshot, and the Java version that it
+            requires, as in "org.example:a:1.0, which requires Java 21".
         deferred: the reruns that only_if_all_transient defers until every build of the
             current pull request or URL is examined.
         not_all_transient: why some job, build, or check that was examined since the
@@ -7921,8 +7967,14 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
-        if examination.rejected_dependencies:
-            self.rejections[examination.rejected_dependencies] += 1
+        # Count the job only once for a dependency that several of its projects use, even if the
+        # projects target different Java versions.  A dict, unlike a set, keeps the order of the
+        # log.
+        for rejection in dict.fromkeys(
+            f"{r.without_timestamp().dependency}, which requires Java {r.required}"
+            for r in examination.rejected_dependencies
+        ):
+            self.rejections[rejection] += 1
         examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures(
@@ -8278,14 +8330,14 @@ class Rerunner:
         return True
 
     def print_shared_rejections(self) -> None:
-        """Print a line for each element of rejections that at least 2 jobs share.
+        """Print a line for each dependency that Gradle rejected in at least 2 jobs.
 
-        The line is the number of jobs, " jobs failed for the same reason:  ", and the text
-        that the function rejected_dependencies returned for them.
+        An example of a line is "In 18 jobs, Gradle rejected org.example:a:1.0, which requires
+        Java 21".
         """
         for rejection, number in self.rejections.items():
             if number > 1:
-                print(f"{number} jobs failed for the same reason:  {rejection}")
+                print(f"In {number} jobs, Gradle rejected {rejection}")
 
     def rerun_deferred(self) -> None:
         """Make the reruns that rerun deferred, unless some job is not to be rerun.

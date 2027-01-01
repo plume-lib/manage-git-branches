@@ -5925,31 +5925,35 @@ class ExamineLogTest(unittest.TestCase):
                 )
 
     def test_rejected_dependencies(self) -> None:
-        """The dependencies that require a newer Java version than the build targets are named."""
+        """examine_log names each dependency that requires a newer Java than the build targets."""
         a = rejected_dependency_log("org.example:a:1.0-SNAPSHOT:20261229.201611-2")
-        a_text = (
-            "org.example:a:1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build"
-            " targets Java 17)"
+        a_rejected = rerun_failed_ci.RejectedDependency(
+            "org.example:a:1.0-SNAPSHOT:20261229.201611-2", required="21", target="17"
         )
         b = rejected_dependency_log("org.example:b:2.0", required=25, target=21)
-        b_text = "org.example:b:2.0 (requires Java 25, but the build targets Java 21)"
+        b_rejected = rerun_failed_ci.RejectedDependency(
+            "org.example:b:2.0", required="25", target="21"
+        )
         success = "BUILD SUCCESSFUL in 27s\n"
         for log, expected in [
-            (a, a_text),
-            (a + b, f"{a_text}, {b_text}"),
+            (a, (a_rejected,)),
+            (a + b, (a_rejected, b_rejected)),
             # Several tasks use the same dependency.
-            (a + a, a_text),
+            (a + a, (a_rejected,)),
             # A script ran Gradle again after the build failed, as to build another project.
-            (a + success, a_text),
+            (a + success, (a_rejected,)),
             # A program other than Gradle printed the line.
-            (next(line for line in a.splitlines() if "is only compatible" in line), None),
-            (success, None),
+            (next(line for line in a.splitlines() if "is only compatible" in line), ()),
+            (success, ()),
         ]:
             with self.subTest(log=log):
-                self.assertEqual(
-                    rerun_failed_ci.examine_log(log).rejected_dependencies,
-                    expected and f"Gradle rejected {expected}",
-                )
+                self.assertEqual(rerun_failed_ci.examine_log(log).rejected_dependencies, expected)
+        self.assertIn(
+            "; Gradle rejected org.example:a:1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but"
+            " the build targets Java 17), org.example:b:2.0 (requires Java 25, but the build"
+            " targets Java 21)",
+            rerun_failed_ci.examine_log(a + b).not_transient_suffix(),
+        )
 
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
@@ -11218,7 +11222,7 @@ class SameFailureTest(RerunTestCase):
         rejected = (
             "Gradle rejected org.example:a:1.0 (requires Java 21, but the build targets Java 17)"
         )
-        shared = f"2 jobs failed for the same reason:  {rejected}\n"
+        shared = "In 2 jobs, Gradle rejected org.example:a:1.0, which requires Java 21\n"
         self.serve(
             rejected_dependency_log("org.example:a:1.0", task=":x:compileJava"),
             rejected_dependency_log("org.example:a:1.0", task=":y:compileJava"),
@@ -11237,7 +11241,64 @@ class SameFailureTest(RerunTestCase):
         )
         output = self.assert_reruns([], "5")
         self.assertNotIn("same failure", output)
-        self.assertNotIn("for the same reason", output)
+        self.assertNotIn("In 2 jobs", output)
+
+    def test_same_rejected_dependencies_except_order_and_timestamp(self) -> None:
+        """The order of rejected dependencies and a snapshot's timestamp do not matter."""
+        a = "org.example:a:1.0-SNAPSHOT"
+        b = "org.example:b:1.0"
+        self.serve(
+            rejected_dependency_log(f"{a}:20261229.201611-2", task=":x:compileJava")
+            + rejected_dependency_log(b, task=":y:compileJava"),
+            rejected_dependency_log(b, task=":y:compileJava")
+            + rejected_dependency_log(f"{a}:20261230.201611-3", task=":x:compileJava"),
+        )
+        output = self.assert_reruns([], "5")
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
+        self.assertTrue(
+            output.endswith(
+                f"In 2 jobs, Gradle rejected {a}, which requires Java 21\n"
+                f"In 2 jobs, Gradle rejected {b}, which requires Java 21\n"
+            ),
+            output,
+        )
+
+    def test_rejected_dependencies_beyond_truncation(self) -> None:
+        """Jobs whose rejected dependencies differ only after the truncation differ."""
+        logs = [rejected_dependency_log(f"org.example.group:artifact{i}:1.0") for i in range(6)]
+        self.serve("".join(logs), "".join(logs[:5]))
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertIn("In 2 jobs, Gradle rejected org.example.group:artifact4:1.0, which", output)
+        self.assertNotIn("artifact5", output)
+
+    def test_shared_rejected_dependency_other_target(self) -> None:
+        """A dependency is shared by jobs whose builds target different Java versions."""
+        self.serve(
+            # Two projects of one build target different Java versions.
+            rejected_dependency_log("org.example:a:1.0", target=11)
+            + rejected_dependency_log("org.example:a:1.0", target=17),
+            rejected_dependency_log("org.example:a:1.0", target=17),
+        )
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertTrue(
+            output.endswith(
+                "In 2 jobs, Gradle rejected org.example:a:1.0, which requires Java 21\n"
+            ),
+            output,
+        )
+
+    def test_compared_outcome_snapshot_timestamp(self) -> None:
+        """Jobs that rejected different builds of one snapshot failed the same way."""
+        first, second = (
+            rejected_dependency_log(f"org.example:a:1.0-SNAPSHOT:{timestamp}")
+            for timestamp in ("20261229.201611-2", "20261230.201611-3")
+        )
+        failure = rerun_failed_ci.ReportedFailure.from_examination(
+            "", False, rerun_failed_ci.examine_log(first)
+        )
+        self.assertEqual(failure.compared_outcome(second), rerun_failed_ci.FAILED_THE_SAME_WAY)
 
     def test_same_test_failure_except_hash_code(self) -> None:
         """Test failures that differ only in the hash codes of objects are the same failure."""
