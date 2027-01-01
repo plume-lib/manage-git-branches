@@ -8261,6 +8261,36 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             with self.subTest(crash=no_location):
                 self.assertIsNone(self.last_change(no_location))
 
+    def test_crash_in_workspace(self) -> None:
+        """A crash report can name a file by its absolute name in the CI service's workspace."""
+        crash = (
+            "Checker Framework crashed: Compilation unit: {}; Last visited tree at line 1"
+            " column 1: x; java.lang.NullPointerException"
+        )
+        expected = f"commit {self.repo.root[:10]} (Add A) added line 1"
+        for workspace in [
+            "/home/runner/work/repo/repo/",
+            "/Users/runner/work/repo/repo/",
+            "D:\\a\\repo\\repo\\",
+            "/__w/repo/repo/",
+            "/home/vsts/work/1/s/",
+            "/Users/runner/work/1/s/",
+            "D:\\a\\1\\s\\",
+            "/home/circleci/project/",
+        ]:
+            separator = "\\" if "\\" in workspace else "/"
+            with self.subTest(workspace=workspace):
+                self.assertEqual(
+                    self.last_change(crash.format(f"{workspace}src{separator}A.java")),
+                    f"{expected} of src/A.java",
+                )
+                self.assertEqual(
+                    self.last_change(crash.format(f"{workspace}Top.java")),
+                    f"{expected} of Top.java",
+                )
+                # The top-level directory has no A.java.  The crash is not in src/A.java.
+                self.assertIsNone(self.last_change(crash.format(f"{workspace}A.java")))
+
     def test_added_line(self) -> None:
         """The description says "added" for a line that a commit inserted into a file."""
         (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")

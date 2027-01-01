@@ -475,7 +475,9 @@ reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
-the file.  Otherwise, the file is the one in the tree whose
+the file.  This command treats an absolute name in the directory into which the CI
+service checks out the repository, such as "/home/runner/work/REPO/REPO/src/A.java", as
+the relative name "src/A.java".  Otherwise, the file is the one in the tree whose
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
@@ -5179,16 +5181,18 @@ def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
-    This function first resolves each ".." component of `file` that follows a directory,
-    as "mod/build/../src/A.java" becomes "mod/src/A.java".  The candidates are, in order:
-    the resolved name itself, if it is a relative name without a leading ".." component;
-    then each suffix of the resolved name that starts after a "/", after the leading ".."
-    components if any, and that has at least two components (a directory and a file),
-    longest first, as "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
+    This function first removes the prefix of `file` that CI_WORKSPACE_RE matches, if any,
+    as "/home/runner/work/REPO/REPO/src/A.java" becomes "src/A.java".  Then it resolves
+    each ".." component that follows a directory, as "mod/build/../src/A.java" becomes
+    "mod/src/A.java".  The candidates are, in order:  the resolved name itself, if it is a
+    relative name without a leading ".." component; then each suffix of the resolved name
+    that starts after a "/", after the leading ".." components if any, and that has at
+    least two components (a directory and a file), longest first, as
+    "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
-    name a file by its absolute name on a CI service's runner, whose prefix
-    CI_WORKSPACE_RE does not match, as in a container whose working directory is the
-    repository.  If `file` is a bare file name, such as "A.java", and the top-level
+    name a file by an absolute name whose prefix CI_WORKSPACE_RE does not match, as in a
+    container whose working directory is the repository.  If `file`, before this function
+    removes any prefix, is a bare file name, such as "A.java", and the top-level
     directory of the tree holds no file of that name, then the candidate is the one file
     of the tree, in any directory, that has that name, as "src/A.java" is if no other
     file is named "A.java".  A test harness can name a file by its bare name, as the
@@ -5197,8 +5201,9 @@ def tree_path(file: str, commit: str) -> str | None:
     treats a backslash as "/".
 
     Args:
-        file: the name of a source file in a compiler's diagnostic, such as
-            "src/A.java" or "/checkout/src/A.java".
+        file: the name of a source file in a compiler's diagnostic or a crash report,
+            such as "src/A.java", "/checkout/src/A.java", or
+            "/home/runner/work/REPO/REPO/src/A.java".
         commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
 
     Returns:
@@ -5211,7 +5216,9 @@ def tree_path(file: str, commit: str) -> str | None:
         beside its own, as SIBLING_CLONE_RE determines; or if the current directory is
         not in a git repository that holds `commit`.
     """
-    name = file.removeprefix("file://").replace("\\", "/")
+    workspace = CI_WORKSPACE_RE.match(file)
+    name = file[workspace.end() :] if workspace else file.removeprefix("file://")
+    name = name.replace("\\", "/")
     if SIBLING_CLONE_RE.match(name):
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
@@ -5267,7 +5274,8 @@ def tree_path(file: str, commit: str) -> str | None:
             return None
         if kinds.get(candidate) == "blob":
             return candidate
-    if name_is_candidate and len(parts) == 1:
+    # A name in the CI service's workspace is not bare:  it gives the file's directory.
+    if name_is_candidate and len(parts) == 1 and not workspace:
         return unique_tree_path(parts[0], commit)
     return None
 
