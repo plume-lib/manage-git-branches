@@ -6614,7 +6614,86 @@ class ExamineLogTest(unittest.TestCase):
             ),
         ]:
             with self.subTest(lines=lines):
-                self.assertEqual(rerun_failed_ci.diagnostic_list_summaries(lines), expected)
+                lists = rerun_failed_ci.diagnostic_lists(lines)
+                self.assertEqual(rerun_failed_ci.diagnostic_list_summaries(lists), expected)
+
+    def test_replaced_diagnostic(self) -> None:
+        """examine_log says which diagnostic a checker issued in place of an expected one."""
+        log = (
+            "TaintingTest > run[tests/tainting] FAILED\n"
+            "    java.lang.AssertionError: 284 out of 285 expected diagnostics were found.\n"
+            "    1 unexpected diagnostic was found:\n"
+            "      A.java:22: error: [type.arguments.not.inferred] Could not infer"
+            f" {'x' * rerun_failed_ci.MAX_TEST_FAILURE_CHARACTERS}\n"
+            "    1 expected diagnostic was not found:\n"
+            "      A.java:22: error: [type.argument]\n"
+            "        at org.junit.Assert.fail(Assert.java:89)\n"
+            "> Task :test FAILED\n\nFAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':test'.\n"
+            "> There were failing tests.\n\n* Try:"
+        )
+        failure = rerun_failed_ci.examine_log(log).test_failure
+        assert failure is not None
+        self.assertTrue(
+            failure.endswith(
+                "; at A.java:22, expected error [type.argument] but got error"
+                " [type.arguments.not.inferred]"
+            ),
+            failure,
+        )
+
+    def test_replaced_diagnostics_summary(self) -> None:
+        """replaced_diagnostics_summary pairs the diagnostics of each source line."""
+        max_lines = rerun_failed_ci.MAX_REPLACED_DIAGNOSTIC_LINES
+        for unexpected, missing, expected in [
+            (["A.java:1: error: [x] message"], [], None),
+            # The diagnostics are at different lines, or in different files.
+            (["A.java:1: error: [x] m"], ["A.java:2: error: [y]", "B.java:1: error: [y]"], None),
+            # An expected diagnostic can be in parentheses, and the kinds can differ.
+            (
+                ["A.java:1: warning: [x] m"],
+                ["A.java:1: error: (x)"],
+                "at A.java:1, expected error [x] but got warning [x]",
+            ),
+            # A source line can have several diagnostics.
+            (
+                ["A.java:1: error: [x] m", "B.java:3: error: [x] m", "A.java:1: error: [y] m"],
+                ["B.java:3: error: [w]", "A.java:1: error: [z]"],
+                (
+                    "at A.java:1, expected error [z] but got error [x] and error [y];"
+                    " at B.java:3, expected error [w] but got error [x]"
+                ),
+            ),
+            # The diagnostics differ only in their messages.
+            (["A.java:1: error: [x] m"], ["A.java:1: error: [x] n"], None),
+            # An error of javac itself has no message key.
+            (["A.java:1: error: [cannot find symbol]"], ["A.java:1: error: [x]"], None),
+            *(
+                (
+                    [f"A.java:{i}: error: [x] m" for i in range(max_lines + omitted)],
+                    [f"A.java:{i}: error: [y]" for i in range(max_lines + omitted)],
+                    "; ".join(
+                        f"at A.java:{i}, expected error [y] but got error [x]"
+                        for i in range(max_lines)
+                    )
+                    + suffix,
+                )
+                for omitted, suffix in [
+                    (0, ""),
+                    (1, "; and likewise at 1 more line"),
+                    (2, "; and likewise at 2 more lines"),
+                ]
+            ),
+        ]:
+            lines = [
+                f"{len(unexpected)} unexpected diagnostics were found:",
+                *(f"  {item}" for item in unexpected),
+                f"{len(missing)} expected diagnostics were not found:",
+                *(f"  {item}" for item in missing),
+            ]
+            with self.subTest(lines=lines):
+                lists = rerun_failed_ci.diagnostic_lists(lines)
+                self.assertEqual(rerun_failed_ci.replaced_diagnostics_summary(lists), expected)
 
     def test_formatting_not_transient(self) -> None:
         """A log of a failed formatting check shows no transient failure."""
