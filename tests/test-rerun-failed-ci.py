@@ -725,13 +725,23 @@ class FakeServer:
         )
 
 
+def clear_caches() -> None:
+    """Empty the cache of each function of rerun_failed_ci that functools.cache decorates."""
+    for value in vars(rerun_failed_ci).values():
+        cache_clear = getattr(value, "cache_clear", None)
+        if cache_clear is not None:
+            cache_clear()
+
+
 class RerunTestCase(unittest.TestCase):
     """A test of rerun-failed-ci against a FakeServer."""
 
     def setUp(self) -> None:
         """Create the FakeServer and install it in place of the real servers."""
         self.server = FakeServer()
-        rerun_failed_ci.head_status.cache_clear()
+        # A test can call a cached function directly, without calling rerun, so a cache must
+        # not hold a result from another test's FakeServer.
+        clear_caches()
         # The directory in which `gh` caches logs, so that no test removes a file from the
         # real one.
         cache_dir = tempfile.mkdtemp()
@@ -776,25 +786,7 @@ class RerunTestCase(unittest.TestCase):
         """
         self.server.reruns.clear()
         # Each run of the program starts with empty caches, as a new process does.
-        for cached in [
-            rerun_failed_ci.gha_default_branch,
-            rerun_failed_ci.gha_reference_runs,
-            rerun_failed_ci.gha_default_branch_runs,
-            rerun_failed_ci.gha_whole_job_log,
-            rerun_failed_ci.gha_finished_run_jobs,
-            rerun_failed_ci.gha_earlier_branch_runs,
-            rerun_failed_ci.gha_commit_runs,
-            rerun_failed_ci.gha_earlier_run,
-            rerun_failed_ci.azure_branch_builds,
-            rerun_failed_ci.azure_build_records,
-            rerun_failed_ci.azure_earlier_run,
-            rerun_failed_ci.azure_earlier_timeline,
-            rerun_failed_ci.circleci_branch_pipelines,
-            rerun_failed_ci.circleci_earlier_run,
-            rerun_failed_ci.circleci_pipeline_jobs,
-            rerun_failed_ci.newest_contained_commit,
-        ]:
-            cached.cache_clear()
+        clear_caches()
         output = io.StringIO()
         with (
             mock.patch.object(
@@ -3931,7 +3923,6 @@ class AzureTest(RerunTestCase):
         """A job whose last two attempts lacked the same snapshot is rerun once it exists."""
         self.azure_two_attempts(PLUME_UTIL_NOT_FOUND, PLUME_UTIL_NOT_FOUND)
         self.assertIn(f"\n{PLUME_UTIL_MISSING}\n", self.assert_reruns([], self.BUILD))
-        rerun_failed_ci.head_status.cache_clear()
         self.server.urls[PLUME_UTIL_METADATA] = ""
         self.assert_reruns([self.RETRY], self.BUILD)
 
@@ -11133,8 +11124,6 @@ class LastSuccessTest(RerunTestCase):
 
     def test_cached_run_completed(self) -> None:
         """A cached run that has completed since it was read is not still running."""
-        rerun_failed_ci.gha_earlier_branch_runs.cache_clear()
-        rerun_failed_ci.gha_finished_run_jobs.cache_clear()
         self.serve([(2, "skipped"), (1, "success")])
         runs = self.server.gh[EARLIER_RUNS]["workflow_runs"]
         runs[0]["status"] = "in_progress"
@@ -11534,7 +11523,6 @@ class ClonedRerunTest(RerunTestCase):
         self.serve([])
         self.server.gha_job(101, PLUME_UTIL_NOT_FOUND)
         self.assertIn(f"\n{PLUME_UTIL_MISSING}\n", self.assert_reruns([], self.URL))
-        rerun_failed_ci.head_status.cache_clear()
         self.server.urls[PLUME_UTIL_METADATA] = ""
         output = self.assert_reruns(["gh run rerun --repo org/repo --failed 100"], self.URL)
         self.assertIn(f"{PLUME_UTIL_METADATA} exists now.", output)
