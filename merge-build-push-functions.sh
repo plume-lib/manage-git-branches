@@ -1303,7 +1303,8 @@ duration_text() {
 ## `resolve_merge_conflicts` resolves them, asking RESOLVER, if it is given
 ## and not empty, about any that `git rerere` did not resolve.  A merge
 ## without conflicts whose commit a pre-merge-commit hook rejected is
-## committed as `commit_rejected_merge` describes.  If the build
+## committed as `commit_rejected_merge` describes.  Warns about each block of
+## text that a merge duplicated (see `warn_duplicated_blocks`).  If the build
 ## fails,
 ## `fix_failed_build` asks RESOLVER, if it is given and not empty, to fix
 ## it, but only if a merge on the current branch might have broken the
@@ -1424,6 +1425,8 @@ merge_build_push() {
       return 1
     fi
   fi
+  # Warn before the build, whose failure might be due to the duplicate.
+  warn_duplicated_blocks "${merge_old_head}"
 
   if [ "${merge_builds}" -eq 1 ]; then
     merge_build_push_step='building'
@@ -1481,6 +1484,10 @@ merge_build_push() {
       fi
       if [ -n "${merged_landed_prs}" ]; then
         merge_did="Before merging commit $1, the script merged into branch ${merge_fix_branch} the final version of each of the pull requests ${merged_landed_prs}, each followed by the commit that landed it; either kind of merge might have broken the build.  ${merge_did}"
+      fi
+      # shellcheck disable=SC2154 # set by `warn_duplicated_blocks`, in merge-functions.sh
+      if [ -n "${duplicated_blocks_note}" ]; then
+        merge_did="${merge_did}  ${duplicated_blocks_note}"
       fi
       # `fix_failed_build` runs at the top level of the working tree, where
       # the agent's session, and the command that continues it, start.

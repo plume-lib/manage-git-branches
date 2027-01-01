@@ -252,6 +252,13 @@
 # that merge fewer conflicts; `merge_landed_pr_heads` in
 # merge-build-push-functions.sh says how.
 #
+# A merge can go wrong without a conflict:  if TO_DIR's branch contains the
+# commits of a pull request, and FROM_DIR's branch contains the commit that
+# squash-merged them, then git can keep both copies of a block of text that
+# the pull request added.  This script warns about each block of 10 or more
+# lines that a merge duplicated; `warn_duplicated_blocks` in merge-functions.sh
+# says how it finds them.
+#
 # When the merge of FROM_DIR's branch into TO_DIR has conflicts that
 # `git rerere` or an AI agent (see below) resolves, this script checks the
 # resolution; `resolve_merge_conflicts` in merge-conflict-functions.sh

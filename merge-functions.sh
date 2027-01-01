@@ -1111,6 +1111,107 @@ commit_staged_again() {
   review_unstaged_changes "${commit_again_hook}" "are not committed"
 }
 
+## The least number of consecutive non-blank lines that
+## `duplicated_blocks_in` considers a block.
+duplicated_block_min_lines=10
+
+## Usage: duplicated_blocks_in MERGE PATHNAME
+## Reads PATHNAME, which is relative to the top level of the working tree, in
+## MERGE, a merge commit, and in its first two parents.  Prints the line
+## numbers, in MERGE, of each block of text that occurs at least twice in
+## MERGE and more often there than in either parent, such as
+## "lines 447-667, lines 668-888".  Prints nothing if there is no such block.
+## A block is at least ${duplicated_block_min_lines} consecutive lines, not
+## counting blank lines.  Occurrences that overlap count as one.
+duplicated_blocks_in() {
+  for dbi_commit in "$1^1" "$1^2" "$1"; do
+    git cat-file blob "${dbi_commit}:$2" 2> /dev/null || return 0
+    # End the last line, if the file does not, and then end the file.
+    printf '\n\001\n'
+  done | LC_ALL=C awk -v size="${duplicated_block_min_lines}" '
+    BEGIN { part = 1 }
+    $0 == "\001" {
+      for (i = 1; i + size - 1 <= n; i++) {
+        key = text[i]
+        for (j = i + 1; j < i + size; j++) { key = key "\n" text[j] }
+        if (part == 3) { keys[i] = key }
+        if (!((part, key) in next_start) || i >= next_start[part, key]) {
+          count[part, key]++
+          next_start[part, key] = i + size
+        }
+      }
+      if (part < 3) { n = 0; line = 0 }
+      part++
+      next
+    }
+    { line++ }
+    /[^ \t\r]/ { n++; text[n] = $0; number[n] = line }
+    END {
+      for (i = 1; i + size - 1 <= n; i++) {
+        key = keys[i]
+        merged = count[3, key]
+        if (merged < 2 || merged <= count[1, key] || merged <= count[2, key]) { continue }
+        # Extend the block while the next window of lines is duplicated too.
+        for (j = i + 1; j + size - 1 <= n; j++) {
+          key = keys[j]
+          merged = count[3, key]
+          if (merged < 2 || merged <= count[1, key] || merged <= count[2, key]) { break }
+        }
+        printf "%slines %d-%d", separator, number[i], number[j + size - 2]
+        separator = ", "
+        i = j
+      }
+      if (separator != "") { print "" }
+    }'
+}
+
+## Usage: warn_duplicated_blocks COMMIT
+## Examines each merge commit that the current branch gained, on its
+## first-parent chain, since COMMIT, such as the value of HEAD before a merge.
+## Prints a warning for each text file in which such a merge duplicated a block
+## of text (see `duplicated_blocks_in`), and appends the warning to the summary
+## (see `append_summary`).  Git merges a file without a conflict but
+## duplicates a block when each side added the block at a different place, as
+## when one side contains a squashed copy of the commits that the other side
+## contains.  Sets ${duplicated_blocks_note} to the warnings, separated by two
+## spaces, or to the empty string if there are none.  Examines only the files
+## that differ from both parents, because in any other file, the merge has the
+## text of one parent.  A failure to read a commit or a file is not an error.
+warn_duplicated_blocks() {
+  duplicated_blocks_note=''
+  # Each iteration removes the first line from ${wdb_rest}, whose lines are
+  # "MERGE PATHNAME".
+  wdb_rest="$(git rev-list --first-parent --merges --reverse "$1..HEAD" 2> /dev/null \
+    | while read -r wdb_merge; do
+      # Each line of `--numstat` is "ADDED<tab>DELETED<tab>PATHNAME", where
+      # ADDED is "-" for a binary file, and PATHNAME is quoted if it contains
+      # a special character.
+      for wdb_parent in 1 2; do
+        git -c core.quotePath=false diff --no-ext-diff --no-renames --diff-filter=M --numstat \
+          "${wdb_merge}^${wdb_parent}" "${wdb_merge}"
+      done 2> /dev/null | awk -F '\t' -v merge="${wdb_merge}" '
+        $1 != "-" && $3 !~ /^"/ && ++seen[$3] == 2 { print merge " " $3 }'
+    done)"
+  while [ -n "${wdb_rest}" ]; do
+    wdb_line="${wdb_rest%%
+*}"
+    case "${wdb_rest}" in
+      *'
+'*) wdb_rest="${wdb_rest#*
+}" ;;
+      *) wdb_rest='' ;;
+    esac
+    wdb_merge="${wdb_line%% *}"
+    wdb_file="${wdb_line#* }"
+    wdb_blocks="$(duplicated_blocks_in "${wdb_merge}" "${wdb_file}")"
+    if [ -z "${wdb_blocks}" ]; then continue; fi
+    wdb_warning="merge commit $(git rev-parse --short "${wdb_merge}") has more copies of some text in file ${wdb_file} than either of its parents has (${wdb_blocks}); if each side of the merge added the text, as when one side squash-merged commits that the other side contains, delete the extra copy"
+    echo "${SCRIPT_NAME}: warning: in $(pwd), ${wdb_warning}" >&2
+    append_summary "in $(pwd): ${wdb_warning}"
+    duplicated_blocks_note="${duplicated_blocks_note}${duplicated_blocks_note:+  }Warning:  ${wdb_warning}."
+  done
+}
+
 ## Usage: commit_rejected_merge MESSAGE
 ## Commits, with the message MESSAGE, the merge without conflicts that is in
 ## progress in the current directory, the top level of a working tree, after
