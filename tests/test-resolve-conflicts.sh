@@ -296,9 +296,31 @@ expected="$(printf '%s\n' \
   '    its first directory could not be pulled' \
   '* no such first (failed)' \
   '    failed to pull no such first, while checking no such first' \
-  'resolve-conflicts: 0 of 2 dependency chains failed, and 2 were skipped; first directories that could not be pulled: 1')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 8)" != "${expected}" ]; then
+  'resolve-conflicts: 0 of 2 dependency chains failed, and 2 chains were skipped; first directories that could not be pulled: 1' \
+  '    skipped because the first directory could not be pulled: 2')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9)" != "${expected}" ]; then
   fail "unpulled: wrong summary: ${resolve_output}"
+fi
+
+## When chains are skipped for different reasons, the summary ends with the
+## count for each reason.  The first 2 chains start with a directory that
+## cannot be pulled, and the third starts with a directory that the first
+## chain would have pushed into.
+setup_case skip-reasons
+STUB_CHAINS="$(printf '%s\n' \
+  "$(printf 'no such first\tmyrepo-branch-feature')" \
+  "$(printf 'no such first\tother dir')" \
+  "$(printf 'myrepo-branch-feature\tmyrepo-branch-main')")"
+resolve_conflicts
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "skip-reasons: resolve-conflicts succeeded: ${resolve_output}"
+fi
+expected="$(printf '%s\n' \
+  'resolve-conflicts: 0 of 3 dependency chains failed, and 3 chains were skipped; first directories that could not be pulled: 1' \
+  '    skipped because an earlier chain did not update the first directory: 1' \
+  '    skipped because the first directory could not be pulled: 2')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 3)" != "${expected}" ]; then
+  fail "skip-reasons: wrong counts: ${resolve_output}"
 fi
 
 ## A chain is skipped if a chain that failed or was skipped would have pushed
@@ -323,8 +345,9 @@ expected="$(printf '%s\n' \
   '    its first directory, other dir, was not updated (an earlier chain failed to push myrepo-branch-main into no such dir, while checking the directories)' \
   '* myrepo-branch-main no such dir (failed)' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
-  'resolve-conflicts: 1 of 4 dependency chains failed, and 2 were skipped')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 8)" != "${expected}" ]; then
+  'resolve-conflicts: 1 of 4 dependency chains failed, and 2 chains were skipped' \
+  '    skipped because an earlier chain did not update the first directory: 2')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9)" != "${expected}" ]; then
   fail "skipped: wrong summary: ${resolve_output}"
 fi
 expected="$(printf '%s\n' one two-feature two-main three)"
@@ -368,8 +391,9 @@ expected="$(printf '%s\n' \
   '    the build of myrepo-branch-feature already failed at its current commit, although no merge broke it' \
   '* myrepo-branch-main myrepo-branch-feature (failed)' \
   '    failed to push myrepo-branch-main into myrepo-branch-feature, while building' \
-  'resolve-conflicts: 1 of 2 dependency chains failed, and 1 were skipped')"
-if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6 | grep -v '^    in ')" != "${expected}" ]; then
+  'resolve-conflicts: 1 of 2 dependency chains failed, and 1 chain was skipped' \
+  '    skipped because the build of a later directory had already failed: 1')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 7 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
 fi
 
@@ -451,7 +475,8 @@ expected="$(printf '%s\n' \
   '* myrepo-branch-main myrepo-branch-feature (failed)' \
   "    ${unready_line}" \
   '    failed to push myrepo-branch-main into myrepo-branch-feature, while merging' \
-  'resolve-conflicts: 1 of 2 dependency chains failed, and 1 were skipped' \
+  'resolve-conflicts: 1 of 2 dependency chains failed, and 1 chain was skipped' \
+  '    skipped because the AI agent is not ready to run: 1' \
   "resolve-conflicts: ${unready_line}")"
 if [ "$(printf '%s\n' "${resolve_output}" | sed -n -e '/^\* myrepo-branch-main myrepo-branch-other (skipped)$/,$p' \
   | grep -v -e '^    The merge of ')" != "${expected}" ]; then
@@ -584,8 +609,9 @@ else
     '    These chains stopped there:' \
     '      myrepo-branch-main myrepo-branch-feature myrepo-branch-other myrepo-branch-part' \
     '      myrepo-branch-other myrepo-branch-feature' \
-    'resolve-conflicts: 2 of 3 dependency chains stopped at a directory that another script or an AI agent is working in, and 1 were skipped')"
-  if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9)" != "${expected}" ]; then
+    'resolve-conflicts: 2 of 3 dependency chains stopped at a directory that another script or an AI agent is working in, and 1 chain was skipped' \
+    '    skipped because an earlier chain did not update the first directory: 1')"
+  if [ "$(printf '%s\n' "${resolve_output}" | tail -n 10)" != "${expected}" ]; then
     fail "agent: wrong summary: ${resolve_output}"
   fi
   expected="$(printf '%s\n' one two-feature two-main three)"

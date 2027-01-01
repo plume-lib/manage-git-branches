@@ -61,8 +61,8 @@
 # `git-push-to --summary` wrote for it or why it was skipped; then each busy
 # directory, with the script that holds its lock, or with the merge's
 # conflicted files and the agents, and the chains that stopped there; then
-# the chains and pulls that failed, just above the count of failed chains,
-# as in
+# the chains and pulls that failed; then the count of failed chains; and then
+# the count of skipped chains for each reason, as in
 #   * myrepo-branch-part2 myrepo-branch-part3 (skipped)
 #       its first directory, myrepo-branch-part2, was not updated (an earlier chain failed to push myrepo-branch-feature into myrepo-branch-part2, while building)
 #   * myrepo-branch-other (an AI agent is working on its merge in progress)
@@ -76,6 +76,9 @@
 #   * myrepo-branch-main myrepo-branch-feature myrepo-branch-part2 (failed)
 #       in /home/me/myrepo-branch-feature: claude also changed: README.md
 #       failed to push myrepo-branch-feature into myrepo-branch-part2, while building
+#   resolve-conflicts: 1 of 7 dependency chains failed, 2 stopped at a directory that another script or an AI agent is working in, and 3 chains were skipped
+#       skipped because an earlier chain did not update the first directory: 2
+#       skipped because the build of a later directory had already failed: 1
 # The diagnostics above the summary give the details.
 
 script_path="$0"
@@ -432,6 +435,16 @@ print_summary() {
   printf '%s' "${failed_summary}" >&2
 }
 
+## Usage: print_skip_count COUNT REASON
+## Prints, as a diagnostic, a line that says that COUNT chains were skipped
+## because of REASON, a clause such as "the first directory could not be
+## pulled".  Prints nothing if COUNT is 0.
+print_skip_count() {
+  if [ "$1" -ne 0 ]; then
+    echo "    skipped because $2: $1" >&2
+  fi
+}
+
 round=1
 while :; do
   old_snapshot="$(cksum 2> /dev/null < "${snapshot}")"
@@ -476,7 +489,16 @@ while :; do
   fi
 
   num_failed=0
-  num_skipped=0
+  # The number of chains that were skipped for each reason.  Each skipped
+  # chain is counted once, for the first of these reasons that applies:
+  #  * the AI agent is not ready to run (see ${agent_unready}),
+  #  * the chain's first directory is in ${stale_dirs},
+  #  * the chain's first directory is in ${unpulled_dirs}, or
+  #  * another directory of the chain is in ${broken_dirs}.
+  num_skipped_unready=0
+  num_skipped_stale=0
+  num_skipped_unpulled=0
+  num_skipped_broken=0
   num_unpulled=0
   # The chains that contain a busy directory (see `first_busy_dir`), and so
   # stopped before that directory.  A chain whose
@@ -521,6 +543,7 @@ while :; do
     if [ -n "${agent_unready}" ]; then
       skip_reason="an earlier run of git-push-to found that ${agent_unready%%,*} is not ready to run, and that a request made soon would fail too"
       skip_cause="${skip_reason}"
+      num_skipped_unready=$((num_skipped_unready + 1))
     else
       # A chain that stopped at a busy directory marked it stale, so this test
       # precedes the test for a stale first directory.
@@ -534,6 +557,7 @@ while :; do
           *"${newline}$1${tab}"*)
             skip_cause="$(stale_cause "$1")"
             skip_reason="its first directory, $1, was not updated (${skip_cause})"
+            num_skipped_stale=$((num_skipped_stale + 1))
             ;;
         esac
       fi
@@ -559,6 +583,7 @@ while :; do
         *"${newline}$1${newline}"*)
           skip_reason='its first directory could not be pulled'
           skip_cause="$1 could not be pulled"
+          num_skipped_unpulled=$((num_skipped_unpulled + 1))
           ;;
       esac
     fi
@@ -570,6 +595,7 @@ while :; do
           *"${newline}${dir}${newline}"*)
             skip_reason="the build of ${dir} already failed at its current commit, although no merge broke it"
             skip_cause="${skip_reason}"
+            num_skipped_broken=$((num_skipped_broken + 1))
             break
             ;;
         esac
@@ -582,7 +608,6 @@ while :; do
         num_stopped=$((num_stopped + 1))
         busy_dir_chains="${busy_dir_chains}$1${tab}$*${newline}"
       else
-        num_skipped=$((num_skipped + 1))
         summary="${summary}* $* (skipped)${newline}    ${skip_reason}${newline}"
       fi
       shift
@@ -661,13 +686,20 @@ while :; do
         message="${message}, ${num_stopped} ${stopped_message}"
       fi
     fi
-    if [ "${num_skipped}" -ne 0 ]; then
-      message="${message}, and ${num_skipped} were skipped"
+    num_skipped=$((num_skipped_unready + num_skipped_stale + num_skipped_unpulled + num_skipped_broken))
+    if [ "${num_skipped}" -eq 1 ]; then
+      message="${message}, and 1 chain was skipped"
+    elif [ "${num_skipped}" -ne 0 ]; then
+      message="${message}, and ${num_skipped} chains were skipped"
     fi
     if [ "${num_unpulled}" -ne 0 ]; then
       message="${message}; first directories that could not be pulled: ${num_unpulled}"
     fi
     echo "${SCRIPT_NAME}: ${message}" >&2
+    print_skip_count "${num_skipped_stale}" 'an earlier chain did not update the first directory'
+    print_skip_count "${num_skipped_unpulled}" 'the first directory could not be pulled'
+    print_skip_count "${num_skipped_broken}" 'the build of a later directory had already failed'
+    print_skip_count "${num_skipped_unready}" 'the AI agent is not ready to run'
     if [ -n "${agent_unready}" ]; then
       echo "${SCRIPT_NAME}: ${agent_unready}" >&2
     fi
