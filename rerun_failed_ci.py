@@ -870,6 +870,25 @@ the merge, rather than either parent's changes alone, likely caused the failure"
 There is no such line if the job succeeded at no parent.  This command does not print
 such a line for an Azure Pipelines or CircleCI job.
 
+When a job fails after a branch merges another branch, such as the default branch, a reader
+might suspect the merge, even if the job already failed before the merge.  So, for a GitHub
+Actions job that did not fail transiently, this command prints a line such as "    the job
+failed the same way at commit a502fb4dd, before merge commit 2eee482c8, so that merge likely
+did not cause the failure" if the job's latest result from before the merge is a failure
+with the same specific cause, ignoring line numbers, and the job has not succeeded on the
+branch since then.  The merge is the latest one that git, in the repository of the current
+directory, finds by following first parents from the run's head commit.  The earlier results
+are those of the runs that the "    last succeeded" line searches.  If the earlier job's run
+was for a "pull_request" event, the job tested a merge of the head into a base commit, which
+can contain commits that the later merge also brought in, and one of those commits might
+have caused both failures.  So, if the branch did not contain that base commit before the
+later merge, the line is instead such as "    the job failed the same way at commit
+a502fb4dd, tested merged into daa011ad8, before merge commit 2eee482c8, so the commits after
+daa011ad8 that the merge brought in likely did not cause the failure".  The line omits the
+text that starts at ", so" if the merge brought in no commit after the base commit, or if
+the base commit is unknown, as when the earlier job's log does not name it.  This command
+does not print such a line for an Azure Pipelines or CircleCI job.
+
 A GitHub Actions run for a "pull_request" event tests a merge of the pull request's head
 into its base branch, but the line that names the run names only the head.  So the merge
 can contain a commit of the base branch that the head lacks, such as one that changes a
@@ -7774,6 +7793,7 @@ class Rerunner:
         merge_parents: Callable[[], str | None] | None = None,
         compare_default_branch: Callable[[ReportedFailure], list[str]] | None = None,
         succeeded: Iterable[str] = (),
+        failed_before_merge: Callable[[ReportedFailure], str | None] | None = None,
     ) -> None:
         """Print that the given job did not fail transiently, and record it.
 
@@ -7800,9 +7820,14 @@ class Rerunner:
         tested commit 8a51f5a23 is a merge; the job has no result at its first parent
         5045bb8e4 and succeeded at its merged parent 4a27e3efb".  If `merge_parents`
         raises one of request_util.REQUEST_ERRORS, the line is instead "    cannot read the
-        runs of the merge's parents: " and the failure.  Each line that
-        `compare_default_branch` returns follows, after "    ", as in "    on master, the
-        latest systemTest_jdk25 failed the same way (commit 6acf662bd, 2026-12-19)".  If
+        runs of the merge's parents: " and the failure.  If `failed_before_merge` returns a
+        line, it follows, after "    ", as in "    the job failed the same way at commit
+        a502fb4dd, before merge commit 2eee482c8, so that merge likely did not cause the
+        failure".  If `failed_before_merge` raises one of request_util.REQUEST_ERRORS, the
+        line is instead "    cannot read the runs from before the merge: " and the failure.
+        Each line that `compare_default_branch` returns follows, after "    ", as in "    on
+        master, the latest systemTest_jdk25 failed the same way (commit 6acf662bd,
+        2026-12-19)".  If
         `compare_default_branch` raises one of request_util.REQUEST_ERRORS, the line is
         instead "    cannot read the job's results on the default branch: " and the failure.
 
@@ -7867,6 +7892,11 @@ class Rerunner:
                 service is not supported.
             succeeded: the names of the jobs of the given job's build, workflow, or workflow
                 run that succeeded, such as ["misc", "nonSystemTest_jdk25"].
+            failed_before_merge: a function that returns the line that says that a job of
+                the same name failed in the same way as its argument, the failure of the
+                given job, before the branch's latest merge, as
+                gha_failed_before_merge_line returns it, or None for no line; or None if
+                the CI service is not supported.
         """
         if get_merged_base is not None:
             # This procedure and several procedures that it calls can call it.
@@ -7932,9 +7962,16 @@ class Rerunner:
                 line = f"cannot read the runs of the merge's parents: {request_util.failure(e)}"
             if line is not None:
                 print(f"    {line}")
+        failure = ReportedFailure.from_examination(self.header, timed_out, examination)
+        if failed_before_merge is not None:
+            try:
+                line = failed_before_merge(failure)
+            except request_util.REQUEST_ERRORS as e:
+                line = f"cannot read the runs from before the merge: {request_util.failure(e)}"
+            if line is not None:
+                print(f"    {line}")
         fails_on_default_branch = False
         if compare_default_branch is not None:
-            failure = ReportedFailure.from_examination(self.header, timed_out, examination)
             try:
                 lines = compare_default_branch(failure)
             except request_util.REQUEST_ERRORS as e:
@@ -9339,6 +9376,9 @@ class Rerunner:
                             get_merged_base,
                         ),
                         [j["name"] for j in latest_jobs if j["conclusion"] == "success"],
+                        functools.partial(
+                            gha_failed_before_merge_line, repo, run_json, job["name"]
+                        ),
                     )
                     record_job_failed_steps()
                     if self.stopped:
@@ -12026,28 +12066,54 @@ def gha_branch_job_results(
         for j in gha_finished_run_jobs(repo, run["id"]):
             if j["name"] != job:
                 continue
-            outcome = None
-            if j.get("conclusion") == "success":
-                outcome = "succeeded"
-            elif j.get("conclusion") in {*GITHUB_FAILED, GITHUB_CANCELLED}:
-                try:
-                    annotations = gha_failure_annotations(repo, j["id"])
-                except request_util.REQUEST_ERRORS:
-                    annotations = None
-                # As in gha_rerun_failed, GitHub reports a job that ran longer than its time
-                # limit as timed out, or as cancelled with an annotation that says so.
-                timed_out = j["conclusion"] == "timed_out" or (
-                    j["conclusion"] == GITHUB_CANCELLED
-                    and any(JOB_TIMEOUT_RE.search(a) for a in annotations or [])
-                )
-                if j["conclusion"] == GITHUB_CANCELLED and not timed_out:
-                    continue
-                log = gha_job_log(gha_log_failed(repo, run["id"], j["id"]).text, annotations)
-                outcome = failure.compared_outcome(log.text, timed_out=timed_out)
-                if outcome is not None and not (log.read or timed_out):
-                    outcome = "failed"
+            outcome = gha_compared_outcome(repo, run["id"], j, failure)
             if outcome is not None:
                 yield BranchJobResult(outcome, run.get("head_sha", ""), run.get("created_at", ""))
+
+
+def gha_compared_outcome(
+    repo: str, run: int, job: dict[str, Any], failure: ReportedFailure
+) -> str | None:
+    """Return how `job` ended, compared to `failure`, the failure of a job of another run.
+
+    If `gh` cannot read the log of `job`, this does not raise an exception.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run: the id of a workflow run of the repository, as for gha_jobs.
+        job: a job of the run, as a dict parsed from the GitHub API's JSON, with keys such
+            as "id" and "conclusion".
+        failure: how a job of another run failed.
+
+    Returns:
+        "succeeded"; or "failed" if the log of `job` cannot be read and the job did not run
+        longer than its time limit; or the text that ReportedFailure.compared_outcome
+        returns, such as FAILED_THE_SAME_WAY; or None if `job` failed transiently or neither
+        succeeded nor failed.  A job that GitHub cancelled because it ran longer than its
+        time limit failed; every other cancelled job, including one whose annotations cannot
+        be read, neither succeeded nor failed.
+    """
+    conclusion = job.get("conclusion")
+    if conclusion == "success":
+        return "succeeded"
+    if conclusion not in {*GITHUB_FAILED, GITHUB_CANCELLED}:
+        return None
+    try:
+        annotations = gha_failure_annotations(repo, job["id"])
+    except request_util.REQUEST_ERRORS:
+        annotations = None
+    # As in gha_rerun_failed, GitHub reports a job that ran longer than its time limit as
+    # timed out, or as cancelled with an annotation that says so.
+    timed_out = conclusion == "timed_out" or (
+        conclusion == GITHUB_CANCELLED and any(JOB_TIMEOUT_RE.search(a) for a in annotations or [])
+    )
+    if conclusion == GITHUB_CANCELLED and not timed_out:
+        return None
+    log = gha_job_log(gha_log_failed(repo, run, job["id"]).text, annotations)
+    outcome = failure.compared_outcome(log.text, timed_out=timed_out)
+    if outcome is not None and not (log.read or timed_out):
+        return "failed"
+    return outcome
 
 
 @functools.cache
@@ -12585,6 +12651,133 @@ def gha_merge_parents_line(repo: str, run_json: dict[str, Any], job: str) -> str
             ", so the merge, rather than either parent's changes alone, likely caused the failure"
         )
     return line
+
+
+def gha_failed_before_merge_line(
+    repo: str, run_json: dict[str, Any], job: str, failure: ReportedFailure
+) -> str | None:
+    """Return the line that says that `job` failed the same way before the branch's latest merge.
+
+    The merge is the latest one that git, in the repository of the current directory, finds
+    by following first parents from the head commit of `run_json`.  This searches the runs
+    that gha_earlier_branch_runs returns for the workflow and the head branch of `run_json`,
+    latest first, until a job named `job` succeeded, or until one that did not fail
+    transiently failed at a commit from before the merge (an ancestor of the merge's first
+    parent).  In the latter case, this also searches the earlier runs of that commit, such as
+    a "push" run when the failed job's run is for "pull_request", for a job named `job` that
+    succeeded.  In a run that has not completed, this searches only for a success.  If `gh`
+    fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        repo: a repository's GitHub slug, such as "ORG/REPO".
+        run_json: a workflow run of the repository, as for Rerunner.gha_cancellation.
+        job: the name of a job of the run, such as "build".
+        failure: how the job failed in the run.
+
+    Returns:
+        "the job failed the same way at commit COMMIT, before merge commit MERGE", followed
+        by the text that merge_absolved_text returns, where COMMIT and MERGE are each the
+        first SHORT_SHA_LENGTH hexadecimal digits of a hash, if the search found no success
+        and ended at a job whose outcome, as gha_compared_outcome returns it, is
+        FAILED_THE_SAME_WAY.  If that job tested a merge of COMMIT into a base commit BASE
+        that the merge's first parent does not contain, then ", tested merged into BASE,"
+        follows COMMIT.  None if the search ended otherwise, if the run has no head branch or
+        does not identify its head commit or its head repository, or if git finds no merge.
+    """
+    commit = run_json.get("head_sha")
+    branch = run_json.get("head_branch")
+    head_repo = (run_json.get("head_repository") or {}).get("full_name")
+    if not branch or not head_repo or not commit or not COMMIT_HASH_RE.fullmatch(commit):
+        return None
+    hashes = git_output(
+        [
+            *("log", "-1", "--no-show-signature", "--first-parent", "--merges"),
+            *("--format=%H %P", commit),
+        ]
+    )
+    if not hashes:
+        return None
+    merge, first_parent, *merged_parents = hashes.split()
+    # The latest run from before the merge in which the job failed the same way, and the id
+    # of its job.
+    failed: tuple[dict[str, Any], int] | None = None
+    for r in gha_earlier_branch_runs(
+        repo, run_json["workflow_id"], branch, head_repo, run_json["created_at"], commit
+    ):
+        if failed is not None and r["head_sha"] != failed[0]["head_sha"]:
+            continue
+        # The cached run might have completed since gha_earlier_branch_runs read it.
+        finished = r["status"] == "completed" or gha_run(repo, r["id"])["status"] == "completed"
+        # gha_finished_run_jobs caches the jobs, so it is only for a run that has finished.
+        run_jobs = (
+            gha_finished_run_jobs(repo, r["id"]) if finished else gha_jobs(repo, r["id"], "latest")
+        )
+        jobs = [j for j in run_jobs if j["name"] == job]
+        if any(j.get("conclusion") == "success" for j in jobs):
+            return None
+        # Test the ancestor first, because gha_compared_outcome reads the job's log.
+        if (
+            failed is not None
+            or not finished
+            or git_is_ancestor(r["head_sha"], first_parent) is not True
+        ):
+            continue
+        for j in jobs:
+            outcome = gha_compared_outcome(repo, r["id"], j, failure)
+            if outcome == FAILED_THE_SAME_WAY:
+                failed = (r, j["id"])
+                break
+            if outcome is not None:
+                return None
+    if failed is None:
+        return None
+    failed_run, failed_job = failed
+    failed_commit = failed_run["head_sha"]
+    tested = f"commit {failed_commit[:SHORT_SHA_LENGTH]}"
+    if failed_run.get("event") in GITHUB_EVENTS_BUILDING_HEAD:
+        # The job tested nothing that the merge brought in.
+        base = first_parent
+    else:
+        base = gha_merged_base(repo, failed_job, failed_commit)
+        if base is not None and git_is_ancestor(base, first_parent) is not True:
+            tested += f", tested merged into {base[:SHORT_SHA_LENGTH]}"
+    return (
+        f"the job {FAILED_THE_SAME_WAY} at {tested}, before merge commit"
+        f" {merge[:SHORT_SHA_LENGTH]}{merge_absolved_text(base, first_parent, merged_parents)}"
+    )
+
+
+def merge_absolved_text(base: str | None, first_parent: str, merged_parents: list[str]) -> str:
+    """Return the text that says which commits of a merge likely did not cause a failure.
+
+    The failure also occurred before the merge, in a job that tested a merge of some
+    ancestor of `first_parent` into `base`.  If `base` contains a commit that the later
+    merge brought in, then that commit might have caused both failures.  git runs in the
+    repository of the current directory, as for git_is_ancestor.
+
+    Args:
+        base: the full hash of a commit, such as "95251ff41f...", or None if it is unknown.
+        first_parent: the full hash of the first parent of the later merge.
+        merged_parents: the full hash of each other parent of the later merge.
+
+    Returns:
+        ", so that merge likely did not cause the failure" if `first_parent` contains
+        `base`.  Otherwise, ", so the commits after BASE that the merge brought in likely did
+        not cause the failure", where BASE is the first SHORT_SHA_LENGTH hexadecimal digits
+        of `base`, if a commit in `merged_parents` is a descendant of `base` other than
+        `base` itself.  Otherwise, including when `base` is None or git cannot tell, the
+        empty string.
+    """
+    if base is None:
+        return ""
+    if git_is_ancestor(base, first_parent):
+        return ", so that merge likely did not cause the failure"
+    if any(parent != base and git_is_ancestor(base, parent) for parent in merged_parents):
+        return (
+            f", so the commits after {base[:SHORT_SHA_LENGTH]} that the merge brought in likely"
+            " did not cause the failure"
+        )
+    return ""
 
 
 ###########################################################################
