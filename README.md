@@ -863,6 +863,15 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
+  If a GitHub Actions job failed the same way before the latest merge into
+  the branch, and has not succeeded on the branch since then, a line says so,
+  as in "    the job failed the same way at commit a502fb4dd, before merge
+  commit 2eee482c8, so that merge likely did not cause the failure".  If the
+  earlier job tested a merge of its commit into a base commit that the branch
+  did not yet contain, the line absolves only the later commits, as in
+  "    the job failed the same way at commit a502fb4dd, tested merged into
+  daa011ad8, before merge commit 2eee482c8, so the commits after daa011ad8
+  that the merge brought in likely did not cause the failure".
   If a GitHub Actions run for a "pull_request" event tested a merge of the
   pull request's head into a base commit that the head does not contain, a
   line names both commits, as in "    the job tested a merge of 6e832058b

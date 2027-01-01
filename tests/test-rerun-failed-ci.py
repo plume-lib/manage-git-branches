@@ -7816,6 +7816,300 @@ class TestedMergeLineTest(unittest.TestCase):
         self.assertIsNone(rerun_failed_ci.tested_merge_line(self.repo.later, self.repo.root))
 
 
+class GhaFailedBeforeMergeLineTest(unittest.TestCase):
+    """Tests for gha_failed_before_merge_line."""
+
+    ERROR = "src/A.java:12: error: cannot find symbol"
+
+    def setUp(self) -> None:
+        """Create a BlameRepository that has a merge and a commit after the merge."""
+        self.repo = BlameRepository(self)
+        self.base = self.repo.commit_on_root("Base.java", "b1\n", "Add Base")
+        self.other = self.repo.commit_on(self.base, "Top.java", "t1 changed\n", "Change Top")
+        self.repo.git("-C", str(self.repo.directory), "merge", "-q", "--no-edit", self.other)
+        self.merge = self.repo.git("-C", str(self.repo.directory), "rev-parse", "HEAD").strip()
+        (self.repo.directory / "src" / "C.java").write_text("c1\n")
+        self.after = self.repo.commit("Add C")
+
+    def line(
+        self,
+        commit: str,
+        runs: list[tuple[str, str, str]],
+        event: str = "pull_request",
+        statuses: dict[int, str] | None = None,
+        bases: dict[int, str | None] | None = None,
+    ) -> str | None:
+        """Return what gha_failed_before_merge_line returns for a run of `commit`.
+
+        Args:
+            commit: the head commit of the run, whose job build failed with ERROR.
+            runs: for each earlier run of the branch, latest first, its commit, the
+                conclusion of its job build, and the log of that job.
+            event: the event of the run.
+            statuses: for the index in `runs` of each run that had not completed when it was
+                cached, its current status.
+            bases: for the index in `runs` of each run for a "pull_request" event, the base
+                commit that its job build merged, or None if it is unknown.  Every other
+                run is for a "push" event.
+
+        Returns:
+            The line, or None.
+        """
+        statuses = statuses or {}
+        bases = bases or {}
+
+        def jobs(_repo: str, run: int, _which: str = "latest") -> list[dict[str, object]]:
+            """Return the jobs of an earlier run.
+
+            Args:
+                run: the index of the run in `runs`.
+
+            Returns:
+                The jobs, each a dict with keys "id", "name", and "conclusion".
+            """
+            return [
+                {"id": 50, "name": "lint", "conclusion": "success"},
+                {"id": run, "name": "build", "conclusion": runs[run][1]},
+            ]
+
+        run_json = {
+            "id": 100,
+            "head_sha": commit,
+            "head_branch": "feature",
+            "head_repository": {"full_name": "me/repo"},
+            "workflow_id": 7,
+            "created_at": "2026-12-31T00:00:00Z",
+            "event": event,
+        }
+        failure = rerun_failed_ci.ReportedFailure.from_examination(
+            "", False, rerun_failed_ci.examine_log(self.ERROR)
+        )
+        with (
+            mock.patch.object(
+                rerun_failed_ci,
+                "gha_earlier_branch_runs",
+                return_value=tuple(
+                    {
+                        "id": i,
+                        "status": "in_progress" if i in statuses else "completed",
+                        "head_sha": c,
+                        "event": "pull_request" if i in bases else "push",
+                    }
+                    for i, (c, _, _) in enumerate(runs)
+                ),
+            ),
+            mock.patch.object(
+                rerun_failed_ci, "gha_run", side_effect=lambda _repo, r: {"status": statuses[r]}
+            ),
+            mock.patch.object(rerun_failed_ci, "gha_finished_run_jobs", side_effect=jobs),
+            mock.patch.object(rerun_failed_ci, "gha_jobs", side_effect=jobs),
+            mock.patch.object(
+                rerun_failed_ci, "gha_merged_base", side_effect=lambda _repo, j, _head: bases[j]
+            ),
+            mock.patch.object(rerun_failed_ci, "gha_failure_annotations", return_value=[]),
+            mock.patch.object(
+                rerun_failed_ci,
+                "gha_log_failed",
+                side_effect=lambda _repo, r, _job: rerun_failed_ci.GhaLog(runs[r][2], None),
+            ),
+        ):
+            return rerun_failed_ci.gha_failed_before_merge_line(
+                "org/repo", run_json, "build", failure
+            )
+
+    def expected(self, commit: str) -> str:
+        """Return the line that says that the job failed the same way at `commit`.
+
+        Args:
+            commit: a commit from before the merge.
+
+        Returns:
+            The line.
+        """
+        return (
+            f"the job failed the same way at commit {commit[:9]}, before merge commit"
+            f" {self.merge[:9]}, so that merge likely did not cause the failure"
+        )
+
+    def test_failed_the_same_way(self) -> None:
+        """The line names the failed commit and the merge, whatever the event of the run."""
+        # The line number of the error differs.
+        log = self.ERROR.replace("12", "10")
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event):
+                self.assertEqual(
+                    self.line(self.merge, [(self.repo.later, "failure", log)], event),
+                    self.expected(self.repo.later),
+                )
+
+    def test_after_merge(self) -> None:
+        """A failure at the merge itself, or after it, does not end the search."""
+        self.assertEqual(
+            self.line(
+                self.after,
+                [(self.merge, "failure", self.ERROR), (self.repo.built, "failure", self.ERROR)],
+            ),
+            self.expected(self.repo.built),
+        )
+        self.assertIsNone(self.line(self.after, [(self.merge, "failure", self.ERROR)]))
+
+    def test_tested_merge(self) -> None:
+        """The line absolves only the commits that the earlier job did not test."""
+        later = self.repo.later
+        runs = [(later, "failure", self.ERROR)]
+        # The branch already contained the base commit that the earlier job merged.
+        self.assertEqual(
+            self.line(self.merge, runs, bases={0: self.repo.root}), self.expected(later)
+        )
+        # The merge brought in the base commit and a later commit.
+        merged = f"the job failed the same way at commit {later[:9]}, tested merged into"
+        before = f"before merge commit {self.merge[:9]}"
+        self.assertEqual(
+            self.line(self.merge, runs, bases={0: self.base}),
+            f"{merged} {self.base[:9]}, {before}, so the commits after {self.base[:9]} that the"
+            " merge brought in likely did not cause the failure",
+        )
+        # The earlier job tested every commit that the merge brought in.
+        self.assertEqual(
+            self.line(self.merge, runs, bases={0: self.other}),
+            f"{merged} {self.other[:9]}, {before}",
+        )
+        # The base commit is unknown.
+        self.assertEqual(
+            self.line(self.merge, runs, bases={0: None}),
+            f"the job failed the same way at commit {later[:9]}, {before}",
+        )
+
+    def test_success_in_unfinished_run(self) -> None:
+        """A success in a run that has not completed ends the search."""
+        runs = [(self.merge, "success", ""), (self.repo.later, "failure", self.ERROR)]
+        self.assertIsNone(self.line(self.after, runs, statuses={0: "in_progress"}))
+
+    def test_success_in_other_run_of_commit(self) -> None:
+        """There is no line if the job also succeeded at the commit at which it failed."""
+        later = self.repo.later
+        built = self.repo.built
+        failed = (later, "failure", self.ERROR)
+        self.assertIsNone(self.line(self.merge, [failed, (later, "success", "")]))
+        self.assertIsNone(
+            self.line(self.merge, [failed, (later, "success", "")], statuses={1: "in_progress"})
+        )
+        # A success at an earlier commit is irrelevant.
+        self.assertEqual(
+            self.line(self.merge, [failed, (built, "success", "")]), self.expected(later)
+        )
+
+    def test_duplicate_job_names(self) -> None:
+        """There is no line if a job of the same name succeeded in the run that failed."""
+        with (
+            mock.patch.object(
+                rerun_failed_ci,
+                "gha_earlier_branch_runs",
+                return_value=(
+                    {"id": 0, "status": "completed", "head_sha": self.repo.later, "event": "push"},
+                ),
+            ),
+            mock.patch.object(
+                rerun_failed_ci,
+                "gha_finished_run_jobs",
+                return_value=[
+                    {"id": 1, "name": "build", "conclusion": "failure"},
+                    {"id": 2, "name": "build", "conclusion": "success"},
+                ],
+            ),
+            mock.patch.object(
+                rerun_failed_ci,
+                "gha_compared_outcome",
+                return_value=rerun_failed_ci.FAILED_THE_SAME_WAY,
+            ),
+        ):
+            self.assertIsNone(
+                rerun_failed_ci.gha_failed_before_merge_line(
+                    "org/repo",
+                    {
+                        "head_sha": self.merge,
+                        "head_branch": "feature",
+                        "head_repository": {"full_name": "me/repo"},
+                        "workflow_id": 7,
+                        "created_at": "2026-12-31T00:00:00Z",
+                    },
+                    "build",
+                    rerun_failed_ci.ReportedFailure.from_examination(
+                        "", False, rerun_failed_ci.examine_log(self.ERROR)
+                    ),
+                )
+            )
+
+    def test_show_signature(self) -> None:
+        """The user's setting of log.showSignature does not affect the line."""
+        # Git runs this program, which fails, to verify the signature of the merge.
+        directory = str(self.repo.directory)
+        raw = self.repo.git("-C", directory, "cat-file", "commit", self.merge)
+        headers, message = raw.split("\n\n", 1)
+        signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n abcd\n -----END PGP SIGNATURE-----"
+        file = self.repo.directory / ".git" / "signed-commit"
+        file.write_text(f"{headers}\n{signature}\n\n{message}")
+        self.merge = self.repo.git(
+            "-C", directory, "hash-object", "-t", "commit", "-w", str(file)
+        ).strip()
+        program = self.repo.directory / ".git" / "fake-gpg"
+        program.write_text("#!/bin/sh\necho 'gpg: Signature made Thu' >&2\nexit 1\n")
+        program.chmod(0o755)
+        self.repo.git("-C", directory, "config", "gpg.program", str(program))
+        self.repo.git("-C", directory, "config", "log.showSignature", "true")
+        self.assertIn(
+            "gpg: Signature made",
+            self.repo.git("-C", directory, "log", "-1", "--format=%H", self.merge),
+        )
+        self.assertEqual(
+            self.line(self.merge, [(self.repo.later, "failure", self.ERROR)]),
+            self.expected(self.repo.later),
+        )
+
+    def test_merged_commit(self) -> None:
+        """A failure at a commit that the merge brought in does not absolve the merge."""
+        self.assertIsNone(self.line(self.merge, [(self.other, "failure", self.ERROR)]))
+
+    def test_inconclusive_runs(self) -> None:
+        """The search passes over a run that says nothing about the job's code."""
+        failed = (self.repo.built, "failure", self.ERROR)
+        later = self.repo.later
+        for conclusion in ("skipped", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                self.assertEqual(
+                    self.line(self.merge, [(later, conclusion, ""), failed]),
+                    self.expected(self.repo.built),
+                )
+        # A run that has not completed, and one that completed after it was cached.
+        runs = [(later, "failure", self.ERROR), failed]
+        self.assertEqual(
+            self.line(self.merge, runs, statuses={0: "in_progress"}),
+            self.expected(self.repo.built),
+        )
+        self.assertEqual(
+            self.line(self.merge, runs, statuses={0: "completed"}), self.expected(later)
+        )
+
+    def test_no_line(self) -> None:
+        """There is no line unless the latest result from before the merge is the same failure."""
+        later = self.repo.later
+        failed = (self.repo.built, "failure", self.ERROR)
+        self.assertIsNone(self.line(self.merge, []))
+        # The job succeeded since it failed.
+        self.assertIsNone(self.line(self.merge, [(later, "success", ""), failed]))
+        # The job succeeded at the merge, so a later commit caused the failure.
+        self.assertIsNone(self.line(self.after, [(self.merge, "success", ""), failed]))
+        # The job failed in a different way.
+        other = "src/A.java:12: error: ';' expected"
+        self.assertIsNone(self.line(self.merge, [(later, "failure", other), failed]))
+        # The log shows no specific cause.
+        self.assertIsNone(self.line(self.merge, [(later, "failure", "")]))
+        # The history has no merge.
+        self.assertIsNone(self.line(later, [failed]))
+        # A commit that the clone does not hold.
+        self.assertIsNone(self.line("1" * 40, [failed]))
+
+
 class GhaMergeParentsLineTest(unittest.TestCase):
     """Tests for gha_merge_parents_line, gha_commit_job_outcome, and gha_commit_runs."""
 
@@ -11067,6 +11361,28 @@ class LastSuccessTest(RerunTestCase):
         ):
             output = self.assert_reruns([], self.URL)
         self.assertIn("    cannot read the runs of the merge's parents: ", output)
+
+    def test_failed_before_merge(self) -> None:
+        """The line about a failure before a merge follows the line about the last success."""
+        self.serve([(1, "success")])
+        with mock.patch.object(
+            rerun_failed_ci, "gha_failed_before_merge_line", return_value="failed before"
+        ) as failed_before:
+            output = self.assert_reruns([], self.URL)
+        self.assertIn(
+            "    last succeeded at commit 111111111 (1 tested commit earlier)\n    failed before\n",
+            output,
+        )
+        failed_before.assert_called_once_with(
+            "org/repo", self.server.gh["repos/org/repo/actions/runs/100"], "build", mock.ANY
+        )
+        with mock.patch.object(
+            rerun_failed_ci,
+            "gha_failed_before_merge_line",
+            side_effect=subprocess.CalledProcessError(1, ["gh"], "", "gh: boom"),
+        ):
+            output = self.assert_reruns([], self.URL)
+        self.assertIn("    cannot read the runs from before the merge: ", output)
 
     def test_previous_commit(self) -> None:
         """The line for a job that succeeded at the previous commit has no list of commits."""
