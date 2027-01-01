@@ -402,7 +402,7 @@ expected="$(printf '%s\n' \
   'resolve-conflicts: counts of dependency chains:' \
   '* 0 succeeded' \
   '* 1 failed' \
-  '* 1 skipped because the build of a later directory had already failed')"
+  '* 1 skipped because it would push into a branch whose build is already broken')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
 fi

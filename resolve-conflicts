@@ -686,7 +686,12 @@ while :; do
     print_count "${num_stopped}" 'stopped at a directory that another script or an AI agent is working in'
     print_count "${num_skipped_stale}" 'skipped because an earlier chain did not update the first directory'
     print_count "${num_skipped_unpulled}" 'skipped because the first directory could not be pulled'
-    print_count "${num_skipped_broken}" 'skipped because the build of a later directory had already failed'
+    if [ "${num_skipped_broken}" -eq 1 ]; then
+      skipped_chains='it'
+    else
+      skipped_chains='they'
+    fi
+    print_count "${num_skipped_broken}" "skipped because ${skipped_chains} would push into a branch whose build is already broken"
     print_count "${num_skipped_unready}" 'skipped because the AI agent is not ready to run'
     if [ "${num_unpulled}" -ne 0 ]; then
       echo "${SCRIPT_NAME}: first directories that could not be pulled: ${num_unpulled}" >&2
