@@ -2155,9 +2155,8 @@ GHA_INVALID_ZIP_RE = re.compile(r"zip: not a valid zip file")
 # has no log, "gh: Server Error (HTTP 410)" for a log that GitHub has deleted because it is
 # old, or a 403 status for a request that exceeds a rate limit or that the credentials do
 # not permit.  If the body of the response is not JSON, `gh api` reports only the status, as
-# in "gh: HTTP 404".  Another such error is "unknown flag: --allow-escape-sequences", from a
-# version of `gh` that lacks the option.
-GHA_RECURRING_ERROR_RE = re.compile(r"\bHTTP 4\d\d\b|^unknown flag: ")
+# in "gh: HTTP 404".
+GHA_RECURRING_ERROR_RE = re.compile(r"\bHTTP 4\d\d\b")
 # Matches the error that Azure Pipelines or GitHub Actions reports for a job that ran
 # longer than its time limit, which the CI service reports as cancelled, such as "The
 # job running on agent Azure Pipelines 3 ran longer than the maximum time of 60 minutes."
@@ -5961,8 +5960,9 @@ def gha_api_job_log(repo: str, job: int) -> str:
     A log can contain terminal escape sequences, such as the color codes that Gradle
     writes.  `gh api` refuses to print such a log unless it is passed
     --allow-escape-sequences, so this passes that option.  `gh` 2.97.0 introduced that
-    option; an older `gh` rejects it.  If `gh` fails, this raises one of
-    request_util.REQUEST_ERRORS.
+    option.  An older `gh` rejects the option but prints such a log without it, so if `gh`
+    rejects the option, this runs `gh` again without it.  If `gh` fails for any other
+    reason, this raises one of request_util.REQUEST_ERRORS.
 
     Args:
         repo: a repository's GitHub slug, such as "ORG/REPO".
@@ -5973,9 +5973,14 @@ def gha_api_job_log(repo: str, job: int) -> str:
         The log, each of whose lines starts with a time, such as
         "2026-12-06T06:31:06.2239290Z".
     """
-    return request_util.run(
-        ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job}/logs"]
-    )
+    option = "--allow-escape-sequences"
+    path = f"repos/{repo}/actions/jobs/{job}/logs"
+    try:
+        return request_util.run(["gh", "api", option, path])
+    except subprocess.CalledProcessError as e:
+        if f"unknown flag: {option}" not in e.stderr:
+            raise
+        return request_util.run(["gh", "api", path])
 
 
 @functools.cache
