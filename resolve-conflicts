@@ -61,8 +61,9 @@
 # `git-push-to --summary` wrote for it or why it was skipped; then each busy
 # directory, with the script that holds its lock, or with the merge's
 # conflicted files and the agents, and the chains that stopped there; then
-# the chains and pulls that failed; then the count of failed chains; and then
-# the count of skipped chains for each reason, as in
+# the chains and pulls that failed; and then, for the last round, the count of
+# chains that succeeded, that failed, that stopped at a busy directory, and
+# that were skipped for each reason, as in
 #   * myrepo-branch-part2 myrepo-branch-part3 (skipped)
 #       its first directory, myrepo-branch-part2, was not updated (an earlier chain failed to push myrepo-branch-feature into myrepo-branch-part2, while building)
 #   * myrepo-branch-other (an AI agent is working on its merge in progress)
@@ -76,9 +77,11 @@
 #   * myrepo-branch-main myrepo-branch-feature myrepo-branch-part2 (failed)
 #       in /home/me/myrepo-branch-feature: claude also changed: README.md
 #       failed to push myrepo-branch-feature into myrepo-branch-part2, while building
-#   resolve-conflicts: 1 of 7 dependency chains failed, 2 stopped at a directory that another script or an AI agent is working in, and 3 chains were skipped
-#       skipped because an earlier chain did not update the first directory: 2
-#       skipped because the build of a later directory had already failed: 1
+#   resolve-conflicts: counts of dependency chains:
+#   * 4 succeeded
+#   * 1 failed
+#   * 2 stopped at a directory that another script or an AI agent is working in
+#   * 1 skipped because an earlier chain did not update the first directory
 # The diagnostics above the summary give the details.
 
 script_path="$0"
@@ -435,13 +438,12 @@ print_summary() {
   printf '%s' "${failed_summary}" >&2
 }
 
-## Usage: print_skip_count COUNT REASON
-## Prints, as a diagnostic, a line that says that COUNT chains were skipped
-## because of REASON, a clause such as "the first directory could not be
-## pulled".  Prints nothing if COUNT is 0.
-print_skip_count() {
+## Usage: print_count COUNT OUTCOME
+## Prints, as a diagnostic, a list item that says that COUNT chains had
+## OUTCOME, a verb phrase such as "failed".  Prints nothing if COUNT is 0.
+print_count() {
   if [ "$1" -ne 0 ]; then
-    echo "    skipped because $2: $1" >&2
+    echo "* $1 $2" >&2
   fi
 }
 
@@ -677,29 +679,18 @@ while :; do
   if [ "${num_failed}" -ne 0 ] || [ "${num_unpulled}" -ne 0 ] || [ "${num_stopped}" -ne 0 ] \
     || [ -n "${agent_unready}" ]; then
     print_summary
-    stopped_message="stopped at a directory that another script or an AI agent is working in"
-    if [ "${num_failed}" -eq 0 ] && [ "${num_stopped}" -ne 0 ]; then
-      message="${num_stopped} of ${num_chains} dependency chains ${stopped_message}"
-    else
-      message="${num_failed} of ${num_chains} dependency chains failed"
-      if [ "${num_stopped}" -ne 0 ]; then
-        message="${message}, ${num_stopped} ${stopped_message}"
-      fi
-    fi
     num_skipped=$((num_skipped_unready + num_skipped_stale + num_skipped_unpulled + num_skipped_broken))
-    if [ "${num_skipped}" -eq 1 ]; then
-      message="${message}, and 1 chain was skipped"
-    elif [ "${num_skipped}" -ne 0 ]; then
-      message="${message}, and ${num_skipped} chains were skipped"
-    fi
+    echo "${SCRIPT_NAME}: counts of dependency chains:" >&2
+    echo "* $((num_chains - num_failed - num_stopped - num_skipped)) succeeded" >&2
+    print_count "${num_failed}" 'failed'
+    print_count "${num_stopped}" 'stopped at a directory that another script or an AI agent is working in'
+    print_count "${num_skipped_stale}" 'skipped because an earlier chain did not update the first directory'
+    print_count "${num_skipped_unpulled}" 'skipped because the first directory could not be pulled'
+    print_count "${num_skipped_broken}" 'skipped because the build of a later directory had already failed'
+    print_count "${num_skipped_unready}" 'skipped because the AI agent is not ready to run'
     if [ "${num_unpulled}" -ne 0 ]; then
-      message="${message}; first directories that could not be pulled: ${num_unpulled}"
+      echo "${SCRIPT_NAME}: first directories that could not be pulled: ${num_unpulled}" >&2
     fi
-    echo "${SCRIPT_NAME}: ${message}" >&2
-    print_skip_count "${num_skipped_stale}" 'an earlier chain did not update the first directory'
-    print_skip_count "${num_skipped_unpulled}" 'the first directory could not be pulled'
-    print_skip_count "${num_skipped_broken}" 'the build of a later directory had already failed'
-    print_skip_count "${num_skipped_unready}" 'the AI agent is not ready to run'
     if [ -n "${agent_unready}" ]; then
       echo "${SCRIPT_NAME}: ${agent_unready}" >&2
     fi

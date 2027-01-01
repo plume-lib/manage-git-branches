@@ -397,9 +397,9 @@ The commands are:
   chains and pulls that were skipped, that failed, or that have changes by
   the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
-  failed.  The ones that failed come last, just above the count of failed
-  chains and, for each reason for skipping a chain, the count of chains
-  that were skipped for that reason.
+  failed.  The ones that failed come last, just above a list of the number
+  of chains that succeeded, that failed, that stopped at a busy directory,
+  and that were skipped for each reason.
 * [`crreview-resolve-all`](crreview-resolve-all)
   `[--dry-run] [--agent claude|codex] [-C DIR]`:
   Runs
