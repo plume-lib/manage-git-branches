@@ -610,6 +610,13 @@ and fails at its end if some build failed.  However, a later build might be a re
 found the artifact, whether that build then succeeded or failed for another reason.  So
 this command names an artifact that the last build did not report only if at least 2 builds
 did not find it.
+If the log shows that Gradle rejected a dependency that requires a newer version of Java
+than the build targets, then the job's line includes, before the suffix about the Gradle
+task, "; Gradle rejected " and the dependency, as in "; Gradle rejected
+org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
+targets Java 17)".  Such a failure recurs until the dependency or the build changes.  When
+several projects use the dependency, Gradle can name any of their tasks first, so this
+command ignores the task when it determines whether two such jobs failed the same way.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -781,6 +788,13 @@ without its URL, as in "GitHub Actions workflow run CI", or with its URL if the 
 own build has the same name, as when a GitHub Actions workflow runs on both push and
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
+
+One rejected dependency can make every job that compiles the code fail.  So, if at least 2
+jobs of any names failed because Gradle rejected the same dependencies, then the last lines
+of the output include "N jobs failed for the same reason:  " and the text about the
+dependencies, as in "18 jobs failed for the same reason:  Gradle rejected
+org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
+targets Java 17)".
 
 If the first failed test of a job, or the first failed test of another test class, is a
 test that the pull request added, then a line follows the "    first test failure: " or
@@ -1614,6 +1628,18 @@ COMPILER_DIAGNOSTIC_RE = re.compile(
 # "> Could not find org.slf4j:slf4j-api:1.7.36." or "> Could not find any version that
 # matches com.example:foo:2.+.".
 COULD_NOT_FIND_RE = re.compile(r"Could not find ")
+# Matches the line in which Gradle reports that it rejected a dependency because the
+# dependency requires a newer version of Java than the build targets, such as "> Dependency
+# resolution is looking for a library compatible with JVM runtime version 17, but
+# 'org.example:a:1.0' is only compatible with JVM runtime version 21 or newer.".  Group
+# "target" is the version that the build targets, such as "17"; group "dependency" is the
+# dependency, such as "org.example:a:1.0"; and group "required" is the version that the
+# dependency requires, such as "21".
+REJECTED_DEPENDENCY_RE = re.compile(
+    r"\s*> Dependency resolution is looking for a library compatible with JVM runtime version"
+    r" (?P<target>\d+), but '(?P<dependency>[^']+)' is only compatible with JVM runtime version"
+    r" (?P<required>\d+) or newer\b"
+)
 # Matches the line in which Gradle reports that no version satisfies a dynamic version
 # such as "2.+", as in "> Could not find any version that matches com.example:foo:2.+."
 # or "> Could not find any matches for com.example:foo:2.+ as no versions of
@@ -3793,6 +3819,38 @@ def missing_artifacts(lines: list[str]) -> str | None:
     return truncate(f"Gradle did not find {', '.join(artifacts)}", 300) if artifacts else None
 
 
+def rejected_dependencies(lines: list[str]) -> str | None:
+    """Return the dependencies that Gradle rejected because they require a newer Java version.
+
+    Gradle rejected a dependency if a line of a block that failure_blocks returns matches
+    REJECTED_DEPENDENCY_RE.  Like missing_artifacts, this examines every build of the last
+    run of Gradle by `gradlew-retry`, as last_gradle_run returns it, because a script can
+    run Gradle again after a build fails, and the later build can succeed.  Unlike a missing
+    artifact, a dependency that one build rejected is in the result even if a later build
+    succeeded, because a retry of the build rejects the dependency again.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Gradle rejected " and the dependencies, each once and in the order of the log, with
+        the Java versions, separated by ", ", as in "Gradle rejected org.example:a:1.0
+        (requires Java 21, but the build targets Java 17)"; truncated to 300 characters by
+        truncate; or None if there is no such dependency.
+    """
+    # A dict whose values are None, which keeps the dependencies in the order of the log.
+    dependencies: dict[str, None] = {}
+    for block in failure_blocks(last_gradle_run(lines)):
+        for line in block:
+            if match := REJECTED_DEPENDENCY_RE.match(line):
+                dependencies[
+                    f"{match['dependency']} (requires Java {match['required']}, but the build"
+                    f" targets Java {match['target']})"
+                ] = None
+    return truncate(f"Gradle rejected {', '.join(dependencies)}", 300) if dependencies else None
+
+
 class GradleTest(NamedTuple):
     """A test that a build by Gradle reports in a line that GRADLE_TEST_RESULT_RE matches."""
 
@@ -4559,6 +4617,9 @@ class LogExamination(NamedTuple):
         missing_snapshots: the snapshots that Maven Central's snapshot repository lacks,
             as the function missing_snapshots returns them, or () if transient is not
             None.
+        rejected_dependencies: the dependencies that Gradle rejected because they require a
+            newer Java version than the build targets, as the function rejected_dependencies
+            returns them, or None if the log shows no such dependency.
     """
 
     transient: str | None
@@ -4578,6 +4639,7 @@ class LogExamination(NamedTuple):
     lint_diff_others: tuple[str, ...] = ()
     missing_artifacts: str | None = None
     missing_snapshots: tuple[str, ...] = ()
+    rejected_dependencies: str | None = None
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -4661,7 +4723,8 @@ class LogExamination(NamedTuple):
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
             crash, if crash is not None, followed by "; " and missing_artifacts, if
-            missing_artifacts is not None, followed by "; " and gradle, if gradle is not
+            missing_artifacts is not None, followed by "; " and rejected_dependencies, if
+            rejected_dependencies is not None, followed by "; " and gradle, if gradle is not
             None, followed by "; " and tests, if tests is not None, as in "; formatting
             check failed: The following files had format violations:; error:
             src/A.java:12: error: cannot find symbol", "; error: src/A.java:12: error:
@@ -4674,7 +4737,7 @@ class LogExamination(NamedTuple):
             file:///r/index.html; failed tests: ValueTest.testFoo", or "; formatting
             check failed: hook gradle-spotless modified files; failed hooks:
             gradle-spotless"; or "" if formatting, hooks, error, crash,
-            missing_artifacts, gradle, and tests are None.
+            missing_artifacts, rejected_dependencies, gradle, and tests are None.
         """
         if not self.formatting:
             formatting = ""
@@ -4698,10 +4761,20 @@ class LogExamination(NamedTuple):
             )
         crash = f"; {self.crash}" if self.crash else ""
         missing = f"; {self.missing_artifacts}" if self.missing_artifacts else ""
+        rejected = f"; {self.rejected_dependencies}" if self.rejected_dependencies else ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
         return (
-            formatting + hooks + error + lint_diff + last_change + crash + missing + gradle + tests
+            formatting
+            + hooks
+            + error
+            + lint_diff
+            + last_change
+            + crash
+            + missing
+            + rejected
+            + gradle
+            + tests
         )
 
     def shows_cause(self) -> bool:
@@ -4713,9 +4786,17 @@ class LogExamination(NamedTuple):
 
         Returns:
             True if this shows a compiler's error or warning, a failed test, a crash of the
-            Checker Framework, or an artifact that Gradle did not find.
+            Checker Framework, an artifact that Gradle did not find, or a dependency that
+            Gradle rejected.
         """
-        if self.error or self.crash or self.tests or self.test_failure or self.missing_artifacts:
+        if (
+            self.error
+            or self.crash
+            or self.tests
+            or self.test_failure
+            or self.missing_artifacts
+            or self.rejected_dependencies
+        ):
             return True
         gradle = self.gradle or ""
         detail = gradle.partition(" failed: ")[2]
@@ -4833,6 +4914,7 @@ def examine_log(log: str) -> LogExamination:
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
         missing_artifacts=missing_artifacts(lines),
         missing_snapshots=missing_snapshots(lines) if transient is None else (),
+        rejected_dependencies=rejected_dependencies(lines),
     )
 
 
@@ -7158,7 +7240,9 @@ class ReportedFailure(NamedTuple):
             suffix, which can differ for two jobs that built the same commit, as when
             one built a merge commit; such as "; error: src/A.java:12: error: cannot
             find symbol", or "" if the job's log shows no error that this command
-            extracts.
+            extracts.  If Gradle rejected a dependency, suffix also lacks a "; Gradle task "
+            suffix that says only that Gradle could not resolve a task's dependencies,
+            because Gradle can name a different task in each job.
         test_failure: the first test that failed, as LogExamination.test_failure, or
             None if no test failed.
         other_class_failures: the first failed test of each other class, as
@@ -7188,10 +7272,17 @@ class ReportedFailure(NamedTuple):
         Returns:
             The failure.
         """
+        compared = examination._replace(last_change=None)
+        if (
+            examination.rejected_dependencies
+            and examination.gradle
+            and COULD_NOT_RESOLVE_RE.search(examination.gradle)
+        ):
+            compared = compared._replace(gradle=None)
         return cls(
             header,
             timed_out,
-            examination._replace(last_change=None).not_transient_suffix(),
+            compared.not_transient_suffix(),
             examination.test_failure,
             examination.other_class_failures,
             examination.shows_cause(),
@@ -7408,6 +7499,8 @@ class Rerunner:
         reported_failures: for each SHA of a commit and name of a job, as in ("02722dbcd...",
             "build"), each job of that name, of a build that tested that commit, that
             report_real_failure reported, in the order in which it reported them.
+        rejections: for each text that the function rejected_dependencies returned for a job
+            that report_real_failure reported, the number of such jobs.
         deferred: the reruns that only_if_all_transient defers until every build of the
             current pull request or URL is examined.
         not_all_transient: why some job, build, or check that was examined since the
@@ -7501,6 +7594,7 @@ class Rerunner:
         self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
+        self.rejections: collections.Counter[str] = collections.Counter()
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
@@ -7797,6 +7891,8 @@ class Rerunner:
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
+        if examination.rejected_dependencies:
+            self.rejections[examination.rejected_dependencies] += 1
         examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures(
@@ -8143,6 +8239,16 @@ class Rerunner:
         print(f"  Not rerunning {what}:  the pull request is blocked.")
         self.withheld = True
         return True
+
+    def print_shared_rejections(self) -> None:
+        """Print a line for each element of rejections that at least 2 jobs share.
+
+        The line is the number of jobs, " jobs failed for the same reason:  ", and the text
+        that the function rejected_dependencies returned for them.
+        """
+        for rejection, number in self.rejections.items():
+            if number > 1:
+                print(f"{number} jobs failed for the same reason:  {rejection}")
 
     def rerun_deferred(self) -> None:
         """Make the reruns that rerun deferred, unless some job is not to be rerun.
@@ -12663,6 +12769,7 @@ def main() -> int:
             if not rerunner.url_rerun_failed(arg):
                 rerunner.pr_rerun_failed(arg)
             rerunner.rerun_deferred()
+        rerunner.print_shared_rejections()
     finally:
         rerunner.prefetcher.close()
     if args.failed_steps_file is not None:
