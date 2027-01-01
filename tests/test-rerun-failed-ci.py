@@ -11628,6 +11628,9 @@ class OtherJdksTest(RerunTestCase):
             ("t_jdk8", ["misc", "u_jdk8", "u_jdk25"], None),
             # A number that is not a JDK's version distinguishes different jobs.
             ("part1", ["part2"], None),
+            # A name that contains no JDK version does not tell which JDK the job uses.
+            ("t_jdk", ["t_jdk8"], None),
+            ("t_jdk8", ["t_jdk", "t_jdk11"], "t_jdk11"),
             ("t_jdk8", [], None),
         ]:
             with self.subTest(job=job, succeeded=succeeded):
