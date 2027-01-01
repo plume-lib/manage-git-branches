@@ -815,6 +815,10 @@ The commands are:
   If `ci-lint-diff` reported other errors or warnings too, the line gives
   their numbers, because the job fails until a change fixes each of them,
   including each warning.
+  If a test of the Checker Framework's test harness issued an unexpected
+  diagnostic at a line where it did not find an expected one, the line for
+  the test's failure gives both, as in "at A.java:22, expected error
+  [type.argument] but got error [type.arguments.not.inferred]".
   If a test of the Checker Framework's test harness found few of its
   expected diagnostics and javac itself, rather than a checker, reported
   an unexpected error, a line says that the error can have kept the checker
