@@ -29,6 +29,7 @@ unset MAKE_FLAGS
 unset GRADLE_ASSEMBLE_FLAGS
 unset MVN_COMPILE_FLAGS
 unset ERR_IF_NO_BUILDFILE
+unset SLOW_TYPECHECKING_WAIT_SECONDS
 unset PREK_QUIET
 # A `make` that inherits these from a `make` that runs this test prints
 # "Entering directory" lines, which the checks of the output below do not
@@ -422,6 +423,93 @@ fi
 if [ "$(grep -c . "${killed}/attempts")" -ne 2 ]; then
   fail "a Gradle build whose daemon always disappears was not run exactly twice: $(cat "${killed}/attempts")"
 fi
+
+# A Gradle build that fails only because of `slow.typechecking` warnings is run
+# once more, after the load average drops.  The fake `uptime` reports a high
+# load average only the first time.
+slow="${tmpdir}/slow"
+mkdir -p "${slow}/bin"
+# Writes ${slow}/gradlew, which fails on its first ${1} runs.  Its output
+# explains the failure by the lines ${2}.
+make_slow_gradlew() {
+  rm -f "${slow}/attempts" "${slow}/uptimes"
+  cat > "${slow}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${slow}/attempts"
+if [ "\$(grep -c . "${slow}/attempts")" -le $1 ]; then
+  cat >&2 << 'EOF2'
+/p/Mock.java:28: warning: no comment
+error: warnings found and -Werror specified
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Execution failed for task ':compileJava'.
+> Compilation failed; see the compiler output below.
+$2
+  1 error
+
+* Try:
+> Run with --scan to get full insights from a Build Scan.
+EOF2
+  exit 1
+fi
+EOF
+  chmod +x "${slow}/gradlew"
+}
+cat > "${slow}/bin/uptime" << EOF
+#!/bin/sh
+echo call >> "${slow}/uptimes"
+if [ "\$(grep -c . "${slow}/uptimes")" -eq 1 ]; then
+  echo " 08:21:12 up 2 days, 14:54,  2 users,  load average: 99999.73, 106.70, 139.89"
+else
+  echo "8:21  up 2 days, 14:54, 2 users, load averages: 0.73 1.70 2.89"
+fi
+EOF
+chmod +x "${slow}/bin/uptime"
+slow_warning='  /p/Foo.java:63: warning: [value:slow.typechecking] typechecking took 53 seconds; consider making inferred type variables explicit
+  public class Foo {
+         ^'
+for slow_lines in "${slow_warning}" \
+  '  /p/Foo.java:63: warning: [slow.typechecking] typechecking took 53 seconds' \
+  '  /p/Foo.java:63: warning: [[nullness, allcheckers]:slow.typechecking] typechecking took 53 seconds'; do
+  make_slow_gradlew 1 "${slow_lines}"
+  if ! slow_output="$(PATH="${slow}/bin:${PATH}" SLOW_TYPECHECKING_WAIT_SECONDS=1 \
+    "${COMPILE_PROJECT}" "${slow}" 2>&1)"; then
+    fail "a Gradle build that failed because of slow type-checking was not run again: ${slow_output}"
+  fi
+  if [ "$(grep -c . "${slow}/attempts")" -ne 2 ]; then
+    fail "a Gradle build that failed because of slow type-checking was not run exactly twice: ${slow_output}"
+  fi
+  case "${slow_output}" in
+    *"type-checking was slow"*) ;;
+    *) fail "no notice about slow type-checking: ${slow_output}" ;;
+  esac
+done
+
+# If type-checking is slow every time, then the build is run only twice.
+make_slow_gradlew 9 "${slow_warning}"
+if PATH="${slow}/bin:${PATH}" SLOW_TYPECHECKING_WAIT_SECONDS=1 \
+  "${COMPILE_PROJECT}" "${slow}" > /dev/null 2>&1; then
+  fail "zero exit status from a Gradle build whose type-checking is always slow"
+fi
+if [ "$(grep -c . "${slow}/attempts")" -ne 2 ]; then
+  fail "a Gradle build whose type-checking is always slow was not run exactly twice"
+fi
+
+# A Gradle build that fails because of another diagnostic too is not run again.
+for slow_other in '  /p/Foo.java:70: error: cannot find symbol' \
+  '  /p/Foo.java:70: warning: [unchecked] unchecked cast' \
+  '  warning: [options] source value 8 is obsolete'; do
+  make_slow_gradlew 1 "${slow_warning}
+${slow_other}"
+  if PATH="${slow}/bin:${PATH}" "${COMPILE_PROJECT}" "${slow}" > /dev/null 2>&1; then
+    fail "zero exit status from a Gradle build that failed because of: ${slow_other}"
+  fi
+  if [ "$(grep -c . "${slow}/attempts")" -ne 1 ]; then
+    fail "a Gradle build was run again although it failed because of: ${slow_other}"
+  fi
+done
 
 # A Gradle build whose forked compiler, whose process name contains quotes,
 # is killed is run once more.

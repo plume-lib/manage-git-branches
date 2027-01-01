@@ -70,6 +70,13 @@
 # with non-zero exit value 137" (SIGKILL) or "143" (SIGTERM) to standard
 # error -- and the command itself was not stopped by a signal, this command
 # runs the Gradle command once more.
+# If a Gradle command fails only because the Checker Framework issued
+# `slow.typechecking` warnings and the compiler ran with `-Werror`, this
+# command waits until the machine is less busy, and then runs the Gradle
+# command once more.  Such a warning depends on elapsed time, so a busy machine
+# can cause it.  The machine is less busy when the load average over 1 minute
+# is less than the number of processors.  This command waits at most
+# $SLOW_TYPECHECKING_WAIT_SECONDS seconds (default 1800).
 # If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw compile` or `mvn compile`.
 # If variable MAKE_FLAGS is defined, it is passed to `make`.
 # If variable ERR_IF_NO_BUILDFILE is non-empty, the script fails if no buildfile is found.
@@ -288,14 +295,71 @@ run_copying_errors() {
   return "${run_copying_errors_status:-1}"
 }
 
+# Returns 0 if, according to file $gradle_errors, the only failure of a Gradle
+# command is that `-Werror` made a compilation fail because of
+# `slow.typechecking` warnings, such as
+#   /home/me/Foo.java:63: warning: [value:slow.typechecking] typechecking took 53 seconds; ...
+# Returns 1 otherwise, including if the compiler issued any other warning or
+# error.  This reads the part of Gradle's output that explains the failure,
+# from "* What went wrong:" to "* Try:", because other tasks, such as javadoc,
+# can print warnings that do not make the build fail.  An old version of Gradle
+# does not repeat the compiler's output there, and then this returns 1.
+only_slow_typechecking() {
+  awk '
+    # If several tasks failed, this line is "FAILURE: Build completed with 2 failures."
+    /^FAILURE: / && !/^FAILURE: Build failed with an exception/ { other = 1 }
+    /^\* What went wrong:/ { explaining = 1 }
+    /^\* Try:/ { explaining = 0 }
+    !explaining { next }
+    /:[0-9]+: warning: (\[|\[.*:)slow\.typechecking\] / {
+      slow = 1
+      next
+    }
+    /^[[:space:]]*error: warnings found and -Werror specified[[:space:]]*$/ { next }
+    /(^[[:space:]]*|:[0-9]+: )(warning|error): / { other = 1 }
+    END { exit !(slow && !other) }
+  ' "${gradle_errors}"
+}
+
+# Prints the integer part of the machine's load average over 1 minute, or
+# nothing if `uptime` does not report it.
+load_average() {
+  LC_ALL=C uptime 2> /dev/null | sed -n 's/.*load averages\{0,1\}: *\([0-9][0-9]*\).*/\1/p'
+}
+
+# Waits until the load average over 1 minute is less than the number of
+# processors, but at most ${SLOW_TYPECHECKING_WAIT_SECONDS:-1800} seconds.
+# Does not wait if the load average is unknown.  Returns 1 if the wait was
+# interrupted, and 0 otherwise.
+wait_until_less_busy() {
+  busy_processors="$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 1)"
+  busy_seconds_left="${SLOW_TYPECHECKING_WAIT_SECONDS:-1800}"
+  while [ "${busy_seconds_left}" -gt 0 ]; do
+    busy_load="$(load_average)"
+    if [ -z "${busy_load}" ] || [ "${busy_load}" -lt "${busy_processors}" ]; then
+      return 0
+    fi
+    busy_sleep=15
+    if [ "${busy_seconds_left}" -lt "${busy_sleep}" ]; then
+      busy_sleep="${busy_seconds_left}"
+    fi
+    sleep "${busy_sleep}" || return 1
+    busy_seconds_left=$((busy_seconds_left - busy_sleep))
+  done
+  return 0
+}
+
 # Runs the Gradle command $1, such as `gradle` or `DIR/gradlew`, for the
 # project in directory $2, with the arguments after the second, such as
 # `assemble -q`, and with standard input from /dev/null.  If the command fails
 # and was not stopped by a signal, runs it once more, after printing a notice
-# to standard error, if either
+# to standard error, if any of these holds:
 #  * it wrote "Failed to exec spawn helper" to standard error, and stale
-#    Gradle daemons can be stopped (see `stop_stale_gradle_daemons`), or
+#    Gradle daemons can be stopped (see `stop_stale_gradle_daemons`).
 #  * it wrote a line that ${gradle_killed_regex} matches to standard error.
+#  * it failed only because of `slow.typechecking` warnings (see
+#    `only_slow_typechecking`); then this first waits until the machine is less
+#    busy (see `wait_until_less_busy`).
 # Returns the exit status of the last run.
 run_gradle() {
   run_gradle_command="$1"
@@ -316,6 +380,9 @@ run_gradle() {
     :
   elif grep -q -E -e "${gradle_killed_regex}" "${gradle_errors}"; then
     printf '%s: a Gradle process was killed, as by the out-of-memory killer or by another program; building again\n' "${SCRIPT_NAME}" >&2
+  elif only_slow_typechecking; then
+    printf '%s: the build failed only because type-checking was slow, as on a busy machine; building again when the machine is less busy\n' "${SCRIPT_NAME}" >&2
+    wait_until_less_busy || return "${run_gradle_status}"
   else
     return "${run_gradle_status}"
   fi
