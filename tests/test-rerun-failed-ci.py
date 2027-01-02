@@ -12338,6 +12338,22 @@ Execution failed for task ':typecheck'.
                     self.assertIn("succeeded (commit 111111111, 2026-12-19)", output)
                     self.assertEqual("but it failed the same way" in output, found)
 
+    def test_finished_before_cancellation_on_main(self) -> None:
+        """A cancelled build of main counts toward the limit if the job finished in it."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(*[("succeeded", "")] * successes, ("failed", self.ERROR))
+                # The first element is the build or run that is being examined.
+                for build in self.server.urls[AZURE]["value"][1 : successes + 1]:
+                    build["result"] = "canceled"
+                for run in self.server.gh[COMPLETED_MAIN_RUNS]["workflow_runs"][1 : successes + 1]:
+                    run["conclusion"] = "cancelled"
+                for job, output in self.outputs().items():
+                    with self.subTest(job=job):
+                        self.assertIn("succeeded (commit 101010101, 2026-12-20)", output)
+                        self.assertEqual("but it failed the same way" in output, found)
+
     def test_circleci_second_page_of_main(self) -> None:
         """A pipeline that is not in the first page of CircleCI's response is found."""
         self.serve_main(("canceled", ""), ("failed", self.ERROR))

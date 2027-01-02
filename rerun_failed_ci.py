@@ -696,10 +696,12 @@ repository, a line gives the result of the latest job of the same name on the
 repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed builds of
 the same pipeline (for Azure Pipelines), the latest DEFAULT_BRANCH_RUNS pipelines (for
 CircleCI), or the latest DEFAULT_BRANCH_RUNS completed runs of the same workflow (for
-GitHub Actions) there.  A cancelled build, pipeline, or run does not count toward that
-number, because a burst of commits to the default branch can cancel many consecutive ones,
-but this command searches at most the latest DEFAULT_BRANCH_SEARCHED_RUNS, including those
-that were cancelled.  The line ignores a job that failed transiently.  If the job
+GitHub Actions) there.  A build or run that was cancelled before the job finished does not
+count toward that number, nor does a CircleCI pipeline in which the job did not finish for
+any reason, such as the failure of a job that it requires.  The reason is that a burst of
+commits to the default branch can cancel many consecutive builds, pipelines, or runs.  But
+this command searches at most the latest DEFAULT_BRANCH_SEARCHED_RUNS, including those that
+do not count.  The line ignores a job that failed transiently.  If the job
 succeeded there, the line is like "    on master, the latest systemTest_jdk25 succeeded
 (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command compares the two
 failures, as for the note "; same failure as JOB in BUILD" below, but ignoring line
@@ -749,8 +751,8 @@ repository is on GitHub, then after those lines, a line follows for each job tha
 run and whose latest result on the default branch is a failure, among the latest
 DEFAULT_BRANCH_RUNS pipelines there, as in "    on master, the latest plume_lib_jdk25
 failed (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".
-As above, a cancelled pipeline does not count, and this ignores a job that failed
-transiently.
+As above, a pipeline in which the job did not finish does not count, and this ignores a job
+that failed transiently.
 
 Likewise, a job that did not run can already fail on the tested branch, and then a fix of
 the failed jobs reveals its failure.  So, a line also follows for each job that did not run
@@ -1516,12 +1518,14 @@ GITHUB_REPOSITORY_URL_RE = re.compile(
 # pipelines on the default branch gha_branch_job_results, azure_branch_job_results, and
 # circleci_branch_job_results search for the latest job of the same name as a failed job.
 # circleci_latest_failure_line searches the same CircleCI pipelines for the latest job of the
-# same name as a job that did not run.  This number does not count a run that was cancelled,
-# because many consecutive runs can be cancelled, as when several pull requests land at about
-# the same time.
+# same name as a job that did not run.  This number does not count a run that was cancelled
+# before the job finished, because many consecutive runs can be cancelled, as when several
+# pull requests land at about the same time.  Nor does it count a CircleCI pipeline in which
+# the job did not finish for another reason:  in a cancelled pipeline, the status of a job
+# that had not started is "not_run", as it is when a job that it requires failed.
 DEFAULT_BRANCH_RUNS = 5
 # The most of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
-# pipelines on the default branch, including those that were cancelled, that the procedures
+# pipelines on the default branch, including those that do not count, that the procedures
 # named above search for the latest job of the same name as a failed job or for one of a
 # particular commit.  GitHub Actions and Azure Pipelines return this many in one response;
 # CircleCI returns 20 pipelines in one response.
@@ -10400,9 +10404,9 @@ def azure_branch_job_results(
 
     The builds are those that azure_branch_builds returns for the pipeline of
     `build_json`, other than `build_json` itself:  the ones of `commit`, or if `commit` is
-    None, the latest ones, until DEFAULT_BRANCH_RUNS of them were not cancelled.  This omits
-    a job that failed transiently or that neither succeeded nor failed, as azure_job_failed
-    determines.
+    None, the latest ones, until DEFAULT_BRANCH_RUNS of them count.  A build counts unless it
+    was cancelled and this yields no result for it.  This omits a job that failed transiently
+    or that neither succeeded nor failed, as azure_job_failed determines.
     This reads a build only when the caller reaches it.
 
     If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
@@ -10420,15 +10424,15 @@ def azure_branch_job_results(
         The results, latest first.  The outcome is "failed" if the log of the job on
         `branch` cannot be read and the errors that the job reports are not transient.
     """
-    # The number of builds read so far that were not cancelled.
+    # The number of builds read so far that count toward DEFAULT_BRANCH_RUNS.
     counted = 0
     for build in azure_branch_builds(builds, build_json["definition"]["id"], branch):
         if commit is None and counted == DEFAULT_BRANCH_RUNS:
             return
         if build["id"] == build_json["id"] or commit not in {None, build.get("sourceVersion")}:
             continue
-        # A job of a cancelled build can have finished before the cancellation.
-        if build.get("result") != AZURE_CANCELLED:
+        cancelled = build.get("result") == AZURE_CANCELLED
+        if not cancelled:
             counted += 1
         api = f"{builds}/{build['id']}"
         records = azure_build_records(api)
@@ -10445,6 +10449,9 @@ def azure_branch_job_results(
                 if outcome is not None and not log.read:
                     outcome = "failed"
         if outcome is not None:
+            # A job of a cancelled build can have finished before the cancellation.
+            if cancelled:
+                counted += 1
             yield BranchJobResult(
                 outcome, build.get("sourceVersion") or "", build.get("queueTime") or ""
             )
@@ -11986,11 +11993,11 @@ def gha_branch_job_results(
 
     The runs are those that gha_default_branch_runs returns for the workflow of
     `run_json`:  the ones of `commit`, or if `commit` is None, the latest ones, until
-    DEFAULT_BRANCH_RUNS of them that this does not omit were not cancelled.  This omits
-    `run_json` itself and each run that did not test
-    a commit of the default branch of `repo` itself:  a run that did is for an event of
-    GITHUB_EVENTS_BUILDING_HEAD, and its head repository is `repo`.  This also omits a job
-    that failed transiently or that neither succeeded nor failed.  A job that GitHub
+    DEFAULT_BRANCH_RUNS of them count.  A run that this does not omit counts unless it was
+    cancelled and this yields no result for it.  This omits `run_json` itself and each run
+    that did not test a commit of the default branch of `repo` itself:  a run that did is for
+    an event of GITHUB_EVENTS_BUILDING_HEAD, and its head repository is `repo`.  This also
+    omits a job that failed transiently or that neither succeeded nor failed.  A job that GitHub
     cancelled because it ran longer than its time limit failed; this omits every other
     cancelled job, including one whose annotations cannot be read.  This reads a run only
     when the caller reaches it.
@@ -12009,7 +12016,7 @@ def gha_branch_job_results(
         The results, latest first.  The outcome is "failed" if the log of the job on the
         default branch cannot be read and the job did not run longer than its time limit.
     """
-    # The number of runs read so far that were not cancelled.
+    # The number of runs read so far that count toward DEFAULT_BRANCH_RUNS.
     counted = 0
     for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
         if commit is None and counted == DEFAULT_BRANCH_RUNS:
@@ -12022,14 +12029,16 @@ def gha_branch_job_results(
         ):
             continue
         # A job of a cancelled run can have finished before the cancellation.
-        if run.get("conclusion") != GITHUB_CANCELLED:
-            counted += 1
+        counts = run.get("conclusion") != GITHUB_CANCELLED
         for j in gha_finished_run_jobs(repo, run["id"]):
             if j["name"] != job:
                 continue
             outcome = gha_compared_outcome(repo, run["id"], j, failure)
             if outcome is not None:
+                counts = True
                 yield BranchJobResult(outcome, run.get("head_sha", ""), run.get("created_at", ""))
+        if counts:
+            counted += 1
 
 
 def gha_compared_outcome(
