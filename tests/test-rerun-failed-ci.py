@@ -13012,6 +13012,49 @@ class OnlyRunnersFailedTest(RerunTestCase):
             status=3,
         )
 
+    def test_rerun_request_fails(self) -> None:
+        """The status is 9 if the runner of each failed job failed and the rerun request fails."""
+        refusal = subprocess.CalledProcessError(1, ["gh"], "", "HTTP 403: Resource not accessible")
+        gha_rerun = ["gh", "run", "rerun"]
+
+        def run(cmd: list[str]) -> str:
+            """Refuse a request to rerun a GitHub Actions run; otherwise, act as FakeServer.run.
+
+            Returns:
+                The command's output.
+            """
+            if cmd[: len(gha_rerun)] == gha_rerun:
+                raise refusal
+            return self.server.run(cmd)
+
+        with (
+            mock.patch.object(ci_build, "azure_headers", return_value={}),
+            mock.patch.object(ci_build, "circleci_headers", return_value={}),
+            mock.patch.object(request_util, "run", run),
+        ):
+            for url, build in [
+                (self.AZURE_URL, "Azure Pipelines build"),
+                (self.CIRCLECI_URL, "CircleCI workflow"),
+                (self.GHA_URL, "GitHub Actions workflow run"),
+            ]:
+                for options in [(), ("--only-if-all-transient",)]:
+                    with self.subTest(url=url, options=options):
+                        output = self.assert_reruns(
+                            [], *options, "--exit-9-if-only-runners-failed", url, status=9
+                        )
+                        self.assertIn(f"cannot rerun {build}", output)
+                        # Without the option, the status is 1.
+                        self.assert_reruns([], *options, url, status=1)
+
+    def test_cancelled_job_not_rerun(self) -> None:
+        """The status is 9 if Azure Pipelines does not rerun a cancelled job."""
+        s = self.server
+        s.azure_timeline(500, ("s1", 1, "a", "failed", ""), ("s1", 1, "b", "canceled", None))
+        self.lose_azure_agent()
+        s.azure_reruns_cancelled = False
+        output = self.rerun("--exit-9-if-only-runners-failed", self.AZURE_URL, status=9)
+        self.assertIn("Azure Pipelines has not yet rerun the cancelled jobs", output)
+
     def test_other_transient_failure(self) -> None:
         """The status is 0 if some job failed transiently though its runner did not fail."""
         s = self.server
