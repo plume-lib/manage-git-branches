@@ -8017,9 +8017,27 @@ class MethodDeclarationsTest(unittest.TestCase):
                 text = f"  void process(\n    {annotation} Object o,\n    @C Object p) {{\n  }}\n"
                 self.assertEqual(self.ranges(text), [(1, 3 + annotation.count("\n"))])
 
+    def test_lines_before_declaration(self) -> None:
+        """The range holds each line of the annotations, and the comments among them."""
+        for before in [
+            '  @A(\n      value = "x",\n      offset = "1")\n',
+            "  @A\n  // Why.\n",
+            "  @A // Why.\n  @B\n",
+            "  // Why.\n  @A\n",
+            '  @A("http://x/\\"y")\n',
+        ]:
+            for previous in ["  }\n", "\n", "   */\n", "  @A int f;\n"]:
+                with self.subTest(before=before, previous=previous):
+                    self.assertEqual(
+                        self.ranges(f"{previous}{before}  void process(int i) {{\n"),
+                        [(2, 2 + before.count("\n"))],
+                    )
+
     def test_text(self) -> None:
         """The text holds annotations, but not the method's body."""
         for before, body in [
+            ("  void process(int i) {", " process(i - 1); }\n"),
+            ("  void process(int i) {", " return process(i - 1); }\n"),
             ("  @Pure\n  int process(@A({1}) int i) {", " return 1; }\n"),
             ("class A { int process() {", " return 1; } }\n"),
             ("  void process(\n      int i);", " // Comment\n"),
@@ -8027,6 +8045,13 @@ class MethodDeclarationsTest(unittest.TestCase):
             with self.subTest(before=before):
                 declarations = rerun_failed_ci.method_declarations(before + body, "process")
                 self.assertEqual([d.text for d in declarations], [before])
+
+    def test_text_without_comment_lines(self) -> None:
+        """The text omits each line that holds only a comment."""
+        declarations = rerun_failed_ci.method_declarations(
+            "  @A\n  // Why.\n  void process(\n      // First.\n      int i) {\n", "process"
+        )
+        self.assertEqual([d.text for d in declarations], ["  @A\n  void process(\n      int i) {"])
 
     def test_uses(self) -> None:
         """A call of the method, a mention in a comment, or another method does not count."""
@@ -8038,6 +8063,10 @@ class MethodDeclarationsTest(unittest.TestCase):
                 "    this.process(n);\n"
                 "   * Calls process(n).\n"
                 "    // Calls process(n).\n"
+                "    if (x) return process(n);\n"
+                "    list.forEach(x -> process(x));\n"
+                "    if (a > process(n)) {\n"
+                "    int a, // Calls process(n).\n"
                 "  void preprocess(int i) {\n"
                 "  void processAll(int i) {\n"
             ),
@@ -8098,10 +8127,10 @@ class MergedOverrideTextTest(unittest.TestCase):
         return merge
 
     def text(self, head: str, method: rerun_failed_ci.OverriddenMethod | None = METHOD) -> str:
-        """Return what merged_override_text returns for a run that tested `head`.
+        """Return what merged_override_text returns for a job that first failed at `head`.
 
         Args:
-            head: the hash of the commit that the run tested.
+            head: the hash of the commit at which the job first failed.
             method: the overridden method.
 
         Returns:
@@ -8148,6 +8177,42 @@ class MergedOverrideTextTest(unittest.TestCase):
             f"; merged commit {declaration[:10]} (Permit null) changed the overridden method"
             " Sup.process after that success, so it might have contributed to the error",
         )
+
+    def test_annotation_changes(self) -> None:
+        """A change to, or a deletion of, an annotation before the method counts."""
+        bound = '  @A(\n      value = "{}",\n      offset = "1")\n'
+        for before, after in [
+            ("  @Pure\n", ""),
+            ("  @Pure\n  // Why.\n", "  // Why.\n"),
+            ("  @Pure\n  @Nullable\n", "  @Nullable\n"),
+            ("  @Nullable\n  // Why.\n", "  @NonNull\n  // Why.\n"),
+            (bound.format("a"), bound.format("b")),
+        ]:
+            with self.subTest(before=before, after=after):
+                source = "class Sup {{\n  int x;\n\n{}  Object process(Tree t) {{\n  }}\n}}\n"
+                self.success = self.repo.commit_on_root(
+                    "src/Sup.java", source.format(before), "Add Sup"
+                )
+                own = self.repo.commit_on(self.success, "src/Sub.java", "class Sub {}\n", "Sub")
+                change = self.repo.commit_on(
+                    self.success, "src/Sup.java", source.format(after), "Change"
+                )
+                self.assertIn(
+                    f"; merged commit {change[:10]} (Change) changed the overridden method",
+                    self.text(self.merge(own, change)),
+                )
+
+    def test_changes_near_declaration(self) -> None:
+        """A change to a comment, or to the line before the declaration, does not count."""
+        source = "class Sup {{\n  int x;{}\n  @Pure\n{}  Object process(Tree t) {{\n  }}\n}}\n"
+        self.success = self.repo.commit_on_root("src/Sup.java", source.format("", ""), "Add Sup")
+        own = self.repo.commit_on(self.success, "src/Sub.java", "class Sub {}\n", "Add Sub")
+        for previous, comment in [(" int y;", ""), ("", "  // Why.\n")]:
+            with self.subTest(previous=previous, comment=comment):
+                change = self.repo.commit_on(
+                    self.success, "src/Sup.java", source.format(previous, comment), "Change"
+                )
+                self.assertEqual(self.text(self.merge(own, change)), "")
 
     def test_no_text(self) -> None:
         """There is no text unless a merged commit changed the method's declaration."""
@@ -12316,6 +12381,30 @@ class LastSuccessTest(RerunTestCase):
         self.assertTrue(line.endswith("; untested; merged"), line)
         merged.assert_called_once_with(method, sha(1), run_json["head_sha"])
         self.assertTrue(untested.call_args.kwargs["merged_change"])
+
+    def test_merged_override_without_last_change(self) -> None:
+        """The line names merged changes even if the error's last change is unknown."""
+        self.serve([(1, "success")])
+        run_json = self.server.gh["repos/org/repo/actions/runs/100"]
+        method = rerun_failed_ci.OverriddenMethod("Sup", "process")
+        with mock.patch.object(rerun_failed_ci, "merged_override_text", return_value="; merged"):
+            line = rerun_failed_ci.gha_last_success_line(
+                "org/repo", run_json, "build", None, method
+            )
+        assert line
+        self.assertTrue(line.endswith("; merged"), line)
+
+    def test_merged_override_after_failure(self) -> None:
+        """Only merged changes through the first failure since the success count."""
+        self.serve([(4, "failure"), (3, "failure"), (2, "skipped"), (1, "success")])
+        run_json = self.server.gh["repos/org/repo/actions/runs/100"]
+        method = rerun_failed_ci.OverriddenMethod("Sup", "process")
+        last_change = rerun_failed_ci.LineLastChange(sha(3), "subject", 281, in_base=False)
+        with mock.patch.object(rerun_failed_ci, "merged_override_text", return_value="") as merged:
+            rerun_failed_ci.gha_last_success_line(
+                "org/repo", run_json, "build", last_change, method
+            )
+        merged.assert_called_once_with(method, sha(1), sha(3))
 
     def test_no_success(self) -> None:
         """The line says how many runs were searched if the job succeeded in none of them."""
