@@ -56,6 +56,8 @@
 #    first merging the final version of each pull request that landed in it
 #    and of which the current branch merged an earlier version, if that
 #    avoids conflicts (see `git-push-to`, under "Conflicts"),
+#  * warn about each block of 10 or more lines that a merge duplicated (see
+#    `git-push-to`, under "Conflicts"),
 #  * build using `compile-project` (see its documentation), and, if the build
 #    succeeds, delete the entries of AGENTS-TODO.md about a failed build,
 #  * reformat the files that the current branch changes, and build and commit

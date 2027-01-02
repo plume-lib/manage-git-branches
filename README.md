@@ -148,6 +148,12 @@ The commands are:
   from the upstream repository's ref `refs/pull/N/head`, and then the squash
   commit, if that leaves fewer conflicts.
 
+  Even a merge that has no conflicts can duplicate a block of text, when each
+  side added the block at a different place, as when one side contains a
+  pull request's commits and the other side contains the squash commit that
+  landed them.  `git-push-to` warns about each block of 10 or more lines that
+  a merge duplicated, and pushes the merge if it builds.
+
   When a merge or a pull has conflicts, it uses the resolutions that
   `git rerere` recorded, and it asks an AI agent, Claude (or, with
   `--codex`, Codex), to resolve the conflicts that remain.  The agent
@@ -397,8 +403,9 @@ The commands are:
   chains and pulls that were skipped, that failed, or that have changes by
   the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
-  failed.  The ones that failed come last, just above the count of failed
-  chains.
+  failed.  The ones that failed come last, just above a list of the number
+  of chains that succeeded, that failed, that stopped at a busy directory,
+  and that were skipped for each reason.
 * [`crreview-resolve-all`](crreview-resolve-all)
   `[--dry-run] [--agent claude|codex] [-C DIR]`:
   Runs
@@ -863,6 +870,15 @@ The commands are:
   parent 5045bb8e4 and succeeded at its merged parent 4a27e3efb", so that a
   reader can tell that the merged changes interact, unless the job succeeded
   at no parent.
+  If a GitHub Actions job failed the same way before the latest merge into
+  the branch, and has not succeeded on the branch since then, a line says so,
+  as in "    the job failed the same way at commit a502fb4dd, before merge
+  commit 2eee482c8, so that merge likely did not cause the failure".  If the
+  earlier job tested a merge of its commit into a base commit that the branch
+  did not yet contain, the line absolves only the later commits, as in
+  "    the job failed the same way at commit a502fb4dd, tested merged into
+  daa011ad8, before merge commit 2eee482c8, so the commits after daa011ad8
+  that the merge brought in likely did not cause the failure".
   If a GitHub Actions run for a "pull_request" event tested a merge of the
   pull request's head into a base commit that the head does not contain, a
   line names both commits, as in "    the job tested a merge of 6e832058b
@@ -909,7 +925,11 @@ The commands are:
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
   31627429c, typetools/jdk at f5258d178", so that a reader can tell whether
-  a change in a cloned repository made the job fail.  If the file that the
+  a change in a cloned repository made the job fail.  If the log names the
+  upstream repository of a clone (as `git-clone-related` does), and the
+  clone lacks commits of that repository's default branch, then a line says
+  so, as in "    mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's
+  default branch, master".  If the file that the
   job's error names is in one of those clones, as an absolute file name such
   as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
   a line says so, as in "    error is in a file of plume-lib/plume-util at
@@ -925,6 +945,8 @@ The commands are:
   transiently.
   It reruns no job of a build that is still in progress, but it examines
   the build's completed failed and cancelled jobs.
+  For a PR or BRANCH, it does so for a CircleCI workflow even while GitHub
+  shows the workflow's check as pending, if some job of the workflow failed.
   With `--verbose`, for each failed or cancelled job that it would rerun if
   nothing prevented a rerun, it prints the evidence for rerunning the job,
   such as the line of the job's log that shows a transient failure.  It
@@ -966,7 +988,8 @@ The commands are:
   is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
   picked up the job, no job failed for another reason, and it examined
   every failed or cancelled check.  Status 9 too is about only the jobs that
-  have finished.
+  have finished.  The exit status can be 9 even if a request to rerun a job
+  failed.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
@@ -1005,6 +1028,7 @@ The commands are:
 * [`compile-project`](compile-project) `[--clean | --format] [DIRECTORY]`:
   Runs a Gradle, Maven, or Make command to compile the project that contains
   the given directory, which defaults to the current directory.
+  For Gradle and Maven, it also compiles the project's tests.
   With `--format`, it instead reformats the project with the formatter that
   the buildfile configures:  Spotless's `spotlessApply` for Gradle or
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
@@ -1038,9 +1062,12 @@ These environment variables customize the behavior of the commands.  Each one
 takes effect when it is set to a non-empty value.
 
 * `GRADLE_ASSEMBLE_FLAGS`: `compile-project` passes this to `gradlew assemble`
-  or `gradle assemble`.
-* `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw compile` or
-  `mvn compile`.
+  or `gradle assemble`.  For example, `-x testClasses` keeps Gradle from
+  compiling the tests.  Gradle rejects that flag if no project in the build
+  has a task `testClasses`.
+* `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw test-compile` or
+  `mvn test-compile`.  For example, `-Dmaven.test.skip=true` keeps Maven from
+  compiling the tests.
 * `MAKE_FLAGS`: `compile-project` passes this to `make`.
 * `SLOW_TYPECHECKING_WAIT_SECONDS`: if a Gradle build fails only because of the
   Checker Framework's `slow.typechecking` warnings, `compile-project` waits at

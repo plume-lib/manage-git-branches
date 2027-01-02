@@ -356,6 +356,46 @@ EOF
   fi
 fi
 
+# Gradle and Maven compile the tests too.  The fake Gradle prints the init script
+# that it is given, which makes `assemble` depend on `testClasses`.
+compiletests="${tmpdir}/compiletests"
+mkdir -p "${compiletests}/gradle" "${compiletests}/maven"
+cat > "${compiletests}/gradle/gradlew" << 'EOF'
+#!/bin/sh
+echo "arguments: $*"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--init-script" ]; then cat "$2"; fi
+  shift
+done
+exit 1
+EOF
+printf '#!/bin/sh\necho "arguments: $*"\nexit 1\n' > "${compiletests}/maven/mvnw"
+chmod +x "${compiletests}/gradle/gradlew" "${compiletests}/maven/mvnw"
+compiletests_output="$("${COMPILE_PROJECT}" "${compiletests}/gradle" 2>&1)"
+case "${compiletests_output}" in
+  *"arguments: "*" assemble "*'dependsOn("testClasses")'*) ;;
+  *) fail "Gradle was not told to compile the tests: ${compiletests_output}" ;;
+esac
+# The init script is found even when `compile-project` is run through a symbolic
+# link in another directory, both by its pathname and by its name on the PATH.
+# The link is relative and leads to a second link, which is absolute.
+mkdir -p "${compiletests}/links/more"
+ln -s "$(dirname -- "${SCRIPT_DIR}")/compile-project" "${compiletests}/links/compile-project"
+ln -s ../compile-project "${compiletests}/links/more/compile-project"
+for compiletests_command in "${compiletests}/links/more/compile-project" compile-project; do
+  compiletests_output="$(PATH="${compiletests}/links/more:${PATH}" \
+    "${compiletests_command}" "${compiletests}/gradle" 2>&1)"
+  case "${compiletests_output}" in
+    *"arguments: "*" assemble "*'dependsOn("testClasses")'*) ;;
+    *) fail "${compiletests_command}, run through a symbolic link, did not find its init script: ${compiletests_output}" ;;
+  esac
+done
+compiletests_output="$("${COMPILE_PROJECT}" "${compiletests}/maven" 2>&1)"
+case "${compiletests_output}" in
+  *"arguments: -q test-compile"*) ;;
+  *) fail "Maven was not told to compile the tests: ${compiletests_output}" ;;
+esac
+
 # A Gradle build that fails because a process of Gradle's was killed is run
 # once more.  The fake `gradlew` fails so on its first run only.
 killed="${tmpdir}/killed"
