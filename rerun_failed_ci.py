@@ -625,7 +625,9 @@ changes, so the job did not fail transiently, even if a line of its log before t
 Gradle's report of the failure shows a transient failure, as when a download failed and a
 retry of the download succeeded.  A transient failure after the report makes the job
 transient, because that failure can be what failed the job, as when a script ignores the
-failure of the build and then continues.
+failure of the build and then continues.  The log does not show whether a script ignored
+the failure of the build, so a job that failed because of a transient failure before the
+report is not rerun.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -2215,6 +2217,8 @@ CIRCLECI_FAILED = ("failed", "infrastructure_fail", "timedout")
 # jobs.
 AZURE_RERUN_CHECKS = 4
 AZURE_RERUN_CHECK_INTERVAL = 5
+# The text in the response of Azure DevOps to a request whose personal access token has expired.
+AZURE_EXPIRED_TOKEN = "Personal Access Token used has expired"
 # How long, in seconds, gha_log_failed waits before it retries a request for a log.
 GHA_LOG_RETRY_WAIT = 5
 # The status of a cancelled CircleCI job or workflow.
@@ -3550,33 +3554,25 @@ def last_gradle_run(lines: list[str]) -> list[str]:
     return lines[last_retry + 1 :]
 
 
-def transient_reason(lines: list[str]) -> str | None:
-    """Return the line that shows that the failure in a log is transient.
+def transient_line(last_run: list[str]) -> str | None:
+    """Return the line of `last_run` that by itself shows a transient failure.
 
-    Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
-    shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
-    the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
-    Of those lines, one shows a transient failure if is_wget_hangup_at_timeout returns
+    A line shows a transient failure if is_wget_hangup_at_timeout returns
     True for it, or if it matches TRANSIENT_RE, PYTHON_WARNING_RE does not match it, and
     is_recurring_git_refusal and is_class_name_listing return False for it.  A line that
     shows a service outage takes precedence over an earlier line that shows another
-    transient failure, because a rerun fails until the outage ends.  If no line
-    shows a transient failure, the result is as for slow_typechecking_reason or, if that
-    is None, as for missing_artifacts_reason or, if that is None, as for
-    maven_missing_artifacts_reason.
+    transient failure, because a rerun fails until the outage ends.
 
     Args:
-        lines: the lines of a log of the failed steps of a CI job, as examined_lines
-            returns them.
+        last_run: lines of a log, none of them from a run of Gradle after which
+            `gradlew-retry` ran Gradle again.
 
     Returns:
         The text that SERVICE_OUTAGE_RE matches in the first of the lines that shows a
         service outage; or if there is none, the first of the lines that shows a
-        transient failure, or the line that missing_artifacts_reason or
-        maven_missing_artifacts_reason constructs, without leading whitespace and
-        truncated to 200 characters; or None if the log shows no transient failure.
+        transient failure, without leading whitespace and truncated to 200 characters; or
+        None if no line shows a transient failure.
     """
-    last_run = last_gradle_run(lines)
     # The first line that shows a transient failure other than a service outage.
     first: str | None = None
     for i, line in enumerate(last_run):
@@ -3591,8 +3587,33 @@ def transient_reason(lines: list[str]) -> str | None:
                 return outage[0]
             if first is None:
                 first = line.lstrip()[:200]
+    return first
+
+
+def transient_reason(lines: list[str]) -> str | None:
+    """Return the line that shows that the failure in a log is transient.
+
+    Only the lines from the last run of Gradle by `gradlew-retry` are examined, if the log
+    shows that `gradlew-retry` ran Gradle again.  An earlier run's failure did not cause
+    the job's failure, even if it was transient, because `gradlew-retry` ran Gradle again.
+    The result is as for transient_line or, if that is None, as for
+    slow_typechecking_reason or, if that is None, as for missing_artifacts_reason or, if
+    that is None, as for maven_missing_artifacts_reason.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The text that SERVICE_OUTAGE_RE matches in the first of the lines that shows a
+        service outage; or if there is none, the first of the lines that shows a
+        transient failure, or the line that missing_artifacts_reason or
+        maven_missing_artifacts_reason constructs, without leading whitespace and
+        truncated to 200 characters; or None if the log shows no transient failure.
+    """
+    last_run = last_gradle_run(lines)
     return (
-        first
+        transient_line(last_run)
         or slow_typechecking_reason(last_run)
         or missing_artifacts_reason(lines, last_run)
         or maven_missing_artifacts_reason(last_run)
@@ -5160,10 +5181,12 @@ def examine_log(log: str) -> LogExamination:
     `wpi.sh` prints the log of a project whose checking crashed and then continues.
     Likewise, a log that shows that Gradle rejected a dependency shows no transient failure
     before the end of Gradle's last report of a rejection, as rejection_report_end returns
-    it, because Gradle rejects the dependency again when the job is rerun.  The lines that
-    `examined_lines` omits are ignored, except that shell trace lines show which lines
-    `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can be part of a
-    test's failure message.
+    it, because Gradle rejects the dependency again when the job is rerun.  After that
+    report, only a line that transient_line returns shows a transient failure; an artifact
+    that Gradle did not find, for example, does not, even if the artifact exists now.  The
+    lines that `examined_lines` omits are ignored, except that shell trace lines show which
+    lines `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can be part
+    of a test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -5234,8 +5257,13 @@ def examine_log(log: str) -> LogExamination:
         transient = None
     else:
         crash_report = checker_framework_crash_report(lines)
-        recurring_end = max(crash_report.stop if crash_report else 0, rejection_report_end(lines))
-        transient = transient_reason(lines[recurring_end:])
+        crash_end = crash_report.stop if crash_report else 0
+        if rejection_end := rejection_report_end(lines):
+            # The other checks of transient_reason require that the log shows no other failure,
+            # and the rejection is another failure.
+            transient = transient_line(lines[max(crash_end, rejection_end) :])
+        else:
+            transient = transient_reason(lines[crash_end:])
     hooks = failed_hooks(lines)
     test_failures = (
         first_test_failures([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
@@ -9079,13 +9107,15 @@ class Rerunner:
             ci_build.azure_request("PATCH", url, ci_build.azure_headers(), body)
 
         def failed(e: Exception) -> None:
-            hint = (
-                "do the credentials have the Build (Read & execute) scope?"
-                if ci_build.azure_headers()
-                else "AZURE_DEVOPS_EXT_PAT is not set and `az login` has not been run"
-            )
+            failure = request_util.failure(e)
+            if not ci_build.azure_headers():
+                hint = "AZURE_DEVOPS_EXT_PAT is not set and `az login` has not been run"
+            elif AZURE_EXPIRED_TOKEN in failure:
+                hint = "renew the personal access token in AZURE_DEVOPS_EXT_PAT"
+            else:
+                hint = "do the credentials have the Build (Read & execute) scope?"
             self.warn_not_rerun(
-                f"cannot rerun Azure Pipelines build {build_url}: {request_util.failure(e)}; {hint}"
+                f"cannot rerun Azure Pipelines build {build_url}: {failure}; {hint}"
             )
 
         def then() -> None:
