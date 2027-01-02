@@ -684,8 +684,15 @@ by the line in which `git-clone-related` (from https://github.com/plume-lib/git-
 and it learns the commit from the later line in which `git-clone-related` reports the
 commit that the clone's directory is at.  If the log shows no such later line, then the
 line names the repository's branch instead of its commit, as in "typetools/jdk (branch
-master)".  If the file that the job's error names is in the directory of one of those
-clones, as an absolute file name such as "/tmp/plume-util/src/A.java" is in a clone into
+master)".  `git-clone-related` clones the branch that has the same name as the pull
+request's branch, if there is one, and such a branch can lag behind the upstream
+repository's default branch.  If a clone lacks commits of that default branch, then a
+line says so, as in "    mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's
+default branch, master".  This command learns the upstream repository from the line in
+which `git-clone-related` reports it; if the log shows no such line, as when the job used
+an old version of `git-clone-related`, then this command does not compare the clone.  If
+the file that the job's error names is in the directory of one of those clones, as an
+absolute file name such as "/tmp/plume-util/src/A.java" is in a clone into
 "/tmp/plume-util", then a line says so, as in "    error is in a file of
 plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
 this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
@@ -1482,6 +1489,15 @@ CLONE_COMMAND_RE = re.compile(r"(?:About to run: |(?:^|\s)\++ )git clone (?P<arg
 # "/tmp/plume-util", and group "commit" is the full hash of the commit, such as
 # "31627429c774f4c0e13c20c10a5535f8635096d1".
 CLONE_COMMIT_RE = re.compile(r"(?:^|\s)(?P<directory>\S+) is at (?P<commit>[0-9a-f]{40})\s*$")
+# Matches a line in which `git-clone-related` reports the upstream repository of the
+# repository that it is about to clone, which can be a fork, as in "git-clone-related:
+# upstream repository of ../jdk is https://github.com/typetools/jdk.git".  The line can
+# follow a log line's time or the prefix that `gh run view` adds.  Group "directory" is the
+# clone's directory, as the clone's command names it, such as "../jdk", and group "url" is
+# the upstream repository's URL, such as "https://github.com/typetools/jdk.git".
+CLONE_UPSTREAM_RE = re.compile(
+    r"(?:^|\s)upstream repository of (?P<directory>\S+) is (?P<url>\S+)\s*$"
+)
 # The options of `git clone` that take a value as the next argument, such as "master" in
 # "-b master".
 GIT_CLONE_VALUE_OPTIONS = frozenset(
@@ -4895,11 +4911,15 @@ class ClonedRepository(NamedTuple):
         commit: the full hash of the commit that the clone holds, such as
             "31627429c774f4c0e13c20c10a5535f8635096d1", or None if the log does not
             show it.
+        upstream: the GitHub slug of the upstream repository, such as "typetools/jdk" for
+            a clone of either "typetools/jdk" or its fork "mernst/jdk", or None if the log
+            does not show it.
     """
 
     repository: str
     branch: str | None
     commit: str | None
+    upstream: str | None = None
 
     def description(self) -> str:
         """Return the description of the clone that a report shows.
@@ -4917,6 +4937,43 @@ class ClonedRepository(NamedTuple):
         return self.repository
 
 
+@functools.cache
+def clone_behind_line(clone: ClonedRepository) -> str | None:
+    """Return the line that says how many upstream commits `clone` lacks.
+
+    The line counts the commits that the default branch of clone.upstream holds now, which
+    can include commits that landed after the job ran.
+
+    If `gh` fails, this raises one of request_util.REQUEST_ERRORS.
+
+    Args:
+        clone: a repository that a CI job cloned.
+
+    Returns:
+        The line, such as "mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's
+        default branch, master"; or None if the clone lacks no commit, if clone.commit or
+        clone.upstream is None, or if the clone is of the default branch of
+        clone.upstream.
+    """
+    if clone.commit is None or clone.upstream is None:
+        return None
+    default_branch = request_util.gh_api(f"repos/{clone.upstream}")["default_branch"]
+    if clone.repository == clone.upstream and clone.branch == default_branch:
+        return None
+    path = (
+        f"repos/{clone.upstream}/compare/{urllib.parse.quote(default_branch)}...{clone.commit}"
+        "?per_page=1"
+    )
+    behind = request_util.gh_api(path)["behind_by"]
+    if not behind:
+        return None
+    commits = "1 commit" if behind == 1 else f"{behind} commits"
+    return (
+        f"{clone.description()} lacks {commits} of {clone.upstream}'s default branch,"
+        f" {default_branch}"
+    )
+
+
 def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     """Return the repository that a `git clone` command clones, and the clone's directory.
 
@@ -4929,8 +4986,8 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     git clone URL)" or ">&" in "URL 2>&1".
 
     Returns:
-        The repository, whose commit is None, and the directory, as `args` names it or,
-        if `args` names none, as `git clone` derives it from the URL, such as
+        The repository, whose commit and upstream are None, and the directory, as `args`
+        names it or, if `args` names none, as `git clone` derives it from the URL, such as
         "/tmp/plume-util"; or None if `args` cannot be split into words as a shell
         does or names no URL.
     """
@@ -4999,10 +5056,12 @@ def clones(log: str) -> list[Clone]:
     A line that CLONE_COMMAND_RE matches shows a clone.  The first later line that
     CLONE_COMMIT_RE matches and that names the clone's directory, before another clone
     into that directory, shows the commit that the clone holds.  A line that
-    CLONE_COMMIT_RE matches but that follows no clone into its directory shows nothing,
+    CLONE_UPSTREAM_RE matches, between those two lines, and that names the clone's
+    directory shows the clone's upstream repository.  A line that CLONE_COMMIT_RE or
+    CLONE_UPSTREAM_RE matches but that follows no clone into its directory shows nothing,
     because the log does not show which repository the directory holds.  A clone into a
     directory whose earlier clone's commit the log has not shown replaces that earlier
-    clone, which failed or was retried.  The two lines can spell a directory differently,
+    clone, which failed or was retried.  The lines can spell a directory differently,
     as "/tmp/plume-util/" and "/tmp/plume-util" or as "./jdk" and "jdk".
 
     Args:
@@ -5027,6 +5086,15 @@ def clones(log: str) -> list[Clone]:
                 else:
                     pending[clone.directory] = len(result)
                     result.append(clone)
+        elif (
+            (of := CLONE_UPSTREAM_RE.search(line))
+            and (index := pending.get(posixpath.normpath(of["directory"]))) is not None
+            and (url := GITHUB_REPOSITORY_URL_RE.fullmatch(of["url"]))
+        ):
+            clone = result[index]
+            result[index] = clone._replace(
+                repository=clone.repository._replace(upstream=url["slug"])
+            )
         elif (at := CLONE_COMMIT_RE.search(line)) and (
             index := pending.pop(posixpath.normpath(at["directory"]), None)
         ) is not None:
@@ -7786,14 +7854,15 @@ class Rerunner:
         ClonedRepository.description returns it, separated by ", ", as in "    cloned:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
-        the job built, made the job fail.  If the file that examination.error names is
-        in the directory of one of those clones, as clone_containing determines, then a
-        line follows that starts with "    error is in a file of " and gives that
-        repository's description, followed by ", which the job cloned", as in "    error
-        is in a file of plume-lib/plume-util at 31627429c, which the job cloned".  In that
-        case, this prints neither the commit that last changed the error's line nor the
-        line of undone_change_line, because the file is not in the repository that the job
-        built.
+        the job built, made the job fail.  The line that clone_behind_line returns for
+        each of those clones follows, after "    ", if there is one.  If the file that
+        examination.error names is in the directory of one of those clones, as
+        clone_containing determines, then a line follows that starts with "    error is in
+        a file of " and gives that repository's description, followed by ", which the job
+        cloned", as in "    error is in a file of plume-lib/plume-util at 31627429c, which
+        the job cloned".  In that case, this prints neither the commit that last changed
+        the error's line nor the line of undone_change_line, because the file is not in
+        the repository that the job built.
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -7921,6 +7990,16 @@ class Rerunner:
         cloned = cloned_repositories(log) if log else []
         if cloned:
             print(f"    cloned: {', '.join(clone.description() for clone in cloned)}")
+            for clone in cloned:
+                try:
+                    line = clone_behind_line(clone)
+                except request_util.REQUEST_ERRORS as e:
+                    line = (
+                        f"cannot compare {clone.description()} with its upstream repository:"
+                        f" {request_util.failure(e)}"
+                    )
+                if line is not None:
+                    print(f"    {line}")
             if error_clone:
                 print(
                     f"    error is in a file of {error_clone.description()}, which the job cloned"
