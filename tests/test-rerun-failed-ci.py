@@ -6060,29 +6060,34 @@ class ExamineLogTest(unittest.TestCase):
                 self.assertEqual(rerun_failed_ci.examine_log(log).transient, expected)
 
     def test_rejected_dependency_and_missing_artifact(self) -> None:
-        """A missing artifact that exists now does not make a job with a rejection transient."""
+        """A missing artifact that exists now is transient only after a rejection's report."""
         rejection = rejected_dependency_log("org.example:a:1.0")
-        missing = (
+        gradle = (
             "FAILURE: Build failed with an exception.\n\n"
             f"{OPTIONS_NOT_FOUND}\n\n* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
         )
+        maven = f"{CLEAN_PLUGIN_NOT_FOUND}\n"
         with mock.patch.object(rerun_failed_ci, "serves_file", return_value=True):
-            self.assertIsNotNone(rerun_failed_ci.examine_log(missing).transient)
-            for log in (rejection + missing, missing + rejection):
-                with self.subTest(log=log):
-                    self.assertIsNone(rerun_failed_ci.examine_log(log).transient)
+            for missing in (gradle, maven):
+                with self.subTest(missing=missing):
+                    expected = rerun_failed_ci.examine_log(missing).transient
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(
+                        rerun_failed_ci.examine_log(rejection + missing).transient, expected
+                    )
+                    self.assertIsNone(rerun_failed_ci.examine_log(missing + rejection).transient)
 
     def test_rejected_dependency_and_slow_typechecking(self) -> None:
-        """A slow.typechecking warning does not make a job with a rejection transient."""
+        """A slow.typechecking warning is transient only after a rejection's report."""
         rejection = rejected_dependency_log("org.example:a:1.0")
         slow = (
             "src/A.java:1: warning: [slow.typechecking] Type-checking took too long\n"
             "error: warnings found and -Werror specified\n"
         )
-        self.assertIsNotNone(rerun_failed_ci.examine_log(slow).transient)
-        for log in (rejection + slow, slow + rejection):
-            with self.subTest(log=log):
-                self.assertIsNone(rerun_failed_ci.examine_log(log).transient)
+        expected = rerun_failed_ci.examine_log(slow).transient
+        self.assertIsNotNone(expected)
+        self.assertEqual(rerun_failed_ci.examine_log(rejection + slow).transient, expected)
+        self.assertIsNone(rerun_failed_ci.examine_log(slow + rejection).transient)
 
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
