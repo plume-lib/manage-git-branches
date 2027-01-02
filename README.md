@@ -1040,7 +1040,8 @@ takes effect when it is set to a non-empty value.
 
 * `GRADLE_ASSEMBLE_FLAGS`: `compile-project` passes this to `gradlew assemble`
   or `gradle assemble`.  For example, `-x testClasses` keeps Gradle from
-  compiling the tests.
+  compiling the tests.  Gradle rejects that flag if no project in the build
+  has a task `testClasses`.
 * `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw test-compile` or
   `mvn test-compile`.  For example, `-Dmaven.test.skip=true` keeps Maven from
   compiling the tests.

@@ -2,11 +2,12 @@
 // compile the tests.  `compile-project` uses it, because `assemble` alone does not report an
 // error in a test, and because naming the task `testClasses` on the command line fails if no
 // project has that task.
+//
+// This file uses only methods that old versions of Gradle, such as 3.3, have.  For example,
+// Gradle versions before 4.9 lack `configureEach`.
 
 allprojects {
   pluginManager.withPlugin("java") {
-    tasks.matching { it.name == "assemble" }.configureEach {
-      dependsOn("testClasses")
-    }
+    assemble.dependsOn("testClasses")
   }
 }

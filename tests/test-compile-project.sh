@@ -375,6 +375,20 @@ case "${compiletests_output}" in
   *"arguments: "*" assemble "*'dependsOn("testClasses")'*) ;;
   *) fail "Gradle was not told to compile the tests: ${compiletests_output}" ;;
 esac
+# The init script is found even when `compile-project` is run through a symbolic
+# link in another directory, both by its pathname and by its name on the PATH.
+# The link is relative and leads to a second link, which is absolute.
+mkdir -p "${compiletests}/links/more"
+ln -s "$(dirname -- "${SCRIPT_DIR}")/compile-project" "${compiletests}/links/compile-project"
+ln -s ../compile-project "${compiletests}/links/more/compile-project"
+for compiletests_command in "${compiletests}/links/more/compile-project" compile-project; do
+  compiletests_output="$(PATH="${compiletests}/links/more:${PATH}" \
+    "${compiletests_command}" "${compiletests}/gradle" 2>&1)"
+  case "${compiletests_output}" in
+    *"arguments: "*" assemble "*'dependsOn("testClasses")'*) ;;
+    *) fail "${compiletests_command}, run through a symbolic link, did not find its init script: ${compiletests_output}" ;;
+  esac
+done
 compiletests_output="$("${COMPILE_PROJECT}" "${compiletests}/maven" 2>&1)"
 case "${compiletests_output}" in
   *"arguments: -q test-compile"*) ;;
