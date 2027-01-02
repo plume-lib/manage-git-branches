@@ -566,6 +566,7 @@ append_merge_note_summary() {
 ## file that changed after a hook's changes were staged (see
 ## `commit_staged_again`), each comment that a formatter left ragged (see
 ## `review_split_comments`),
+## each block of text that a merge duplicated (see `warn_duplicated_blocks`),
 ## each merge left in progress and each agent session that can be continued
 ## (which `report_merge_in_progress` and `report_agent_session` also note in
 ## AGENTS-TODO.md), each build that failed, with a copy of its output (see

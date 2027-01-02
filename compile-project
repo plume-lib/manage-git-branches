@@ -3,7 +3,8 @@
 # Compiles the project that contains the current or given directory, or, with
 # --format, reformats its source code.
 #
-# Supports Gradle, Maven, and Make projects.  If no buildfile is found
+# Supports Gradle, Maven, and Make projects.  For Gradle and Maven, this also
+# compiles the project's tests, but does not run them.  If no buildfile is found
 # at the top level, searches at (only) the next level down.
 #
 # Prints nothing unless a build fails, or writes to standard error, or no
@@ -15,6 +16,9 @@
 # standard output, as many programs do when it is not a terminal, can write it
 # long after standard error that it wrote later.  The output is printed after
 # the builds finish, or when this command is interrupted, not while they run.
+# The exception is a notice that this command is waiting for the machine to
+# become less busy (see SLOW_TYPECHECKING_WAIT_SECONDS, below), which this
+# command prints to standard error when the wait starts.
 # The output omits the warnings about missing documentation that javadoc and
 # javac's doclint print, such as "warning: no @param for x", unless the build
 # failed because of warnings, as with "-Werror" (see
@@ -58,19 +62,29 @@
 # the exit status is success.  The flag variables below are not passed to a
 # formatter.
 # If variable GRADLE_ASSEMBLE_FLAGS is defined, it is passed to `gradlew assemble` or `gradle assemble`.
+# For example, `-x testClasses` keeps Gradle from compiling the tests.  Gradle rejects
+# that flag if no project in the build has a task `testClasses`.
 # If a Gradle command fails, writing "Failed to exec spawn helper" to standard
 # error, and was not stopped by a signal, and some of the user's idle Gradle
 # daemons of the command's Gradle version run a Java executable that was
 # deleted after they started, as by an upgrade of the JDK, this command stops
 # those daemons, which cannot start processes, and runs the Gradle command once
 # more.  It recognizes such daemons only where /proc exists, as on Linux.
+# If a Gradle command fails only because the Checker Framework issued
+# `slow.typechecking` warnings and the compiler ran with `-Werror`, this
+# command waits until the machine is less busy, and then runs the Gradle
+# command once more.  Such a warning depends on elapsed time, so a busy machine
+# can cause it.  The machine is less busy when the load average over 1 minute
+# is less than the number of processors.  This command waits at most
+# $SLOW_TYPECHECKING_WAIT_SECONDS seconds (default 1800).
 # If a Gradle command fails because a process of Gradle's was killed, as by
 # the out-of-memory killer or by another program -- that is, if it writes
 # "Gradle build daemon disappeared unexpectedly" or "Process '...' finished
 # with non-zero exit value 137" (SIGKILL) or "143" (SIGTERM) to standard
 # error -- and the command itself was not stopped by a signal, this command
 # runs the Gradle command once more.
-# If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw compile` or `mvn compile`.
+# If variable MVN_COMPILE_FLAGS is defined, it is passed to `mvnw test-compile` or `mvn test-compile`.
+# For example, `-Dmaven.test.skip=true` keeps Maven from compiling the tests.
 # If variable MAKE_FLAGS is defined, it is passed to `make`.
 # If variable ERR_IF_NO_BUILDFILE is non-empty, the script fails if no buildfile is found.
 #
@@ -118,7 +132,43 @@ if [ "$#" -ge 1 ]; then
   esac
 fi
 
-# SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+# Resolve $0 through any symbolic links, so that ${SCRIPT_DIR} is the
+# directory that contains this package's other files even when this script is
+# invoked through a symbolic link from elsewhere, such as ~/bin.
+script_path="$0"
+case "${script_path}" in
+  */*) ;;
+  *)
+    # The shell found this script on the PATH, so "${script_path}" is a bare
+    # command name.  Interpreting it as a file name would resolve it relative
+    # to the current directory and make ${SCRIPT_DIR} the current directory.
+    script_path="$(command -v -- "${script_path}")"
+    case "${script_path}" in
+      */*) ;;
+      *)
+        echo "$(basename -- "$0"): cannot find this script on the PATH: $0" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+script_links=0
+while [ -L "${script_path}" ]; do
+  script_links=$((script_links + 1))
+  if [ "${script_links}" -gt 40 ]; then
+    echo "$(basename -- "$0"): too many levels of symbolic links: $0" >&2
+    exit 1
+  fi
+  if ! script_link="$(readlink -- "${script_path}")"; then
+    echo "$(basename -- "$0"): cannot read symbolic link: ${script_path}" >&2
+    exit 1
+  fi
+  case "${script_link}" in
+    /*) script_path="${script_link}" ;;
+    *) script_path="$(dirname -- "${script_path}")/${script_link}" ;;
+  esac
+done
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${script_path}")" && pwd -P)"
 SCRIPT_NAME="$(basename -- "$0")"
 
 # Prints the top level of the git repository that contains directory $1.
@@ -276,7 +326,7 @@ run_copying_errors() {
   # through a file.
   {
     {
-      "$@" < /dev/null 2>&1 1>&3 3>&-
+      "$@" < /dev/null 2>&1 1>&3 3>&- 4>&-
       echo "$?" > "${gradle_status_file}"
     } | (
       trap '' HUP INT TERM
@@ -288,14 +338,95 @@ run_copying_errors() {
   return "${run_copying_errors_status:-1}"
 }
 
+# Returns 0 if, according to file $gradle_errors, each failure of a Gradle
+# command is that `-Werror` made a compilation fail because of
+# `slow.typechecking` warnings, such as
+#   /home/me/Foo.java:63: warning: [value:slow.typechecking] typechecking took 53 seconds; ...
+# Returns 1 otherwise, including if the compiler issued any other warning or
+# error.  This reads the parts of Gradle's output that explain the failures,
+# each from "* What went wrong:" to "* Try:", because other tasks, such as
+# javadoc, can print warnings that do not make the build fail.  There are
+# several such parts if several tasks failed.  An old version of Gradle
+# does not repeat the compiler's output there, and then this returns 1.
+only_slow_typechecking() {
+  awk '
+    # Ends the explanation of a failure, if one is in progress.  A failure
+    # without a slow.typechecking warning, such as that of a test, has another
+    # cause.
+    function end_explanation() {
+      if (explaining && !slow) other = 1
+      explaining = 0
+    }
+    /^\* What went wrong:/ {
+      end_explanation()
+      explaining = 1
+      explained = 1
+      slow = 0
+    }
+    /^\* Try:/ { end_explanation() }
+    !explaining { next }
+    /:[0-9]+: warning: (\[|\[.*:)slow\.typechecking\] / {
+      slow = 1
+      next
+    }
+    /^[[:space:]]*error: warnings found and -Werror specified[[:space:]]*$/ { next }
+    # A diagnostic can name a class file rather than a line, as in
+    # "/home/me/x.jar(/a/B.class): warning: Cannot find annotation method ...".
+    /(^[[:space:]]*|: )(warning|error): / { other = 1 }
+    END {
+      end_explanation()
+      exit !(explained && !other)
+    }
+  ' "${gradle_errors}"
+}
+
+# Prints the integer part of the machine's load average over 1 minute, or
+# nothing if `uptime` does not report it.
+load_average() {
+  LC_ALL=C uptime 2> /dev/null | sed -n 's/.*load averages\{0,1\}: *\([0-9][0-9]*\).*/\1/p'
+}
+
+# Waits until the load average over 1 minute is less than the number of
+# processors, but at most ${SLOW_TYPECHECKING_WAIT_SECONDS:-1800} seconds.
+# Does not wait if the load average is unknown.  If it waits, first prints a
+# notice to file descriptor 4, which is this command's original standard error,
+# so that the user sees the notice during the wait.  Returns 1 if the wait was
+# interrupted, and 0 otherwise.
+wait_until_less_busy() {
+  busy_processors="$(getconf _NPROCESSORS_ONLN 2> /dev/null || echo 1)"
+  busy_seconds_left="${SLOW_TYPECHECKING_WAIT_SECONDS:-1800}"
+  busy_notified=""
+  while [ "${busy_seconds_left}" -gt 0 ]; do
+    busy_load="$(load_average)"
+    if [ -z "${busy_load}" ] || [ "${busy_load}" -lt "${busy_processors}" ]; then
+      return 0
+    fi
+    if [ -z "${busy_notified}" ]; then
+      printf '%s: type-checking was slow; waiting at most %s seconds for the machine to become less busy, and then building again\n' \
+        "${SCRIPT_NAME}" "${busy_seconds_left}" >&4
+      busy_notified=1
+    fi
+    busy_sleep=15
+    if [ "${busy_seconds_left}" -lt "${busy_sleep}" ]; then
+      busy_sleep="${busy_seconds_left}"
+    fi
+    sleep "${busy_sleep}" || return 1
+    busy_seconds_left=$((busy_seconds_left - busy_sleep))
+  done
+  return 0
+}
+
 # Runs the Gradle command $1, such as `gradle` or `DIR/gradlew`, for the
 # project in directory $2, with the arguments after the second, such as
 # `assemble -q`, and with standard input from /dev/null.  If the command fails
 # and was not stopped by a signal, runs it once more, after printing a notice
-# to standard error, if either
+# to standard error, if any of these holds:
 #  * it wrote "Failed to exec spawn helper" to standard error, and stale
-#    Gradle daemons can be stopped (see `stop_stale_gradle_daemons`), or
+#    Gradle daemons can be stopped (see `stop_stale_gradle_daemons`).
 #  * it wrote a line that ${gradle_killed_regex} matches to standard error.
+#  * it failed only because of `slow.typechecking` warnings (see
+#    `only_slow_typechecking`); then this first waits until the machine is less
+#    busy (see `wait_until_less_busy`).
 # Returns the exit status of the last run.
 run_gradle() {
   run_gradle_command="$1"
@@ -316,6 +447,9 @@ run_gradle() {
     :
   elif grep -q -E -e "${gradle_killed_regex}" "${gradle_errors}"; then
     printf '%s: a Gradle process was killed, as by the out-of-memory killer or by another program; building again\n' "${SCRIPT_NAME}" >&2
+  elif only_slow_typechecking; then
+    printf '%s: the build failed only because type-checking was slow, as on a busy machine; building again when the machine is less busy\n' "${SCRIPT_NAME}" >&2
+    wait_until_less_busy || return "${run_gradle_status}"
   else
     return "${run_gradle_status}"
   fi
@@ -392,9 +526,9 @@ format_in_directory() {
       return 0
     fi
     if [ -f "$dir/mvnw" ]; then
-      (cd "$dir" && ./mvnw -q spotless:apply)
+      (cd "$dir" && ./mvnw -q spotless:apply) 4>&-
     else
-      (cd "$dir" && mvn -q spotless:apply)
+      (cd "$dir" && mvn -q spotless:apply) 4>&-
     fi
     return $?
   elif [ -f "$dir/Makefile" ]; then
@@ -402,7 +536,7 @@ format_in_directory() {
     if [ -z "${format_target}" ]; then
       return 0
     fi
-    (cd "$dir" && make "${format_target}")
+    (cd "$dir" && make "${format_target}") 4>&-
     return $?
   else
     # No buildfile was found.
@@ -431,35 +565,35 @@ compile_in_directory() {
       run_gradle "$dir/gradlew" "$dir" clean -q || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    run_gradle "$dir/gradlew" "$dir" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
+    run_gradle "$dir/gradlew" "$dir" --init-script "${SCRIPT_DIR}/compile-tests.gradle" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
     return $?
   elif [ -f "$dir/build.gradle" ] || [ -f "$dir/build.gradle.kts" ]; then
     if [ -n "$CLEAN" ]; then
       run_gradle gradle "$dir" clean -q || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    run_gradle gradle "$dir" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
+    run_gradle gradle "$dir" --init-script "${SCRIPT_DIR}/compile-tests.gradle" assemble -q ${GRADLE_ASSEMBLE_FLAGS}
     return $?
   elif [ -f "$dir/mvnw" ]; then
     if [ -n "$CLEAN" ]; then
-      (cd "$dir" && ./mvnw -q clean) || return $?
+      (cd "$dir" && ./mvnw -q clean) 4>&- || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    (cd "$dir" && ./mvnw -q compile ${MVN_COMPILE_FLAGS})
+    (cd "$dir" && ./mvnw -q test-compile ${MVN_COMPILE_FLAGS}) 4>&-
     return $?
   elif [ -f "$dir/pom.xml" ]; then
     if [ -n "$CLEAN" ]; then
-      (cd "$dir" && mvn -q clean) || return $?
+      (cd "$dir" && mvn -q clean) 4>&- || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    (cd "$dir" && mvn -q compile ${MVN_COMPILE_FLAGS})
+    (cd "$dir" && mvn -q test-compile ${MVN_COMPILE_FLAGS}) 4>&-
     return $?
   elif [ -f "$dir/Makefile" ]; then
     if [ -n "$CLEAN" ]; then
-      (cd "$dir" && make clean) || return $?
+      (cd "$dir" && make clean) 4>&- || return $?
     fi
     # shellcheck disable=SC2086 # Word splitting is desirable here.
-    (cd "$dir" && make ${MAKE_FLAGS})
+    (cd "$dir" && make ${MAKE_FLAGS}) 4>&-
     return $?
   else
     # No buildfile was found.
@@ -936,15 +1070,19 @@ printf '%s\n' "$running_message" > "$output"
 # still copies what the builds write to standard error as they end, rather than
 # dying with that output unread in its pipe.  `tee` exits once the builds close
 # their standard error, so ignoring these signals cannot leave it running.
+# File descriptor 4 is this command's original standard error, for
+# `wait_until_less_busy`.  It is closed for each build, because a background
+# process that a build starts could otherwise keep it open, and then a program
+# that reads this command's output through a pipe would wait for that process.
 {
   compile_project < /dev/null
   project_status=$?
   if [ -n "$FORMAT" ] && [ "$project_status" -eq 0 ]; then
-    run_formatter_hooks < /dev/null
+    run_formatter_hooks < /dev/null 4>&-
     project_status=$?
   fi
   echo "$project_status" > "$status_file"
-} 2>&1 >> "$output" | (
+} 4>&2 2>&1 >> "$output" | (
   trap '' HUP INT TERM
   exec tee "$errors"
 ) >> "$output"
