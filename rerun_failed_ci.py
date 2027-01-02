@@ -3726,11 +3726,92 @@ def gradle_formatting_task_failure(lines: list[str]) -> str | None:
     return None
 
 
+def gradle_failure_block(lines: list[str]) -> list[str]:
+    """Return the description of the failure that gradle_failure describes.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The first block that failure_blocks returns for the report of the build that
+        last_gradle_build returns; or [] if there is no such block, or if a later run of
+        Gradle succeeded, as shown by a line after the report that GRADLE_SUCCESS_RE matches.
+    """
+    report = last_gradle_build(lines).report
+    if any(GRADLE_SUCCESS_RE.match(line) for line in report):
+        return []
+    blocks = failure_blocks(report)
+    return blocks[0] if blocks else []
+
+
+def underlying_causes(block: list[str]) -> list[list[str]]:
+    """Return the underlying causes that `block` gives for a failure.
+
+    Gradle indents the cause of a failure more than the failure.  A line that CAUSE_LINE_RE
+    matches gives an underlying cause if the next such line is not indented more than it.
+
+    Args:
+        block: a description of a failure of Gradle, as an element of the result of
+            failure_blocks.
+
+    Returns:
+        For each underlying cause, the lines that lead to it, outermost first, of which the
+        last is the underlying cause, such as ["> Could not resolve all files for
+        configuration ':compileClasspath'.", "   > Could not resolve org.example:a:1.0.",
+        "      > Could not GET '...'."].
+    """
+
+    def indentation(line: str) -> int:
+        """Return the number of whitespace characters at the start of `line`.
+
+        Args:
+            line: a line of `block`.
+
+        Returns:
+            the number of whitespace characters at the start of `line`.
+        """
+        return len(line) - len(line.lstrip())
+
+    causes: list[list[str]] = []
+    for line in block:
+        if not CAUSE_LINE_RE.match(line):
+            continue
+        previous = causes[-1] if causes else []
+        outer = [c for c in previous if indentation(c) < indentation(line)]
+        if previous and outer == previous:
+            # `line` is the cause of the previous line, which is thus not an underlying cause.
+            causes.pop()
+        causes.append([*outer, line])
+    return causes
+
+
+def gradle_failure_is_rejection(lines: list[str]) -> bool:
+    """Return True if the failure that gradle_failure describes is only rejected dependencies.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        True if the block that gradle_failure_block returns gives an underlying cause, and
+        each one is that Gradle rejected a dependency because it requires a newer Java
+        version, as rejected_dependencies determines, or is a line that
+        IDENTICAL_FAILURES_RE matches.
+    """
+    causes = underlying_causes(gradle_failure_block(lines))
+    return bool(causes) and all(
+        IDENTICAL_FAILURES_RE.search(cause[-1])
+        # The argument is Gradle's description of a failure that has only this cause.
+        or rejected_dependencies(["* What went wrong:", *cause])
+        for cause in causes
+    )
+
+
 def gradle_failure(lines: list[str]) -> str | None:
     """Return why Gradle reports that the build in `lines` failed.
 
-    This procedure examines only the first block that failure_blocks returns for the
-    report of the build that last_gradle_build returns.  The block's first
+    This procedure examines only the block that gradle_failure_block returns.  The block's first
     line usually names the task that failed, as in "Execution failed for task
     ':framework:checkInterning'".  The block's later lines give details, such as the
     compiler's error messages, which Gradle repeats there after the compiler's other
@@ -3765,18 +3846,13 @@ def gradle_failure(lines: list[str]) -> str | None:
         a later run of Gradle succeeded, as shown by a line after the report that
         GRADLE_SUCCESS_RE matches.
     """
-    build = last_gradle_build(lines)
-    report = build.report
-    if any(GRADLE_SUCCESS_RE.match(line) for line in report):
-        return None
-    blocks = failure_blocks(report)
-    block = [line.strip() for line in blocks[0] if line.strip()] if blocks else []
+    block = [line.strip() for line in gradle_failure_block(lines) if line.strip()]
     if not block:
         return None
     task = GRADLE_FAILED_TASK_RE.match(block[0])
     summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
     details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
-    werror = any(WERROR_RE.search(line) for line in build.output)
+    werror = any(WERROR_RE.search(line) for line in last_gradle_build(lines).output)
     error = next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
     warning = (
         next(
@@ -4727,6 +4803,9 @@ class LogExamination(NamedTuple):
         rejected_dependencies: the dependencies that Gradle rejected because they require a
             newer Java version than the build targets, as the function rejected_dependencies
             returns them.
+        gradle_is_rejection: True if the failure that gradle describes is only that Gradle
+            rejected dependencies in rejected_dependencies, as gradle_failure_is_rejection
+            determines.
     """
 
     transient: str | None
@@ -4747,6 +4826,7 @@ class LogExamination(NamedTuple):
     missing_artifacts: str | None = None
     missing_snapshots: tuple[str, ...] = ()
     rejected_dependencies: tuple[RejectedDependency, ...] = ()
+    gradle_is_rejection: bool = False
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -5036,6 +5116,7 @@ def examine_log(log: str) -> LogExamination:
         missing_artifacts=missing_artifacts(lines),
         missing_snapshots=missing_snapshots(lines) if transient is None else (),
         rejected_dependencies=rejected_dependencies(lines),
+        gradle_is_rejection=gradle_failure_is_rejection(lines),
     )
 
 
@@ -7362,10 +7443,9 @@ class ReportedFailure(NamedTuple):
             without the "; commit " suffix, which can differ for two jobs that built the
             same commit, as when one built a merge commit; such as "; error:
             src/A.java:12: error: cannot find symbol", or "" if the job's log shows no
-            other error that this command extracts.  If Gradle rejected a dependency,
-            suffix also lacks a "; Gradle task " suffix that says only that Gradle could
-            not resolve a task's dependencies, because Gradle can name a different task in
-            each job.
+            other error that this command extracts.  If LogExamination.gradle_is_rejection
+            is True, suffix also lacks the text of LogExamination.gradle, because Gradle can
+            name a different task in each job in which it rejects the same dependency.
         rejected_dependencies: the dependencies that Gradle rejected, as
             LogExamination.rejected_dependencies, but without the timestamp of any
             snapshot.  This is a set because Gradle can report the dependencies in a
@@ -7401,11 +7481,7 @@ class ReportedFailure(NamedTuple):
             The failure.
         """
         compared = examination._replace(last_change=None, rejected_dependencies=())
-        if (
-            examination.rejected_dependencies
-            and examination.gradle
-            and COULD_NOT_RESOLVE_RE.search(examination.gradle)
-        ):
+        if examination.gradle_is_rejection:
             compared = compared._replace(gradle=None)
         return cls(
             header,
@@ -7630,9 +7706,11 @@ class Rerunner:
             "build"), each job of that name, of a build that tested that commit, that
             report_real_failure reported, in the order in which it reported them.
         rejections: for each dependency that Gradle rejected in a job that
-            report_real_failure reported, the number of such jobs.  Each key is the
-            dependency, without the timestamp of a snapshot, and the Java version that it
-            requires, as in "org.example:a:1.0, which requires Java 21".
+            report_real_failure reported, the set of such jobs, each as the build_key of
+            its build and its id.  It is a set because report_real_failure can report a job
+            more than once, as when one URL names the job and another names its build.
+            Each key is the dependency, without the timestamp of a snapshot, and the Java
+            version that it requires, as in "org.example:a:1.0, which requires Java 21".
         deferred: the reruns that only_if_all_transient defers until every build of the
             current pull request or URL is examined.
         not_all_transient: why some job, build, or check that was examined since the
@@ -7726,7 +7804,7 @@ class Rerunner:
         self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
-        self.rejections: collections.Counter[str] = collections.Counter()
+        self.rejections: dict[str, set[tuple[str, str | int]]] = {}
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
@@ -7897,6 +7975,7 @@ class Rerunner:
     def report_real_failure(
         self,
         job: str,
+        job_id: str | int,
         examination: LogExamination,
         timed_out: bool = False,
         commit: str | None = None,
@@ -7976,6 +8055,8 @@ class Rerunner:
 
         Args:
             job: the name of a job, such as "build".
+            job_id: the id that the CI service gives the job, which differs from that of
+                each other job of the same build, even one that has the same name.
             examination: what the job's log shows, as examine_log returns it.
             timed_out: True if the job ran longer than its time limit.
             commit: the full hash of the commit that the job built, or of the head commit
@@ -8041,7 +8122,7 @@ class Rerunner:
             f"{r.without_timestamp().dependency}, which requires Java {r.required}"
             for r in examination.rejected_dependencies
         ):
-            self.rejections[rejection] += 1
+            self.rejections.setdefault(rejection, set()).add((self.build_key, job_id))
         examination.print_missing_snapshots()
         examination.print_lint_diff_others()
         examination.print_test_failures(
@@ -8402,9 +8483,9 @@ class Rerunner:
         An example of a line is "In 18 jobs, Gradle rejected org.example:a:1.0, which requires
         Java 21".
         """
-        for rejection, number in self.rejections.items():
-            if number > 1:
-                print(f"In {number} jobs, Gradle rejected {rejection}")
+        for rejection, jobs in self.rejections.items():
+            if len(jobs) > 1:
+                print(f"In {len(jobs)} jobs, Gradle rejected {rejection}")
 
     def rerun_deferred(self) -> None:
         """Make the reruns that rerun deferred, unless some job is not to be rerun.
@@ -8622,6 +8703,7 @@ class Rerunner:
                 commit = build_json.get("sourceVersion")
                 self.report_real_failure(
                     job["name"],
+                    job["id"],
                     examination,
                     timed_out=azure_timed_out(job, log),
                     commit=commit,
@@ -8992,6 +9074,7 @@ class Rerunner:
                 if reason is None:
                     self.report_real_failure(
                         job["name"],
+                        job["id"],
                         examination,
                         timed_out=job["status"] == "timedout",
                         commit=details.get("vcs_revision"),
@@ -9479,6 +9562,7 @@ class Rerunner:
                         commit = None
                     self.report_real_failure(
                         job["name"],
+                        job["id"],
                         examination,
                         timed_out,
                         commit,
