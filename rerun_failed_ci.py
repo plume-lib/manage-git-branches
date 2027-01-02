@@ -2760,31 +2760,45 @@ def missing_snapshots(lines: list[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
-def failure_blocks(last_run: list[str]) -> list[list[str]]:
-    """Return the descriptions of the failures that Gradle reported in the given run.
+def failure_block_ranges(lines: list[str]) -> list[range]:
+    """Return the positions of the descriptions of the failures that Gradle reported in `lines`.
 
     Gradle describes each failure in a block that follows a line that matches
     WHAT_WENT_WRONG_RE and ends before the next line that matches GRADLE_SECTION_RE, such
     as "* Try:".
 
     Args:
-        last_run: a run of Gradle, as the lines of its log.
+        lines: lines of a log.
 
     Returns:
-        The blocks, each a list of the lines of the log that follow a line that matches
-        WHAT_WENT_WRONG_RE, such as ["Execution failed for task ':compileJava'.", "> Could
-        not resolve all files for configuration ':compileClasspath'.", ...].
+        For each block, in the order of the log, the range of the indices in `lines` of the
+        block's lines.
     """
-    blocks = []
-    for i, line in enumerate(last_run):
+    ranges = []
+    for i, line in enumerate(lines):
         if not WHAT_WENT_WRONG_RE.search(line):
             continue
         end = next(
-            (j for j in range(i + 1, len(last_run)) if GRADLE_SECTION_RE.match(last_run[j])),
-            len(last_run),
+            (j for j in range(i + 1, len(lines)) if GRADLE_SECTION_RE.match(lines[j])),
+            len(lines),
         )
-        blocks.append(last_run[i + 1 : end])
-    return blocks
+        ranges.append(range(i + 1, end))
+    return ranges
+
+
+def failure_blocks(last_run: list[str]) -> list[list[str]]:
+    """Return the descriptions of the failures that Gradle reported in the given run.
+
+    Args:
+        last_run: a run of Gradle, as the lines of its log.
+
+    Returns:
+        The blocks whose positions failure_block_ranges returns, each a list of the lines of
+        the log that follow a line that matches WHAT_WENT_WRONG_RE, such as ["Execution
+        failed for task ':compileJava'.", "> Could not resolve all files for configuration
+        ':compileClasspath'.", ...].
+    """
+    return [last_run[block.start : block.stop] for block in failure_block_ranges(last_run)]
 
 
 def plugin_portal_location(block: list[str]) -> str | None:
@@ -4030,7 +4044,9 @@ def rejection_report_end(lines: list[str]) -> int:
     """Return the index in `lines` of the line after the last report of a rejected dependency.
 
     The report is that of a build in which Gradle rejected a dependency, and it ends with the
-    line that BUILD_FAILED_RE matches.
+    line that BUILD_FAILED_RE matches.  A line that matches REJECTED_DEPENDENCY_RE outside
+    the blocks that failure_block_ranges returns, as when a script prints the line again
+    after the report, is not part of a report.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -4042,9 +4058,15 @@ def rejection_report_end(lines: list[str]) -> int:
     """
     if not rejected_dependencies(lines):
         return 0
-    last = max(i for i, line in enumerate(lines) if REJECTED_DEPENDENCY_RE.match(line))
+    last_block_start = max(
+        block.start
+        for block in failure_block_ranges(lines)
+        # The argument is Gradle's description of only this failure.
+        if rejected_dependencies(["* What went wrong:", *lines[block.start : block.stop]])
+    )
     return next(
-        (i + 1 for i in range(last, len(lines)) if BUILD_FAILED_RE.search(lines[i])), len(lines)
+        (i + 1 for i in range(last_block_start, len(lines)) if BUILD_FAILED_RE.search(lines[i])),
+        len(lines),
     )
 
 
