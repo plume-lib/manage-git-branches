@@ -1516,8 +1516,11 @@ COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # "@@ -1006,0 +1023,1 @@" does, at the start of a line.
 ADDED_LINE_HUNK_RE = re.compile(r"^@@ -\d+,0 \+", re.MULTILINE)
 # Matches a Java annotation and the whitespace after it, such as "@NonNull " or
-# "@LTLengthOf(\"#1\") ".
-JAVA_ANNOTATION_RE = re.compile(r"""@[\w.]+(?:\((?:[^()"]|"[^"]*")*\))?\s*""")
+# "@LTLengthOf(\"#1\") ".  The arguments of the annotation can contain annotations that have
+# arguments, as in "@A({@B(\"x\")}) ", but no deeper nesting.
+JAVA_ANNOTATION_RE = re.compile(
+    r"""@[\w.]+(?:\((?:[^()"]|"[^"]*"|\((?:[^()"]|"[^"]*")*\))*\))?\s*"""
+)
 # Matches the line of a Checker Framework diagnostic that names the class of an overridden
 # method, without its annotations, as in "  cannot override method in A<Store>".  The
 # group "class" is the class's simple name.
@@ -12999,8 +13002,25 @@ def gha_last_success_line(
     return line
 
 
-def declaration_ranges(text: str, method: str) -> list[tuple[int, int]]:
-    """Return the lines of each declaration of a method named `method` in `text`.
+class MethodDeclaration(NamedTuple):
+    """A declaration of a method in a Java source file, excluding the method's body.
+
+    Attributes:
+        start: the number of the declaration's first line, where the first line of the file
+            is number 1.  It is the first of the annotations that are on lines of their own
+            just before the line that holds the method's name.
+        end: the number of the line that holds the "{" or ";" that ends the signature.
+        text: the text from the start of line `start` through that "{" or ";", such as
+            "  void process(Tree tree) {".
+    """
+
+    start: int
+    end: int
+    text: str
+
+
+def method_declarations(text: str, method: str) -> list[MethodDeclaration]:
+    """Return each declaration of a method named `method` in `text`.
 
     This is a heuristic, not a parser.  It does not find a declaration whose return type is
     not on the same line as the method's name.  It returns every overload of the method.
@@ -13010,30 +13030,62 @@ def declaration_ranges(text: str, method: str) -> list[tuple[int, int]]:
         method: a method's name, such as "processPostconditions".
 
     Returns:
-        For each declaration, the number of its first line and of its last line, where the
-        first line of `text` is number 1.  The first line is the first of the annotations
-        that are on lines of their own just before the method's name, and the last line is the
-        one that holds the "{" or ";" that ends the signature, so the method's body is
-        excluded.
+        The declarations, in the order in which they appear in `text`.
     """
     # A declaration has a return type before the method's name.  A call has no such word
     # except a keyword such as "return", and a line of a comment starts with "*" or "/".
     declaration_re = re.compile(
-        r"\s*(?!(?:return|throw|else|yield|assert|case|new)\b)[\w<][^=;\"]*[\w>\]]\s+"
-        + re.escape(method)
-        + r"\s*\("
+        r"\s*(?!(?:return|throw|else|yield|assert|case|new)\b)"
+        r"(?:[\w<][^=;\"]*[\w>\]]|\w)\s+" + re.escape(method) + r"\s*\("
     )
     lines = text.split("\n")
+    # The lines with each annotation replaced by spaces, because an annotation's arguments
+    # can contain "{", ";", "=", or a quotation mark.  Each column is the same as in `lines`.
+    masked_lines = JAVA_ANNOTATION_RE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), text).split("\n")
     result = []
-    for i, line in enumerate(lines):
-        if not declaration_re.match(JAVA_ANNOTATION_RE.sub("", line)):
+    for i, masked_line in enumerate(masked_lines):
+        name_match = declaration_re.match(masked_line)
+        if not name_match:
             continue
         start = i
         while start > 0 and lines[start - 1].lstrip().startswith("@"):
             start -= 1
-        end = next((j for j in range(i, len(lines)) if re.search(r"[{;]", lines[j])), i)
-        result.append((start + 1, end + 1))
+        end, column = i, len(lines[i])
+        for j in range(i, len(lines)):
+            # Text before the method's name, such as "class A {", does not end the signature.
+            terminator = re.compile(r"[{;]").search(
+                masked_lines[j], name_match.end() if j == i else 0
+            )
+            if terminator:
+                end, column = j, terminator.end()
+                break
+        declaration = "\n".join([*lines[start:end], lines[end][:column]])
+        result.append(MethodDeclaration(start + 1, end + 1, declaration))
     return result
+
+
+def might_change_declaration(commit: str, path: str, method: str) -> bool:
+    """Return True unless `commit` leaves each declaration of a method as it was.
+
+    Args:
+        commit: the hash of a commit that has at most one parent, such as "b0033de4f5...".
+        path: the name of a Java source file, relative to the repository's top-level
+            directory, such as "src/A.java".
+        method: a method's name, such as "processPostconditions".
+
+    Returns:
+        False if the file declares the method both in `commit` and in the parent of
+        `commit`, and the text of the declarations is the same in both, as when `commit`
+        changes only the body of a method whose body starts on the last line of the
+        signature.  Otherwise True, as when the parent does not hold the file because
+        `commit` renamed the file.
+    """
+    declarations = []
+    for revision in (commit, f"{commit}^"):
+        text = git_output(["cat-file", "blob", f"{revision}:{path}"])
+        declarations.append([d.text for d in method_declarations(text or "", method)])
+    after, before = declarations
+    return not after or after != before
 
 
 def merged_override_text(overridden: OverriddenMethod | None, success: str, head: str) -> str:
@@ -13060,7 +13112,7 @@ def merged_override_text(overridden: OverriddenMethod | None, success: str, head
         such commits, the text names each, latest first.  The result is the empty string if
         there is no such commit; if `overridden` is None; if the tree of `head`, in the
         repository of the current directory, does not hold exactly one file named for the
-        class, or if declaration_ranges finds no declaration of the method there, as for a
+        class, or if method_declarations finds no declaration of the method there, as for a
         method of a library; if git fails; or if the clone is shallow.
     """
     if overridden is None or git_output(["rev-parse", "--is-shallow-repository"]) != "false\n":
@@ -13069,10 +13121,10 @@ def merged_override_text(overridden: OverriddenMethod | None, success: str, head
     top_level = git_output(["rev-parse", "--show-toplevel"])
     text = None if path is None else git_output(["cat-file", "blob", f"{head}:{path}"])
     own = git_output(["rev-list", "--first-parent", f"{success}..{head}"])
-    if top_level is None or text is None or own is None:
+    if path is None or top_level is None or text is None or own is None:
         return ""
-    ranges = declaration_ranges(text, overridden.method)
-    if not ranges:
+    declarations = method_declarations(text, overridden.method)
+    if not declarations:
         return ""
     # `git log -L` resolves the file's name from the current directory.  The output also
     # holds diffs, so each line that describes a commit starts with a control character.
@@ -13080,7 +13132,7 @@ def merged_override_text(overridden: OverriddenMethod | None, success: str, head
         [
             *("-C", top_level.rstrip("\n"), "log", "--no-merges", "--no-show-signature"),
             *("--no-color", "--format=%x01%H%x00%s"),
-            *(f"-L{start},{end}:{path}" for start, end in ranges),
+            *(f"-L{d.start},{d.end}:{path}" for d in declarations),
             f"{success}..{head}",
         ]
     )
@@ -13090,7 +13142,8 @@ def merged_override_text(overridden: OverriddenMethod | None, success: str, head
         for line in (output or "").split("\n")
         if line.startswith("\x01")
         for hash_, subject in [line[1:].split("\0", 1)]
-        if hash_ not in own_commits
+        # A line of a declaration can also hold part of the method's body.
+        if hash_ not in own_commits and might_change_declaration(hash_, path, overridden.method)
     ]
     if not commits:
         return ""

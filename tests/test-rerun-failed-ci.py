@@ -7971,19 +7971,19 @@ class OverriddenMethodTest(unittest.TestCase):
         self.assertIsNone(self.overridden("".join(lines[:-1])))
 
 
-class DeclarationRangesTest(unittest.TestCase):
-    """Tests for declaration_ranges."""
+class MethodDeclarationsTest(unittest.TestCase):
+    """Tests for method_declarations."""
 
     def ranges(self, text: str) -> list[tuple[int, int]]:
-        """Return the ranges of the declarations of the method "process" in `text`.
+        """Return the lines of each declaration of the method "process" in `text`.
 
         Args:
             text: Java source code.
 
         Returns:
-            The ranges.
+            For each declaration, the number of its first line and of its last line.
         """
-        return rerun_failed_ci.declaration_ranges(text, "process")
+        return [(d.start, d.end) for d in rerun_failed_ci.method_declarations(text, "process")]
 
     def test_declarations(self) -> None:
         """Each overload's range holds its annotations and its whole signature."""
@@ -8002,6 +8002,31 @@ class DeclarationRangesTest(unittest.TestCase):
             ),
             [(2, 6), (9, 9)],
         )
+
+    def test_one_letter_return_type(self) -> None:
+        """A return type can be a single letter, with or without an annotation."""
+        self.assertEqual(
+            self.ranges("  T process(Tree tree);\n  @Nullable T process(int i);\n"),
+            [(1, 1), (2, 2)],
+        )
+
+    def test_annotation_arguments(self) -> None:
+        """A brace or semicolon in an annotation's arguments does not end the signature."""
+        for annotation in ['@A({"x"})', '@A(";")', '@A({@B("x"), @B("y")})', '@A({\n"x"})']:
+            with self.subTest(annotation=annotation):
+                text = f"  void process(\n    {annotation} Object o,\n    @C Object p) {{\n  }}\n"
+                self.assertEqual(self.ranges(text), [(1, 3 + annotation.count("\n"))])
+
+    def test_text(self) -> None:
+        """The text holds annotations, but not the method's body."""
+        for before, body in [
+            ("  @Pure\n  int process(@A({1}) int i) {", " return 1; }\n"),
+            ("class A { int process() {", " return 1; } }\n"),
+            ("  void process(\n      int i);", " // Comment\n"),
+        ]:
+            with self.subTest(before=before):
+                declarations = rerun_failed_ci.method_declarations(before + body, "process")
+                self.assertEqual([d.text for d in declarations], [before])
 
     def test_uses(self) -> None:
         """A call of the method, a mention in a comment, or another method does not count."""
@@ -8102,6 +8127,26 @@ class MergedOverrideTextTest(unittest.TestCase):
             f"; merged commits {second[:10]} (Widen) and {self.upstream[:10]} (Permit null)"
             " changed the overridden method Sup.process after that success, so they might have"
             " contributed to the error",
+        )
+
+    def test_body_on_declaration_line(self) -> None:
+        """A change to a body that is on the declaration's line is not a declaration change."""
+        source = "class Sup {{\n  {} process() {{ return {}; }}\n}}\n"
+        self.success = self.repo.commit_on_root(
+            "src/Sup.java", source.format("Object", 1), "Add Sup"
+        )
+        own = self.repo.commit_on(self.success, "src/Sub.java", "class Sub {}\n", "Add Sub")
+        body = self.repo.commit_on(
+            self.success, "src/Sup.java", source.format("Object", 2), "Change the body"
+        )
+        self.assertEqual(self.text(self.merge(own, body)), "")
+        declaration = self.repo.commit_on(
+            body, "src/Sup.java", source.format("@Nullable Object", 2), "Permit null"
+        )
+        self.assertEqual(
+            self.text(self.merge(own, declaration)),
+            f"; merged commit {declaration[:10]} (Permit null) changed the overridden method"
+            " Sup.process after that success, so it might have contributed to the error",
         )
 
     def test_no_text(self) -> None:
