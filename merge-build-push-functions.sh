@@ -1304,8 +1304,9 @@ duration_text() {
 ## and not empty, about any that `git rerere` did not resolve.  A merge
 ## without conflicts whose commit a pre-merge-commit hook rejected is
 ## committed as `commit_rejected_merge` describes.  Warns about each block of
-## text that a merge duplicated (see `warn_duplicated_blocks`).  If the build
-## fails,
+## text that a merge duplicated, including a merge that a pull made or that an
+## earlier call made but did not push (see `warn_duplicated_blocks`).  If the
+## build fails,
 ## `fix_failed_build` asks RESOLVER, if it is given and not empty, to fix
 ## it, but only if a merge on the current branch might have broken the
 ## build, as `has_unbuilt_merge` determines.  Its argument is BUILT, a list
@@ -1426,7 +1427,7 @@ merge_build_push() {
     fi
   fi
   # Warn before the build, whose failure might be due to the duplicate.
-  warn_duplicated_blocks "${merge_old_head}"
+  warn_duplicated_blocks "${7:-}" "${merge_old_head}"
 
   if [ "${merge_builds}" -eq 1 ]; then
     merge_build_push_step='building'

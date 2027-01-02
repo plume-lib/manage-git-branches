@@ -256,8 +256,8 @@
 # commits of a pull request, and FROM_DIR's branch contains the commit that
 # squash-merged them, then git can keep both copies of a block of text that
 # the pull request added.  This script warns about each block of 10 or more
-# lines that a merge duplicated; `warn_duplicated_blocks` in merge-functions.sh
-# says how it finds them.
+# lines that a merge duplicated, including a merge that a pull made;
+# `warn_duplicated_blocks` in merge-functions.sh says how it finds them.
 #
 # When the merge of FROM_DIR's branch into TO_DIR has conflicts that
 # `git rerere` or an AI agent (see below) resolves, this script checks the
@@ -920,6 +920,8 @@ git_push_to() {
       return 1
     fi
     from_fetched="${pull_fetched}"
+    # `merge_build_push` examines only the merges in TO_DIR.
+    (cd -- "${from_absolute}" && warn_duplicated_blocks "${from_fetched}")
   else
     # As `pull_resolving` does, refuse to merge from a directory with a
     # merge in progress, whose branch lacks that merge.
@@ -1370,7 +1372,11 @@ pull_only() {
   push_step="pulling $1"
   # A rerun refuses to pull DIRECTORY while a merge is in progress there.
   rerun_finishes_merge=0
-  pull_resolving "${llm_agent}" "${from_absolute}"
+  if ! pull_resolving "${llm_agent}" "${from_absolute}"; then
+    return 1
+  fi
+  (cd -- "${from_absolute}" && warn_duplicated_blocks "${pull_fetched}")
+  return 0
 }
 
 ## Usage: chain_failed MESSAGE
