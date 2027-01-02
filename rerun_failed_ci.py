@@ -3745,50 +3745,20 @@ def underlying_causes(block: list[str]) -> list[list[str]]:
     return causes
 
 
-def gradle_failures_are_rejections(lines: list[str]) -> bool:
-    """Return True if every failure that Gradle reports is only rejected dependencies.
+def gradle_failure_description(block: list[str], output: list[str]) -> str | None:
+    """Return why a build by Gradle failed, as `block` describes it.
 
-    Like rejected_dependencies, this examines every build of the last run of Gradle by
-    `gradlew-retry`, as last_gradle_run returns it, and every failure of each build, because
-    gradle_failure describes only one failure.
-
-    Args:
-        lines: the lines of a log of the failed steps of a CI job, as examined_lines
-            returns them.
-
-    Returns:
-        True if failure_blocks returns at least one block, each block gives an underlying
-        cause, and each underlying cause is that Gradle rejected a dependency because it
-        requires a newer Java version, as rejected_dependencies determines, or is a line
-        that IDENTICAL_FAILURES_RE matches.
-    """
-    block_causes = [underlying_causes(block) for block in failure_blocks(last_gradle_run(lines))]
-    return bool(block_causes) and all(
-        causes
-        and all(
-            IDENTICAL_FAILURES_RE.search(cause[-1])
-            # The argument is Gradle's description of a failure that has only this cause.
-            or rejected_dependencies(["* What went wrong:", *cause])
-            for cause in causes
-        )
-        for causes in block_causes
-    )
-
-
-def gradle_failure(lines: list[str]) -> str | None:
-    """Return why Gradle reports that the build in `lines` failed.
-
-    This procedure examines only the first block that failure_blocks returns for the
-    report of the build that last_gradle_build returns.  The block's first
-    line usually names the task that failed, as in "Execution failed for task
-    ':framework:checkInterning'".  The block's later lines give details, such as the
+    The block's first line usually names the task that failed, as in "Execution failed for
+    task ':framework:checkInterning'".  The block's later lines give details, such as the
     compiler's error messages, which Gradle repeats there after the compiler's other
     output, such as its warnings.  A later line that FORMATTING_RE matches is not a
     detail, because formatting_failure reports it.
 
     Args:
-        lines: the lines of a log of the failed steps of a CI job, as examined_lines
-            returns them.
+        block: a description of a failure of Gradle, as an element of the result of
+            failure_blocks.
+        output: the output of the build, as in the GradleBuild that last_gradle_build
+            returns.
 
     Returns:
         "Gradle task TASK failed", as in "Gradle task :framework:checkInterning failed",
@@ -3796,7 +3766,7 @@ def gradle_failure(lines: list[str]) -> str | None:
         line, as in "Gradle build failed: Could not determine the dependencies of task
         ':test'."; then, without any period or colon at the end of the text so far, ": " and the
         block's first detail line that COMPILER_ERROR_RE matches,
-        or if none does and a line of the build's output matches WERROR_RE, the block's
+        or if none does and a line of `output` matches WERROR_RE, the block's
         first detail line that COMPILER_WARNING_RE matches and SLOW_TYPECHECKING_RE does
         not, which reports a warning that -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
@@ -3810,22 +3780,15 @@ def gradle_failure(lines: list[str]) -> str | None:
         warning", which the truncation preserves.  Gradle's report can omit some of the
         compiler's diagnostics, so such a count shows that the compiler issued a
         diagnostic, such as a warning that -Werror made an error, that the text does not
-        show.  None if there is no such block, if the block has only blank lines, or if
-        a later run of Gradle succeeded, as shown by a line after the report that
-        GRADLE_SUCCESS_RE matches.
+        show.  None if the block has only blank lines.
     """
-    build = last_gradle_build(lines)
-    report = build.report
-    if any(GRADLE_SUCCESS_RE.match(line) for line in report):
-        return None
-    blocks = failure_blocks(report)
-    block = [line.strip() for line in blocks[0] if line.strip()] if blocks else []
+    block = [line.strip() for line in block if line.strip()]
     if not block:
         return None
     task = GRADLE_FAILED_TASK_RE.match(block[0])
     summary = f"Gradle task {task[1]} failed" if task else f"Gradle build failed: {block[0]}"
     details = [line for line in block[1:] if not FORMATTING_RE.search(line)]
-    werror = any(WERROR_RE.search(line) for line in build.output)
+    werror = any(WERROR_RE.search(line) for line in output)
     error = next((line for line in details if COMPILER_ERROR_RE.search(line)), None)
     warning = (
         next(
@@ -3868,6 +3831,79 @@ def gradle_failure(lines: list[str]) -> str | None:
         )
     text = f"{summary.rstrip('.:')}: {detail}"
     return truncate(text, 300 - len(suffix)) + suffix
+
+
+def gradle_failure(lines: list[str]) -> str | None:
+    """Return why Gradle reports that the build in `lines` failed.
+
+    This procedure examines only the first block that failure_blocks returns for the
+    report of the build that last_gradle_build returns.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The description of the block, as gradle_failure_description returns it.  None if
+        there is no such block, if the block has only blank lines, or if a later run of
+        Gradle succeeded, as shown by a line after the report that GRADLE_SUCCESS_RE matches.
+    """
+    build = last_gradle_build(lines)
+    if any(GRADLE_SUCCESS_RE.match(line) for line in build.report):
+        return None
+    blocks = failure_blocks(build.report)
+    return gradle_failure_description(blocks[0], build.output) if blocks else None
+
+
+def is_unresolved_dependency(cause: list[str]) -> bool:
+    """Return True if `cause` is that Gradle did not find, or rejected, a dependency.
+
+    Args:
+        cause: the lines that lead to an underlying cause of a failure, as an element of the
+            result of underlying_causes.
+
+    Returns:
+        True if the last line of `cause` says that Gradle did not find an artifact, as
+        missing_artifacts determines; says that Gradle rejected a dependency because it
+        requires a newer Java version, as rejected_dependencies determines; or matches
+        IDENTICAL_FAILURES_RE, which stands for another cause of the same failure.
+    """
+    *outer, last = cause
+    return bool(
+        IDENTICAL_FAILURES_RE.search(last)
+        or REJECTED_DEPENDENCY_RE.match(last)
+        or (
+            COULD_NOT_FIND_RE.search(last)
+            and any(COULD_NOT_RESOLVE_RE.search(line) for line in outer)
+        )
+    )
+
+
+def other_gradle_failures(lines: list[str]) -> frozenset[str]:
+    """Return the failures that Gradle reports for a reason other than an unresolved dependency.
+
+    Like missing_artifacts and rejected_dependencies, and unlike gradle_failure, this
+    examines every build of the last run of Gradle by `gradlew-retry`, as last_gradle_run
+    returns it, and every failure of each build.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        the description, as gradle_failure_description returns it, of each block that
+        failure_blocks returns, except a block that gives an underlying cause and for each
+        of whose underlying causes is_unresolved_dependency returns True.
+    """
+    last_run = last_gradle_run(lines)
+    descriptions = set()
+    for block in failure_blocks(last_run):
+        causes = underlying_causes(block)
+        if causes and all(is_unresolved_dependency(cause) for cause in causes):
+            continue
+        if description := gradle_failure_description(block, last_run):
+            descriptions.add(description)
+    return frozenset(descriptions)
 
 
 def missing_artifacts(lines: list[str]) -> str | None:
@@ -4733,9 +4769,9 @@ class LogExamination(NamedTuple):
         rejected_dependencies: the dependencies that Gradle rejected because they require a
             newer Java version than the build targets, as the function rejected_dependencies
             returns them.
-        gradle_failures_are_rejections: True if every failure that Gradle reports is only
-            that Gradle rejected dependencies in rejected_dependencies, as the function
-            gradle_failures_are_rejections determines.
+        other_gradle_failures: the failures that Gradle reports for a reason other than a
+            dependency that it did not find or that it rejected, as the function
+            other_gradle_failures returns them.
     """
 
     transient: str | None
@@ -4756,7 +4792,7 @@ class LogExamination(NamedTuple):
     missing_artifacts: str | None = None
     missing_snapshots: tuple[str, ...] = ()
     rejected_dependencies: tuple[RejectedDependency, ...] = ()
-    gradle_failures_are_rejections: bool = False
+    other_gradle_failures: frozenset[str] = frozenset()
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -5045,7 +5081,7 @@ def examine_log(log: str) -> LogExamination:
         missing_artifacts=missing_artifacts(lines),
         missing_snapshots=missing_snapshots(lines) if transient is None else (),
         rejected_dependencies=rejected_dependencies(lines),
-        gradle_failures_are_rejections=gradle_failures_are_rejections(lines),
+        other_gradle_failures=other_gradle_failures(lines),
     )
 
 
@@ -7372,14 +7408,17 @@ class ReportedFailure(NamedTuple):
             without the "; commit " suffix, which can differ for two jobs that built the
             same commit, as when one built a merge commit; such as "; error:
             src/A.java:12: error: cannot find symbol", or "" if the job's log shows no
-            other error that this command extracts.  If
-            LogExamination.gradle_failures_are_rejections is True, suffix also lacks the
-            text of LogExamination.gradle, because Gradle can name a different task in each
-            job in which it rejects the same dependency.
+            other error that this command extracts.  If Gradle did not find, or rejected, a
+            dependency, then suffix also lacks the text of LogExamination.gradle, which
+            other_gradle_failures represents, because Gradle can name a different task in
+            each job in which it does not resolve the same dependency.
         rejected_dependencies: the dependencies that Gradle rejected, as
             LogExamination.rejected_dependencies, but without the timestamp of any
             snapshot.  This is a set because Gradle can report the dependencies in a
             different order in each job.
+        other_gradle_failures: the failures that Gradle reports for another reason, as
+            LogExamination.other_gradle_failures, if Gradle did not find, or rejected, a
+            dependency; otherwise an empty set, because suffix describes Gradle's failure.
         test_failure: the first test that failed, as LogExamination.test_failure, or
             None if no test failed.
         other_class_failures: the first failed test of each other class, as
@@ -7392,6 +7431,7 @@ class ReportedFailure(NamedTuple):
     timed_out: bool
     suffix: str
     rejected_dependencies: frozenset[RejectedDependency]
+    other_gradle_failures: frozenset[str]
     test_failure: str | None
     other_class_failures: tuple[str, ...]
     shows_cause: bool
@@ -7411,13 +7451,15 @@ class ReportedFailure(NamedTuple):
             The failure.
         """
         compared = examination._replace(last_change=None, rejected_dependencies=())
-        if examination.gradle_failures_are_rejections:
+        unresolved = bool(examination.missing_artifacts or examination.rejected_dependencies)
+        if unresolved:
             compared = compared._replace(gradle=None)
         return cls(
             header,
             timed_out,
             compared.not_transient_suffix(),
             frozenset(r.without_timestamp() for r in examination.rejected_dependencies),
+            examination.other_gradle_failures if unresolved else frozenset(),
             examination.test_failure,
             examination.other_class_failures,
             examination.shows_cause(),
@@ -7500,6 +7542,7 @@ class ReportedFailure(NamedTuple):
         return self._replace(
             header="",
             suffix=normalize(self.suffix),
+            other_gradle_failures=frozenset(normalize(f) for f in self.other_gradle_failures),
             test_failure=None if self.test_failure is None else normalize(self.test_failure),
             other_class_failures=tuple(normalize(f) for f in self.other_class_failures),
         )

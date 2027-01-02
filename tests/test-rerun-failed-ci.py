@@ -11379,6 +11379,92 @@ class SameFailureTest(RerunTestCase):
                 )
                 self.assertEqual(failure.compared_outcome(second), expected)
 
+    def test_unresolved_dependency_and_other_failures(self) -> None:
+        """Jobs in which Gradle did not resolve a dependency differ if their other failures do."""
+
+        def process_failure(task: str, status: int = 2) -> str:
+            """Return Gradle's description of the failure of a task that runs a program.
+
+            Args:
+                task: a task, such as ":typecheck".
+                status: the exit status of the program.
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n"
+                f"> Process 'command 'make'' finished with non-zero exit value {status}\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        def missing(task: str) -> str:
+            """Return Gradle's description of the failure of a task that needs an artifact.
+
+            Args:
+                task: a task, such as ":x:compileJava".
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n"
+                "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                "   > Could not find org.example:a:1.0.\n"
+                "     Required by:\n         project ':'\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        def rejected(task: str) -> str:
+            """Return Gradle's description of the failure of a task whose dependency it rejected.
+
+            Args:
+                task: a task, such as ":x:compileJava".
+
+            Returns:
+                The description.
+            """
+            log = rejected_dependency_log("org.example:a:1.0", task=task)
+            return log[log.index("* What went wrong:") : log.index("\nBUILD FAILED")]
+
+        def build(*failures: str) -> str:
+            """Return the output of a build that failed.
+
+            Args:
+                *failures: Gradle's description of each failure.
+
+            Returns:
+                The output.
+            """
+            return (
+                f"FAILURE: Build completed with {len(failures)} failures.\n\n"
+                + "\n".join(failures)
+                + "\nBUILD FAILED in 5s\n"
+            )
+
+        typecheck = process_failure(":typecheck")
+        other = process_failure(":other")
+        same = rerun_failed_ci.FAILED_THE_SAME_WAY
+        different = "failed in a different way"
+        for unresolved in (missing, rejected):
+            x, y = unresolved(":x:compileJava"), unresolved(":y:compileJava")
+            for first, second, expected in [
+                (build(x), build(x, typecheck), different),
+                (build(x), build(typecheck) + build(x), different),
+                (build(x, typecheck), build(x, typecheck, other), different),
+                (build(x, typecheck), build(x, process_failure(":typecheck", 3)), different),
+                # Gradle reports the same failures, in any order and for any of the tasks that
+                # use the dependency.
+                (build(x), build(y), same),
+                (build(x), build(x, y), same),
+                (build(x, typecheck), build(typecheck, y), same),
+            ]:
+                with self.subTest(first=first, second=second):
+                    failure = rerun_failed_ci.ReportedFailure.from_examination(
+                        "", False, rerun_failed_ci.examine_log(first)
+                    )
+                    self.assertEqual(failure.compared_outcome(second), expected)
+
     def test_rejected_dependency_before_success(self) -> None:
         """A rejection is not a specific cause of the failure if a later build succeeded."""
         rejection = rejected_dependency_log("org.example:a:1.0")
