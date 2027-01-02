@@ -4952,8 +4952,9 @@ class LogExamination(NamedTuple):
         Returns:
             True if this shows a compiler's error or warning, a failed test, a crash of the
             Checker Framework, an artifact that Gradle did not find, or a dependency that
-            Gradle rejected.  A rejected dependency does not count if gradle is None, as when
-            a later build succeeded, because then something else might have failed the job.
+            Gradle rejected.  Such an artifact or dependency counts even if a later build
+            succeeded, because a script that builds several projects can fail at its end if
+            some build failed.
         """
         if (
             self.error
@@ -4961,7 +4962,7 @@ class LogExamination(NamedTuple):
             or self.tests
             or self.test_failure
             or self.missing_artifacts
-            or (self.rejected_dependencies and self.gradle)
+            or self.rejected_dependencies
         ):
             return True
         gradle = self.gradle or ""
@@ -7548,14 +7549,13 @@ class ReportedFailure(NamedTuple):
         )
 
     def has_excerpt(self) -> bool:
-        """Return True if the job's line shows a reason that the job failed.
+        """Return True if the job's line shows more than that the job did not fail transiently.
 
         Returns:
-            True if suffix is not "" or shows_cause is True.  The latter is True if
-            test_failure is not None, but it can be False if rejected_dependencies is not
-            empty.
+            True if suffix is not "", rejected_dependencies is not empty, or test_failure is
+            not None.
         """
-        return bool(self.suffix or self.shows_cause)
+        return bool(self.suffix or self.rejected_dependencies or self.test_failure)
 
 
 # The result of a function that a Prefetcher calls.
@@ -8185,12 +8185,12 @@ class Rerunner:
 
         Returns:
             "; same failure as JOB in BUILD", as in "; same failure as build in GitHub
-            Actions workflow run CI", if the earlier job's line shows a reason that it
-            failed, as ReportedFailure.has_excerpt determines; otherwise "; JOB in BUILD
-            also failed, possibly in the same way"; or "" if there is no such earlier job,
-            or if commit is None.  BUILD is the name of the earlier job's build, as
-            ReportedFailure.build returns it, followed by ": " and the build's URL if
-            `job`'s build has the same name.
+            Actions workflow run CI", if the earlier job's line shows more than that it
+            did not fail transiently; otherwise "; JOB in BUILD also failed, possibly in
+            the same way"; or "" if there is no such earlier job, or if commit is None.
+            BUILD is the name of the earlier job's build, as ReportedFailure.build
+            returns it, followed by ": " and the build's URL if `job`'s build has the
+            same name.
         """
         if self.commit is None:
             return ""
