@@ -5328,8 +5328,8 @@ def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
-    This function first removes the prefix of `file` that CI_WORKSPACE_RE matches, if any,
-    as "/home/runner/work/REPO/REPO/src/A.java" becomes "src/A.java".  Then it resolves
+    This function first replaces `file` by the name that without_workspace returns, as
+    "/home/runner/work/REPO/REPO/src/A.java" becomes "src/A.java".  Then it resolves
     each ".." component that follows a directory, as "mod/build/../src/A.java" becomes
     "mod/src/A.java".  The candidates are, in order:  the resolved name itself, if it is a
     relative name without a leading ".." component; then each suffix of the resolved name
@@ -5339,7 +5339,7 @@ def tree_path(file: str, commit: str) -> str | None:
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
     name a file by an absolute name whose prefix CI_WORKSPACE_RE does not match, as in a
     container whose working directory is the repository.  If `file`, before this function
-    removes any prefix, is a bare file name, such as "A.java", and the top-level
+    replaces it, is a bare file name, such as "A.java", and the top-level
     directory of the tree holds no file of that name, then the candidate is the one file
     of the tree, in any directory, that has that name, as "src/A.java" is if no other
     file is named "A.java".  A test harness can name a file by its bare name, as the
@@ -5363,9 +5363,8 @@ def tree_path(file: str, commit: str) -> str | None:
         job cloned beside its own, as SIBLING_CLONE_RE determines; or if the current
         directory is not in a git repository that holds `commit`.
     """
-    workspace = CI_WORKSPACE_RE.match(file)
-    name = file[workspace.end() :] if workspace else file.removeprefix("file://")
-    name = name.replace("\\", "/")
+    workspace_name = without_workspace(file)
+    name = workspace_name.removeprefix("file://").replace("\\", "/")
     if SIBLING_CLONE_RE.match(name):
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
@@ -5422,7 +5421,7 @@ def tree_path(file: str, commit: str) -> str | None:
         if kinds.get(candidate) == "blob":
             return candidate
     # A name in the CI service's workspace is not bare:  it gives the file's directory.
-    if name_is_candidate and len(parts) == 1 and not workspace:
+    if name_is_candidate and len(parts) == 1 and workspace_name == file:
         return unique_tree_path(parts[0], commit)
     return None
 

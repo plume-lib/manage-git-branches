@@ -8622,6 +8622,35 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 # The top-level directory has no A.java.  The crash is not in src/A.java.
                 self.assertIsNone(self.last_change(crash.format(f"{workspace}A.java")))
 
+    def test_crash_beside_workspace(self) -> None:
+        """A crash in a file that a ".." component puts outside the workspace has no commit."""
+        crash = (
+            "Checker Framework crashed: Compilation unit: {}; Last visited tree at line 1"
+            " column 1: x; java.lang.NullPointerException"
+        )
+        expected = f"commit {self.repo.root[:10]} (Add A) added line 1 of src/A.java"
+        for workspace in [
+            "/home/runner/work/repo/repo/",
+            "file:///home/runner/work/repo/repo/",
+            "D:\\a\\repo\\repo\\",
+            "/__w/repo/repo/",
+            "/home/vsts/work/1/s/",
+            "/__w/1/s/",
+            "D:\\a\\1\\s\\",
+        ]:
+            separator = "\\" if "\\" in workspace else "/"
+            for name, description in [
+                # This repository contains src/A.java, but the crash is in another repository.
+                ("../jdk/src/A.java", None),
+                ("mod/../../jdk/src/A.java", None),
+                # These ".." components do not lead out of the workspace.
+                ("mod/../src/A.java", expected),
+                ("mod/../A.java", None),
+            ]:
+                file = workspace + name.replace("/", separator)
+                with self.subTest(file=file):
+                    self.assertEqual(self.last_change(crash.format(file)), description)
+
     def test_added_line(self) -> None:
         """The description says "added" for a line that a commit inserted into a file."""
         (self.repo.directory / "src" / "A.java").write_text("a1\na2 changed again\nnew\na3\n")
