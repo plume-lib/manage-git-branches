@@ -4384,6 +4384,38 @@ class AzureTest(RerunTestCase):
             output = self.assert_reruns([], self.BUILD, status=1)
         self.assertIn("AZURE_DEVOPS_EXT_PAT is not set", output)
 
+    def test_refused_credentials(self) -> None:
+        """The hint depends on why Azure Pipelines refuses the credentials."""
+        scope_hint = "do the credentials have the Build (Read & execute) scope?"
+        renew_hint = "renew the personal access token in AZURE_DEVOPS_EXT_PAT"
+        for title, expected, unexpected in [
+            (
+                "Access Denied: The Personal Access Token used has expired.",
+                renew_hint,
+                scope_hint,
+            ),
+            ("Access Denied: the token lacks a scope.", scope_hint, renew_hint),
+        ]:
+            page = f"<html><head><title>{title}</title></head></html>".encode()
+
+            def http(method: str, url: str, *args: Any, page: bytes = page, **kwargs: Any) -> bytes:
+                """Refuse each request other than a GET; otherwise, act as FakeServer.http.
+
+                Returns:
+                    The response body.
+                """
+                if method != "GET":
+                    raise urllib.error.HTTPError(
+                        url, 401, "Unauthorized", Message(), io.BytesIO(page)
+                    )
+                return self.server.http(method, url, *args, **kwargs)
+
+            with self.subTest(title=title), mock.patch.object(request_util, "http", http):
+                output = self.assert_reruns([], self.BUILD, status=1)
+                self.assertIn(title, output)
+                self.assertIn(expected, output)
+                self.assertNotIn(unexpected, output)
+
 
 ###########################################################################
 ### CircleCI
