@@ -6747,6 +6747,16 @@ class ExamineLogTest(unittest.TestCase):
                 "/Users/runner/work/1/s/a.c:3:5: error: unknown type name 'foo'",
                 "a.c:3:5: error: unknown type name 'foo'",
             ),
+            # Azure Pipelines, in a container.
+            (
+                "/__w/1/s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            # A file of another repository that an Azure Pipelines job cloned.
+            (
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+            ),
             # CircleCI, in its own image, in Docker images whose users are root and gradle,
             # on macOS, and on Windows.
             (
@@ -9141,9 +9151,14 @@ class LastChangeRerunTest(RerunTestCase):
         s = self.server
         s.azure_build(500, "completed", "failed")
         s.urls[f"{AZURE}/500"]["sourceVersion"] = self.repo.built
-        s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
-        output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
-        self.assertIn(f"  a: {self.expected}", output)
+        # The second directory is that of a job that runs in a container.
+        for workspace in ["/home/vsts/work/1/s/", "/__w/1/s/"]:
+            with self.subTest(workspace=workspace):
+                s.azure_timeline(500, ("s1", 1, "a", "failed", f"{workspace}{self.ERROR}"))
+                output = self.assert_reruns(
+                    [], "https://dev.azure.com/org/proj/_build/results?buildId=500"
+                )
+                self.assertIn(f"  a: {self.expected}", output)
 
     def test_error_in_clone(self) -> None:
         """A job's report names no commit or path of this repository for an error in a clone."""
@@ -11689,6 +11704,26 @@ class ClonedRepositoriesTest(unittest.TestCase):
             [self.PLUME_UTIL, self.JDK],
         )
 
+    def test_upstream(self) -> None:
+        """A clone's upstream repository is that of the line that names its directory."""
+        url = "https://github.com/typetools/jdk.git"
+        for line, expected in [
+            (f"git-clone-related: upstream repository of ../jdk is {url}", "typetools/jdk"),
+            (f"git-clone-related: upstream repository of ../jdk/ is {url}\r", "typetools/jdk"),
+            (f"git-clone-related: upstream repository of ../other is {url}", None),
+            ("git-clone-related: upstream repository of ../jdk is https://gitlab.com/a/b", None),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories("\n".join([*CLONE_LINES, line])),
+                    [self.PLUME_UTIL, self.JDK._replace(upstream=expected)],
+                )
+                # The line precedes the clone's command.
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories("\n".join([line, *CLONE_LINES])),
+                    [self.PLUME_UTIL, self.JDK],
+                )
+
     def test_shell_operators(self) -> None:
         """A clone's command ends at the first shell operator."""
         commit = "0123456789abcdef0123456789abcdef01234567"
@@ -11923,6 +11958,107 @@ class ClonedRerunTest(RerunTestCase):
             "  job41: not transient\n"
             "    cloned: plume-lib/plume-util at 31627429c, typetools/jdk (branch master)\n",
             output,
+        )
+
+
+class CloneBehindTest(RerunTestCase):
+    """Tests for the line that says how many upstream commits a clone lacks."""
+
+    COMMIT = "6ddee177d64fc8967bef1ecb8ca5809a3d68ecd2"
+    CLONE = rerun_failed_ci.ClonedRepository("mernst/jdk", "feature", COMMIT, "typetools/jdk")
+    LINE = "mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's default branch, master"
+
+    def setUp(self) -> None:
+        """Serve an upstream repository."""
+        super().setUp()
+        self.serve_behind("typetools/jdk", 2)
+
+    def serve_behind(self, upstream: str, behind: int) -> None:
+        """Serve an upstream repository and the comparison of COMMIT with its default branch.
+
+        Args:
+            upstream: the GitHub slug of the upstream repository, such as "typetools/jdk".
+            behind: the number of commits that COMMIT lacks.
+        """
+        s = self.server
+        s.gh[f"repos/{upstream}"] = {"default_branch": "master"}
+        s.gh[f"repos/{upstream}/compare/master...{self.COMMIT}?per_page=1"] = {"behind_by": behind}
+
+    def test_behind(self) -> None:
+        """The line counts the commits of the upstream repository's default branch."""
+        for behind, expected in [
+            (2, self.LINE),
+            (1, self.LINE.replace("2 commits", "1 commit")),
+            (0, None),
+        ]:
+            with self.subTest(behind=behind):
+                clear_caches()
+                self.serve_behind("typetools/jdk", behind)
+                self.assertEqual(rerun_failed_ci.clone_behind_line(self.CLONE), expected)
+
+    def test_upstream(self) -> None:
+        """A clone is compared with the upstream repository that the job's log names."""
+        self.serve_behind("eisop/jdk", 2)
+        self.serve_behind("plume-lib/plume-util", 2)
+        for repository, upstream in [
+            # GitHub says that the parent of mernst/jdk is typetools/jdk.
+            ("mernst/jdk", "eisop/jdk"),
+            # A branch of an upstream repository that is not a fork.
+            ("plume-lib/plume-util", "plume-lib/plume-util"),
+            # A branch of an upstream repository that is itself a fork, of openjdk/jdk.
+            ("typetools/jdk", "typetools/jdk"),
+        ]:
+            with self.subTest(repository=repository, upstream=upstream):
+                clone = self.CLONE._replace(repository=repository, upstream=upstream)
+                self.assertEqual(
+                    rerun_failed_ci.clone_behind_line(clone),
+                    f"{repository} at 6ddee177d lacks 2 commits of {upstream}'s default"
+                    " branch, master",
+                )
+
+    def test_default_branches(self) -> None:
+        """A fork's default branch can be behind, but the upstream repository's cannot."""
+        clone = self.CLONE._replace(branch="master")
+        self.assertEqual(rerun_failed_ci.clone_behind_line(clone), self.LINE)
+        self.assertIsNone(
+            rerun_failed_ci.clone_behind_line(clone._replace(repository="typetools/jdk"))
+        )
+
+    def test_not_compared(self) -> None:
+        """No request is made for a clone whose commit or upstream repository is unknown."""
+        for clone in [self.CLONE._replace(commit=None), self.CLONE._replace(upstream=None)]:
+            with self.subTest(clone=clone):
+                self.assertIsNone(rerun_failed_ci.clone_behind_line(clone))
+        self.assertEqual(self.server.gh_requests, [])
+
+    def test_report(self) -> None:
+        """The report of a failed job has the line, or says why it lacks the line."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(101, "Test failed")
+        command = (
+            "git-clone-related: About to run: git clone -q -b feature --depth 1"
+            " https://github.com/mernst/jdk.git ../jdk\n"
+        )
+        upstream = (
+            "git-clone-related: upstream repository of ../jdk is"
+            " https://github.com/typetools/jdk.git\n"
+        )
+        commit = f"git-clone-related: ../jdk is at {self.COMMIT}\n"
+        log = "repos/org/repo/actions/jobs/101/logs"
+        cloned = "    cloned: mernst/jdk at 6ddee177d\n"
+        url = "https://github.com/org/repo/actions/runs/100"
+        # An old version of git-clone-related does not report the upstream repository.
+        s.gh[log] = command + commit
+        output = self.assert_reruns([], url)
+        self.assertIn(cloned, output)
+        self.assertNotIn("lacks", output)
+        s.gh[log] = command + upstream + commit
+        self.assertIn(f"{cloned}    {self.LINE}\n", self.assert_reruns([], url))
+        del s.gh["repos/typetools/jdk"]
+        self.assertIn(
+            f"{cloned}    cannot compare mernst/jdk at 6ddee177d with its upstream repository:",
+            self.assert_reruns([], url),
         )
 
 
@@ -12875,6 +13011,49 @@ class OnlyRunnersFailedTest(RerunTestCase):
             self.GHA_URL,
             status=3,
         )
+
+    def test_rerun_request_fails(self) -> None:
+        """The status is 9 if the runner of each failed job failed and the rerun request fails."""
+        refusal = subprocess.CalledProcessError(1, ["gh"], "", "HTTP 403: Resource not accessible")
+        gha_rerun = ["gh", "run", "rerun"]
+
+        def run(cmd: list[str]) -> str:
+            """Refuse a request to rerun a GitHub Actions run; otherwise, act as FakeServer.run.
+
+            Returns:
+                The command's output.
+            """
+            if cmd[: len(gha_rerun)] == gha_rerun:
+                raise refusal
+            return self.server.run(cmd)
+
+        with (
+            mock.patch.object(ci_build, "azure_headers", return_value={}),
+            mock.patch.object(ci_build, "circleci_headers", return_value={}),
+            mock.patch.object(request_util, "run", run),
+        ):
+            for url, build in [
+                (self.AZURE_URL, "Azure Pipelines build"),
+                (self.CIRCLECI_URL, "CircleCI workflow"),
+                (self.GHA_URL, "GitHub Actions workflow run"),
+            ]:
+                for options in [(), ("--only-if-all-transient",)]:
+                    with self.subTest(url=url, options=options):
+                        output = self.assert_reruns(
+                            [], *options, "--exit-9-if-only-runners-failed", url, status=9
+                        )
+                        self.assertIn(f"cannot rerun {build}", output)
+                        # Without the option, the status is 1.
+                        self.assert_reruns([], *options, url, status=1)
+
+    def test_cancelled_job_not_rerun(self) -> None:
+        """The status is 9 if Azure Pipelines does not rerun a cancelled job."""
+        s = self.server
+        s.azure_timeline(500, ("s1", 1, "a", "failed", ""), ("s1", 1, "b", "canceled", None))
+        self.lose_azure_agent()
+        s.azure_reruns_cancelled = False
+        output = self.rerun("--exit-9-if-only-runners-failed", self.AZURE_URL, status=9)
+        self.assertIn("Azure Pipelines has not yet rerun the cancelled jobs", output)
 
     def test_other_transient_failure(self) -> None:
         """The status is 0 if some job failed transiently though its runner did not fail."""
