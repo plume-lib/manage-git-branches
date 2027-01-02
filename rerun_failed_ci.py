@@ -10601,7 +10601,8 @@ class JobLog(NamedTuple):
     """The log of the failed steps of a CI job, and the errors that the CI service reports.
 
     Attributes:
-        text: the log, followed by the errors that the CI service reports for the job.
+        text: the log, followed by the errors that the CI service reports for the job,
+            except those that the log already shows, as job_log_text returns it.
             The errors describe failures, such as a lost runner or a job that no runner
             picked up, that leave no log.
         read: True if the log could be read.  If it could not, text contains only the
@@ -10614,6 +10615,45 @@ class JobLog(NamedTuple):
     text: str
     read: bool
     errors: tuple[str, ...] | None = ()
+
+
+def job_log_text(log: str, errors: Iterable[str]) -> str:
+    """Return `log`, followed by each of `errors` that `log` does not already show.
+
+    The position of a transient failure in the text matters:  examine_log ignores a
+    transient failure that precedes a failure that recurs, such as a crash of the Checker
+    Framework.  Repeating an early error at the end of the text would make the error look
+    like a later failure.  An error by which the CI service reports that the job's runner
+    failed is always repeated, because nothing that the log shows after it makes the job's
+    failure recur.
+
+    Args:
+        log: the log of the failed steps of a CI job, whose lines can start with timestamps.
+        errors: the errors that the CI service reports for the job, such as "Process
+            completed with exit code 1.".  A log shows an error in a line that starts
+            with "##[error]", such as "##[error]Process completed with exit code 1.".
+
+    Returns:
+        The log, if it is not empty, and the errors, separated by newlines.
+    """
+    timestamp = r"(?:\d{4}-\d\d-\d\dT[\d:.]*Z )?"
+
+    def is_shown(error: str) -> bool:
+        """Return True if `log` shows `error`.
+
+        Args:
+            error: an error that the CI service reports, which can have several lines.
+
+        Returns:
+            True if `log` shows `error`.
+        """
+        text = rf"[ \t\r]*\n{timestamp}".join(
+            re.escape(line.rstrip()) for line in error.splitlines()
+        )
+        return bool(re.search(rf"^{timestamp}##\[error\]{text}[ \t\r]*$", log, re.MULTILINE))
+
+    unshown = [e for e in errors if RUNNER_FAILURE_RE.match(e) or not is_shown(e)]
+    return "\n".join([log, *unshown] if log else unshown)
 
 
 def examine_job_log(log: JobLog) -> LogExamination:
@@ -10689,7 +10729,7 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
         records: the timeline of the job's build, a list of records.
 
     Returns:
-        The logs and the errors.
+        The logs and the errors, as job_log_text combines them.
     """
     failed_tasks = azure_failed_tasks(job, records)
     parts = []
@@ -10709,7 +10749,7 @@ def azure_job_log(api: str, job: dict[str, Any], records: list[dict[str, Any]]) 
         for issue in r.get("issues") or []
         if issue.get("type") == "error" and issue.get("message")
     )
-    return JobLog("\n".join([*parts, *errors]), read, errors)
+    return JobLog(job_log_text("\n".join(parts), errors), read, errors)
 
 
 def azure_timed_out(job: dict[str, Any], log: JobLog) -> bool:
@@ -12018,8 +12058,8 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
             them, or None if they cannot be read.
 
     Returns:
-        The log and the failure annotations.  Its `errors` attribute is None if
-        `annotations` is None.
+        The log and the failure annotations, as job_log_text combines them.  Its `errors`
+        attribute is None if `annotations` is None.
     """
     # Each line starts with the job name and the step name, each followed by a tab.
     fields = [line.split("\t", 2) for line in log.splitlines()]
@@ -12039,7 +12079,7 @@ def gha_job_log(log: str, annotations: list[str] | None) -> JobLog:
         )
         parts = parts[:complete_start]
     return JobLog(
-        "\n".join([*parts, *(annotations or [])]),
+        job_log_text("\n".join(parts), annotations or []),
         read,
         None if annotations is None else tuple(annotations),
     )
