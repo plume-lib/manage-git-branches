@@ -842,4 +842,41 @@ if [ "$(readlink "${holder_lock}")" != "4242 git-pull-upstream another-host" ]; 
   fail "locked-elsewhere: the lock of fix changed"
 fi
 
+## A chain that stopped runs up to its stopping directory even if an earlier
+## chain that started with the same directories failed before it pushed
+## anything.  The first chain fails because wip has uncommitted changes, which
+## `git-push-to` checks for before the first push.  The second chain stops
+## before fix, whose lock another script holds, so it runs from main into
+## feature.
+setup_case stopped-after-early-failure
+for branch in wip fix; do
+  git -C "${case_dir}/seed" push -q origin "main:refs/heads/${branch}"
+  git clone -q -b "${branch}" "${case_dir}/myrepo.git" "${case_dir}/myrepo-branch-${branch}"
+  git -C "${case_dir}/myrepo-branch-${branch}" config pull.rebase false
+done
+echo "uncommitted line" >> "${case_dir}/myrepo-branch-wip/file.txt"
+holder_lock="$(git -C "${case_dir}/myrepo-branch-fix" rev-parse --absolute-git-dir)/manage-git-branches-lock"
+ln -s "4242 git-pull-upstream another-host" "${holder_lock}"
+STUB_CHAINS="$(printf '%s\n' \
+  "$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-wip')" \
+  "$(printf 'myrepo-branch-main\tmyrepo-branch-feature\tmyrepo-branch-fix')")"
+resolve_conflicts
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "stopped-after-early-failure: resolve-conflicts succeeded: ${resolve_output}"
+fi
+case "${resolve_output}" in
+  *"failed to push myrepo-branch-feature into myrepo-branch-wip, while checking myrepo-branch-wip for uncommitted changes"*) ;;
+  *) fail "stopped-after-early-failure: the first chain did not fail at wip: ${resolve_output}" ;;
+esac
+expected="$(printf '%s\n' \
+  'myrepo-branch-main myrepo-branch-feature myrepo-branch-wip' \
+  'myrepo-branch-main myrepo-branch-feature')"
+if [ "$(printf '%s\n' "${resolve_output}" | sed -n -e 's/^resolve-conflicts: .*git-push-to --claude --no-pull-first //p')" != "${expected}" ]; then
+  fail "stopped-after-early-failure: wrong chains ran: ${resolve_output}"
+fi
+expected="$(printf '%s\n' one two-feature two-main three)"
+if [ "$(git -C "${case_dir}/myrepo.git" show refs/heads/feature:file.txt)" != "${expected}" ]; then
+  fail "stopped-after-early-failure: the second chain was not pushed up to the directory before fix"
+fi
+
 echo "${SCRIPT_NAME}: all tests passed"

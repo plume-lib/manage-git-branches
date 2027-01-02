@@ -408,6 +408,36 @@ failure_cause() {
   fi
 }
 
+## Usage: note_reached_dirs DIRECTORY...
+## Adds to ${reached_chains} a line of the directories that a chain, which
+## just failed, reached:  each DIRECTORY through the one that ${push_lines}
+## says the chain failed to push into.  Adds nothing if ${push_lines} names no
+## such directory, or if the chain might have failed before it pushed
+## anything:  `git-push-to` locks every directory and checks it for
+## uncommitted changes before the first push, and a failure then reads the same
+## as a failure of the same step when the chain reaches the directory.
+note_reached_dirs() {
+  reached_dirs=''
+  reached_prev=''
+  for reached_dir in "$@"; do
+    reached_dirs="${reached_dirs}${reached_dir}${tab}"
+    if [ -n "${reached_prev}" ]; then
+      reached_step="failed to push ${reached_prev} into ${reached_dir}, while "
+      case "${push_lines}" in
+        *"${reached_step}locking ${reached_dir}" \
+          | *"${reached_step}checking ${reached_dir} for uncommitted changes")
+          return 0
+          ;;
+        *"${reached_step}"*)
+          reached_chains="${reached_chains}${reached_dirs}${newline}"
+          return 0
+          ;;
+      esac
+    fi
+    reached_prev="${reached_dir}"
+  done
+}
+
 ## Prints, for each directory in ${busy_dirs}, a line "* " followed by the
 ## directory and its label in parentheses, such as "(another script holds
 ## its lock)", then its paragraph, indented, and then the chains that
@@ -542,10 +572,11 @@ while :; do
   # The directories, each followed by a newline, that were not busy (see
   # `first_busy_dir`).
   checked_dirs="${newline}"
-  # The chains run so far in this round, each followed by a newline, their
-  # directories separated by tabs, so that a chain that stopped is not run
-  # again if an earlier chain started with the same directories.
-  ran_chains="${newline}"
+  # For each chain run so far in this round, a line of the directories that it
+  # reached (see `note_reached_dirs`), each followed by a tab, so that a chain
+  # that stopped is not run if an earlier chain that started with the same
+  # directories reached all of them.
+  reached_chains="${newline}"
   IFS="${newline}"
   for chain in ${chains}; do
     IFS="${tab}"
@@ -677,9 +708,9 @@ while :; do
         continue
       fi
       echo "${SCRIPT_NAME}: stopping the chain before ${stop_dir}, because ${stop_clause}: ${chain_text}" >&2
-      # An earlier chain already ran the same directories, perhaps followed by
-      # others.
-      case "${ran_chains}" in
+      # An earlier chain already reached the same directories, perhaps followed
+      # by others.
+      case "${reached_chains}" in
         *"${newline}$(printf '%s\t' "$@")"*)
           count_stopped_chain
           continue
@@ -688,11 +719,11 @@ while :; do
     else
       stop_dir=''
     fi
-    ran_chains="${ran_chains}$(printf '%s\t' "$@")${newline}"
     if ! run_git_push_to --no-pull-first "$@"; then
       echo "${SCRIPT_NAME}: the chain failed: $*" >&2
       num_failed=$((num_failed + 1))
       failed_summary="${failed_summary}* $* (failed)${newline}${push_lines}${newline}"
+      note_reached_dirs "$@"
       failed_cause="$(failure_cause "$*")"
       shift
       mark_stale "${failed_cause}" "$@"
@@ -702,6 +733,7 @@ while :; do
         fi
       done
     else
+      reached_chains="${reached_chains}$(printf '%s\t' "$@")${newline}"
       if [ -n "${stop_dir}" ]; then
         count_stopped_chain
       fi
