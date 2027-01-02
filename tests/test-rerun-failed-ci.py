@@ -6009,6 +6009,8 @@ class ExamineLogTest(unittest.TestCase):
         )
         # The log ends before Gradle's report does.
         unfinished = rejection.partition("* Try:")[0]
+        # A script prints the line that reports the rejection, outside Gradle's report.
+        line = next(s for s in rejection.splitlines() if "is only compatible with" in s)
         for log, expected in [
             (f"{transient}\n{rejection}", None),
             (both, None),
@@ -6016,6 +6018,9 @@ class ExamineLogTest(unittest.TestCase):
             (f"{rejection}{transient}\n", transient),
             (f"{rejection}BUILD SUCCESSFUL in 27s\n{transient}\n", transient),
             (f"{rejection}{transient}\n{rejection}", None),
+            (f"{rejection}{line}\n{transient}\n", transient),
+            (f"{rejection}{transient}\n{line}\n", transient),
+            (f"{transient}\n{rejection}{line}\n", None),
             (f"{transient}\n", transient),
             (f"{transient}\n{rejected_plugin_log('org.example:plugin:1.0')}", None),
         ]:

@@ -399,13 +399,14 @@ The commands are:
   unless an earlier chain pushed into it.  It stops a chain just before a
   busy directory:  one whose lock another running script holds (see
   `git-push-to`), or one in which an AI agent is working on a merge in
-  progress.  It ends with a summary of the
-  chains and pulls that were skipped, that failed, or that have changes by
-  the agent or by a hook to review, each
+  progress.  It also stops a chain just before a directory whose build
+  failed in an earlier chain although no merge broke it.  It ends with a
+  summary of the chains and pulls that were skipped or stopped early, that
+  failed, or that have changes by the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
   failed.  The ones that failed come last, just above a list of the number
-  of chains that succeeded, that failed, that stopped at a busy directory,
-  and that were skipped for each reason.
+  of chains that succeeded, that failed, that stopped early for each
+  reason, and that were skipped for each reason.
 * [`crreview-resolve-all`](crreview-resolve-all)
   `[--dry-run] [--agent claude|codex] [-C DIR]`:
   Runs
