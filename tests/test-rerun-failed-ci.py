@@ -11533,11 +11533,12 @@ class SameFailureTest(RerunTestCase):
                 "* Try:\n> Run with --scan.\n"
             )
 
-        def missing(task: str) -> str:
+        def missing(task: str, artifact: str = "org.example:a:1.0") -> str:
             """Return Gradle's description of the failure of a task that needs an artifact.
 
             Args:
                 task: a task, such as ":x:compileJava".
+                artifact: the artifact that Gradle did not find.
 
             Returns:
                 The description.
@@ -11545,8 +11546,29 @@ class SameFailureTest(RerunTestCase):
             return (
                 f"* What went wrong:\nExecution failed for task '{task}'.\n"
                 "> Could not resolve all files for configuration ':compileClasspath'.\n"
-                "   > Could not find org.example:a:1.0.\n"
+                f"   > Could not find {artifact}.\n"
                 "     Required by:\n         project ':'\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        def missing_for_configuration(configuration: str) -> str:
+            """Return Gradle's description of a failure to resolve a configuration.
+
+            Unlike in the result of `missing`, no task failed, so the first line of the
+            description names the configuration.
+
+            Args:
+                configuration: a configuration that needs the artifact org.example:a:1.0,
+                    such as ":x:compileClasspath".
+
+            Returns:
+                The description.
+            """
+            return (
+                "* What went wrong:\n"
+                f"Could not resolve all files for configuration '{configuration}'.\n"
+                "> Could not find org.example:a:1.0.\n"
+                "  Required by:\n      project ':'\n\n"
                 "* Try:\n> Run with --scan.\n"
             )
 
@@ -11602,6 +11624,28 @@ class SameFailureTest(RerunTestCase):
                         "", False, rerun_failed_ci.examine_log(first)
                     )
                     self.assertEqual(failure.compared_outcome(second), expected)
+        x, rejection = missing(":x:compileJava"), rejected(":x:compileJava")
+        b = missing(":x:compileJava", "org.example:b:1.0")
+        c = missing(":x:compileJava", "org.example:c:1.0")
+        x_configuration = missing_for_configuration(":x:compileClasspath")
+        y_configuration = missing_for_configuration(":y:compileClasspath")
+        for first, second, expected in [
+            # Only an earlier build did not find b, so the job's line does not name b.
+            (build(rejection), build(b) + build(rejection), different),
+            (build(x), build(b) + build(x), different),
+            (build(b) + build(x), build(c) + build(x), different),
+            (build(b, c) + build(x), build(c, b) + build(x), same),
+            (build(b) + build(rejection), build(b) + build(rejection), possibly_same),
+            # Gradle's description of the failure names a configuration rather than a task.
+            (build(x), build(x, x_configuration), same),
+            (build(x_configuration), build(y_configuration), same),
+            (build(x_configuration), build(x_configuration, typecheck), different),
+        ]:
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
 
     def test_rejected_dependency_and_indistinguishable_failures(self) -> None:
         """A rejection is not a specific cause if Gradle also reports another failure.

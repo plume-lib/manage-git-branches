@@ -3912,18 +3912,22 @@ def gradle_failure(lines: list[str]) -> str | None:
     return gradle_failure_description(blocks[0], build.output) if blocks else None
 
 
-def is_unresolved_dependency(cause: list[str]) -> bool:
+def is_unresolved_dependency(block: list[str], cause: list[str]) -> bool:
     """Return True if `cause` is that Gradle did not find, or rejected, a dependency.
 
     Args:
-        cause: the lines that lead to an underlying cause of a failure, as an element of the
-            result of underlying_causes.
+        block: a description of a failure of Gradle, as an element of the result of
+            failure_blocks.
+        cause: the lines that lead to an underlying cause of the failure, as an element of
+            the result of underlying_causes for `block`.
 
     Returns:
-        True if the last line of `cause` says that Gradle did not find an artifact, as
-        missing_artifacts determines; says that Gradle rejected a dependency because it
-        requires a newer Java version, as rejected_dependencies determines; or matches
-        IDENTICAL_FAILURES_RE, which stands for another cause of the same failure.
+        True if the last line of `cause` says that Gradle did not find an artifact, and
+        COULD_NOT_RESOLVE_RE matches an earlier line of `cause` or the first line of `block`,
+        as in "Could not resolve all files for configuration ':compileClasspath'."; says that
+        Gradle rejected a dependency because it requires a newer Java version, as
+        rejected_dependencies determines; or matches IDENTICAL_FAILURES_RE, which stands for
+        another cause of the same failure.
     """
     *outer, last = cause
     return bool(
@@ -3931,13 +3935,13 @@ def is_unresolved_dependency(cause: list[str]) -> bool:
         or REJECTED_DEPENDENCY_RE.match(last)
         or (
             COULD_NOT_FIND_RE.search(last)
-            and any(COULD_NOT_RESOLVE_RE.search(line) for line in outer)
+            and any(COULD_NOT_RESOLVE_RE.search(line) for line in [block[0], *outer])
         )
     )
 
 
 def other_gradle_failures(lines: list[str]) -> frozenset[str]:
-    """Return the failures that Gradle reports for a reason other than an unresolved dependency.
+    """Return the failures that missing_artifacts and rejected_dependencies do not show.
 
     Like missing_artifacts and rejected_dependencies, and unlike gradle_failure, this
     examines every build of the last run of Gradle by `gradlew-retry`, as last_gradle_run
@@ -3950,43 +3954,67 @@ def other_gradle_failures(lines: list[str]) -> frozenset[str]:
     Returns:
         the description, as gradle_failure_description returns it, of each block that
         failure_blocks returns, except a block that gives an underlying cause and for each
-        of whose underlying causes is_unresolved_dependency returns True.
+        of whose underlying causes is_unresolved_dependency returns True.  Also "Gradle did
+        not find " and the artifact, as in "Gradle did not find org.example:a:1.0", for each
+        artifact that a block says that Gradle did not find but that missing_artifacts
+        omits, because otherwise no attribute of a LogExamination would show that failure.
     """
     last_run = last_gradle_run(lines)
+    named_artifacts = last_missing_artifacts(last_run)
     descriptions = set()
     for block in failure_blocks(last_run):
+        descriptions.update(
+            f"Gradle did not find {artifact}"
+            for artifact in artifacts_not_found(block)
+            if artifact not in named_artifacts
+        )
         causes = underlying_causes(block)
-        if causes and all(is_unresolved_dependency(cause) for cause in causes):
+        if causes and all(is_unresolved_dependency(block, cause) for cause in causes):
             continue
         if description := gradle_failure_description(block, last_run):
             descriptions.add(description)
     return frozenset(descriptions)
 
 
-def missing_artifacts(lines: list[str]) -> str | None:
-    """Return the artifacts that Gradle did not find, if that made a build in `lines` fail.
-
-    Gradle did not find an artifact if a block that failure_blocks returns has a line that
-    COULD_NOT_FIND_RE matches after a line that COULD_NOT_RESOLVE_RE matches.  Unlike
-    gradle_failure, this examines every build of the last run of Gradle by `gradlew-retry`,
-    as last_gradle_run returns it, not only the last build, because a script, such as one
-    that builds several projects and fails at its end if some build failed, can run Gradle
-    again after a build fails, and the later build can succeed.  But the later build can
-    also be a retry that found the artifact, whether that build then succeeded or failed
-    for another reason.  So the result omits an artifact that only one build did not find,
-    unless that build is the last one.
+def artifacts_not_found(block: list[str]) -> list[str]:
+    """Return the artifacts that, according to `block`, Gradle did not find.
 
     Args:
-        lines: the lines of a log of the failed steps of a CI job, as examined_lines
-            returns them.
+        block: a description of a failure of Gradle, as an element of the result of
+            failure_blocks.
 
     Returns:
-        "Gradle did not find " and the artifacts, each once and in the order of the log,
-        separated by ", ", as in "Gradle did not find
-        org.plumelib:plume-util:2.1.0-SNAPSHOT"; truncated to 300 characters by truncate;
-        or None if there is no such artifact.
+        The artifact, such as "org.plumelib:plume-util:2.1.0-SNAPSHOT", that is named by each
+        line of `block` that COULD_NOT_FIND_RE matches and that follows a line that
+        COULD_NOT_RESOLVE_RE matches, in the order of the lines.
     """
-    last_run = last_gradle_run(lines)
+    resolution = next(
+        (i for i, line in enumerate(block) if COULD_NOT_RESOLVE_RE.search(line)), len(block)
+    )
+    return [
+        line[match.end() :].strip().removesuffix(".")
+        for line in block[resolution + 1 :]
+        if CAUSE_LINE_RE.match(line) and (match := COULD_NOT_FIND_RE.search(line))
+    ]
+
+
+def last_missing_artifacts(last_run: list[str]) -> list[str]:
+    """Return the artifacts that Gradle did not find, if that made a build in `last_run` fail.
+
+    Unlike gradle_failure, this examines every build in `last_run`, not only the last build,
+    because a script, such as one that builds several projects and fails at its end if some
+    build failed, can run Gradle again after a build fails, and the later build can succeed.
+    But the later build can also be a retry that found the artifact, whether that build then
+    succeeded or failed for another reason.  So the result omits an artifact that only one
+    build did not find, unless that build is the last one.
+
+    Args:
+        last_run: the last run of Gradle by `gradlew-retry`, as last_gradle_run returns it.
+
+    Returns:
+        The artifacts, as artifacts_not_found returns them for each block that failure_blocks
+        returns, each once and in the order of the log.
+    """
     # The indices in last_run of the lines that start the reports of the builds that failed.
     starts = [i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)]
     # The index in last_run of the line that reports the result of the last build.
@@ -3999,14 +4027,25 @@ def missing_artifacts(lines: list[str]) -> str | None:
     reports: dict[str, set[int]] = {}
     for start, end in zip(starts, [*starts[1:], len(last_run)]):
         for block in failure_blocks(last_run[start:end]):
-            resolution = next(
-                (i for i, line in enumerate(block) if COULD_NOT_RESOLVE_RE.search(line)), len(block)
-            )
-            for line in block[resolution + 1 :]:
-                if CAUSE_LINE_RE.match(line) and (match := COULD_NOT_FIND_RE.search(line)):
-                    artifact = line[match.end() :].strip().removesuffix(".")
-                    reports.setdefault(artifact, set()).add(start)
-    artifacts = [a for a, found in reports.items() if len(found) > 1 or last_build in found]
+            for artifact in artifacts_not_found(block):
+                reports.setdefault(artifact, set()).add(start)
+    return [a for a, found in reports.items() if len(found) > 1 or last_build in found]
+
+
+def missing_artifacts(lines: list[str]) -> str | None:
+    """Return a description of the artifacts that Gradle did not find, in `lines`.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        "Gradle did not find " and the artifacts that last_missing_artifacts returns for the
+        last run of Gradle by `gradlew-retry`, separated by ", ", as in "Gradle did not find
+        org.plumelib:plume-util:2.1.0-SNAPSHOT"; truncated to 300 characters by truncate;
+        or None if there is no such artifact.
+    """
+    artifacts = last_missing_artifacts(last_gradle_run(lines))
     return truncate(f"Gradle did not find {', '.join(artifacts)}", 300) if artifacts else None
 
 
@@ -4892,8 +4931,8 @@ class LogExamination(NamedTuple):
         rejected_dependencies: the dependencies that Gradle rejected because they require a
             newer Java version than the build targets, as the function rejected_dependencies
             returns them.
-        other_gradle_failures: the failures that Gradle reports for a reason other than a
-            dependency that it did not find or that it rejected, as the function
+        other_gradle_failures: the failures that Gradle reports and that neither
+            missing_artifacts nor rejected_dependencies shows, as the function
             other_gradle_failures returns them.
         error_message: the message of error, as compiler_error_message returns it, such as
             "cannot find symbol"; or None if error is None, is a warning, or has no
@@ -7604,7 +7643,7 @@ class ReportedFailure(NamedTuple):
             LogExamination.rejected_dependencies, but without the timestamp of any
             snapshot.  This is a set because Gradle can report the dependencies in a
             different order in each job.
-        other_gradle_failures: the failures that Gradle reports for another reason, as
+        other_gradle_failures: the other failures that Gradle reports, as
             LogExamination.other_gradle_failures, if Gradle did not find, or rejected, a
             dependency; otherwise an empty set, because suffix describes Gradle's failure.
         test_failure: the first test that failed, as LogExamination.test_failure, or
