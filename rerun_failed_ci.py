@@ -625,7 +625,14 @@ If the log shows that Gradle rejected a dependency that requires a newer version
 than the build targets, then the job's line includes, before the suffix about the Gradle
 task, "; Gradle rejected " and the dependency, as in "; Gradle rejected
 org.plumelib:plume-util:2.1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but the build
-targets Java 17)".  Such a failure recurs until the dependency or the build changes.
+targets Java 17)".  Such a failure recurs until the dependency or the build changes, so
+the job did not fail transiently, even if a line of its log before the end of Gradle's
+report of the failure shows a transient failure, as when a download failed and a retry of
+the download succeeded.  A transient failure after the report makes the job transient,
+because that failure can be what failed the job, as when a script ignores the failure of
+the build and then continues.  The log does not show whether a script ignored the failure
+of the build, so a job that failed because of a transient failure before the report is
+not rerun.
 If the log also shows that tests failed, in lines such as "ValueTest > testFoo()
 FAILED", then the job's line ends with "; failed tests: " and the distinct failed tests,
 at most 10 of them, as in "; failed tests: ValueTest.testFoo,
@@ -2808,31 +2815,45 @@ def missing_snapshots(lines: list[str]) -> tuple[str, ...]:
     return tuple(result)
 
 
-def failure_blocks(last_run: list[str]) -> list[list[str]]:
-    """Return the descriptions of the failures that Gradle reported in the given run.
+def failure_block_ranges(lines: list[str]) -> list[range]:
+    """Return the positions of the descriptions of the failures that Gradle reported in `lines`.
 
     Gradle describes each failure in a block that follows a line that matches
     WHAT_WENT_WRONG_RE and ends before the next line that matches GRADLE_SECTION_RE, such
     as "* Try:".
 
     Args:
-        last_run: a run of Gradle, as the lines of its log.
+        lines: lines of a log.
 
     Returns:
-        The blocks, each a list of the lines of the log that follow a line that matches
-        WHAT_WENT_WRONG_RE, such as ["Execution failed for task ':compileJava'.", "> Could
-        not resolve all files for configuration ':compileClasspath'.", ...].
+        For each block, in the order of the log, the range of the indices in `lines` of the
+        block's lines.
     """
-    blocks = []
-    for i, line in enumerate(last_run):
+    ranges = []
+    for i, line in enumerate(lines):
         if not WHAT_WENT_WRONG_RE.search(line):
             continue
         end = next(
-            (j for j in range(i + 1, len(last_run)) if GRADLE_SECTION_RE.match(last_run[j])),
-            len(last_run),
+            (j for j in range(i + 1, len(lines)) if GRADLE_SECTION_RE.match(lines[j])),
+            len(lines),
         )
-        blocks.append(last_run[i + 1 : end])
-    return blocks
+        ranges.append(range(i + 1, end))
+    return ranges
+
+
+def failure_blocks(last_run: list[str]) -> list[list[str]]:
+    """Return the descriptions of the failures that Gradle reported in the given run.
+
+    Args:
+        last_run: a run of Gradle, as the lines of its log.
+
+    Returns:
+        The blocks whose positions failure_block_ranges returns, each a list of the lines of
+        the log that follow a line that matches WHAT_WENT_WRONG_RE, such as ["Execution
+        failed for task ':compileJava'.", "> Could not resolve all files for configuration
+        ':compileClasspath'.", ...].
+    """
+    return [last_run[block.start : block.stop] for block in failure_block_ranges(last_run)]
 
 
 def plugin_portal_location(block: list[str]) -> str | None:
@@ -4171,6 +4192,36 @@ def rejected_dependencies(lines: list[str]) -> tuple[RejectedDependency, ...]:
     return tuple(dependencies)
 
 
+def rejection_report_end(lines: list[str]) -> int:
+    """Return the index in `lines` of the line after the last report of a rejected dependency.
+
+    The report is that of a build in which Gradle rejected a dependency, and it ends with the
+    line that BUILD_FAILED_RE matches.  A line that matches REJECTED_DEPENDENCY_RE outside
+    the blocks that failure_block_ranges returns, as when a script prints the line again
+    after the report, is not part of a report.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The index of the line after the report; len(lines) if the log ends before the report
+        does; or 0 if rejected_dependencies returns no dependency for `lines`.
+    """
+    if not rejected_dependencies(lines):
+        return 0
+    last_block_start = max(
+        block.start
+        for block in failure_block_ranges(lines)
+        # The argument is Gradle's description of only this failure.
+        if rejected_dependencies(["* What went wrong:", *lines[block.start : block.stop]])
+    )
+    return next(
+        (i + 1 for i in range(last_block_start, len(lines)) if BUILD_FAILED_RE.search(lines[i])),
+        len(lines),
+    )
+
+
 class GradleTest(NamedTuple):
     """A test that a build by Gradle reports in a line that GRADLE_TEST_RESULT_RE matches."""
 
@@ -5317,10 +5368,14 @@ def examine_log(log: str) -> LogExamination:
     shows no transient failure before the first report of the crash, because the Checker
     Framework crashes the same way when the job is rerun; a transient failure after the
     report can be what failed the job, as when a script such as the Checker Framework's
-    `wpi.sh` prints the log of a project whose checking crashed and then continues.  The
-    lines that `examined_lines` omits are ignored, except that shell trace lines show
-    which lines `ci-lint-diff` printed, and a comment, as examined_log_lines marks it, can
-    be part of a test's failure message.
+    `wpi.sh` prints the log of a project whose checking crashed and then continues.
+    Likewise, a log that shows that Gradle rejected a dependency shows no transient failure
+    before the end of Gradle's last report of a rejection, as rejection_report_end returns
+    it, because Gradle rejects the dependency again when the job is rerun; a transient
+    failure after that report can be what failed the job, as when a script ignores the
+    failure of the build and then continues.  The lines that `examined_lines` omits are
+    ignored, except that shell trace lines show which lines `ci-lint-diff` printed, and a
+    comment, as examined_log_lines marks it, can be part of a test's failure message.
 
     Args:
         log: a log of the failed steps of a CI job.
@@ -5389,10 +5444,10 @@ def examine_log(log: str) -> LogExamination:
         )
     ):
         transient = None
-    elif crash_report := checker_framework_crash_report(lines):
-        transient = transient_reason(lines[crash_report.stop :])
     else:
-        transient = transient_reason(lines)
+        crash_report = checker_framework_crash_report(lines)
+        crash_end = crash_report.stop if crash_report else 0
+        transient = transient_reason(lines[max(crash_end, rejection_report_end(lines)) :])
     hooks = failed_hooks(lines)
     test_failures = (
         first_test_failures([line for line in log_lines if not TRACE_LINE_RE.match(line.text)])
