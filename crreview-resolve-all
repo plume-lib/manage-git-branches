@@ -648,7 +648,7 @@ sandboxed_run() {
   # repository.  A git hook that runs in the sandbox can do no more than the
   # build can.  The names need no quoting.
   for sandbox_var in PATH USER LOGNAME LANG LC_ALL LC_CTYPE TERM JAVA_HOME \
-    MAKE_FLAGS; do
+    MAKE_FLAGS SLOW_TYPECHECKING_WAIT_SECONDS; do
     if eval "[ -n \"\${${sandbox_var}+set}\" ]"; then
       sandbox_value=''
       eval "sandbox_value=\"\${${sandbox_var}}\""

@@ -408,6 +408,17 @@ case "$(cat "${work}/prompt.proj-branch-renovate-runfix")" in
 "*"Some other checks had not finished when you started."*) ;;
   *) fail "the instructions do not mention the running checks: $(cat "${work}/prompt.proj-branch-renovate-runfix")" ;;
 esac
+# Claude is told which jobs did not fail transiently, because the check of such
+# a job might still be running and thus not be among the failed checks.
+case "$(cat "${work}/prompt.proj-branch-renovate-runfix")" in
+  *"These CI jobs need a fix"*"
+  build: https://github.com/someone/proj/actions/runs/150/job/151
+"*) ;;
+  *) fail "the instructions do not name the job that needs a fix: $(cat "${work}/prompt.proj-branch-renovate-runfix")" ;;
+esac
+case "$(cat "${work}/prompt.proj-branch-renovate-fixable")" in
+  *"These CI jobs need a fix"*) fail "the instructions mention jobs that need a fix, but rerun-failed-ci reported none" ;;
+esac
 case "$(cat "${work}/prompt.proj-branch-renovate-resumed")" in
   *"earlier attempt"*"git log ${oid_resumed}..HEAD"*) ;;
   *) fail "the instructions do not mention the earlier commits: $(cat "${work}/prompt.proj-branch-renovate-resumed")" ;;

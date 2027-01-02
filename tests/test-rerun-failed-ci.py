@@ -13,6 +13,7 @@ import http.server
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -267,7 +268,7 @@ NEWER_RUNS = (
 )
 # The request for the latest completed runs of GitHub Actions run 100's workflow on main.
 COMPLETED_MAIN_RUNS = (
-    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=20"
+    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=100"
 )
 # The request for the first page of the latest runs of GitHub Actions run 100's workflow and
 # branch that are older than it.
@@ -6831,6 +6832,61 @@ class ExamineLogTest(unittest.TestCase):
                 "/Users/runner/work/1/s/a.c:3:5: error: unknown type name 'foo'",
                 "a.c:3:5: error: unknown type name 'foo'",
             ),
+            # Azure Pipelines, in a container.
+            (
+                "/__w/1/s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            # A file of another repository that an Azure Pipelines job cloned.
+            (
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+            ),
+            # A ".." component that leads out of the workspace is resolved, so that the
+            # name keeps its directory.
+            (
+                "/__w/1/s/../jdk/src/A.java:12: error: cannot find symbol",
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "/home/runner/work/repo/repo/mod/../../jdk/src/A.java:12: error: x",
+                "/home/runner/work/repo/jdk/src/A.java:12: error: x",
+            ),
+            (
+                "e: file:///home/runner/work/repo/repo/../jdk/src/A.kt:3:5 Unresolved reference: f",
+                "e: file:///home/runner/work/repo/jdk/src/A.kt:3:5 Unresolved reference: f",
+            ),
+            (
+                "D:\\a\\repo\\repo\\..\\jdk\\src\\A.java:12: error: x",
+                "D:/a/repo/jdk/src/A.java:12: error: x",
+            ),
+            # A ".." component that does not lead out of the workspace.
+            (
+                "/__w/1/s/mod/../src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "/__w/1/s/../s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            # A ".." component that leads from another directory into the workspace.
+            (
+                "/home/vsts/work/1/jdk/../s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "e: file:///__w/repo/jdk/../repo/src/A.kt:3:5 Unresolved reference: f",
+                "e: src/A.kt:3:5 Unresolved reference: f",
+            ),
+            (
+                "D:\\a\\repo\\jdk\\..\\repo\\src\\A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            # A ".." component in a relative name is not resolved.
+            (
+                "mod/../src/A.java:12: error: cannot find symbol",
+                "mod/../src/A.java:12: error: cannot find symbol",
+            ),
             # CircleCI, in its own image, in Docker images whose users are root and gradle,
             # on macOS, and on Windows.
             (
@@ -6976,7 +7032,11 @@ class ExamineLogTest(unittest.TestCase):
                 "src/A.java:12: error: cannot find symbol\nConnection reset by peer"
             ),
             rerun_failed_ci.LogExamination(
-                None, None, "src/A.java:12: error: cannot find symbol", None
+                None,
+                None,
+                "src/A.java:12: error: cannot find symbol",
+                None,
+                error_message="cannot find symbol",
             ),
         )
 
@@ -8970,11 +9030,19 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "/__w/repo/other/src/A.java:2: error: x",
             "/home/runner/work/repo/other/src/A.java:2: error: x",
             "D:\\a\\repo\\other\\src\\A.java:2: error: x",
+            "/__w/repo/repo/../other/src/A.java:2: error: x",
         ]:
             with self.subTest(error=error):
                 self.assertIsNone(self.last_change(error))
         # The job's own repository, if compiler_error has not removed its directory.
-        self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
+        for error in [
+            "/__w/repo/repo/src/A.java:2: error: x",
+            "/__w/repo/other/../repo/src/A.java:2: error: x",
+            "/home/vsts/work/1/other/../s/src/A.java:2: error: x",
+            "D:\\a\\repo\\other\\..\\repo\\src\\A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
         # A commit whose tree has a submodule "lib", whose commit the repository holds,
         # and a submodule "absent", whose commit the repository does not hold.
         directory = str(self.repo.directory)
@@ -9225,9 +9293,14 @@ class LastChangeRerunTest(RerunTestCase):
         s = self.server
         s.azure_build(500, "completed", "failed")
         s.urls[f"{AZURE}/500"]["sourceVersion"] = self.repo.built
-        s.azure_timeline(500, ("s1", 1, "a", "failed", f"/home/vsts/work/1/s/{self.ERROR}"))
-        output = self.assert_reruns([], "https://dev.azure.com/org/proj/_build/results?buildId=500")
-        self.assertIn(f"  a: {self.expected}", output)
+        # The second directory is that of a job that runs in a container.
+        for workspace in ["/home/vsts/work/1/s/", "/__w/1/s/"]:
+            with self.subTest(workspace=workspace):
+                s.azure_timeline(500, ("s1", 1, "a", "failed", f"{workspace}{self.ERROR}"))
+                output = self.assert_reruns(
+                    [], "https://dev.azure.com/org/proj/_build/results?buildId=500"
+                )
+                self.assertIn(f"  a: {self.expected}", output)
 
     def test_error_in_clone(self) -> None:
         """A job's report names no commit or path of this repository for an error in a clone."""
@@ -9263,6 +9336,40 @@ class LastChangeRerunTest(RerunTestCase):
                     " cloned\n",
                     output,
                 )
+
+    def test_error_in_clone_near_workspace(self) -> None:
+        """An error in a clone within or beside the workspace names no commit."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        run["head_sha"] = self.repo.built
+        run["event"] = "push"
+        for workspace in [
+            "/__w/1/s",
+            "/home/vsts/work/1/s",
+            "/__w/repo/repo",
+            "/home/runner/work/repo/repo",
+        ]:
+            # The log of the second clone does not show the clone's absolute directory.
+            for directory, clone_directory in [
+                (f"{workspace}/jdk", f"{workspace}/jdk"),
+                (f"{workspace}/../jdk", "../jdk"),
+                (f"{workspace}/../jdk", f"{workspace}/../jdk"),
+            ]:
+                with self.subTest(directory=directory, clone_directory=clone_directory):
+                    s.gh["repos/org/repo/actions/jobs/101/logs"] = (
+                        f"+ git clone https://github.com/typetools/jdk.git {clone_directory}"
+                    )
+                    # This repository contains src/A.java.
+                    s.gha_job(101, f"{directory}/src/A.java:2: error: cannot find symbol")
+                    output = self.assert_reruns([], "https://github.com/org/repo/actions/runs/100")
+                    self.assertIn("src/A.java:2: error: cannot find symbol\n", output)
+                    self.assertNotIn(" line 2", output)
+                    message = "error is in a file of typetools/jdk, which the job cloned"
+                    if clone_directory.startswith("/"):
+                        self.assertIn(message, output)
+                    else:
+                        self.assertNotIn(message, output)
 
 
 ###########################################################################
@@ -11067,6 +11174,33 @@ class PullRequestTest(RerunTestCase):
         self.assertIn("other: skipping a check from an unsupported CI service", output)
         self.assertIn("approve: skipping a check that requires action, such as approval", output)
 
+    def test_pending_circleci_check(self) -> None:
+        """A pending check of a CircleCI workflow is examined if the workflow has a failed job."""
+        s = self.server
+        s.circleci_workflow(3, "failing")
+        s.circleci_jobs(3, [(31, "failed"), (32, "running")])
+        s.circleci_job(31, "Test failed")
+        s.pr_checks["6"] = [
+            {"name": "build", "bucket": "pending", "link": f"https://app.circleci.com/workflow/{uuid(3)}"},
+            {"name": "other", "bucket": "pending", "link": "https://example.com/build/1"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn("It has not finished (its status is failing)", output)
+        self.assertIn("job31: not transient", output)
+        self.assertNotIn("other", output)
+        # A job that failed transiently is not rerun while the workflow is in progress.
+        s.circleci_job(31, "Connection reset")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6")
+        self.assertIn("job31: transient", output)
+        # A workflow that has no failed job is not examined, nor is one whose jobs cannot be read.
+        s.circleci_workflow(3, "running")
+        s.circleci_jobs(3, [(31, "success"), (32, "running")])
+        output = self.assert_reruns([], "6")
+        self.assertIn("No failed checks for pull request 6.", output)
+        del s.urls[f"{CIRCLECI}/v2/workflow/{uuid(3)}/job"]
+        output = self.assert_reruns([], "6")
+        self.assertIn("No failed checks for pull request 6.", output)
+
     def test_cancelled_check(self) -> None:
         """A cancelled check is examined, because its runner might have shut down."""
         s = self.server
@@ -11370,11 +11504,12 @@ class SameFailureTest(RerunTestCase):
             for log in (x, y)
         )
         same = rerun_failed_ci.FAILED_THE_SAME_WAY
+        possibly_same = "failed, possibly in the same way"
         different = "failed in a different way"
         for first, second, expected in [
             (x, y, same),
             (identical_x, identical_y, same),
-            (unauthorized, unauthorized, same),
+            (unauthorized, unauthorized, possibly_same),
             (unauthorized, forbidden, different),
             (mixed_x, mixed_y, different),
         ]:
@@ -11383,6 +11518,101 @@ class SameFailureTest(RerunTestCase):
                     "", False, rerun_failed_ci.examine_log(first)
                 )
                 self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_and_hidden_failure(self) -> None:
+        """Jobs that share a rejection differ if one has a failure that its line does not name."""
+        typecheck_failure = (
+            "* What went wrong:\nExecution failed for task ':typecheck'.\n"
+            "> Process 'command 'make'' finished with non-zero exit value 2\n\n"
+            "* Try:\n> Run with --scan.\n"
+        )
+        x, y = (
+            rejected_dependency_log("org.example:a:1.0", task=f":{project}:compileJava")
+            for project in ("x", "y")
+        )
+        end = "\nBUILD FAILED in 5s\n"
+        # With `--continue`, one report describes several failures.
+        several = y.replace(end, f"\n{typecheck_failure}{end}")
+        # A script ran Gradle again after a build failed.
+        earlier = f"FAILURE: Build failed with an exception.\n\n{typecheck_failure}{end}{y}"
+        several_rejections = y.replace(end, f"\n{x.partition('exception.')[2]}")
+        for second, expected in [
+            (several, "failed in a different way"),
+            (earlier, "failed in a different way"),
+            (several_rejections, rerun_failed_ci.FAILED_THE_SAME_WAY),
+        ]:
+            with self.subTest(second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(x)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_and_indistinguishable_failures(self) -> None:
+        """A rejection is not a specific cause if Gradle also reports another failure.
+
+        The other failures of the two jobs differ, but the jobs' lines do not show that.
+        """
+
+        def other_failure(task: str, cause: str) -> str:
+            """Return Gradle's description of a failure that is not a rejection.
+
+            Args:
+                task: the task that failed, such as ":typecheck".
+                cause: the cause that Gradle gives for the failure.
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n> {cause}\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        end = "\nBUILD FAILED in 5s\n"
+        make_failed = "Process 'command 'make'' finished with non-zero exit value 2"
+        # With `--continue`, one report describes several failures, and the job's line names
+        # only the first one.
+        continued = [
+            rejection.replace(end, f"\n{other_failure(task, cause)}{end}")
+            for task, cause in [
+                (":typecheck", make_failed),
+                (":deploy", "Deployment key is invalid"),
+            ]
+        ]
+        # A script ran Gradle again after a build failed, and Gradle does not say why `make`
+        # failed.
+        later_build = [
+            f"{rejection}{message}\nFAILURE: Build failed with an exception.\n\n"
+            f"{other_failure(':typecheck', make_failed)}{end}"
+            for message in ("foo: first problem", "bar: second problem")
+        ]
+        for first, second in (continued, later_build):
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(
+                    failure.compared_outcome(second), "failed, possibly in the same way"
+                )
+
+    def test_rejected_dependency_before_success(self) -> None:
+        """A rejection is the cause of the failure even if a later build succeeded.
+
+        The job builds two projects.  Gradle rejects a dependency of the first project, then
+        the build of the second project succeeds, and then the job's script fails.
+        """
+        log = (
+            f"{rejected_dependency_log('org.example:a:1.0')}"
+            "BUILD SUCCESSFUL in 27s\nFailing packages: first\n"
+        )
+        failure = rerun_failed_ci.ReportedFailure.from_examination(
+            "", False, rerun_failed_ci.examine_log(log)
+        )
+        self.assertEqual(failure.compared_outcome(log), rerun_failed_ci.FAILED_THE_SAME_WAY)
+        self.serve(log, log)
+        output = self.assert_reruns([], "5")
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
 
     def test_rejected_dependency_counts_distinct_jobs(self) -> None:
         """A job that several URLs name counts once, but each job of the same name counts."""
@@ -11400,6 +11630,108 @@ class SameFailureTest(RerunTestCase):
         self.server.gha_job(102, log)
         output = self.assert_reruns([], f"{run}/job/101", run)
         self.assertIn("In 2 jobs, Gradle rejected org.example:a:1.0, which", output)
+
+    SHARED = "These jobs report the same error message, possibly for the same reason: "
+    """The start of the line that names the jobs whose errors have the same message."""
+
+    def serve_errors(self, *errors: str) -> None:
+        """Serve a pull request with a CircleCI workflow, each of whose jobs failed.
+
+        Args:
+            errors: the log of each job.  The jobs are job21, job22, and so on.
+        """
+        s = self.server
+        s.circleci_workflow(2, "failed")
+        s.circleci_jobs(2, [(21 + i, "failed") for i in range(len(errors))])
+        for i, error in enumerate(errors):
+            s.circleci_job(21 + i, error)
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-2"] = {"vcs": {"revision": self.COMMIT}}
+        s.pr_checks["5"] = [
+            {"name": "c", "bucket": "fail", "link": f"https://app.circleci.com/workflow/{uuid(2)}"}
+        ]
+
+    def test_shared_error_message(self) -> None:
+        """A line at the end names the jobs whose errors differ only in file and position."""
+        self.serve_errors(
+            "/tmp/clean/src/Clean.java:212: error: [value:assignment] incompatible types.",
+            "src/B.java:5: error: cannot find symbol",
+            "[ERROR] /root/guava/Escapers.java:[96,58] error: [[value, allcheckers]:assignment]"
+            " incompatible types.",
+            "src/C.java:5: error: [index:assignment] incompatible types.",
+            "Test failed",
+        )
+        output = self.assert_reruns([], "5")
+        self.assertTrue(
+            output.endswith(
+                f"\n{self.SHARED}job21, job23; error: [value:assignment] incompatible types.\n"
+            ),
+            output,
+        )
+        self.assertEqual(output.count(self.SHARED), 1)
+
+    def test_shared_error_message_of_checker_list(self) -> None:
+        """A list of checker names matches each name in it, whichever job is reported first."""
+        self.serve_errors(
+            "src/A.java:1: error: [[fbc, nullness, allcheckers]:argument] incompatible.",
+            "src/B.java:2: error: [nullness:argument] incompatible.",
+            "src/C.java:3: error: [calledmethods:argument] incompatible.",
+            "src/D.java:4: error: [[calledmethods, object.construction, allcheckers]:argument]"
+            " incompatible.",
+        )
+        output = self.assert_reruns([], "5")
+        self.assertTrue(
+            output.endswith(
+                f"\n{self.SHARED}job21, job22; error: [nullness:argument] incompatible.\n"
+                f"{self.SHARED}job23, job24; error: [calledmethods:argument] incompatible.\n"
+            ),
+            output,
+        )
+
+    def test_shared_error_message_of_different_checkers(self) -> None:
+        """Two lists of checker names that share only some names do not match."""
+        self.serve_errors(
+            "src/A.java:1: error: [[index, lowerbound, allcheckers]:argument] incompatible.",
+            "src/B.java:2: error: [[index, upperbound, allcheckers]:argument] incompatible.",
+        )
+        self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
+
+    def test_shared_long_error_message(self) -> None:
+        """The length of a file's name does not affect whether two long messages match."""
+        message = "incompatible types: " + "x" * 230
+        self.serve_errors(
+            f"src/A.java:1: error: {message}",
+            f"src/main/java/org/example/B.java:2: error: {message}",
+            f"src/C.java:3: error: {message} in a different method",
+        )
+        self.assertIn(
+            f"\n{self.SHARED}job21, job22; error: {message[:200]}\n", self.assert_reruns([], "5")
+        )
+
+    def test_shared_error_message_of_one_job_name(self) -> None:
+        """No line names a job that failed in two builds, because its own line does."""
+        self.serve(
+            "src/A.java:12: error: cannot find symbol", "src/B.java:5: error: cannot find symbol"
+        )
+        self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
+
+    def test_compiler_error_message(self) -> None:
+        """compiler_error_message omits the file and the position."""
+        for error, message in [
+            ("src/A.java:12: error: cannot find symbol", "cannot find symbol"),
+            ("a.c:1:10: fatal error: a.h: No such file", "a.h: No such file"),
+            ("[ERROR] /src/A.java:[12,5] cannot find symbol", "cannot find symbol"),
+            ("e: file:///src/A.kt:3:5 Unresolved reference: foo", "Unresolved reference: foo"),
+            ("e: src/A.kt: (3, 5): Unresolved reference: foo", "Unresolved reference: foo"),
+            (
+                "A.java:1: error: [[value, allcheckers]:argument] m",
+                "[[value, allcheckers]:argument] m",
+            ),
+            ("A.java:1: error: [[a, b]] m", "[[a, b]] m"),
+            ("A.java:1: error:", None),
+            ("A.java:1: warning: [deprecation] m", None),
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(rerun_failed_ci.compiler_error_message(error), message)
 
     def test_same_test_failure_except_hash_code(self) -> None:
         """Test failures that differ only in the hash codes of objects are the same failure."""
@@ -11937,6 +12269,26 @@ class ClonedRepositoriesTest(unittest.TestCase):
             [self.PLUME_UTIL, self.JDK],
         )
 
+    def test_upstream(self) -> None:
+        """A clone's upstream repository is that of the line that names its directory."""
+        url = "https://github.com/typetools/jdk.git"
+        for line, expected in [
+            (f"git-clone-related: upstream repository of ../jdk is {url}", "typetools/jdk"),
+            (f"git-clone-related: upstream repository of ../jdk/ is {url}\r", "typetools/jdk"),
+            (f"git-clone-related: upstream repository of ../other is {url}", None),
+            ("git-clone-related: upstream repository of ../jdk is https://gitlab.com/a/b", None),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories("\n".join([*CLONE_LINES, line])),
+                    [self.PLUME_UTIL, self.JDK._replace(upstream=expected)],
+                )
+                # The line precedes the clone's command.
+                self.assertEqual(
+                    rerun_failed_ci.cloned_repositories("\n".join([line, *CLONE_LINES])),
+                    [self.PLUME_UTIL, self.JDK],
+                )
+
     def test_shell_operators(self) -> None:
         """A clone's command ends at the first shell operator."""
         commit = "0123456789abcdef0123456789abcdef01234567"
@@ -12002,6 +12354,34 @@ class ClonedRepositoriesTest(unittest.TestCase):
             ),
             rerun_failed_ci.ClonedRepository("mernst/plume-util", "master", None),
         )
+
+    def test_clone_containing_workspace(self) -> None:
+        """A file is in a clone within the workspace, but not in a clone that is the workspace."""
+        jdk = rerun_failed_ci.ClonedRepository("typetools/jdk", None, None)
+        for workspace in [
+            "/__w/1/s",
+            "/home/vsts/work/1/s",
+            "/__w/repo/repo",
+            "/home/runner/work/repo/repo",
+            "/root/project",
+        ]:
+            parent, name = posixpath.split(workspace)
+            log = (
+                f"+ git clone https://github.com/org/repo.git {workspace}\n"
+                f"+ git clone https://github.com/typetools/jdk.git {workspace}/jdk"
+            )
+            for file, expected in [
+                # The names that compiler_error yields, without the workspace.
+                ("jdk/src/A.java", jdk),
+                ("src/A.java", None),
+                ("jdk-2/src/A.java", None),
+                ("../jdk/src/A.java", None),
+                (f"{workspace}/jdk/src/A.java", jdk),
+                (f"{parent}/x/../{name}/jdk/A.java", jdk),
+                (f"{workspace}/src/A.java", None),
+            ]:
+                with self.subTest(workspace=workspace, file=file):
+                    self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
 
 
 class ClonedRerunTest(RerunTestCase):
@@ -12174,6 +12554,107 @@ class ClonedRerunTest(RerunTestCase):
         )
 
 
+class CloneBehindTest(RerunTestCase):
+    """Tests for the line that says how many upstream commits a clone lacks."""
+
+    COMMIT = "6ddee177d64fc8967bef1ecb8ca5809a3d68ecd2"
+    CLONE = rerun_failed_ci.ClonedRepository("mernst/jdk", "feature", COMMIT, "typetools/jdk")
+    LINE = "mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's default branch, master"
+
+    def setUp(self) -> None:
+        """Serve an upstream repository."""
+        super().setUp()
+        self.serve_behind("typetools/jdk", 2)
+
+    def serve_behind(self, upstream: str, behind: int) -> None:
+        """Serve an upstream repository and the comparison of COMMIT with its default branch.
+
+        Args:
+            upstream: the GitHub slug of the upstream repository, such as "typetools/jdk".
+            behind: the number of commits that COMMIT lacks.
+        """
+        s = self.server
+        s.gh[f"repos/{upstream}"] = {"default_branch": "master"}
+        s.gh[f"repos/{upstream}/compare/master...{self.COMMIT}?per_page=1"] = {"behind_by": behind}
+
+    def test_behind(self) -> None:
+        """The line counts the commits of the upstream repository's default branch."""
+        for behind, expected in [
+            (2, self.LINE),
+            (1, self.LINE.replace("2 commits", "1 commit")),
+            (0, None),
+        ]:
+            with self.subTest(behind=behind):
+                clear_caches()
+                self.serve_behind("typetools/jdk", behind)
+                self.assertEqual(rerun_failed_ci.clone_behind_line(self.CLONE), expected)
+
+    def test_upstream(self) -> None:
+        """A clone is compared with the upstream repository that the job's log names."""
+        self.serve_behind("eisop/jdk", 2)
+        self.serve_behind("plume-lib/plume-util", 2)
+        for repository, upstream in [
+            # GitHub says that the parent of mernst/jdk is typetools/jdk.
+            ("mernst/jdk", "eisop/jdk"),
+            # A branch of an upstream repository that is not a fork.
+            ("plume-lib/plume-util", "plume-lib/plume-util"),
+            # A branch of an upstream repository that is itself a fork, of openjdk/jdk.
+            ("typetools/jdk", "typetools/jdk"),
+        ]:
+            with self.subTest(repository=repository, upstream=upstream):
+                clone = self.CLONE._replace(repository=repository, upstream=upstream)
+                self.assertEqual(
+                    rerun_failed_ci.clone_behind_line(clone),
+                    f"{repository} at 6ddee177d lacks 2 commits of {upstream}'s default"
+                    " branch, master",
+                )
+
+    def test_default_branches(self) -> None:
+        """A fork's default branch can be behind, but the upstream repository's cannot."""
+        clone = self.CLONE._replace(branch="master")
+        self.assertEqual(rerun_failed_ci.clone_behind_line(clone), self.LINE)
+        self.assertIsNone(
+            rerun_failed_ci.clone_behind_line(clone._replace(repository="typetools/jdk"))
+        )
+
+    def test_not_compared(self) -> None:
+        """No request is made for a clone whose commit or upstream repository is unknown."""
+        for clone in [self.CLONE._replace(commit=None), self.CLONE._replace(upstream=None)]:
+            with self.subTest(clone=clone):
+                self.assertIsNone(rerun_failed_ci.clone_behind_line(clone))
+        self.assertEqual(self.server.gh_requests, [])
+
+    def test_report(self) -> None:
+        """The report of a failed job has the line, or says why it lacks the line."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        s.gha_job(101, "Test failed")
+        command = (
+            "git-clone-related: About to run: git clone -q -b feature --depth 1"
+            " https://github.com/mernst/jdk.git ../jdk\n"
+        )
+        upstream = (
+            "git-clone-related: upstream repository of ../jdk is"
+            " https://github.com/typetools/jdk.git\n"
+        )
+        commit = f"git-clone-related: ../jdk is at {self.COMMIT}\n"
+        log = "repos/org/repo/actions/jobs/101/logs"
+        cloned = "    cloned: mernst/jdk at 6ddee177d\n"
+        url = "https://github.com/org/repo/actions/runs/100"
+        # An old version of git-clone-related does not report the upstream repository.
+        s.gh[log] = command + commit
+        output = self.assert_reruns([], url)
+        self.assertIn(cloned, output)
+        self.assertNotIn("lacks", output)
+        s.gh[log] = command + upstream + commit
+        self.assertIn(f"{cloned}    {self.LINE}\n", self.assert_reruns([], url))
+        del s.gh["repos/typetools/jdk"]
+        self.assertIn(
+            f"{cloned}    cannot compare mernst/jdk at 6ddee177d with its upstream repository:",
+            self.assert_reruns([], url),
+        )
+
+
 class OtherJdksTest(RerunTestCase):
     """Tests for the line that names the jobs for other JDKs that succeeded."""
 
@@ -12310,7 +12791,9 @@ class DefaultBranchTest(RerunTestCase):
             n = 10 + i
             commit = str(n) * 20
             created = f"2026-12-{20 - i}T10:00:00Z"
-            builds.append({"id": n, "sourceVersion": commit, "queueTime": created})
+            builds.append(
+                {"id": n, "result": result, "sourceVersion": commit, "queueTime": created}
+            )
             s.azure_timeline(n, ("s1", 1, "a", result, log))
             pipelines.append(
                 {"id": f"pipe-{n}", "vcs": {"revision": commit}, "created_at": created}
@@ -12326,6 +12809,7 @@ class DefaultBranchTest(RerunTestCase):
                     "head_repository": {"full_name": "org/repo"},
                     "head_sha": commit,
                     "created_at": created,
+                    "conclusion": conclusions.get(result, "failure"),
                 }
             )
             s.gh[f"repos/org/repo/actions/runs/{n}/jobs?filter=latest&per_page=100"] = [
@@ -12556,6 +13040,78 @@ Execution failed for task ':typecheck'.
         self.assert_line(
             "    on main, the latest {job} failed in a different way (commit 101010101,"
         )
+
+    def test_cancelled_on_main(self) -> None:
+        """A cancelled build of main does not count toward the number of builds to search."""
+        cancelled = [("canceled", "")] * 8
+        self.serve_main(*cancelled, ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} failed the same way (commit 181818181, 2026-12-12)\n"
+        )
+        # A cancelled build that follows a success does not count either.
+        self.serve_main(("succeeded", ""), *cancelled, ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20), but it failed"
+            " the same way at commit 191919191 (2026-12-11)\n"
+        )
+
+    def test_uncancelled_limit_on_main(self) -> None:
+        """Only DEFAULT_BRANCH_RUNS builds of main that were not cancelled are searched."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(
+                    ("canceled", ""), *[("succeeded", "")] * successes, ("failed", self.ERROR)
+                )
+                for output in self.outputs().values():
+                    self.assertIn("succeeded (commit 111111111, 2026-12-19)", output)
+                    self.assertEqual("but it failed the same way" in output, found)
+
+    def test_finished_before_cancellation_on_main(self) -> None:
+        """A cancelled build of main counts toward the limit if the job finished in it."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(*[("succeeded", "")] * successes, ("failed", self.ERROR))
+                # The first element is the build or run that is being examined.
+                for build in self.server.urls[AZURE]["value"][1 : successes + 1]:
+                    build["result"] = "canceled"
+                for run in self.server.gh[COMPLETED_MAIN_RUNS]["workflow_runs"][1 : successes + 1]:
+                    run["conclusion"] = "cancelled"
+                for job, output in self.outputs().items():
+                    with self.subTest(job=job):
+                        self.assertIn("succeeded (commit 101010101, 2026-12-20)", output)
+                        self.assertEqual("but it failed the same way" in output, found)
+
+    def test_circleci_second_page_of_main(self) -> None:
+        """A pipeline that is not in the first page of CircleCI's response is found."""
+        self.serve_main(("canceled", ""), ("failed", self.ERROR))
+        s = self.server
+        path = f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"
+        items = s.urls[path]["items"]
+        s.urls[path] = {"items": items[:-1], "next_page_token": "page1"}
+        s.urls[f"{path}#page1"] = {"items": items[-1:], "next_page_token": None}
+        self.assertIn(
+            "    on main, the latest job41 failed the same way (commit 111111111, 2026-12-19)\n",
+            self.outputs()["job41"],
+        )
+        # The request for each page names the branch.
+        pages = [r for r in s.http_requests if "/v2/project/gh/org/repo/pipeline?" in r]
+        self.assertEqual(
+            [r.partition("?")[2] for r in pages[-2:]],
+            [
+                "branch=main",
+                "branch=main&page-token=page1",
+            ],
+        )
+
+    def test_circleci_job_absent_on_main(self) -> None:
+        """A pipeline of main that has no job of the same name counts toward the limit."""
+        self.serve_main(*[("succeeded", "")] * 5, ("failed", self.ERROR))
+        for n in range(10, 15):
+            items = self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"]["items"]
+            items[0]["name"] = "other"
+        self.assertNotIn("on main", self.outputs()["job41"])
 
     def test_gha_timeout_on_main(self) -> None:
         """A job that ran longer than its time limit failed differently than one that did not."""
@@ -13123,6 +13679,49 @@ class OnlyRunnersFailedTest(RerunTestCase):
             self.GHA_URL,
             status=3,
         )
+
+    def test_rerun_request_fails(self) -> None:
+        """The status is 9 if the runner of each failed job failed and the rerun request fails."""
+        refusal = subprocess.CalledProcessError(1, ["gh"], "", "HTTP 403: Resource not accessible")
+        gha_rerun = ["gh", "run", "rerun"]
+
+        def run(cmd: list[str]) -> str:
+            """Refuse a request to rerun a GitHub Actions run; otherwise, act as FakeServer.run.
+
+            Returns:
+                The command's output.
+            """
+            if cmd[: len(gha_rerun)] == gha_rerun:
+                raise refusal
+            return self.server.run(cmd)
+
+        with (
+            mock.patch.object(ci_build, "azure_headers", return_value={}),
+            mock.patch.object(ci_build, "circleci_headers", return_value={}),
+            mock.patch.object(request_util, "run", run),
+        ):
+            for url, build in [
+                (self.AZURE_URL, "Azure Pipelines build"),
+                (self.CIRCLECI_URL, "CircleCI workflow"),
+                (self.GHA_URL, "GitHub Actions workflow run"),
+            ]:
+                for options in [(), ("--only-if-all-transient",)]:
+                    with self.subTest(url=url, options=options):
+                        output = self.assert_reruns(
+                            [], *options, "--exit-9-if-only-runners-failed", url, status=9
+                        )
+                        self.assertIn(f"cannot rerun {build}", output)
+                        # Without the option, the status is 1.
+                        self.assert_reruns([], *options, url, status=1)
+
+    def test_cancelled_job_not_rerun(self) -> None:
+        """The status is 9 if Azure Pipelines does not rerun a cancelled job."""
+        s = self.server
+        s.azure_timeline(500, ("s1", 1, "a", "failed", ""), ("s1", 1, "b", "canceled", None))
+        self.lose_azure_agent()
+        s.azure_reruns_cancelled = False
+        output = self.rerun("--exit-9-if-only-runners-failed", self.AZURE_URL, status=9)
+        self.assertIn("Azure Pipelines has not yet rerun the cancelled jobs", output)
 
     def test_other_transient_failure(self) -> None:
         """The status is 0 if some job failed transiently though its runner did not fail."""
