@@ -1493,6 +1493,12 @@ CI_WORKSPACE_RE = re.compile(
     r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
     r")"
 )
+# Matches the absolute name of a file, or a "file://" URI, in a text, such as
+# "/root/project/build.gradle" in "Could not compile build file
+# '/root/project/build.gradle'." or "file:///root/project/index.html" in "See the report
+# at: file:///root/project/index.html".  The match can include punctuation that follows the
+# name.  It does not match part of another URL, such as "https://example.com/a".
+ABSOLUTE_FILE_RE = re.compile(r"(?<![^\s'\"(\[])(?:file://)?(?:/|[A-Za-z]:[\\/])[^\s'\"]*")
 # Matches the start of the name of a file in another repository that a GitHub Actions or
 # Azure Pipelines job cloned beside its own, in a name in which "/" separates directories,
 # such as "/__w/REPO/OTHER-REPO/", "D:/a/REPO/OTHER-REPO/", or
@@ -3858,7 +3864,9 @@ def gradle_failure_description(block: list[str], output: list[str]) -> str | Non
         first detail line that COMPILER_WARNING_RE matches and SLOW_TYPECHECKING_RE does
         not, which reports a warning that -Werror made an error,
         or if none does, the block's first detail line that starts with "> ", without the "> ",
-        as in "Gradle task :checker:test failed: There were failing tests."; truncated
+        as in "Gradle task :checker:test failed: There were failing tests."; with the
+        name of each file in the workspace relative to the workspace, by without_workspaces,
+        because each CI service uses a different workspace; truncated
         to 300 characters by truncate.  If the detail is a compiler error or warning, and the
         block's lines in which the compiler reports how many errors and warnings it
         issued, such as "2 errors" and "1 warning", count more diagnostics than the
@@ -3896,7 +3904,7 @@ def gradle_failure_description(block: list[str], output: list[str]) -> str | Non
         or next((line.removeprefix(">").strip() for line in details if line.startswith(">")), None)
     )
     if not detail:
-        return truncate(summary, 300)
+        return truncate(without_workspaces(summary), 300)
     # The number of errors and of warnings that the compiler reports, if the report
     # gives them.
     counts = {
@@ -3917,7 +3925,7 @@ def gradle_failure_description(block: list[str], output: list[str]) -> str | Non
         suffix = "; the compiler reported " + ", ".join(
             f"{number} {kind}{'' if number == 1 else 's'}" for kind, number in counts.items()
         )
-    text = f"{summary.rstrip('.:')}: {detail}"
+    text = without_workspaces(f"{summary.rstrip('.:')}: {detail}")
     return truncate(text, 300 - len(suffix)) + suffix
 
 
@@ -4676,6 +4684,20 @@ def without_workspace(file: str) -> str:
         file = scheme + posixpath.normpath(name)
     match = CI_WORKSPACE_RE.match(file)
     return file[match.end() :] if match else file
+
+
+def without_workspaces(text: str) -> str:
+    """Return `text` with each absolute file name in it as without_workspace returns it.
+
+    Args:
+        text: a text that describes a failure.
+
+    Returns:
+        `text`, in which the name of each file in the workspace is relative to the
+        workspace, as in "See the report at: build/reports/index.html" for "See the report
+        at: file:///home/runner/work/REPO/REPO/build/reports/index.html".
+    """
+    return ABSOLUTE_FILE_RE.sub(lambda match: without_workspace(match[0]), text)
 
 
 def compiler_error(line: str) -> str:
