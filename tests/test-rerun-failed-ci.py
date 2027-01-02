@@ -237,7 +237,7 @@ NEWER_RUNS = (
 )
 # The request for the latest completed runs of GitHub Actions run 100's workflow on main.
 COMPLETED_MAIN_RUNS = (
-    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=20"
+    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=100"
 )
 # The request for the first page of the latest runs of GitHub Actions run 100's workflow and
 # branch that are older than it.
@@ -12225,7 +12225,9 @@ class DefaultBranchTest(RerunTestCase):
             n = 10 + i
             commit = str(n) * 20
             created = f"2026-12-{20 - i}T10:00:00Z"
-            builds.append({"id": n, "sourceVersion": commit, "queueTime": created})
+            builds.append(
+                {"id": n, "result": result, "sourceVersion": commit, "queueTime": created}
+            )
             s.azure_timeline(n, ("s1", 1, "a", result, log))
             pipelines.append(
                 {"id": f"pipe-{n}", "vcs": {"revision": commit}, "created_at": created}
@@ -12241,6 +12243,7 @@ class DefaultBranchTest(RerunTestCase):
                     "head_repository": {"full_name": "org/repo"},
                     "head_sha": commit,
                     "created_at": created,
+                    "conclusion": conclusions.get(result, "failure"),
                 }
             )
             s.gh[f"repos/org/repo/actions/runs/{n}/jobs?filter=latest&per_page=100"] = [
@@ -12471,6 +12474,78 @@ Execution failed for task ':typecheck'.
         self.assert_line(
             "    on main, the latest {job} failed in a different way (commit 101010101,"
         )
+
+    def test_cancelled_on_main(self) -> None:
+        """A cancelled build of main does not count toward the number of builds to search."""
+        cancelled = [("canceled", "")] * 8
+        self.serve_main(*cancelled, ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} failed the same way (commit 181818181, 2026-12-12)\n"
+        )
+        # A cancelled build that follows a success does not count either.
+        self.serve_main(("succeeded", ""), *cancelled, ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20), but it failed"
+            " the same way at commit 191919191 (2026-12-11)\n"
+        )
+
+    def test_uncancelled_limit_on_main(self) -> None:
+        """Only DEFAULT_BRANCH_RUNS builds of main that were not cancelled are searched."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(
+                    ("canceled", ""), *[("succeeded", "")] * successes, ("failed", self.ERROR)
+                )
+                for output in self.outputs().values():
+                    self.assertIn("succeeded (commit 111111111, 2026-12-19)", output)
+                    self.assertEqual("but it failed the same way" in output, found)
+
+    def test_finished_before_cancellation_on_main(self) -> None:
+        """A cancelled build of main counts toward the limit if the job finished in it."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(*[("succeeded", "")] * successes, ("failed", self.ERROR))
+                # The first element is the build or run that is being examined.
+                for build in self.server.urls[AZURE]["value"][1 : successes + 1]:
+                    build["result"] = "canceled"
+                for run in self.server.gh[COMPLETED_MAIN_RUNS]["workflow_runs"][1 : successes + 1]:
+                    run["conclusion"] = "cancelled"
+                for job, output in self.outputs().items():
+                    with self.subTest(job=job):
+                        self.assertIn("succeeded (commit 101010101, 2026-12-20)", output)
+                        self.assertEqual("but it failed the same way" in output, found)
+
+    def test_circleci_second_page_of_main(self) -> None:
+        """A pipeline that is not in the first page of CircleCI's response is found."""
+        self.serve_main(("canceled", ""), ("failed", self.ERROR))
+        s = self.server
+        path = f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"
+        items = s.urls[path]["items"]
+        s.urls[path] = {"items": items[:-1], "next_page_token": "page1"}
+        s.urls[f"{path}#page1"] = {"items": items[-1:], "next_page_token": None}
+        self.assertIn(
+            "    on main, the latest job41 failed the same way (commit 111111111, 2026-12-19)\n",
+            self.outputs()["job41"],
+        )
+        # The request for each page names the branch.
+        pages = [r for r in s.http_requests if "/v2/project/gh/org/repo/pipeline?" in r]
+        self.assertEqual(
+            [r.partition("?")[2] for r in pages[-2:]],
+            [
+                "branch=main",
+                "branch=main&page-token=page1",
+            ],
+        )
+
+    def test_circleci_job_absent_on_main(self) -> None:
+        """A pipeline of main that has no job of the same name counts toward the limit."""
+        self.serve_main(*[("succeeded", "")] * 5, ("failed", self.ERROR))
+        for n in range(10, 15):
+            items = self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"]["items"]
+            items[0]["name"] = "other"
+        self.assertNotIn("on main", self.outputs()["job41"])
 
     def test_gha_timeout_on_main(self) -> None:
         """A job that ran longer than its time limit failed differently than one that did not."""
