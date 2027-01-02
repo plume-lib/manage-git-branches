@@ -1078,6 +1078,10 @@ takes effect when it is set to a non-empty value.
   `mvn test-compile`.  For example, `-Dmaven.test.skip=true` keeps Maven from
   compiling the tests.
 * `MAKE_FLAGS`: `compile-project` passes this to `make`.
+* `SLOW_TYPECHECKING_WAIT_SECONDS`: if a Gradle build fails only because of the
+  Checker Framework's `slow.typechecking` warnings, `compile-project` waits at
+  most this many seconds for the machine to become less busy, and then builds
+  once more.  The default is 1800.
 * `ERR_IF_NO_BUILDFILE`: `compile-project` fails if it finds no buildfile.
   Otherwise, `compile-project` succeeds when it finds no buildfile.
 * `CLAUDE_CONFIG_DIR`: `is-agent-working --recent` searches the Claude Code
