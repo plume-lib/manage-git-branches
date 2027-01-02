@@ -16,6 +16,7 @@ must not itself be in a git working copy, or pass that directory with -C):
   pr-status --highlight bottleneck  # highlight the next PR to work on in each repository
   pr-status --previous-arguments  # regenerate the documents as the previous run did
   pr-status --no-change-report  # like pr-status, but print no change (for scripts)
+  pr-status --show-landed  # like pr-status, but also print each PR that landed
 
 Inputs:
   pr-status-config.json    hand-maintained:  repositories, titles, labels, decisions
@@ -56,7 +57,7 @@ Each run:
   * updates each modeled PR description's "Land after" and "Land before" lines, but keeps
     the lines about a PR in or after a cycle of dependencies,
   * prints what changed since the previous run that printed what changed (input for the
-    summary), unless --no-change-report is given,
+    summary), other than which PRs landed, unless --no-change-report is given,
   * renames the working copies whose name does not match their branch's PR, and
     re-creates the ones whose origin is not the PR's head repository as working trees
     of a clone of that repository, when doing so loses no information,
@@ -81,6 +82,9 @@ that is no longer open, so the snapshot that it writes does not record that PR.
 next run compares its facts.  A script that runs pr-status should use it, so that when a
 person runs pr-status, it reports every change since that person's previous run, rather
 than only the changes since the script's run.
+
+--show-landed also prints, among the changes, a line for each PR that landed.  A run that
+prints what changed without --show-landed omits those lines, and no later run prints them.
 
 If pr-status cannot read the default branch or the open PRs of a repository that the
 config describes, or cannot analyze those PRs, it warns and skips that repository:  the
@@ -4587,16 +4591,19 @@ def facts(models: list[Model]) -> dict[str, Any]:
     return result
 
 
-def report_changes(models: list[Model], old: dict[str, Any], new: dict[str, Any]) -> list[str]:
+def report_changes(
+    models: list[Model], old: dict[str, Any], new: dict[str, Any], *, show_landed: bool
+) -> list[str]:
     """Return one line for each difference between the recorded facts and the current facts.
 
     Args:
         models: the models of the repositories.
         old: the facts that the snapshot records, as computed by `facts`.
         new: the current facts, as computed by `facts`.
+        show_landed: True if the result includes a line for each PR that landed.
 
     Returns:
-        One line for each difference.
+        One line for each difference, other than the PRs that landed if show_landed is False.
     """
     out = []
     for m in models:
@@ -4611,7 +4618,8 @@ def report_changes(models: list[Model], old: dict[str, Any], new: dict[str, Any]
         )
         for k in sorted(set(op) - set(np_), key=int):
             state = r.state_of(int(k)) or "gone"
-            out.append(f"{state}: {r.ref(k)} {op[k]['title']}")
+            if state != "landed" or show_landed:
+                out.append(f"{state}: {r.ref(k)} {op[k]['title']}")
         for k in sorted(set(op) & set(np_), key=int):
             a, b = op[k], np_[k]
             ref = r.ref(k)
@@ -4649,7 +4657,7 @@ def report_changes(models: list[Model], old: dict[str, Any], new: dict[str, Any]
             if added:
                 out.append(f"newly unblocked: {r.refs(added)}")
             blocked = [k for k in removed if k in m.open]
-            # A landed PR is already reported as landed.
+            # show_landed controls whether a landed PR is reported.
             gone = [k for k in removed if k not in m.open and r.state_of(k) != "landed"]
             if blocked:
                 out.append(f"newly blocked: {r.refs(blocked)}")
@@ -5104,7 +5112,8 @@ def main() -> None:
         metavar="DIR",
         help="change to DIR before doing anything else",
     )
-    parser.add_argument(
+    change_report = parser.add_mutually_exclusive_group()
+    change_report.add_argument(
         "--no-change-report",
         action="store_true",
         help=(
@@ -5114,6 +5123,11 @@ def main() -> None:
             " option, so that a person who runs pr-status sees every change since that"
             " person's previous run"
         ),
+    )
+    change_report.add_argument(
+        "--show-landed",
+        action="store_true",
+        help="among the changes, also print a line for each PR that landed",
     )
     parser.add_argument(
         "--previous-arguments",
@@ -5166,7 +5180,7 @@ def main() -> None:
     ]
     if args.highlight and args.previous_arguments:
         parser.error("--highlight is not allowed with --previous-arguments")
-    for o in ["--highlight", "--no-change-report", "--previous-arguments"]:
+    for o in ["--highlight", "--no-change-report", "--previous-arguments", "--show-landed"]:
         if given(o) and printing:
             parser.error(f"{o} is not allowed with {printing[0]}")
     check_only = args.check
@@ -5264,7 +5278,7 @@ def main() -> None:
             for name, recorded in recorded_facts.items()
             if name in cfg["order"] and name not in new
         )
-        changes = report_changes(models, recorded_facts, new)
+        changes = report_changes(models, recorded_facts, new, show_landed=args.show_landed)
         if changes:
             print(f"## Changes since the previous report of changes ({facts_time or 'none'})")
             for line in changes:

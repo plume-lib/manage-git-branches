@@ -283,7 +283,8 @@ The commands are:
   `--print-land-after ORG/REPO |`
   `--print-conflicting-push-chains | --print-missing-branches |`
   `--print-unblocked-prs | --print-blocked-prs] [-C DIR]`
-  `[--highlight PR|bottleneck... | --previous-arguments] [--no-change-report]`:
+  `[--highlight PR|bottleneck... | --previous-arguments]`
+  `[--no-change-report | --show-landed]`:
   Computes the dependencies among the open pull requests, updates the "Land
   after" and "Land before" lines of their descriptions, and regenerates
   `pr-status.md`,
@@ -311,6 +312,7 @@ The commands are:
   pull request's description.
 
   It prints what changed since its previous run that printed what changed.
+  It omits the pull requests that landed, unless `--show-landed` is given.
   With `--no-change-report`, it prints no change, so that its next run
   without `--no-change-report` prints the changes.  A script that runs
   `pr-status` should pass `--no-change-report`, so that when a person runs
