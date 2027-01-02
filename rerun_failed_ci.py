@@ -1466,6 +1466,9 @@ ADDED_LINE_HUNK_RE = re.compile(r"^@@ -\d+,0 \+", re.MULTILINE)
 # Matches the drive letter at the start of a Windows file name in which "/" separates
 # directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
 WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
+# Matches an unquoted word of a command that is an absolute Windows file name in which a
+# backslash follows the drive letter, such as "D:\tmp\plume-util".
+WINDOWS_BACKSLASH_WORD_RE = re.compile(r"(?<!\S)[A-Za-z]:\\\S*")
 # Matches the line in which actions/checkout reports that it checked out the merge commit
 # that GitHub made of a pull request's head and its base, as in "HEAD is now at a21711c
 # Merge 15e992bb40b68824cf9dce75fb168ac3c839a7ed into
@@ -4983,7 +4986,9 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
             https://github.com/plume-lib/plume-util.git /tmp/plume-util".
 
     The command ends at the first shell operator, such as "||" in "URL || (sleep 60 &&
-    git clone URL)" or ">&" in "URL 2>&1".
+    git clone URL)" or ">&" in "URL 2>&1".  In an unquoted absolute Windows file name, such
+    as "D:\\tmp\\plume-util", a backslash separates directories rather than quoting the
+    next character, and this function replaces it by "/".
 
     Returns:
         The repository, whose commit and upstream are None, and the directory, as `args`
@@ -4991,6 +4996,7 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
         "/tmp/plume-util"; or None if `args` cannot be split into words as a shell
         does or names no URL.
     """
+    args = WINDOWS_BACKSLASH_WORD_RE.sub(lambda m: m[0].replace("\\", "/"), args)
     lexer = shlex.shlex(args, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     words = []
@@ -5036,13 +5042,31 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     return ClonedRepository(repository, branch, None), directory
 
 
+def normalize_file_name(name: str) -> str:
+    """Return `name` in a form that is the same for different spellings of a file's name.
+
+    Args:
+        name: the name of a file or directory on a CI service's runner, such as
+            "/tmp/plume-util/", "../jdk", or "d:\\tmp\\plume-util".
+
+    Returns:
+        The name, normalized by posixpath.normpath, with "/" in place of each backslash.
+        A Windows drive letter is in upper case, without the "/" that precedes it in a
+        "file:///" URI, as in "D:/tmp/plume-util" for "/d:/tmp/plume-util".
+    """
+    name = name.replace("\\", "/")
+    if drive := WINDOWS_DRIVE_RE.match(name):
+        name = drive[0].removeprefix("/").upper() + name[drive.end() :]
+    return posixpath.normpath(name)
+
+
 class Clone(NamedTuple):
     """A clone that a CI job made, as the job's log shows it.
 
     Attributes:
         directory: the directory into which the job cloned the repository, as the clone's
-            command names it, normalized by posixpath.normpath, such as "/tmp/plume-util"
-            or "../jdk".
+            command names it, normalized by normalize_file_name, such as
+            "/tmp/plume-util", "D:/tmp/plume-util", or "../jdk".
         repository: the repository that the clone holds.
     """
 
@@ -5062,7 +5086,8 @@ def clones(log: str) -> list[Clone]:
     because the log does not show which repository the directory holds.  A clone into a
     directory whose earlier clone's commit the log has not shown replaces that earlier
     clone, which failed or was retried.  The lines can spell a directory differently,
-    as "/tmp/plume-util/" and "/tmp/plume-util" or as "./jdk" and "jdk".
+    as "/tmp/plume-util/" and "/tmp/plume-util", as "./jdk" and "jdk", or as "D:\\jdk" and
+    "D:/jdk".
 
     Args:
         log: a log of a CI job, such as its whole log.
@@ -5073,14 +5098,14 @@ def clones(log: str) -> list[Clone]:
     result: list[Clone] = []
     # For each directory into which a clone's command cloned a repository and whose
     # commit the log has not shown yet, the index of the clone in `result`.  Each key is
-    # normalized by posixpath.normpath.
+    # normalized by normalize_file_name.
     pending: dict[str, int] = {}
     for line in log.splitlines():
         if command := CLONE_COMMAND_RE.search(line):
             parsed = parse_clone_command(command["args"])
             if parsed is not None:
                 repository, directory = parsed
-                clone = Clone(posixpath.normpath(directory), repository)
+                clone = Clone(normalize_file_name(directory), repository)
                 if clone.directory in pending:
                     result[pending[clone.directory]] = clone
                 else:
@@ -5088,7 +5113,7 @@ def clones(log: str) -> list[Clone]:
                     result.append(clone)
         elif (
             (of := CLONE_UPSTREAM_RE.search(line))
-            and (index := pending.get(posixpath.normpath(of["directory"]))) is not None
+            and (index := pending.get(normalize_file_name(of["directory"]))) is not None
             and (url := GITHUB_REPOSITORY_URL_RE.fullmatch(of["url"]))
         ):
             clone = result[index]
@@ -5096,7 +5121,7 @@ def clones(log: str) -> list[Clone]:
                 repository=clone.repository._replace(upstream=url["slug"])
             )
         elif (at := CLONE_COMMIT_RE.search(line)) and (
-            index := pending.pop(posixpath.normpath(at["directory"]), None)
+            index := pending.pop(normalize_file_name(at["directory"]), None)
         ) is not None:
             clone = result[index]
             result[index] = clone._replace(
@@ -5122,29 +5147,29 @@ def cloned_repositories(log: str) -> list[ClonedRepository]:
 def clone_containing(log: str, file: str) -> ClonedRepository | None:
     """Return the repository, of those that the job of `log` cloned, that holds `file`.
 
-    Only a clone whose directory is absolute, such as "/tmp/plume-util", can hold `file`,
-    because the log does not reliably show the directory against which a relative
-    directory, such as "../jdk", is resolved.
+    Only a clone whose directory is absolute, such as "/tmp/plume-util" or
+    "D:/tmp/plume-util", can hold `file`, because the log does not reliably show the
+    directory against which a relative directory, such as "../jdk", is resolved.
 
     Args:
         log: a log of a CI job, such as its whole log.
         file: the name of a file, such as
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
-            a compiler's diagnostic.  This function ignores a leading "file://".
+            a compiler's diagnostic.  This function ignores a leading "file://", and it
+            treats a backslash as "/".
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
         as `clones` returns it; or None if `file` is not absolute or if no
         clone's absolute directory contains it.
     """
-    name = file.removeprefix("file://")
-    if not name.startswith("/"):
+    name = normalize_file_name(file.removeprefix("file://"))
+    if not (name.startswith("/") or WINDOWS_DRIVE_RE.match(name)):
         return None
-    name = posixpath.normpath(name)
     result = None
     for clone in clones(log):
-        directory = clone.directory
-        if posixpath.isabs(directory) and name.startswith(directory.rstrip("/") + "/"):
+        # A relative directory is not a prefix of `name`, because `name` is absolute.
+        if name.startswith(clone.directory.rstrip("/") + "/"):
             result = clone.repository
     return result
 

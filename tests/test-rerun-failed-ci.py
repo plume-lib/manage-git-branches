@@ -9250,11 +9250,20 @@ class LastChangeRerunTest(RerunTestCase):
         )
         self.assertNotIn(commit, output)
         # The crash is in a file of a repository that the job cloned.
-        s.gh["repos/org/repo/actions/jobs/101/logs"] = "\n".join(CLONE_LINES)
-        s.gha_job(101, crash.format("/tmp/plume-util"))
-        output = self.assert_reruns([], url)
-        self.assertIn(f"{summary.format('/tmp/plume-util')}{gradle}", output)
-        self.assertIn("    error is in a file of plume-lib/plume-util at 31627429c", output)
+        for clone, root in [
+            ("/tmp/plume-util", "/tmp/plume-util"),
+            ("D:/tmp/plume-util", "D:/tmp/plume-util"),
+            ("D:\\tmp\\plume-util", "D:/tmp/plume-util"),
+            ("D:/tmp/plume-util", "D:\\tmp\\plume-util"),
+        ]:
+            with self.subTest(clone=clone, root=root):
+                s.gh["repos/org/repo/actions/jobs/101/logs"] = "\n".join(CLONE_LINES).replace(
+                    "/tmp/plume-util", clone
+                )
+                s.gha_job(101, crash.format(root))
+                output = self.assert_reruns([], url)
+                self.assertIn(f"{summary.format(root)}{gradle}", output)
+                self.assertIn("    error is in a file of plume-lib/plume-util at 31627429c", output)
 
     def test_error_in_clone(self) -> None:
         """A job's report names no commit or path of this repository for an error in a clone."""
@@ -11843,6 +11852,9 @@ class ClonedRepositoriesTest(unittest.TestCase):
             ("/tmp/plume-util", "/tmp/plume-util/"),
             ("./plume-util", "plume-util"),
             ("plume-util", "./plume-util"),
+            ("D:\\tmp\\plume-util", "D:\\tmp\\plume-util"),
+            ("'D:\\tmp\\plume-util'", "D:/tmp/plume-util"),
+            ("D:/tmp/plume-util", "d:\\tmp\\plume-util"),
         ]:
             with self.subTest(directory=directory, at_directory=at_directory):
                 log = (
@@ -11885,6 +11897,23 @@ class ClonedRepositoriesTest(unittest.TestCase):
             ),
             rerun_failed_ci.ClonedRepository("mernst/plume-util", "master", None),
         )
+
+    def test_clone_containing_windows(self) -> None:
+        """A Windows file name can use either separator and either case of drive letter."""
+        repository = rerun_failed_ci.ClonedRepository("plume-lib/plume-util", None, None)
+        for directory in ["D:/tmp/plume-util", "D:\\tmp\\plume-util", "'d:\\tmp\\plume-util'"]:
+            log = f"+ git clone https://github.com/plume-lib/plume-util.git {directory}"
+            for file, expected in [
+                ("D:/tmp/plume-util/src/A.java", repository),
+                ("D:\\tmp\\plume-util\\src\\A.java", repository),
+                ("d:\\tmp\\plume-util/src/A.java", repository),
+                ("file:///D:/tmp/plume-util/src/A.kt", repository),
+                ("D:/tmp/plume-util-2/src/A.java", None),
+                ("C:/tmp/plume-util/src/A.java", None),
+                ("tmp\\plume-util\\src\\A.java", None),
+            ]:
+                with self.subTest(directory=directory, file=file):
+                    self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
 
 
 class ClonedRerunTest(RerunTestCase):
