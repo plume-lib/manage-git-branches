@@ -7335,6 +7335,32 @@ class ExamineLogTest(unittest.TestCase):
         self.assertIsNone(examination.transient)
         self.assertEqual(examination.crash, self.CRASH_SUMMARY)
 
+    def test_checker_framework_crash_location(self) -> None:
+        """The location of a crash is complete even if the report's summary is truncated."""
+        unit = "  Compilation unit: {}\n"
+        tree = "  Last visited tree at line 584 column 11:\n  f(x);\n"
+        long_name = f"/checkout/{'long-directory-name/' * 20}src/A.java"
+        for details, expected in [
+            (unit.format("/src/A.java") + tree, ("/src/A.java", 584)),
+            (unit.format("/src/a; b.java") + tree, ("/src/a; b.java", 584)),
+            (unit.format(long_name) + tree, (long_name, 584)),
+            (unit.format("/src/A.java"), None),
+            (tree, None),
+            ("", None),
+            # A line that is not indented ends the report.
+            (unit.format("/src/A.java") + "1 error\n" + tree, None),
+        ]:
+            with self.subTest(details=details):
+                examination = rerun_failed_ci.examine_log(self.CRASH_START + details)
+                self.assertEqual(examination.crash_location, expected)
+                self.assertEqual(examination.failure_location(), expected)
+                # The location of a compiler's error takes precedence.
+                examination = rerun_failed_ci.examine_log(
+                    f"src/B.java:3: error: x\n{self.CRASH_START}{details}"
+                )
+                self.assertEqual(examination.failure_location(), ("src/B.java", 3))
+        self.assertIsNone(rerun_failed_ci.examine_log("FAILED\n").failure_location())
+
     def test_checker_framework_crash_then_transient(self) -> None:
         """A transient failure after the report of a crash makes the job transient."""
         # The form of a log of the Checker Framework's wpi.sh, which prints the log of a
@@ -8578,6 +8604,24 @@ class UndoneChangeLineTest(unittest.TestCase):
         )
 
 
+def error_line_last_change(
+    error: str, *args: object, **kwargs: object
+) -> rerun_failed_ci.LineLastChange | None:
+    """Return what rerun_failed_ci.error_line_last_change returns for the line of `error`.
+
+    Args:
+        error: a compiler's diagnostic, as compiler_error returns it.
+        args: the arguments of rerun_failed_ci.error_line_last_change after the first.
+        kwargs: the keyword arguments of rerun_failed_ci.error_line_last_change.
+
+    Returns:
+        The commit that last changed the line, or None if `error` names no line or if
+        rerun_failed_ci.error_line_last_change returns None.
+    """
+    location = rerun_failed_ci.SourceLocation.from_diagnostic(error)
+    return rerun_failed_ci.error_line_last_change(location, *args, **kwargs) if location else None
+
+
 class ErrorLineLastChangeTest(unittest.TestCase):
     """Tests for error_line_last_change."""
 
@@ -8595,7 +8639,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         Returns:
             The description of the commit that last changed the error's line, or None.
         """
-        change = rerun_failed_ci.error_line_last_change(error, commit or self.repo.built)
+        change = error_line_last_change(error, commit or self.repo.built)
         return change.description() if change else None
 
     def test_last_change(self) -> None:
@@ -8656,32 +8700,22 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"commit {self.repo.root[:10]} (Add A) added line 3",
         )
 
-    def test_crash(self) -> None:
-        """The description is for the line that the Checker Framework visited last."""
-        crash = (
-            "Checker Framework crashed: Compilation unit: {}; Last visited tree at line 2"
-            " column 1: a2 changed; java.lang.NullPointerException"
+    def file_last_change(self, file: str) -> str | None:
+        """Return the description of what error_line_last_change returns for line 1 of `file`.
+
+        Args:
+            file: the name of a source file, as the report of a crash gives it.
+
+        Returns:
+            The description of the commit that last changed the line, or None.
+        """
+        change = rerun_failed_ci.error_line_last_change(
+            rerun_failed_ci.SourceLocation(file, 1), self.repo.built
         )
-        expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
-        self.assertEqual(self.last_change(crash.format("src/A.java")), expected)
-        self.assertEqual(
-            self.last_change(crash.format("/checkout/src/A.java")), f"{expected} of src/A.java"
-        )
-        for no_location in [
-            "Checker Framework crashed",
-            "Checker Framework crashed: Compilation unit: src/A.java",
-            "Checker Framework crashed: Last visited tree at line 2 column 1: a2 changed",
-            crash.format("src/Absent.java"),
-        ]:
-            with self.subTest(crash=no_location):
-                self.assertIsNone(self.last_change(no_location))
+        return change.description() if change else None
 
     def test_crash_in_workspace(self) -> None:
         """A crash report can name a file by its absolute name in the CI service's workspace."""
-        crash = (
-            "Checker Framework crashed: Compilation unit: {}; Last visited tree at line 1"
-            " column 1: x; java.lang.NullPointerException"
-        )
         expected = f"commit {self.repo.root[:10]} (Add A) added line 1"
         for workspace in [
             "/home/runner/work/repo/repo/",
@@ -8696,22 +8730,18 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             separator = "\\" if "\\" in workspace else "/"
             with self.subTest(workspace=workspace):
                 self.assertEqual(
-                    self.last_change(crash.format(f"{workspace}src{separator}A.java")),
+                    self.file_last_change(f"{workspace}src{separator}A.java"),
                     f"{expected} of src/A.java",
                 )
                 self.assertEqual(
-                    self.last_change(crash.format(f"{workspace}Top.java")),
+                    self.file_last_change(f"{workspace}Top.java"),
                     f"{expected} of Top.java",
                 )
                 # The top-level directory has no A.java.  The crash is not in src/A.java.
-                self.assertIsNone(self.last_change(crash.format(f"{workspace}A.java")))
+                self.assertIsNone(self.file_last_change(f"{workspace}A.java"))
 
     def test_crash_beside_workspace(self) -> None:
         """A crash in a file that a ".." component puts outside the workspace has no commit."""
-        crash = (
-            "Checker Framework crashed: Compilation unit: {}; Last visited tree at line 1"
-            " column 1: x; java.lang.NullPointerException"
-        )
         expected = f"commit {self.repo.root[:10]} (Add A) added line 1 of src/A.java"
         for workspace in [
             "/home/runner/work/repo/repo/",
@@ -8733,7 +8763,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             ]:
                 file = workspace + name.replace("/", separator)
                 with self.subTest(file=file):
-                    self.assertEqual(self.last_change(crash.format(file)), description)
+                    self.assertEqual(self.file_last_change(file), description)
 
     def test_added_line(self) -> None:
         """The description says "added" for a line that a commit inserted into a file."""
@@ -8826,7 +8856,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             Returns:
                 The description, or None if error_line_last_change returns None.
             """
-            change = rerun_failed_ci.error_line_last_change(error, commit, get_base=lambda: base)
+            change = error_line_last_change(error, commit, get_base=lambda: base)
             return change.description() if change else None
 
         # The pull request's commits are those after the commit "Add A", and the
@@ -8951,7 +8981,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         expected = f"commit {self.repo.change[:10]} (Change a2) last changed line 2"
         kept = self.repo.commit_on_root("Top.java", "t1 changed\n", "Change t1")
         moved = self.repo.commit_on_root("src/A.java", "a0\na1\na2\na3\n", "Insert a0")
-        change = rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: kept)
+        change = error_line_last_change(error, self.repo.built, lambda: kept)
         self.assertIsNotNone(change)
         assert change
         self.assertEqual(change.description(), expected)
@@ -8969,7 +8999,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         ]:
             with self.subTest(merged_base=merged_base):
                 self.assertIsNone(
-                    rerun_failed_ci.error_line_last_change(
+                    error_line_last_change(
                         error, self.repo.built, lambda merged_base=merged_base: merged_base
                     )
                 )
@@ -8980,9 +9010,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         inserted = self.repo.commit_on_root("Top.java", "t0\nt1\n", "Insert t0")
         # The merge's src/T.java has the base's line t0 as its line 1.
         self.assertIsNone(
-            rerun_failed_ci.error_line_last_change(
-                "src/T.java:1: error: x", renamed, lambda: inserted
-            )
+            error_line_last_change("src/T.java:1: error: x", renamed, lambda: inserted)
         )
 
     def test_merged_base_other_file(self) -> None:
@@ -8991,26 +9019,20 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         # The head resolves the name to src/A.java, but the merge resolves it to the base's
         # lib/src/A.java.
         added = self.repo.commit_on_root("lib/src/A.java", "l1\nl2\n", "Add lib/src/A.java")
-        self.assertIsNone(
-            rerun_failed_ci.error_line_last_change(error, self.repo.built, lambda: added)
-        )
+        self.assertIsNone(error_line_last_change(error, self.repo.built, lambda: added))
 
     def test_merged_base_not_needed(self) -> None:
         """For a merge, the description does not ask for the base if it cannot use it."""
         get_merged_base = mock.Mock(return_value=self.repo.root)
         # The built commit has no such file.
         self.assertIsNone(
-            rerun_failed_ci.error_line_last_change(
-                "src/C.java:1: error: x", self.repo.built, get_merged_base
-            )
+            error_line_last_change("src/C.java:1: error: x", self.repo.built, get_merged_base)
         )
         shallow = self.repo.directory.parent / "shallow"
         self.repo.git("clone", "-q", "--depth", "2", f"file://{self.repo.directory}", str(shallow))
         os.chdir(shallow)
         self.assertIsNone(
-            rerun_failed_ci.error_line_last_change(
-                "src/A.java:2: error: x", self.repo.later, get_merged_base
-            )
+            error_line_last_change("src/A.java:2: error: x", self.repo.later, get_merged_base)
         )
         get_merged_base.assert_not_called()
 
@@ -9026,7 +9048,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         ]:
             with self.subTest(merged_base=merged_base):
                 get_base = mock.Mock(return_value=pr_base)
-                change = rerun_failed_ci.error_line_last_change(
+                change = error_line_last_change(
                     error, self.repo.built, lambda merged_base=merged_base: merged_base, get_base
                 )
                 self.assertIsNotNone(change)
@@ -9035,7 +9057,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 self.assertEqual(change.in_base, in_base)
                 get_base.assert_not_called()
         # Without a merge, the base branch's head decides.
-        change = rerun_failed_ci.error_line_last_change(error, self.repo.built, None, lambda: holds)
+        change = error_line_last_change(error, self.repo.built, None, lambda: holds)
         self.assertIsNotNone(change)
         assert change
         self.assertTrue(change.in_base)
@@ -9151,7 +9173,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             (None, None),
         ]:
             with self.subTest(base=base):
-                change = rerun_failed_ci.error_line_last_change(
+                change = error_line_last_change(
                     error, self.repo.built, get_base=lambda base=base: base
                 )
                 self.assertIsNotNone(change)
@@ -9169,9 +9191,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
         # The base is not asked for if git cannot name the commit that last changed the line.
         get_base = mock.Mock(return_value=self.repo.later)
         self.assertIsNone(
-            rerun_failed_ci.error_line_last_change(
-                "src/C.java:1: error: x", self.repo.built, get_base=get_base
-            )
+            error_line_last_change("src/C.java:1: error: x", self.repo.built, get_base=get_base)
         )
         get_base.assert_not_called()
 
@@ -9182,7 +9202,7 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             f"+ ci-lint-diff /tmp/w.txt\n/__w/repo/repo/{error}\n"
             "* What went wrong:\nExecution failed for task ':compileJava'.\n"
         )
-        last_change = rerun_failed_ci.error_line_last_change(error, self.repo.built)
+        last_change = error_line_last_change(error, self.repo.built)
         assert last_change
         in_base = last_change._replace(in_base=True)
         nearby = (
@@ -9397,6 +9417,12 @@ class LastChangeRerunTest(RerunTestCase):
             output,
         )
         self.assertNotIn(commit, output)
+        # The job's line truncates the file's name, but the commit is still the right one.
+        root = f"/checkout/{'long-directory-name/' * 20}"
+        s.gha_job(101, crash.format(root.rstrip("/")))
+        output = self.assert_reruns([], url)
+        self.assertNotIn(f"{root}src/A.java", output)
+        self.assertIn(commit, output)
         # The crash is in a file of a repository that the job cloned.
         for clone, root in [
             ("/tmp/plume-util", "/tmp/plume-util"),
@@ -12475,6 +12501,20 @@ class ClonedRepositoriesTest(unittest.TestCase):
             ]:
                 with self.subTest(directory=directory, file=file):
                     self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
+
+    def test_clone_containing_posix_backslash(self) -> None:
+        """In an absolute POSIX file name, a backslash does not separate directories."""
+        repository = rerun_failed_ci.ClonedRepository("plume-lib/plume-util", None, None)
+        for directory, file, expected in [
+            ("'/tmp/deps\\old'", "/tmp/deps\\old/src/A.java", repository),
+            ("'/tmp/deps\\old'", "file:///tmp/deps\\old/src/A.java", repository),
+            ("'/tmp/deps\\old'", "/tmp/deps/old/src/A.java", None),
+            ("/tmp/deps", "/tmp/deps\\old/src/A.java", None),
+            ("/__w/repo/repo/deps", "/__w/repo/repo/deps\\old/src/A.java", None),
+        ]:
+            with self.subTest(directory=directory, file=file):
+                log = f"+ git clone https://github.com/plume-lib/plume-util.git {directory}"
+                self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
 
     def test_clone_containing_workspace(self) -> None:
         """A file is in a clone within the workspace, but not in a clone that is the workspace."""
