@@ -4374,9 +4374,10 @@ def compiler_error_match(line: str) -> re.Match[str] | None:
 def without_workspace(file: str) -> str:
     r"""Return `file` without the prefix that CI_WORKSPACE_RE matches.
 
-    If CI_WORKSPACE_RE matches a prefix of `file` and a ".." component follows that prefix,
-    then this function first resolves each ".." component, because one can lead out of the
-    workspace, as "/__w/1/s/../jdk/src/A.java" names a file in the directory "/__w/1/jdk".
+    If `file` is absolute, then this function first resolves each ".." component, because
+    one can lead out of the workspace, as "/__w/1/s/../jdk/src/A.java" names a file in the
+    directory "/__w/1/jdk", or into it, as "/__w/1/jdk/../s/src/A.java" names a file in the
+    workspace "/__w/1/s".
 
     Args:
         file: the name of a file, such as "/__w/REPO/REPO/src/A.java",
@@ -4385,15 +4386,15 @@ def without_workspace(file: str) -> str:
     Returns:
         The name relative to the workspace, such as "src/A.java", if the file is in the
         workspace.  Otherwise, the name with each ".." component resolved and with "/"
-        between directories, such as "/__w/1/jdk/src/A.java", if CI_WORKSPACE_RE matches a
-        prefix of `file`.  Otherwise, `file` itself.
+        between directories, such as "/__w/1/jdk/src/A.java", if `file` is absolute and has
+        a ".." component.  Otherwise, `file` itself.
     """
+    # normpath would replace the "//" of "file://" by "/".
+    scheme = "file://" if file.startswith("file://") else ""
+    name = file.removeprefix(scheme).replace("\\", "/")
+    if ".." in name.split("/") and (name.startswith("/") or WINDOWS_DRIVE_RE.match(name)):
+        file = scheme + posixpath.normpath(name)
     match = CI_WORKSPACE_RE.match(file)
-    if match and ".." in re.split(r"[\\/]", file[match.end() :]):
-        # normpath would replace the "//" of "file://" by "/".
-        scheme = "file://" if file.startswith("file://") else ""
-        file = scheme + posixpath.normpath(file.removeprefix(scheme).replace("\\", "/"))
-        match = CI_WORKSPACE_RE.match(file)
     return file[match.end() :] if match else file
 
 
@@ -5364,14 +5365,16 @@ def tree_path(file: str, commit: str) -> str | None:
         directory is not in a git repository that holds `commit`.
     """
     workspace_name = without_workspace(file)
-    name = workspace_name.removeprefix("file://").replace("\\", "/")
+    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
+    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
+    # SIBLING_CLONE_RE requires a resolved name, because a ".." can lead into or out of
+    # another repository, as "/__w/1/jdk/../s/src/A.java" names a file in "/__w/1/s".
+    name = posixpath.normpath(workspace_name.removeprefix("file://").replace("\\", "/"))
     if SIBLING_CLONE_RE.match(name):
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
         name = name[drive.end() :]
-    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
-    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
-    parts = [part for part in posixpath.normpath(name).split("/") if part not in {"", "."}]
+    parts = [part for part in name.split("/") if part not in {"", "."}]
     # True if `name` itself is a candidate:  a relative name without a leading ".."
     # component.  A name with a leading ".." component, as "../src/A.java" from a compiler
     # that runs in a subdirectory, names a file relative to an unknown directory, as an

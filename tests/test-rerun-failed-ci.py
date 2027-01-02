@@ -13,6 +13,7 @@ import http.server
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -6784,6 +6785,24 @@ class ExamineLogTest(unittest.TestCase):
                 "/__w/1/s/../s/src/A.java:12: error: cannot find symbol",
                 "src/A.java:12: error: cannot find symbol",
             ),
+            # A ".." component that leads from another directory into the workspace.
+            (
+                "/home/vsts/work/1/jdk/../s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "e: file:///__w/repo/jdk/../repo/src/A.kt:3:5 Unresolved reference: f",
+                "e: src/A.kt:3:5 Unresolved reference: f",
+            ),
+            (
+                "D:\\a\\repo\\jdk\\..\\repo\\src\\A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            # A ".." component in a relative name is not resolved.
+            (
+                "mod/../src/A.java:12: error: cannot find symbol",
+                "mod/../src/A.java:12: error: cannot find symbol",
+            ),
             # CircleCI, in its own image, in Docker images whose users are root and gradle,
             # on macOS, and on Windows.
             (
@@ -9002,11 +9021,19 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "/__w/repo/other/src/A.java:2: error: x",
             "/home/runner/work/repo/other/src/A.java:2: error: x",
             "D:\\a\\repo\\other\\src\\A.java:2: error: x",
+            "/__w/repo/repo/../other/src/A.java:2: error: x",
         ]:
             with self.subTest(error=error):
                 self.assertIsNone(self.last_change(error))
         # The job's own repository, if compiler_error has not removed its directory.
-        self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
+        for error in [
+            "/__w/repo/repo/src/A.java:2: error: x",
+            "/__w/repo/other/../repo/src/A.java:2: error: x",
+            "/home/vsts/work/1/other/../s/src/A.java:2: error: x",
+            "D:\\a\\repo\\other\\..\\repo\\src\\A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
         # A commit whose tree has a submodule "lib", whose commit the repository holds,
         # and a submodule "absent", whose commit the repository does not hold.
         directory = str(self.repo.directory)
@@ -12016,6 +12043,7 @@ class ClonedRepositoriesTest(unittest.TestCase):
             "/root/project",
             "D:/a/repo/repo",
         ]:
+            parent, name = posixpath.split(workspace)
             log = (
                 f"+ git clone https://github.com/org/repo.git {workspace}\n"
                 f"+ git clone https://github.com/typetools/jdk.git {workspace}/jdk"
@@ -12027,6 +12055,7 @@ class ClonedRepositoriesTest(unittest.TestCase):
                 ("jdk-2/src/A.java", None),
                 ("../jdk/src/A.java", None),
                 (f"{workspace}/jdk/src/A.java", jdk),
+                (f"{parent}/x/../{name}/jdk/A.java", jdk),
                 (f"{workspace}/src/A.java", None),
             ]:
                 with self.subTest(workspace=workspace, file=file):
