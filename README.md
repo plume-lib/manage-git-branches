@@ -920,7 +920,11 @@ The commands are:
   cloned other repositories (as `git-clone-related` does), then a line
   names the commit of each, as in "    cloned: plume-lib/plume-util at
   31627429c, typetools/jdk at f5258d178", so that a reader can tell whether
-  a change in a cloned repository made the job fail.  If the file that the
+  a change in a cloned repository made the job fail.  If the log names the
+  upstream repository of a clone (as `git-clone-related` does), and the
+  clone lacks commits of that repository's default branch, then a line says
+  so, as in "    mernst/jdk at 6ddee177d lacks 2 commits of typetools/jdk's
+  default branch, master".  If the file that the
   job's error names is in one of those clones, as an absolute file name such
   as "/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then
   a line says so, as in "    error is in a file of plume-lib/plume-util at
@@ -977,7 +981,8 @@ The commands are:
   is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
   picked up the job, no job failed for another reason, and it examined
   every failed or cancelled check.  Status 9 too is about only the jobs that
-  have finished.
+  have finished.  The exit status can be 9 even if a request to rerun a job
+  failed.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
