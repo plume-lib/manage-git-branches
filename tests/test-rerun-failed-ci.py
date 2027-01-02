@@ -11300,6 +11300,74 @@ class SameFailureTest(RerunTestCase):
         )
         self.assertEqual(failure.compared_outcome(second), rerun_failed_ci.FAILED_THE_SAME_WAY)
 
+    def test_rejected_dependency_and_other_failure(self) -> None:
+        """Jobs that share a rejection differ if Gradle's last report gives another cause."""
+
+        def cause(status: str) -> str:
+            """Return the lines in which Gradle reports that a download failed.
+
+            Args:
+                status: the HTTP status of the download, such as "401".
+
+            Returns:
+                The lines.
+            """
+            return (
+                "   > Could not resolve org.example:b:1.0.\n"
+                "      > Could not GET 'https://example.org/b.pom'. Received status code"
+                f" {status} from server\n"
+            )
+
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        x, y = (
+            rejected_dependency_log("org.example:a:1.0", task=f":{project}:compileJava")
+            for project in ("x", "y")
+        )
+        # Each replaces the cause, or adds a cause, in the report of a failure.
+        end = "\n* Try:"
+        unauthorized, forbidden = (
+            rejection + log.partition("   > ")[0] + cause(status) + end + log.partition(end)[2]
+            for log, status in ((x, "401"), (y, "403"))
+        )
+        mixed_x, mixed_y = (log.replace(f"\n{end}", f"\n{cause('401')}{end}") for log in (x, y))
+        identical_x, identical_y = (
+            log.replace(
+                f"\n{end}", f"\n   > There is 1 more failure with an identical cause.\n{end}"
+            )
+            for log in (x, y)
+        )
+        same = rerun_failed_ci.FAILED_THE_SAME_WAY
+        different = "failed in a different way"
+        for first, second, expected in [
+            (x, y, same),
+            (identical_x, identical_y, same),
+            (unauthorized, unauthorized, same),
+            (unauthorized, forbidden, different),
+            (mixed_x, mixed_y, different),
+        ]:
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_counts_distinct_jobs(self) -> None:
+        """A job that several URLs name counts once, but each job of the same name counts."""
+        log = rejected_dependency_log("org.example:a:1.0")
+        run = "https://github.com/org/repo/actions/runs/100"
+        self.serve(log, log)
+        for urls in [[f"{run}/job/101", f"{run}/job/101"], [f"{run}/job/101", run]]:
+            with self.subTest(urls=urls):
+                output = self.assert_reruns([], *urls)
+                self.assertEqual(output.count("  job21: not transient; "), 2, output)
+                self.assertNotIn("jobs, Gradle rejected", output)
+        self.server.gha_run(
+            "completed", "failure", [(101, "job21", "failure"), (102, "job21", "failure")]
+        )
+        self.server.gha_job(102, log)
+        output = self.assert_reruns([], f"{run}/job/101", run)
+        self.assertIn("In 2 jobs, Gradle rejected org.example:a:1.0, which", output)
+
     def test_same_test_failure_except_hash_code(self) -> None:
         """Test failures that differ only in the hash codes of objects are the same failure."""
 
