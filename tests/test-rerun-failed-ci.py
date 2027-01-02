@@ -5661,6 +5661,69 @@ class GhaJobLogTest(unittest.TestCase):
         )
 
 
+class JobLogTextTest(unittest.TestCase):
+    """Tests for job_log_text, and for how its result affects the examination of a job."""
+
+    RESET = "curl: (56) Recv failure: Connection reset by peer"
+    LOST = "The runner has received a shutdown signal."
+    CRASH = (
+        "  ; The Checker Framework crashed.  Please report the crash.\n"
+        "  Compilation unit: /src/A.java\n"
+        "  Exception: java.lang.ClassCastException: x\n"
+    )
+
+    def test_errors(self) -> None:
+        """An error is appended unless the log shows it or it reports a runner failure."""
+        time = "2026-10-31T13:39:57.3265176Z "
+        for log, error, appended in [
+            ("output", self.RESET, True),
+            ("", self.RESET, True),
+            (f"##[error]{self.RESET}\noutput", self.RESET, False),
+            (f"{time}##[error]{self.RESET}\r\n{time}output", self.RESET, False),
+            # The job printed the message, but the log does not show the error.
+            (f"{self.RESET}\noutput", self.RESET, True),
+            # The log shows a different error.
+            (f"##[error]{self.RESET} again", self.RESET, True),
+            ("##[error]a\nb\noutput", "a\nb", False),
+            (f"{time}##[error]a\n{time}b\n{time}output", "a\nb", False),
+            ("##[error]a\nc\noutput", "a\nb", True),
+            (f"##[error]{self.LOST}\noutput", self.LOST, True),
+        ]:
+            with self.subTest(log=log, error=error):
+                self.assertEqual(
+                    rerun_failed_ci.job_log_text(log, [error]),
+                    f"{log}\n{error}".lstrip() if appended else log,
+                )
+
+    def test_early_error(self) -> None:
+        """An error that the log shows before a crash does not make the job transient."""
+        early = f"##[error]{self.RESET}\n{self.CRASH}"
+        for log, error, expected in [
+            (early, self.RESET, None),
+            # Only the CI service reports the error, so it can have followed the crash.
+            (self.CRASH, self.RESET, self.RESET),
+            (f"##[error]{self.LOST}\n{self.CRASH}", self.LOST, self.LOST),
+        ]:
+            job = {"id": "j", "type": "Job", "result": "failed"}
+            task = {
+                "id": "t",
+                "parentId": "j",
+                "type": "Task",
+                "result": "failed",
+                "log": {"id": 1},
+                "issues": [{"type": "error", "message": error}],
+            }
+            with mock.patch.object(ci_build, "azure_get", return_value=log):
+                azure = rerun_failed_ci.azure_job_log("https://example.com", job, [job, task])
+            gha = rerun_failed_ci.gha_job_log(
+                "".join(f"build\tTest\t{line}\n" for line in log.splitlines()), [error]
+            )
+            for service, job_log in [("Azure Pipelines", azure), ("GitHub Actions", gha)]:
+                with self.subTest(service=service, log=log):
+                    self.assertEqual(job_log.errors, (error,))
+                    self.assertEqual(rerun_failed_ci.examine_job_log(job_log).transient, expected)
+
+
 class ExamineJobLogTest(unittest.TestCase):
     """Tests for examine_job_log."""
 
