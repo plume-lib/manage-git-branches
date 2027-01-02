@@ -478,7 +478,10 @@ reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
-the file.  Otherwise, the file is the one in the tree whose
+the file.  If a crash names its file by an absolute name in the directory into which the
+CI service checks out the repository, such as "/home/runner/work/REPO/REPO/src/A.java",
+then the file is "src/A.java", and if the tree holds no such file, then the job's line
+names no commit.  Otherwise, the file is the one in the tree whose
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
@@ -584,7 +587,11 @@ tree at line 584 column 11: x = f(y); java.lang.ClassCastException: class A cann
 cast to class B; at
 org.checkerframework.dataflow.expression.JavaExpression.fromTree(JavaExpression.java:766)".
 This suffix follows any "; error: " suffix and the suffixes that follow it, which are
-described above.
+described above.  If there is no "; error: " suffix, then this suffix is followed by the
+"; commit " suffix that is described above, for the line of the last visited tree, as in
+"; commit 5e5b1f6314 (Test a nested call) added line 40 of tests/A.java".  A crash on a
+line that the pull request added, such as a line of a new test, often comes from the
+pull request's own commits, and the commit's message can say that the test fails.
 
 If the log of a job that did not fail transiently shows Gradle's report of why the build
 failed, which starts with "* What went wrong:", then the job's line includes "; Gradle
@@ -699,10 +706,11 @@ line says so, as in "    mernst/jdk at 6ddee177d lacks 2 commits of typetools/jd
 default branch, master".  This command learns the upstream repository from the line in
 which `git-clone-related` reports it; if the log shows no such line, as when the job used
 an old version of `git-clone-related`, then this command does not compare the clone.  If
-the file that the job's error names is in the directory of one of those clones, as an
-absolute file name such as "/tmp/plume-util/src/A.java" is in a clone into
-"/tmp/plume-util", then a line says so, as in "    error is in a file of
-plume-lib/plume-util at 31627429c, which the job cloned".  For a GitHub Actions job,
+the file that the job's error names, or the compilation unit of a crash if there is no
+error, is in the directory of one of those clones, as an absolute file name such as
+"/tmp/plume-util/src/A.java" is in a clone into "/tmp/plume-util", then a line says so, as
+in "    error is in a file of plume-lib/plume-util at 31627429c, which the job cloned".
+For a GitHub Actions job,
 this command reads the job's whole log; for an Azure Pipelines or CircleCI job, it reads
 only the log of the job's failed steps.
 
@@ -875,9 +883,9 @@ job succeeded in none of those runs, the line is "    no success in the N most r
 earlier runs of the branch", where N is the number of runs searched.  If the workflow
 has no such run, or if the run has no head branch or does not identify its head
 repository, there is no line.  If the pull request's own commit that last changed the
-line of the job's error (see " last changed line " above) is newer than the commit at
-which the job last succeeded, and no run of the workflow for the branch tested that
-commit, then "; commit HASH, which added line N, is not among the tested commits, and
+line of the job's error or crash (see " last changed line " above) is newer than the
+commit at which the job last succeeded, and no run of the workflow for the branch tested
+that commit, then "; commit HASH, which added line N, is not among the tested commits, and
 the job last succeeded without it, so that commit of the pull request, rather than a
 merged commit, likely caused the error" follows, as in "    last succeeded at commit
 b966192f4 (5 tested commits earlier; skipped or cancelled at 2 and not run at 2 of the 4
@@ -1510,6 +1518,9 @@ ADDED_LINE_HUNK_RE = re.compile(r"^@@ -\d+,0 \+", re.MULTILINE)
 # Matches the drive letter at the start of a Windows file name in which "/" separates
 # directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
 WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
+# Matches an unquoted word of a command that is an absolute Windows file name in which a
+# backslash follows the drive letter, such as "D:\tmp\plume-util".
+WINDOWS_BACKSLASH_WORD_RE = re.compile(r"(?<!\S)[A-Za-z]:\\\S*")
 # Matches the line in which actions/checkout reports that it checked out the merge commit
 # that GitHub made of a pull request's head and its base, as in "HEAD is now at a21711c
 # Merge 15e992bb40b68824cf9dce75fb168ac3c839a7ed into
@@ -2031,12 +2042,14 @@ CF_CRASH_RE = re.compile(
     r"\s*; (The Checker Framework crashed|A type system implementation is buggy)\."
 )
 # Matches the line of a report of the Checker Framework's crash that names the source file
-# that the Checker Framework was checking, such as "  Compilation unit: /src/A.java".
-CF_CRASH_COMPILATION_UNIT_RE = re.compile(r"\s*Compilation unit: ")
+# that the Checker Framework was checking, such as "  Compilation unit: /src/A.java".  Group
+# "file" is the name of the source file, such as "/src/A.java".
+CF_CRASH_COMPILATION_UNIT_RE = re.compile(r"\s*Compilation unit: (?P<file>.*\S)")
 # Matches the line of a report of the Checker Framework's crash that gives the position of
 # the tree that the Checker Framework visited last, such as "  Last visited tree at line
-# 584 column 11:".  The next line of the report is that line of the source file.
-CF_CRASH_LAST_TREE_RE = re.compile(r"\s*Last visited tree at line ")
+# 584 column 11:".  The next line of the report is that line of the source file.  Group
+# "line" is the line number, such as "584".
+CF_CRASH_LAST_TREE_RE = re.compile(r"\s*Last visited tree at line (?P<line>\d+)")
 # Matches the line of a report of the Checker Framework's crash that names the exception
 # that caused the crash, such as "  Exception: java.lang.ClassCastException: class A
 # cannot be cast to class B; java.lang.ClassCastException: class A cannot be cast to
@@ -4707,6 +4720,30 @@ def checker_framework_crash(lines: list[str]) -> str | None:
     return f"{summary}: {'; '.join(detail[:200] for detail in details)}" if details else summary
 
 
+def checker_framework_crash_location(lines: list[str]) -> SourceLocation | None:
+    """Return the location that the first report of the Checker Framework's crash names.
+
+    checker_framework_crash_report gives the lines of the report.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+
+    Returns:
+        The line of the tree that the Checker Framework visited last, in the source file
+        that it was checking, such as line 584 of "/src/A.java".  Unlike the text that
+        checker_framework_crash returns, the file's name is not truncated.  None if `lines`
+        holds no such report, or if the report does not name both the file and the line.
+    """
+    report_indices = checker_framework_crash_report(lines)
+    if report_indices is None:
+        return None
+    report = lines[report_indices.start + 1 : report_indices.stop]
+    unit = next((m for line in report if (m := CF_CRASH_COMPILATION_UNIT_RE.match(line))), None)
+    tree = next((m for line in report if (m := CF_CRASH_LAST_TREE_RE.match(line))), None)
+    return SourceLocation(unit["file"], int(tree["line"])) if unit and tree else None
+
+
 def javac_error_hiding_diagnostics(lines: list[str]) -> str | None:
     """Return a report of an error of javac that can have kept a checker from checking a test.
 
@@ -4826,11 +4863,11 @@ class LogExamination(NamedTuple):
             MAX_OTHER_CLASS_FAILURES of them, such as ("SideEffectsOnlyTest > run[...]:
             java.lang.AssertionError: 146 out of 146 expected diagnostics were found.",);
             or () if tests is None.  A failure of each class can have its own cause.
-        last_change: the commit that last changed the line of error, as
-            error_line_last_change returns it, such as one whose description is "commit
-            d3cf9464bf (Fix a bug) last changed line 12", or None if error is None, if
-            the commit that the job built is unknown, or if error_line_last_change
-            returns None.
+        last_change: the commit that last changed the line of error, or of crash if error
+            is None, as error_line_last_change returns it, such as one whose description
+            is "commit d3cf9464bf (Fix a bug) last changed line 12", or None if both error
+            and crash are None, if the commit that the job built is unknown, or if
+            error_line_last_change returns None.
             examine_log always sets it to None, because a log does not show which commit
             its job built.
         crash: the key lines of the first report of the Checker Framework's crash, as
@@ -4864,6 +4901,9 @@ class LogExamination(NamedTuple):
         error_message: the message of error, as compiler_error_message returns it, such as
             "cannot find symbol"; or None if error is None, is a warning, or has no
             message.  Unlike error, it is not truncated.
+        crash_location: the line of source code that the report of crash names, as
+            checker_framework_crash_location returns it, or None if crash is None or if
+            the report names no such line.
     """
 
     transient: str | None
@@ -4886,6 +4926,7 @@ class LogExamination(NamedTuple):
     rejected_dependencies: tuple[RejectedDependency, ...] = ()
     gradle_failures_are_rejections: bool = False
     error_message: str | None = None
+    crash_location: SourceLocation | None = None
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -4955,6 +4996,15 @@ class LogExamination(NamedTuple):
             f" {count(self.lint_diff_other_warnings, 'warning')})"
         )
 
+    def failure_location(self) -> SourceLocation | None:
+        """Return the line of source code at which the job failed.
+
+        Returns:
+            The location that error names, as SourceLocation.from_diagnostic returns it; or
+            crash_location if error is None.
+        """
+        return SourceLocation.from_diagnostic(self.error) if self.error else self.crash_location
+
     def not_transient_suffix(self) -> str:
         """Return the text that follows "not transient" in a report of the job's failure.
 
@@ -4968,7 +5018,9 @@ class LogExamination(NamedTuple):
             of last_change, if last_change is not None (followed by ", and ci-lint-diff
             reported the error because the pull request changes a nearby line", if
             lint_diff is not None and last_change.in_base is True), followed by "; " and
-            crash, if crash is not None, followed by "; " and missing_artifacts, if
+            crash, if crash is not None (followed by "; " and the description of
+            last_change here, rather than before crash, if error is None and last_change
+            is not None), followed by "; " and missing_artifacts, if
             missing_artifacts is not None, followed by "; Gradle rejected " and
             rejected_dependencies, separated by ", ", if rejected_dependencies is not empty,
             as in "; Gradle rejected org.example:a:1.0 (requires Java 21, but the build
@@ -5022,18 +5074,11 @@ class LogExamination(NamedTuple):
             rejected = ""
         gradle = f"; {self.gradle}" if self.gradle else ""
         tests = f"; {self.tests}" if self.tests else ""
-        return (
-            formatting
-            + hooks
-            + error
-            + lint_diff
-            + last_change
-            + crash
-            + missing
-            + rejected
-            + gradle
-            + tests
+        # last_change follows the text whose line it describes.
+        located = (
+            error + lint_diff + last_change + crash if error else lint_diff + crash + last_change
         )
+        return formatting + hooks + located + missing + rejected + gradle + tests
 
     def shows_cause(self) -> bool:
         """Return True if this shows a specific cause of the job's failure.
@@ -5169,6 +5214,7 @@ def examine_log(log: str) -> LogExamination:
         hooks,
         test_failures[0] if test_failures else None,
         crash=crash,
+        crash_location=checker_framework_crash_location(lines),
         other_class_failures=tuple(test_failures[1 : 1 + MAX_OTHER_CLASS_FAILURES]),
         lint_diff_other_errors=len(lint_diff_other_errors),
         lint_diff_other_warnings=len(lint_diff_other_warnings),
@@ -5257,7 +5303,7 @@ def clone_behind_line(clone: ClonedRepository) -> str | None:
 
 
 def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
-    """Return the repository that a `git clone` command clones, and the clone's directory.
+    r"""Return the repository that a `git clone` command clones, and the clone's directory.
 
     Args:
         args: the arguments of a `git clone` command, as group "args" of
@@ -5265,7 +5311,9 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
             https://github.com/plume-lib/plume-util.git /tmp/plume-util".
 
     The command ends at the first shell operator, such as "||" in "URL || (sleep 60 &&
-    git clone URL)" or ">&" in "URL 2>&1".
+    git clone URL)" or ">&" in "URL 2>&1".  In an unquoted absolute Windows file name, such
+    as "D:\tmp\plume-util", a backslash separates directories rather than quoting the
+    next character, and this function replaces it by "/".
 
     Returns:
         The repository, whose commit and upstream are None, and the directory, as `args`
@@ -5273,6 +5321,7 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
         "/tmp/plume-util"; or None if `args` cannot be split into words as a shell
         does or names no URL.
     """
+    args = WINDOWS_BACKSLASH_WORD_RE.sub(lambda m: m[0].replace("\\", "/"), args)
     lexer = shlex.shlex(args, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     words = []
@@ -5318,13 +5367,35 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
     return ClonedRepository(repository, branch, None), directory
 
 
+def normalize_file_name(name: str) -> str:
+    r"""Return `name` in a form that is the same for different spellings of a file's name.
+
+    Args:
+        name: the name of a file or directory on a CI service's runner, such as
+            "/tmp/plume-util/", "../jdk", or "d:\tmp\plume-util".
+
+    Returns:
+        The name, normalized by posixpath.normpath.  If `name` is not an absolute POSIX
+        name, then "/" replaces each backslash.  In an absolute POSIX name, such as
+        "/tmp/deps\old", a backslash is an ordinary character rather than a separator.
+        A Windows drive letter is in upper case, without the "/" that precedes it in a
+        "file:///" URI, as in "D:/tmp/plume-util" for "/d:/tmp/plume-util".
+    """
+    with_slashes = name.replace("\\", "/")
+    if not name.startswith("/") or WINDOWS_DRIVE_RE.match(with_slashes):
+        name = with_slashes
+    if drive := WINDOWS_DRIVE_RE.match(name):
+        name = drive[0].removeprefix("/").upper() + name[drive.end() :]
+    return posixpath.normpath(name)
+
+
 class Clone(NamedTuple):
     """A clone that a CI job made, as the job's log shows it.
 
     Attributes:
         directory: the directory into which the job cloned the repository, as the clone's
-            command names it, normalized by posixpath.normpath, such as "/tmp/plume-util"
-            or "../jdk".
+            command names it, normalized by normalize_file_name, such as
+            "/tmp/plume-util", "D:/tmp/plume-util", or "../jdk".
         repository: the repository that the clone holds.
     """
 
@@ -5333,7 +5404,7 @@ class Clone(NamedTuple):
 
 
 def clones(log: str) -> list[Clone]:
-    """Return the clones that the log of a CI job shows.
+    r"""Return the clones that the log of a CI job shows.
 
     A line that CLONE_COMMAND_RE matches shows a clone.  The first later line that
     CLONE_COMMIT_RE matches and that names the clone's directory, before another clone
@@ -5344,7 +5415,8 @@ def clones(log: str) -> list[Clone]:
     because the log does not show which repository the directory holds.  A clone into a
     directory whose earlier clone's commit the log has not shown replaces that earlier
     clone, which failed or was retried.  The lines can spell a directory differently,
-    as "/tmp/plume-util/" and "/tmp/plume-util" or as "./jdk" and "jdk".
+    as "/tmp/plume-util/" and "/tmp/plume-util", as "./jdk" and "jdk", or as "D:\jdk" and
+    "D:/jdk".
 
     Args:
         log: a log of a CI job, such as its whole log.
@@ -5355,14 +5427,14 @@ def clones(log: str) -> list[Clone]:
     result: list[Clone] = []
     # For each directory into which a clone's command cloned a repository and whose
     # commit the log has not shown yet, the index of the clone in `result`.  Each key is
-    # normalized by posixpath.normpath.
+    # normalized by normalize_file_name.
     pending: dict[str, int] = {}
     for line in log.splitlines():
         if command := CLONE_COMMAND_RE.search(line):
             parsed = parse_clone_command(command["args"])
             if parsed is not None:
                 repository, directory = parsed
-                clone = Clone(posixpath.normpath(directory), repository)
+                clone = Clone(normalize_file_name(directory), repository)
                 if clone.directory in pending:
                     result[pending[clone.directory]] = clone
                 else:
@@ -5370,7 +5442,7 @@ def clones(log: str) -> list[Clone]:
                     result.append(clone)
         elif (
             (of := CLONE_UPSTREAM_RE.search(line))
-            and (index := pending.get(posixpath.normpath(of["directory"]))) is not None
+            and (index := pending.get(normalize_file_name(of["directory"]))) is not None
             and (url := GITHUB_REPOSITORY_URL_RE.fullmatch(of["url"]))
         ):
             clone = result[index]
@@ -5378,7 +5450,7 @@ def clones(log: str) -> list[Clone]:
                 repository=clone.repository._replace(upstream=url["slug"])
             )
         elif (at := CLONE_COMMIT_RE.search(line)) and (
-            index := pending.pop(posixpath.normpath(at["directory"]), None)
+            index := pending.pop(normalize_file_name(at["directory"]), None)
         ) is not None:
             clone = result[index]
             result[index] = clone._replace(
@@ -5404,10 +5476,11 @@ def cloned_repositories(log: str) -> list[ClonedRepository]:
 def clone_containing(log: str, file: str) -> ClonedRepository | None:
     """Return the repository, of those that the job of `log` cloned, that holds `file`.
 
-    Only a clone whose directory is absolute, such as "/tmp/plume-util", can hold `file`,
-    because the log does not reliably show the directory against which a relative
-    directory, such as "../jdk", is resolved.  A clone into the job's workspace, such as
-    "/__w/REPO/REPO", does not hold `file`, because that clone is the job's own repository.
+    Only a clone whose directory is absolute, such as "/tmp/plume-util" or
+    "D:/tmp/plume-util", can hold `file`, because the log does not reliably show the
+    directory against which a relative directory, such as "../jdk", is resolved.  A clone
+    into the job's workspace, such as "/__w/REPO/REPO", does not hold `file`, because that
+    clone is the job's own repository.
 
     Args:
         log: a log of a CI job, such as its whole log.
@@ -5415,17 +5488,20 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
             a compiler's diagnostic.  This function takes a relative name, such as
             "jdk/src/A.java", to be relative to the job's workspace, as the names that
-            without_workspace returns are.  This function ignores a leading "file://".
+            without_workspace returns are.  This function ignores a leading "file://", and
+            it treats a backslash as normalize_file_name does.
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
         as `clones` returns it, or None if no clone's absolute directory, other than the
         workspace, contains `file`.
     """
-    name = posixpath.normpath(without_workspace(file).removeprefix("file://"))
+    # Normalize the name before removing the workspace, as for a clone's directory below,
+    # because normalize_file_name treats a backslash in an absolute POSIX name specially.
+    name = without_workspace(normalize_file_name(file.removeprefix("file://")))
     result = None
     for clone in clones(log):
-        if not posixpath.isabs(clone.directory):
+        if not (clone.directory.startswith("/") or WINDOWS_DRIVE_RE.match(clone.directory)):
             continue
         # This is "" if the clone is into the workspace.
         directory = without_workspace(clone.directory.rstrip("/") + "/")
@@ -5435,7 +5511,7 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
 
 
 class SourceLocation(NamedTuple):
-    """A line of a source file that a compiler's diagnostic names.
+    """A line of a source file that a compiler's diagnostic or a crash report names.
 
     Attributes:
         file: the file's name as the diagnostic gives it, such as "src/A.java" or
@@ -5547,16 +5623,22 @@ def git_is_ancestor(ancestor: str, descendant: str) -> bool | None:
 def tree_path(file: str, commit: str) -> str | None:
     """Return the path, in the tree of `commit`, of the file that a diagnostic names as `file`.
 
-    This function first resolves each ".." component of `file` that follows a directory,
-    as "mod/build/../src/A.java" becomes "mod/src/A.java".  The candidates are, in order:
-    the resolved name itself, if it is a relative name without a leading ".." component;
-    then each suffix of the resolved name that starts after a "/", after the leading ".."
-    components if any, and that has at least two components (a directory and a file),
-    longest first, as "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
+    This function first replaces `file` by the name that without_workspace returns, as
+    "/home/runner/work/REPO/REPO/src/A.java" becomes "src/A.java".  Then it resolves
+    each ".." component that follows a directory, as "mod/build/../src/A.java" becomes
+    "mod/src/A.java".  If `file` is an absolute name in the CI service's workspace, then the
+    only candidate is the resolved name, because `file` gives the file's exact location.
+    For example, "/home/runner/work/REPO/REPO/jdk/src/A.java", in a clone within the
+    workspace, is not "src/A.java".  Otherwise, the candidates are, in order:  the
+    resolved name itself, if it is a
+    relative name without a leading ".." component; then each suffix of the resolved name
+    that starts after a "/", after the leading ".." components if any, and that has at
+    least two components (a directory and a file), longest first, as
+    "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
-    name a file by its absolute name on a CI service's runner, whose prefix
-    CI_WORKSPACE_RE does not match, as in a container whose working directory is the
-    repository.  If `file` is a bare file name, such as "A.java", and the top-level
+    name a file by an absolute name whose prefix CI_WORKSPACE_RE does not match, as in a
+    container whose working directory is the repository.  If `file` is a bare file name,
+    such as "A.java", and the top-level
     directory of the tree holds no file of that name, then the candidate is the one file
     of the tree, in any directory, that has that name, as "src/A.java" is if no other
     file is named "A.java".  A test harness can name a file by its bare name, as the
@@ -5565,8 +5647,9 @@ def tree_path(file: str, commit: str) -> str | None:
     treats a backslash as "/".
 
     Args:
-        file: the name of a source file in a compiler's diagnostic, such as
-            "src/A.java" or "/checkout/src/A.java".
+        file: the name of a source file in a compiler's diagnostic or a crash report,
+            such as "src/A.java", "/checkout/src/A.java", or
+            "/home/runner/work/REPO/REPO/src/A.java".
         commit: the full hash of a commit, such as "d3cf9464bf...", or of a tree.
 
     Returns:
@@ -5579,11 +5662,12 @@ def tree_path(file: str, commit: str) -> str | None:
         job cloned beside its own, as SIBLING_CLONE_RE determines; or if the current
         directory is not in a git repository that holds `commit`.
     """
+    workspace_name = without_workspace(file)
     # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
     # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
     # SIBLING_CLONE_RE requires a resolved name, because a ".." can lead into or out of
     # another repository, as "/__w/1/jdk/../s/src/A.java" names a file in "/__w/1/s".
-    name = posixpath.normpath(file.removeprefix("file://").replace("\\", "/"))
+    name = posixpath.normpath(workspace_name.removeprefix("file://").replace("\\", "/"))
     if SIBLING_CLONE_RE.match(name):
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
@@ -5597,10 +5681,14 @@ def tree_path(file: str, commit: str) -> str | None:
     name_is_candidate = not name.startswith("/") and ".." not in parts
     while parts and parts[0] == "..":
         parts = parts[1:]
+    # True if `file` is an absolute name in the workspace.  without_workspace can also change
+    # a name that is not in the workspace, by resolving ".."; that name remains absolute.
+    in_workspace = name_is_candidate and workspace_name != file
     candidates = ["/".join(parts)] if name_is_candidate and parts else []
-    candidates += [
-        "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
-    ]
+    if not in_workspace:
+        candidates += [
+            "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
+        ]
     if not candidates:
         return None
     # Each candidate, preceded by each of its directories, as "src" and then "src/A.java".
@@ -5637,7 +5725,7 @@ def tree_path(file: str, commit: str) -> str | None:
             return None
         if kinds.get(candidate) == "blob":
             return candidate
-    if name_is_candidate and len(parts) == 1:
+    if name_is_candidate and len(parts) == 1 and not in_workspace:
         return unique_tree_path(parts[0], commit)
     return None
 
@@ -5698,7 +5786,7 @@ def printable_path(path: str) -> str:
 
 
 class LineLastChange(NamedTuple):
-    """The commit that last changed the line of a compiler's diagnostic.
+    """The commit that last changed the line that a compiler's diagnostic or a crash report names.
 
     Attributes:
         commit: the full hash of the commit, such as "d3cf9464bf...".
@@ -5770,21 +5858,21 @@ class LineLastChange(NamedTuple):
 
 
 def error_line_last_change(
-    error: str,
+    location: SourceLocation,
     commit: str,
     get_merged_base: Callable[[], str | None] | None = None,
     get_base: Callable[[], str | None] | None = None,
 ) -> LineLastChange | None:
-    """Return the commit that last changed the line of `error`.
+    """Return the commit that last changed the line at `location`.
 
-    The line is the one that `error` names, in the file that tree_path returns, as of
-    `commit`.  `git log -L`, run in the top-level directory of the repository of the
-    current directory, names the commit that last changed it.  Unlike `git blame`, `git
-    log` does not skip the commits that the git configuration variable
+    The line is the one whose number is `location.line`, in the file that tree_path returns
+    for `location.file`, as of `commit`.  `git log -L`, run in the top-level directory of
+    the repository of the current directory, names the commit that last changed it.  Unlike
+    `git blame`, `git log` does not skip the commits that the git configuration variable
     blame.ignoreRevsFile lists.
 
     If `get_merged_base` is not None, then the CI job built a merge of `commit` into the
-    commit that `get_merged_base` returns, and the line that `error` names is a line of
+    commit that `get_merged_base` returns, and the line at `location` is a line of
     that merge.  That line is the line of the same number in `commit` if the merge has
     the same file as `commit` has, as merge_keeps_file determines.  If it does not, this
     returns None.  A call of `get_merged_base` can be costly, so this calls it only if
@@ -5798,9 +5886,9 @@ def error_line_last_change(
     if `get_merged_base` is None and git names the commit that last changed the line.
 
     Args:
-        error: a compiler's diagnostic, as compiler_error returns it, such as
-            "src/A.java:12: error: cannot find symbol".
-        commit: the full hash of the commit that the CI job that reported `error`
+        location: the location of a job's error or crash, as
+            LogExamination.failure_location returns it, such as line 12 of "src/A.java".
+        commit: the full hash of the commit that the CI job that failed at `location`
             built, or of the head commit that the job merged into the commit that
             `get_merged_base` returns, such as "d3cf9464bf...".
         get_merged_base: a function of no arguments that returns the full hash of the
@@ -5821,15 +5909,14 @@ def error_line_last_change(
         that `commit` descends from through first parents and that the base commit does
         not hold (the pull request's first commit), comparing email addresses as
         .mailmap maps them, regardless of case.  Its path is the path that tree_path
-        returns, if `error` names the file in another way.  None if `commit` is not a
-        full commit hash, if `error` names no line, if tree_path returns None, if the file has fewer
-        lines than the line number, if git fails, if the clone is shallow and its
+        returns, if `location.file` names the file in another way.  None if `commit` is not
+        a full commit hash, if tree_path returns None, if the file has fewer lines than
+        the line number, if git fails, if the clone is shallow and its
         history ends before the commit that last changed the line, so that git cannot
         name that commit, or if `get_merged_base` is not None and the clone is shallow,
         `get_merged_base` returns None, or merge_keeps_file returns False.
     """
-    location = SourceLocation.from_diagnostic(error)
-    if not COMMIT_HASH_RE.fullmatch(commit) or not location:
+    if not COMMIT_HASH_RE.fullmatch(commit):
         return None
     path = tree_path(location.file, commit)
     if path is None:
@@ -8122,9 +8209,9 @@ class Rerunner:
         in "  build: not transient; formatting check failed: The following files had format
         violations:" or "  build: not transient; error: src/A.java:12: error: cannot find
         symbol".  If `commit` is not None, the suffix includes the commit that last changed
-        the line of examination.error, as error_line_last_change returns it for `commit`,
-        `get_merged_base`, and pr_base.  The line ends with the note that
-        same_failure_note returns, if any.  The lines of
+        the line that examination.failure_location returns, as error_line_last_change
+        returns it for `commit`, `get_merged_base`, and pr_base.
+        The line ends with the note that same_failure_note returns, if any.  The lines of
         LogExamination.print_missing_snapshots, of LogExamination.print_lint_diff_others,
         and of LogExamination.print_test_failures follow, if any; if `commit` is not None and
         test_added_line, or else input_file_added_line, returns a line for a test failure,
@@ -8169,14 +8256,14 @@ class Rerunner:
         plume-lib/plume-util at 31627429c, typetools/jdk at f5258d178".  A reader can
         then tell whether a change in a cloned repository, rather than in the code that
         the job built, made the job fail.  The line that clone_behind_line returns for
-        each of those clones follows, after "    ", if there is one.  If the file that
-        examination.error names is in the directory of one of those clones, as
-        clone_containing determines, then a line follows that starts with "    error is in
-        a file of " and gives that repository's description, followed by ", which the job
-        cloned", as in "    error is in a file of plume-lib/plume-util at 31627429c, which
-        the job cloned".  In that case, this prints neither the commit that last changed
-        the error's line nor the line of undone_change_line, because the file is not in
-        the repository that the job built.
+        each of those clones follows, after "    ", if there is one.  If the file of the
+        location that examination.failure_location returns is in the directory of one of
+        those clones, as clone_containing determines, then a line follows that starts with
+        "    error is in a file of " and gives that repository's description, followed by
+        ", which the job cloned", as in "    error is in a file of plume-lib/plume-util at
+        31627429c, which the job cloned".  In that case, this prints neither the commit
+        that last changed the error's line nor the line of undone_change_line, because the
+        file is not in the repository that the job built.
 
         With stop_if_not_transient, this also prints the line of
         print_omitted_cancellations, if there is one, and "Examining no more jobs:  JOB did
@@ -8197,7 +8284,7 @@ class Rerunner:
             last_success: a function that returns the line that says at which earlier
                 commit of the branch a job of the same name last succeeded, as
                 gha_last_success_line returns it for its argument, the commit that last
-                changed the line of examination.error (or None if it is unknown), or None
+                changed the line of the error or crash (or None if it is unknown), or None
                 for no line; or None if the CI service of the job is not supported.
             clone_log: a log of the job that shows the commands that it ran before it
                 failed, such as its whole log or the log of its failed steps; or a
@@ -8228,14 +8315,14 @@ class Rerunner:
         # Normalizing the log removes its terminal escape sequences, which could otherwise
         # reach the terminal through a clone's description.
         log = normalize_log(log) if log else log
-        location = SourceLocation.from_diagnostic(examination.error) if examination.error else None
+        location = examination.failure_location()
         error_clone = clone_containing(log, location.file) if log and location else None
         # An error in a clone is not in this repository, even if this repository has a file
         # to which tree_path would resolve the error's file name.
-        if commit and examination.error and not error_clone:
+        if commit and location and not error_clone:
             examination = examination._replace(
                 last_change=error_line_last_change(
-                    examination.error,
+                    location,
                     commit,
                     get_merged_base,
                     self.pr_base,
