@@ -2200,6 +2200,8 @@ CIRCLECI_FAILED = ("failed", "infrastructure_fail", "timedout")
 # jobs.
 AZURE_RERUN_CHECKS = 4
 AZURE_RERUN_CHECK_INTERVAL = 5
+# The text in the response of Azure DevOps to a request whose personal access token has expired.
+AZURE_EXPIRED_TOKEN = "Personal Access Token used has expired"
 # How long, in seconds, gha_log_failed waits before it retries a request for a log.
 GHA_LOG_RETRY_WAIT = 5
 # The status of a cancelled CircleCI job or workflow.
@@ -9072,13 +9074,15 @@ class Rerunner:
             ci_build.azure_request("PATCH", url, ci_build.azure_headers(), body)
 
         def failed(e: Exception) -> None:
-            hint = (
-                "do the credentials have the Build (Read & execute) scope?"
-                if ci_build.azure_headers()
-                else "AZURE_DEVOPS_EXT_PAT is not set and `az login` has not been run"
-            )
+            failure = request_util.failure(e)
+            if not ci_build.azure_headers():
+                hint = "AZURE_DEVOPS_EXT_PAT is not set and `az login` has not been run"
+            elif AZURE_EXPIRED_TOKEN in failure:
+                hint = "renew the personal access token in AZURE_DEVOPS_EXT_PAT"
+            else:
+                hint = "do the credentials have the Build (Read & execute) scope?"
             self.warn_not_rerun(
-                f"cannot rerun Azure Pipelines build {build_url}: {request_util.failure(e)}; {hint}"
+                f"cannot rerun Azure Pipelines build {build_url}: {failure}; {hint}"
             )
 
         def then() -> None:
