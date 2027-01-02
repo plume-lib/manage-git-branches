@@ -397,8 +397,9 @@ The commands are:
   chains and pulls that were skipped, that failed, or that have changes by
   the agent or by a hook to review, each
   with what `git-push-to --summary` wrote for it, which names the step that
-  failed.  The ones that failed come last, just above the count of failed
-  chains.
+  failed.  The ones that failed come last, just above a list of the number
+  of chains that succeeded, that failed, that stopped at a busy directory,
+  and that were skipped for each reason.
 * [`crreview-resolve-all`](crreview-resolve-all)
   `[--dry-run] [--agent claude|codex] [-C DIR]`:
   Runs
@@ -982,7 +983,8 @@ The commands are:
   is 3, 4, 5, 6, 7, or 8) if some job's runner failed, as when no runner
   picked up the job, no job failed for another reason, and it examined
   every failed or cancelled check.  Status 9 too is about only the jobs that
-  have finished.
+  have finished.  The exit status can be 9 even if a request to rerun a job
+  failed.
   With `--failed-steps-file FILE`, it writes to FILE, as JSON, the failed
   steps of each job that did not fail transiently, the URL of each such
   job, and the script that each step ran, if the job's log or the CI service
