@@ -4978,7 +4978,7 @@ def clone_behind_line(clone: ClonedRepository) -> str | None:
 
 
 def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
-    """Return the repository that a `git clone` command clones, and the clone's directory.
+    r"""Return the repository that a `git clone` command clones, and the clone's directory.
 
     Args:
         args: the arguments of a `git clone` command, as group "args" of
@@ -4987,7 +4987,7 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
 
     The command ends at the first shell operator, such as "||" in "URL || (sleep 60 &&
     git clone URL)" or ">&" in "URL 2>&1".  In an unquoted absolute Windows file name, such
-    as "D:\\tmp\\plume-util", a backslash separates directories rather than quoting the
+    as "D:\tmp\plume-util", a backslash separates directories rather than quoting the
     next character, and this function replaces it by "/".
 
     Returns:
@@ -5043,11 +5043,11 @@ def parse_clone_command(args: str) -> tuple[ClonedRepository, str] | None:
 
 
 def normalize_file_name(name: str) -> str:
-    """Return `name` in a form that is the same for different spellings of a file's name.
+    r"""Return `name` in a form that is the same for different spellings of a file's name.
 
     Args:
         name: the name of a file or directory on a CI service's runner, such as
-            "/tmp/plume-util/", "../jdk", or "d:\\tmp\\plume-util".
+            "/tmp/plume-util/", "../jdk", or "d:\tmp\plume-util".
 
     Returns:
         The name, normalized by posixpath.normpath, with "/" in place of each backslash.
@@ -5075,7 +5075,7 @@ class Clone(NamedTuple):
 
 
 def clones(log: str) -> list[Clone]:
-    """Return the clones that the log of a CI job shows.
+    r"""Return the clones that the log of a CI job shows.
 
     A line that CLONE_COMMAND_RE matches shows a clone.  The first later line that
     CLONE_COMMIT_RE matches and that names the clone's directory, before another clone
@@ -5086,7 +5086,7 @@ def clones(log: str) -> list[Clone]:
     because the log does not show which repository the directory holds.  A clone into a
     directory whose earlier clone's commit the log has not shown replaces that earlier
     clone, which failed or was retried.  The lines can spell a directory differently,
-    as "/tmp/plume-util/" and "/tmp/plume-util", as "./jdk" and "jdk", or as "D:\\jdk" and
+    as "/tmp/plume-util/" and "/tmp/plume-util", as "./jdk" and "jdk", or as "D:\jdk" and
     "D:/jdk".
 
     Args:
