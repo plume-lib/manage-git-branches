@@ -500,7 +500,8 @@ fi
 # A Gradle build that fails because of another diagnostic too is not run again.
 for slow_other in '  /p/Foo.java:70: error: cannot find symbol' \
   '  /p/Foo.java:70: warning: [unchecked] unchecked cast' \
-  '  warning: [options] source value 8 is obsolete'; do
+  '  warning: [options] source value 8 is obsolete' \
+  "  /p/x.jar(/a/B.class): warning: Cannot find annotation method 'when()' in type 'Nonnull'"; do
   make_slow_gradlew 1 "${slow_warning}
 ${slow_other}"
   if PATH="${slow}/bin:${PATH}" "${COMPILE_PROJECT}" "${slow}" > /dev/null 2>&1; then
@@ -510,6 +511,93 @@ ${slow_other}"
     fail "a Gradle build was run again although it failed because of: ${slow_other}"
   fi
 done
+
+# If several tasks fail, the build is run again only if each of them failed
+# only because of `slow.typechecking` warnings.  The fake `gradlew` prints $1
+# as the explanation of the second failure.
+make_slow_gradlew_two_failures() {
+  rm -f "${slow}/attempts" "${slow}/uptimes"
+  cat > "${slow}/gradlew" << EOF
+#!/bin/sh
+echo attempt >> "${slow}/attempts"
+if [ "\$(grep -c . "${slow}/attempts")" -eq 1 ]; then
+  cat >&2 << 'EOF2'
+FAILURE: Build completed with 2 failures.
+
+1: Task failed with an exception.
+-----------
+* What went wrong:
+Execution failed for task ':a:compileJava'.
+> Compilation failed; see the compiler output below.
+${slow_warning}
+  error: warnings found and -Werror specified
+  1 error
+  1 warning
+
+* Try:
+> Run with --scan to get full insights from a Build Scan.
+==============================================================================
+
+2: Task failed with an exception.
+-----------
+* What went wrong:
+$1
+
+* Try:
+> Run with --scan to get full insights from a Build Scan.
+==============================================================================
+EOF2
+  exit 1
+fi
+EOF
+  chmod +x "${slow}/gradlew"
+}
+make_slow_gradlew_two_failures "Execution failed for task ':b:compileJava'.
+> Compilation failed; see the compiler output below.
+${slow_warning}
+  error: warnings found and -Werror specified
+  1 error
+  1 warning"
+if ! slow_output="$(PATH="${slow}/bin:${PATH}" SLOW_TYPECHECKING_WAIT_SECONDS=1 \
+  "${COMPILE_PROJECT}" "${slow}" 2>&1)"; then
+  fail "a Gradle build, two of whose tasks failed because of slow type-checking, was not run again: ${slow_output}"
+fi
+make_slow_gradlew_two_failures "Execution failed for task ':b:test'.
+> There were failing tests. See the report at: file:///p/index.html"
+if PATH="${slow}/bin:${PATH}" SLOW_TYPECHECKING_WAIT_SECONDS=1 \
+  "${COMPILE_PROJECT}" "${slow}" > /dev/null 2>&1; then
+  fail "zero exit status from a Gradle build that failed because of slow type-checking and a failing test"
+fi
+if [ "$(grep -c . "${slow}/attempts")" -ne 1 ]; then
+  fail "a Gradle build was run again although a test failed too"
+fi
+
+# While compile-project waits for the machine to become less busy, it has
+# already said so on its standard error.  The fake `uptime` records what
+# compile-project has printed when it asks for the load average the second
+# time, which is after the first sleep.
+mkdir -p "${slow}/bin-wait"
+cat > "${slow}/bin-wait/uptime" << EOF
+#!/bin/sh
+echo call >> "${slow}/uptimes"
+if [ "\$(grep -c . "${slow}/uptimes")" -eq 1 ]; then
+  echo " 08:21:12 up 2 days, 14:54,  2 users,  load average: 99999.73, 106.70, 139.89"
+else
+  cp "${slow}/wait-output" "${slow}/wait-output-during"
+  echo " 08:21:12 up 2 days, 14:54,  2 users,  load average: 0.73, 106.70, 139.89"
+fi
+EOF
+# The fake `sleep` makes the wait end at once.
+printf '#!/bin/sh\n' > "${slow}/bin-wait/sleep"
+chmod +x "${slow}/bin-wait/uptime" "${slow}/bin-wait/sleep"
+make_slow_gradlew 1 "${slow_warning}"
+if ! PATH="${slow}/bin-wait:${PATH}" SLOW_TYPECHECKING_WAIT_SECONDS=60 \
+  "${COMPILE_PROJECT}" "${slow}" > "${slow}/wait-output" 2>&1; then
+  fail "a Gradle build that waited for a less busy machine failed: $(cat "${slow}/wait-output")"
+fi
+if ! grep -q 'waiting at most 60 seconds' "${slow}/wait-output-during"; then
+  fail "compile-project did not say that it was waiting: $(cat "${slow}/wait-output-during")"
+fi
 
 # A Gradle build whose forked compiler, whose process name contains quotes,
 # is killed is run once more.
