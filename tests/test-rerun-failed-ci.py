@@ -5984,6 +5984,31 @@ class ExamineLogTest(unittest.TestCase):
             with self.subTest(log=log):
                 self.assertEqual(rerun_failed_ci.examine_log(log).transient, expected)
 
+    def test_rejected_dependency_and_missing_artifact(self) -> None:
+        """A missing artifact that exists now does not make a job with a rejection transient."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        missing = (
+            "FAILURE: Build failed with an exception.\n\n"
+            f"{OPTIONS_NOT_FOUND}\n\n* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+        )
+        with mock.patch.object(rerun_failed_ci, "serves_file", return_value=True):
+            self.assertIsNotNone(rerun_failed_ci.examine_log(missing).transient)
+            for log in (rejection + missing, missing + rejection):
+                with self.subTest(log=log):
+                    self.assertIsNone(rerun_failed_ci.examine_log(log).transient)
+
+    def test_rejected_dependency_and_slow_typechecking(self) -> None:
+        """A slow.typechecking warning does not make a job with a rejection transient."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        slow = (
+            "src/A.java:1: warning: [slow.typechecking] Type-checking took too long\n"
+            "error: warnings found and -Werror specified\n"
+        )
+        self.assertIsNotNone(rerun_failed_ci.examine_log(slow).transient)
+        for log in (rejection + slow, slow + rejection):
+            with self.subTest(log=log):
+                self.assertIsNone(rerun_failed_ci.examine_log(log).transient)
+
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
         compiler_error = (
