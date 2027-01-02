@@ -148,6 +148,12 @@ The commands are:
   from the upstream repository's ref `refs/pull/N/head`, and then the squash
   commit, if that leaves fewer conflicts.
 
+  Even a merge that has no conflicts can duplicate a block of text, when each
+  side added the block at a different place, as when one side contains a
+  pull request's commits and the other side contains the squash commit that
+  landed them.  `git-push-to` warns about each block of 10 or more lines that
+  a merge duplicated, and pushes the merge if it builds.
+
   When a merge or a pull has conflicts, it uses the resolutions that
   `git rerere` recorded, and it asks an AI agent, Claude (or, with
   `--codex`, Codex), to resolve the conflicts that remain.  The agent
