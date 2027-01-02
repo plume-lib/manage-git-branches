@@ -6127,6 +6127,52 @@ class ExamineLogTest(unittest.TestCase):
                     " at: file:///r/index.html"
                 ),
             ),
+            # The name of a file in the workspace is relative to the workspace.
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':checker:test'.\n"
+                    "> There were failing tests. See the report at:"
+                    " file:///home/runner/work/repo/repo/checker/build/reports/index.html\n"
+                    "* Try:"
+                ),
+                (
+                    "Gradle task :checker:test failed: There were failing tests. See the report"
+                    " at: checker/build/reports/index.html"
+                ),
+            ),
+            (
+                (
+                    "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                    "> Compilation failed; see the compiler output below.\n"
+                    "  /__w/1/s/src/A.java:3: error: cannot find symbol\n  1 error\n\n* Try:"
+                ),
+                "Gradle task :compileJava failed: src/A.java:3: error: cannot find symbol",
+            ),
+            (
+                (
+                    "* What went wrong:\n"
+                    "Could not compile build file '/root/project/checker/build.gradle'.\n"
+                    "> startup failed:\n"
+                    "  build file '/root/project/checker/build.gradle': 3: unexpected token\n\n"
+                    "* Try:"
+                ),
+                (
+                    "Gradle build failed: Could not compile build file 'checker/build.gradle':"
+                    " startup failed:"
+                ),
+            ),
+            # The name of a file outside the workspace is unchanged.
+            (
+                (
+                    "* What went wrong:\n"
+                    "Could not read '/home/runner/work/repo/other/x' or"
+                    " https://example.com/root/project/y.\n\n* Try:"
+                ),
+                (
+                    "Gradle build failed: Could not read '/home/runner/work/repo/other/x' or"
+                    " https://example.com/root/project/y."
+                ),
+            ),
             # A report that names no task.
             (
                 (
@@ -11367,6 +11413,31 @@ class SameFailureTest(RerunTestCase):
             {"name": "a", "bucket": "fail", "link": "https://github.com/org/repo/actions/runs/100/job/101"},
             {"name": "c21", "bucket": "fail", "link": "https://circleci.com/gh/org/repo/21"},
         ]  # fmt: skip
+
+    def test_same_gradle_failure_in_different_workspaces(self) -> None:
+        """A job fails the same way as the earlier job even if their workspaces differ."""
+
+        def log(workspace: str) -> str:
+            """Return the log of a job in which a Gradle task that runs tests failed.
+
+            Args:
+                workspace: the directory that holds the working tree, such as
+                    "/root/project".
+
+            Returns:
+                The log.
+            """
+            return (
+                "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+                "Execution failed for task ':checker:test'.\n"
+                "> There were failing tests. See the report at:"
+                f" file://{workspace}/checker/build/reports/index.html\n\n"
+                "* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+            )
+
+        self.serve(log("/home/runner/work/repo/repo"), log("/root/project"))
+        output = self.assert_reruns([], "5")
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
 
     def test_same_error(self) -> None:
         """A job whose line shows the same error as the earlier job's says so."""
