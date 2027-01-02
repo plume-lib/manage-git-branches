@@ -11351,6 +11351,53 @@ class SameFailureTest(RerunTestCase):
                 )
                 self.assertEqual(failure.compared_outcome(second), expected)
 
+    def test_rejected_dependency_and_hidden_failure(self) -> None:
+        """Jobs that share a rejection differ if one has a failure that its line does not name."""
+        typecheck_failure = (
+            "* What went wrong:\nExecution failed for task ':typecheck'.\n"
+            "> Process 'command 'make'' finished with non-zero exit value 2\n\n"
+            "* Try:\n> Run with --scan.\n"
+        )
+        x, y = (
+            rejected_dependency_log("org.example:a:1.0", task=f":{project}:compileJava")
+            for project in ("x", "y")
+        )
+        end = "\nBUILD FAILED in 5s\n"
+        # With `--continue`, one report describes several failures.
+        several = y.replace(end, f"\n{typecheck_failure}{end}")
+        # A script ran Gradle again after a build failed.
+        earlier = f"FAILURE: Build failed with an exception.\n\n{typecheck_failure}{end}{y}"
+        several_rejections = y.replace(end, f"\n{x.partition('exception.')[2]}")
+        for second, expected in [
+            (several, "failed in a different way"),
+            (earlier, "failed in a different way"),
+            (several_rejections, rerun_failed_ci.FAILED_THE_SAME_WAY),
+        ]:
+            with self.subTest(second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(x)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_before_success(self) -> None:
+        """A rejection is not a specific cause of the failure if a later build succeeded."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        first, second = (
+            f"{rejection}BUILD SUCCESSFUL in 27s\n{message}\n"
+            for message in ("foo: script one failed", "bar: other failure")
+        )
+        failure = rerun_failed_ci.ReportedFailure.from_examination(
+            "", False, rerun_failed_ci.examine_log(first)
+        )
+        self.assertEqual(failure.compared_outcome(second), "failed, possibly in the same way")
+        self.serve(first, second)
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertIn(
+            "; job21 in GitHub Actions workflow run CI also failed, possibly in the same way\n",
+            output,
+        )
+
     def test_rejected_dependency_counts_distinct_jobs(self) -> None:
         """A job that several URLs name counts once, but each job of the same name counts."""
         log = rejected_dependency_log("org.example:a:1.0")
