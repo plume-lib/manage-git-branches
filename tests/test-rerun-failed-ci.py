@@ -11380,23 +11380,22 @@ class SameFailureTest(RerunTestCase):
                 self.assertEqual(failure.compared_outcome(second), expected)
 
     def test_rejected_dependency_before_success(self) -> None:
-        """A rejection is not a specific cause of the failure if a later build succeeded."""
-        rejection = rejected_dependency_log("org.example:a:1.0")
-        first, second = (
-            f"{rejection}BUILD SUCCESSFUL in 27s\n{message}\n"
-            for message in ("foo: script one failed", "bar: other failure")
+        """A rejection is the cause of the failure even if a later build succeeded.
+
+        The job builds two projects.  Gradle rejects a dependency of the first project, then
+        the build of the second project succeeds, and then the job's script fails.
+        """
+        log = (
+            f"{rejected_dependency_log('org.example:a:1.0')}"
+            "BUILD SUCCESSFUL in 27s\nFailing packages: first\n"
         )
         failure = rerun_failed_ci.ReportedFailure.from_examination(
-            "", False, rerun_failed_ci.examine_log(first)
+            "", False, rerun_failed_ci.examine_log(log)
         )
-        self.assertEqual(failure.compared_outcome(second), "failed, possibly in the same way")
-        self.serve(first, second)
+        self.assertEqual(failure.compared_outcome(log), rerun_failed_ci.FAILED_THE_SAME_WAY)
+        self.serve(log, log)
         output = self.assert_reruns([], "5")
-        self.assertNotIn("same failure", output)
-        self.assertIn(
-            "; job21 in GitHub Actions workflow run CI also failed, possibly in the same way\n",
-            output,
-        )
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
 
     def test_rejected_dependency_counts_distinct_jobs(self) -> None:
         """A job that several URLs name counts once, but each job of the same name counts."""
