@@ -238,7 +238,7 @@ NEWER_RUNS = (
 )
 # The request for the latest completed runs of GitHub Actions run 100's workflow on main.
 COMPLETED_MAIN_RUNS = (
-    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=20"
+    "repos/org/repo/actions/workflows/7/runs?branch=main&status=completed&per_page=100"
 )
 # The request for the first page of the latest runs of GitHub Actions run 100's workflow and
 # branch that are older than it.
@@ -6948,7 +6948,11 @@ class ExamineLogTest(unittest.TestCase):
                 "src/A.java:12: error: cannot find symbol\nConnection reset by peer"
             ),
             rerun_failed_ci.LogExamination(
-                None, None, "src/A.java:12: error: cannot find symbol", None
+                None,
+                None,
+                "src/A.java:12: error: cannot find symbol",
+                None,
+                error_message="cannot find symbol",
             ),
         )
 
@@ -11220,6 +11224,33 @@ class PullRequestTest(RerunTestCase):
         self.assertIn("other: skipping a check from an unsupported CI service", output)
         self.assertIn("approve: skipping a check that requires action, such as approval", output)
 
+    def test_pending_circleci_check(self) -> None:
+        """A pending check of a CircleCI workflow is examined if the workflow has a failed job."""
+        s = self.server
+        s.circleci_workflow(3, "failing")
+        s.circleci_jobs(3, [(31, "failed"), (32, "running")])
+        s.circleci_job(31, "Test failed")
+        s.pr_checks["6"] = [
+            {"name": "build", "bucket": "pending", "link": f"https://app.circleci.com/workflow/{uuid(3)}"},
+            {"name": "other", "bucket": "pending", "link": "https://example.com/build/1"},
+        ]  # fmt: skip
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6", status=4)
+        self.assertIn("It has not finished (its status is failing)", output)
+        self.assertIn("job31: not transient", output)
+        self.assertNotIn("other", output)
+        # A job that failed transiently is not rerun while the workflow is in progress.
+        s.circleci_job(31, "Connection reset")
+        output = self.assert_reruns([], "--exit-4-if-not-transient", "6")
+        self.assertIn("job31: transient", output)
+        # A workflow that has no failed job is not examined, nor is one whose jobs cannot be read.
+        s.circleci_workflow(3, "running")
+        s.circleci_jobs(3, [(31, "success"), (32, "running")])
+        output = self.assert_reruns([], "6")
+        self.assertIn("No failed checks for pull request 6.", output)
+        del s.urls[f"{CIRCLECI}/v2/workflow/{uuid(3)}/job"]
+        output = self.assert_reruns([], "6")
+        self.assertIn("No failed checks for pull request 6.", output)
+
     def test_cancelled_check(self) -> None:
         """A cancelled check is examined, because its runner might have shut down."""
         s = self.server
@@ -11389,6 +11420,108 @@ class SameFailureTest(RerunTestCase):
             " workflow run CI\n",
             output,
         )
+
+    SHARED = "These jobs report the same error message, possibly for the same reason: "
+    """The start of the line that names the jobs whose errors have the same message."""
+
+    def serve_errors(self, *errors: str) -> None:
+        """Serve a pull request with a CircleCI workflow, each of whose jobs failed.
+
+        Args:
+            errors: the log of each job.  The jobs are job21, job22, and so on.
+        """
+        s = self.server
+        s.circleci_workflow(2, "failed")
+        s.circleci_jobs(2, [(21 + i, "failed") for i in range(len(errors))])
+        for i, error in enumerate(errors):
+            s.circleci_job(21 + i, error)
+        s.urls[f"{CIRCLECI}/v2/pipeline/pipe-2"] = {"vcs": {"revision": self.COMMIT}}
+        s.pr_checks["5"] = [
+            {"name": "c", "bucket": "fail", "link": f"https://app.circleci.com/workflow/{uuid(2)}"}
+        ]
+
+    def test_shared_error_message(self) -> None:
+        """A line at the end names the jobs whose errors differ only in file and position."""
+        self.serve_errors(
+            "/tmp/clean/src/Clean.java:212: error: [value:assignment] incompatible types.",
+            "src/B.java:5: error: cannot find symbol",
+            "[ERROR] /root/guava/Escapers.java:[96,58] error: [[value, allcheckers]:assignment]"
+            " incompatible types.",
+            "src/C.java:5: error: [index:assignment] incompatible types.",
+            "Test failed",
+        )
+        output = self.assert_reruns([], "5")
+        self.assertTrue(
+            output.endswith(
+                f"\n{self.SHARED}job21, job23; error: [value:assignment] incompatible types.\n"
+            ),
+            output,
+        )
+        self.assertEqual(output.count(self.SHARED), 1)
+
+    def test_shared_error_message_of_checker_list(self) -> None:
+        """A list of checker names matches each name in it, whichever job is reported first."""
+        self.serve_errors(
+            "src/A.java:1: error: [[fbc, nullness, allcheckers]:argument] incompatible.",
+            "src/B.java:2: error: [nullness:argument] incompatible.",
+            "src/C.java:3: error: [calledmethods:argument] incompatible.",
+            "src/D.java:4: error: [[calledmethods, object.construction, allcheckers]:argument]"
+            " incompatible.",
+        )
+        output = self.assert_reruns([], "5")
+        self.assertTrue(
+            output.endswith(
+                f"\n{self.SHARED}job21, job22; error: [nullness:argument] incompatible.\n"
+                f"{self.SHARED}job23, job24; error: [calledmethods:argument] incompatible.\n"
+            ),
+            output,
+        )
+
+    def test_shared_error_message_of_different_checkers(self) -> None:
+        """Two lists of checker names that share only some names do not match."""
+        self.serve_errors(
+            "src/A.java:1: error: [[index, lowerbound, allcheckers]:argument] incompatible.",
+            "src/B.java:2: error: [[index, upperbound, allcheckers]:argument] incompatible.",
+        )
+        self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
+
+    def test_shared_long_error_message(self) -> None:
+        """The length of a file's name does not affect whether two long messages match."""
+        message = "incompatible types: " + "x" * 230
+        self.serve_errors(
+            f"src/A.java:1: error: {message}",
+            f"src/main/java/org/example/B.java:2: error: {message}",
+            f"src/C.java:3: error: {message} in a different method",
+        )
+        self.assertIn(
+            f"\n{self.SHARED}job21, job22; error: {message[:200]}\n", self.assert_reruns([], "5")
+        )
+
+    def test_shared_error_message_of_one_job_name(self) -> None:
+        """No line names a job that failed in two builds, because its own line does."""
+        self.serve(
+            "src/A.java:12: error: cannot find symbol", "src/B.java:5: error: cannot find symbol"
+        )
+        self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
+
+    def test_compiler_error_message(self) -> None:
+        """compiler_error_message omits the file and the position."""
+        for error, message in [
+            ("src/A.java:12: error: cannot find symbol", "cannot find symbol"),
+            ("a.c:1:10: fatal error: a.h: No such file", "a.h: No such file"),
+            ("[ERROR] /src/A.java:[12,5] cannot find symbol", "cannot find symbol"),
+            ("e: file:///src/A.kt:3:5 Unresolved reference: foo", "Unresolved reference: foo"),
+            ("e: src/A.kt: (3, 5): Unresolved reference: foo", "Unresolved reference: foo"),
+            (
+                "A.java:1: error: [[value, allcheckers]:argument] m",
+                "[[value, allcheckers]:argument] m",
+            ),
+            ("A.java:1: error: [[a, b]] m", "[[a, b]] m"),
+            ("A.java:1: error:", None),
+            ("A.java:1: warning: [deprecation] m", None),
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(rerun_failed_ci.compiler_error_message(error), message)
 
     def test_same_test_failure_except_hash_code(self) -> None:
         """Test failures that differ only in the hash codes of objects are the same failure."""
@@ -12469,7 +12602,9 @@ class DefaultBranchTest(RerunTestCase):
             n = 10 + i
             commit = str(n) * 20
             created = f"2026-12-{20 - i}T10:00:00Z"
-            builds.append({"id": n, "sourceVersion": commit, "queueTime": created})
+            builds.append(
+                {"id": n, "result": result, "sourceVersion": commit, "queueTime": created}
+            )
             s.azure_timeline(n, ("s1", 1, "a", result, log))
             pipelines.append(
                 {"id": f"pipe-{n}", "vcs": {"revision": commit}, "created_at": created}
@@ -12485,6 +12620,7 @@ class DefaultBranchTest(RerunTestCase):
                     "head_repository": {"full_name": "org/repo"},
                     "head_sha": commit,
                     "created_at": created,
+                    "conclusion": conclusions.get(result, "failure"),
                 }
             )
             s.gh[f"repos/org/repo/actions/runs/{n}/jobs?filter=latest&per_page=100"] = [
@@ -12715,6 +12851,78 @@ Execution failed for task ':typecheck'.
         self.assert_line(
             "    on main, the latest {job} failed in a different way (commit 101010101,"
         )
+
+    def test_cancelled_on_main(self) -> None:
+        """A cancelled build of main does not count toward the number of builds to search."""
+        cancelled = [("canceled", "")] * 8
+        self.serve_main(*cancelled, ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} failed the same way (commit 181818181, 2026-12-12)\n"
+        )
+        # A cancelled build that follows a success does not count either.
+        self.serve_main(("succeeded", ""), *cancelled, ("failed", self.ERROR))
+        self.assert_line(
+            "    on main, the latest {job} succeeded (commit 101010101, 2026-12-20), but it failed"
+            " the same way at commit 191919191 (2026-12-11)\n"
+        )
+
+    def test_uncancelled_limit_on_main(self) -> None:
+        """Only DEFAULT_BRANCH_RUNS builds of main that were not cancelled are searched."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(
+                    ("canceled", ""), *[("succeeded", "")] * successes, ("failed", self.ERROR)
+                )
+                for output in self.outputs().values():
+                    self.assertIn("succeeded (commit 111111111, 2026-12-19)", output)
+                    self.assertEqual("but it failed the same way" in output, found)
+
+    def test_finished_before_cancellation_on_main(self) -> None:
+        """A cancelled build of main counts toward the limit if the job finished in it."""
+        self.assertEqual(rerun_failed_ci.DEFAULT_BRANCH_RUNS, 5)
+        for successes, found in [(4, True), (5, False)]:
+            with self.subTest(successes=successes):
+                self.serve_main(*[("succeeded", "")] * successes, ("failed", self.ERROR))
+                # The first element is the build or run that is being examined.
+                for build in self.server.urls[AZURE]["value"][1 : successes + 1]:
+                    build["result"] = "canceled"
+                for run in self.server.gh[COMPLETED_MAIN_RUNS]["workflow_runs"][1 : successes + 1]:
+                    run["conclusion"] = "cancelled"
+                for job, output in self.outputs().items():
+                    with self.subTest(job=job):
+                        self.assertIn("succeeded (commit 101010101, 2026-12-20)", output)
+                        self.assertEqual("but it failed the same way" in output, found)
+
+    def test_circleci_second_page_of_main(self) -> None:
+        """A pipeline that is not in the first page of CircleCI's response is found."""
+        self.serve_main(("canceled", ""), ("failed", self.ERROR))
+        s = self.server
+        path = f"{CIRCLECI}/v2/project/gh/org/repo/pipeline"
+        items = s.urls[path]["items"]
+        s.urls[path] = {"items": items[:-1], "next_page_token": "page1"}
+        s.urls[f"{path}#page1"] = {"items": items[-1:], "next_page_token": None}
+        self.assertIn(
+            "    on main, the latest job41 failed the same way (commit 111111111, 2026-12-19)\n",
+            self.outputs()["job41"],
+        )
+        # The request for each page names the branch.
+        pages = [r for r in s.http_requests if "/v2/project/gh/org/repo/pipeline?" in r]
+        self.assertEqual(
+            [r.partition("?")[2] for r in pages[-2:]],
+            [
+                "branch=main",
+                "branch=main&page-token=page1",
+            ],
+        )
+
+    def test_circleci_job_absent_on_main(self) -> None:
+        """A pipeline of main that has no job of the same name counts toward the limit."""
+        self.serve_main(*[("succeeded", "")] * 5, ("failed", self.ERROR))
+        for n in range(10, 15):
+            items = self.server.urls[f"{CIRCLECI}/v2/workflow/{uuid(n)}/job"]["items"]
+            items[0]["name"] = "other"
+        self.assertNotIn("on main", self.outputs()["job41"])
 
     def test_gha_timeout_on_main(self) -> None:
         """A job that ran longer than its time limit failed differently than one that did not."""

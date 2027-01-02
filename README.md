@@ -148,6 +148,12 @@ The commands are:
   from the upstream repository's ref `refs/pull/N/head`, and then the squash
   commit, if that leaves fewer conflicts.
 
+  Even a merge that has no conflicts can duplicate a block of text, when each
+  side added the block at a different place, as when one side contains a
+  pull request's commits and the other side contains the squash commit that
+  landed them.  `git-push-to` warns about each block of 10 or more lines that
+  a merge duplicated, and pushes the merge if it builds.
+
   When a merge or a pull has conflicts, it uses the resolutions that
   `git rerere` recorded, and it asks an AI agent, Claude (or, with
   `--codex`, Codex), to resolve the conflicts that remain.  The agent
@@ -848,6 +854,12 @@ The commands are:
   such as "@3c918156"), so that a reader needs to read only one of the
   logs.  If neither line shows an error, the job's line ends with
   "; JOB in BUILD also failed, possibly in the same way".
+  If the first compiler's errors of jobs of different names have the same
+  message, whatever their files, a line at the end of the output names the
+  jobs, as in "These jobs report the same error message, possibly for the
+  same reason: daikon_part2_jdk25, plume_lib_jdk25; error:
+  [value:assignment] incompatible types in assignment.", because one mistake
+  can make several jobs fail.
   For a GitHub Actions job that did not fail transiently, it also names the
   latest earlier commit of the branch at which a job of the same name
   succeeded, ignoring the runs that skipped or cancelled the job, as in
@@ -894,7 +906,10 @@ The commands are:
   latest job of the same name on the repository's default branch and compares
   the failures, as in "    on master, the latest systemTest_jdk25 failed the
   same way (commit 6acf662bd, 2026-12-19)".  If the job has succeeded there
-  since such a failure, the line gives both results.  Another line gives the
+  since such a failure, the line gives both results.  The search passes over a
+  run that was cancelled before the job finished, so that a line appears even
+  after a burst of commits to the default branch cancels many consecutive runs.
+  Another line gives the
   job's result at the newest commit of the default branch that the tested
   commit contains, as in "    on master, systemTest_jdk25 failed the same way
   at commit 6acf662bd (2026-12-19), the newest commit of master that the
@@ -942,6 +957,8 @@ The commands are:
   transiently.
   It reruns no job of a build that is still in progress, but it examines
   the build's completed failed and cancelled jobs.
+  For a PR or BRANCH, it does so for a CircleCI workflow even while GitHub
+  shows the workflow's check as pending, if some job of the workflow failed.
   With `--verbose`, for each failed or cancelled job that it would rerun if
   nothing prevented a rerun, it prints the evidence for rerunning the job,
   such as the line of the job's log that shows a transient failure.  It
@@ -1023,6 +1040,7 @@ The commands are:
 * [`compile-project`](compile-project) `[--clean | --format] [DIRECTORY]`:
   Runs a Gradle, Maven, or Make command to compile the project that contains
   the given directory, which defaults to the current directory.
+  For Gradle and Maven, it also compiles the project's tests.
   With `--format`, it instead reformats the project with the formatter that
   the buildfile configures:  Spotless's `spotlessApply` for Gradle or
   `spotless:apply` for Maven, or the target `reformat` or `format` of a
@@ -1056,10 +1074,17 @@ These environment variables customize the behavior of the commands.  Each one
 takes effect when it is set to a non-empty value.
 
 * `GRADLE_ASSEMBLE_FLAGS`: `compile-project` passes this to `gradlew assemble`
-  or `gradle assemble`.
-* `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw compile` or
-  `mvn compile`.
+  or `gradle assemble`.  For example, `-x testClasses` keeps Gradle from
+  compiling the tests.  Gradle rejects that flag if no project in the build
+  has a task `testClasses`.
+* `MVN_COMPILE_FLAGS`: `compile-project` passes this to `mvnw test-compile` or
+  `mvn test-compile`.  For example, `-Dmaven.test.skip=true` keeps Maven from
+  compiling the tests.
 * `MAKE_FLAGS`: `compile-project` passes this to `make`.
+* `SLOW_TYPECHECKING_WAIT_SECONDS`: if a Gradle build fails only because of the
+  Checker Framework's `slow.typechecking` warnings, `compile-project` waits at
+  most this many seconds for the machine to become less busy, and then builds
+  once more.  The default is 1800.
 * `ERR_IF_NO_BUILDFILE`: `compile-project` fails if it finds no buildfile.
   Otherwise, `compile-project` succeeds when it finds no buildfile.
 * `CLAUDE_CONFIG_DIR`: `is-agent-working --recent` searches the Claude Code

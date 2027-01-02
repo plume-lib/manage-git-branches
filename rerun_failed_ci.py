@@ -27,10 +27,13 @@ warning says whether the branch is on the remote that `git push` pushes the bran
 for the current branch: no pull requests found for branch "feature"; branch feature is
 not on remote origin'.  For each failed check of that pull request, this command examines every
 failed job of the check's build, workflow, or workflow run, so that the jobs of
-one workflow are rerun together.  A URL of an Azure Pipelines build or of one of its
-jobs names every failed job of the build.  A URL of a CircleCI job or workflow, or of a
-GitHub Actions job or workflow run, names the failed jobs to examine:  the given job,
-or every failed job of the given workflow or run.
+one workflow are rerun together.  CircleCI reports one check for a whole workflow, and
+GitHub shows the check as pending until every job of the workflow finishes.  So this
+command also examines a pending check of a CircleCI workflow that has a failed job.
+A URL of an Azure Pipelines build or of one of its jobs names every failed job of the
+build.  A URL of a CircleCI job or workflow, or of a GitHub Actions job or workflow run,
+names the failed jobs to examine:  the given job, or every failed job of the given
+workflow or run.
 
 The supported CI services are Azure Pipelines, CircleCI, and GitHub Actions.  A failed
 check from any other service is reported and skipped.
@@ -711,7 +714,12 @@ repository, a line gives the result of the latest job of the same name on the
 repository's default branch, among the latest DEFAULT_BRANCH_RUNS completed builds of
 the same pipeline (for Azure Pipelines), the latest DEFAULT_BRANCH_RUNS pipelines (for
 CircleCI), or the latest DEFAULT_BRANCH_RUNS completed runs of the same workflow (for
-GitHub Actions) there.  The line ignores a job that failed transiently.  If the job
+GitHub Actions) there.  A build or run that was cancelled before the job finished does not
+count toward that number, nor does a CircleCI pipeline in which the job did not finish for
+any reason, such as the failure of a job that it requires.  The reason is that a burst of
+commits to the default branch can cancel many consecutive builds, pipelines, or runs.  But
+this command searches at most the latest DEFAULT_BRANCH_SEARCHED_RUNS, including those that
+do not count.  The line ignores a job that failed transiently.  If the job
 succeeded there, the line is like "    on master, the latest systemTest_jdk25 succeeded
 (commit 6acf662bd, 2026-12-19)".  If the job failed there, this command compares the two
 failures, as for the note "; same failure as JOB in BUILD" below, but ignoring line
@@ -761,12 +769,13 @@ repository is on GitHub, then after those lines, a line follows for each job tha
 run and whose latest result on the default branch is a failure, among the latest
 DEFAULT_BRANCH_RUNS pipelines there, as in "    on master, the latest plume_lib_jdk25
 failed (commit a9d4aec2b, 2026-12-23); error: src/A.java:12: error: cannot find symbol".
-As above, this ignores a job that failed transiently.
+As above, a pipeline in which the job did not finish does not count, and this ignores a job
+that failed transiently.
 
 Likewise, a job that did not run can already fail on the tested branch, and then a fix of
 the failed jobs reveals its failure.  So, a line also follows for each job that did not run
 but whose latest result in the earlier pipelines of the same branch, among the latest
-DEFAULT_BRANCH_SEARCHED_RUNS pipelines there, is a failure, as in "    plume_lib_jdk25 failed
+TESTED_BRANCH_SEARCHED_PIPELINES pipelines there, is a failure, as in "    plume_lib_jdk25 failed
 in an earlier pipeline (commit f123fec00, 2026-12-22); error: src/A.java:512: error: cannot
 find symbol".  A later commit might have fixed the failure.  This too ignores a job that
 failed transiently.  If the latest result is instead a success, then the job is named in a
@@ -796,6 +805,18 @@ without its URL, as in "GitHub Actions workflow run CI", or with its URL if the 
 own build has the same name, as when a GitHub Actions workflow runs on both push and
 pull_request.  The note names only the first
 such job that this command reported.  It does not affect which jobs this command reruns.
+
+One mistake can make jobs of different names fail in different files, as when a change to a
+type-checker makes it issue the same false positive warning in several projects.  So, if jobs
+of two or more names that tested the same commit did not fail transiently, and the first
+compiler's errors in their logs have the same message, then a line at the end of the output
+names the jobs, as in "These jobs report the same error message, possibly for the same
+reason: daikon_part2_jdk25, guava_part1_jdk25, plume_lib_jdk25; error:
+[value:assignment] incompatible types in assignment."  The comparison ignores the file and
+the position of each error.  For an error that the Checker Framework reports, a list of
+checker names, as in "[[fbc, nullness, allcheckers]:argument]", matches any one of the names,
+as in "[nullness:argument]".  Two unrelated errors can have the same message, such as
+"cannot find symbol".
 
 If the first failed test of a job, or the first failed test of another test class, is a
 test that the pull request added, then a line follows the "    first test failure: " or
@@ -1341,6 +1362,14 @@ COMPILER_ERROR_PATTERNS = [
 COMPILER_ERROR_RES = [
     re.compile(rf"\s*(?:##\[error\])?(?P<diagnostic>{p})") for p in COMPILER_ERROR_PATTERNS
 ]
+# Matches the start of a compiler's error message that begins with a list of the checker names
+# that the Checker Framework accepts in a warning suppression, as in "[[fbc, nullness,
+# allcheckers]:argument] incompatible argument ...", up to the colon.  The group "checkers"
+# is the names, as in "fbc, nullness, allcheckers".  Depending on its command-line options,
+# the Checker Framework prints the list, in alphabetical order except that "allcheckers" is
+# last, or prints one of the names, which need not be the first, as in "[nullness:argument]
+# ...".
+CHECKER_LIST_RE = re.compile(r"\[\[(?P<checkers>[^\]]+)\]:")
 # Matches the start of a line in which javac (or a checker that runs in javac), gcc, or
 # clang reports a warning in a source file, as in "src/A.java:12: warning:
 # [nullness:argument] ..." or "a.c:3:5: warning: unused variable 'x'", after the line's
@@ -1539,19 +1568,26 @@ GIT_CLONE_VALUE_OPTIONS = frozenset(
 GITHUB_REPOSITORY_URL_RE = re.compile(
     r"(?:https?://|ssh://git@|git@)github\.com[/:](?P<slug>[^/\s]+/[^/\s]+?)(?:\.git)?/?"
 )
-# How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
-# pipelines on the default branch gha_default_branch_job_results,
-# azure_default_branch_job_results, and circleci_default_branch_job_results search for the
-# latest job of the same name as a failed job.  circleci_latest_failure_line searches the
-# same CircleCI pipelines for the latest job of the same name as a job that did not run.
+# In how many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
+# pipelines on the default branch gha_branch_job_results, azure_branch_job_results, and
+# circleci_branch_job_results search for the latest job of the same name as a failed job.
+# circleci_latest_failure_line searches the same CircleCI pipelines for the latest job of the
+# same name as a job that did not run.  This number does not count a run that was cancelled
+# before the job finished, because many consecutive runs can be cancelled, as when several
+# pull requests land at about the same time.  Nor does it count a CircleCI pipeline in which
+# the job did not finish for another reason:  in a cancelled pipeline, the status of a job
+# that had not started is "not_run", as it is when a job that it requires failed.
 DEFAULT_BRANCH_RUNS = 5
-# How many of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
-# pipelines on the default branch gha_default_branch_job_results,
-# azure_default_branch_job_results, and circleci_default_branch_job_results search for one of
-# a particular commit.  This is the number of pipelines in one response of CircleCI.
-# circleci_earlier_result_lines searches as many pipelines of the tested branch, which need not
-# be the default branch.
-DEFAULT_BRANCH_SEARCHED_RUNS = 20
+# The most of the latest completed workflow runs, Azure Pipelines builds, or CircleCI
+# pipelines on the default branch, including those that do not count, that the procedures
+# named above search for the latest job of the same name as a failed job or for one of a
+# particular commit.  GitHub Actions and Azure Pipelines return this many in one response;
+# CircleCI returns 20 pipelines in one response.
+DEFAULT_BRANCH_SEARCHED_RUNS = 100
+# In how many of the latest CircleCI pipelines of the tested branch
+# circleci_earlier_result_lines searches for the latest result of each job that did not run.
+# This is the number of pipelines in one response of CircleCI.
+TESTED_BRANCH_SEARCHED_PIPELINES = 20
 # The outcome of a job on the default branch that failed in the same way as the job of the
 # same name that is being examined.
 FAILED_THE_SAME_WAY = "failed the same way"
@@ -4420,6 +4456,46 @@ def compiler_error(line: str) -> str:
     return (before + without_workspace(match["file"]) + after)[:200]
 
 
+def compiler_error_message(line: str) -> str | None:
+    """Return the message of a compiler's error, without the error's file and position.
+
+    Args:
+        line: a line of a log, such as "src/A.java:12: error: cannot find symbol".  It
+            should not be truncated, because the length of the file's name would then affect
+            the result.
+
+    Returns:
+        The message, such as "cannot find symbol", which is not truncated; or None if
+        `line` does not show a compiler's error, as when it shows a warning, or if the
+        error has no message.
+    """
+    match = compiler_error_match(line)
+    if match is None:
+        return None
+    # Maven's prefix, which is the match, precedes javac's "error: ".
+    return line[match.end() :].lstrip(": ").removeprefix("error: ") or None
+
+
+def one_checker_messages(message: str) -> list[str]:
+    """Return the forms of `message` that name one checker rather than a list of checkers.
+
+    Args:
+        message: the message of a compiler's error, as compiler_error_message returns it.
+
+    Returns:
+        For each checker name in the list with which `message` starts, as CHECKER_LIST_RE
+        describes, `message` with the list replaced by that name, as in ["[value:assignment]
+        incompatible types.", "[allcheckers:assignment] incompatible types."] for "[[value,
+        allcheckers]:assignment] incompatible types."; or [] if `message` does not start
+        with such a list.
+    """
+    match = CHECKER_LIST_RE.match(message)
+    if match is None:
+        return []
+    rest = message[match.end() :]
+    return [f"[{checker}:{rest}" for checker in match["checkers"].split(", ")]
+
+
 def checker_framework_crash_report(lines: list[str]) -> range | None:
     """Return the indices in `lines` of the first report of the Checker Framework's crash.
 
@@ -4643,6 +4719,9 @@ class LogExamination(NamedTuple):
         missing_snapshots: the snapshots that Maven Central's snapshot repository lacks,
             as the function missing_snapshots returns them, or () if transient is not
             None.
+        error_message: the message of error, as compiler_error_message returns it, such as
+            "cannot find symbol"; or None if error is None, is a warning, or has no
+            message.  Unlike error, it is not truncated.
     """
 
     transient: str | None
@@ -4662,6 +4741,7 @@ class LogExamination(NamedTuple):
     lint_diff_others: tuple[str, ...] = ()
     missing_artifacts: str | None = None
     missing_snapshots: tuple[str, ...] = ()
+    error_message: str | None = None
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -4869,9 +4949,10 @@ def examine_log(log: str) -> LogExamination:
     lint_diff_other_warnings: dict[str, None] = {}
     lint_diff_others: dict[str, None] = {}
     if error_index is None:
-        error = lint_diff = None
+        error = error_message = lint_diff = None
     else:
         error = compiler_error(lines[error_index])
+        error_message = compiler_error_message(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
         if lint_diff:
             for i, line in enumerate(lines):
@@ -4930,6 +5011,7 @@ def examine_log(log: str) -> LogExamination:
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
         missing_artifacts=missing_artifacts(lines),
         missing_snapshots=missing_snapshots(lines) if transient is None else (),
+        error_message=error_message,
     )
 
 
@@ -7599,6 +7681,12 @@ class Rerunner:
         reported_failures: for each SHA of a commit and name of a job, as in ("02722dbcd...",
             "build"), each job of that name, of a build that tested that commit, that
             report_real_failure reported, in the order in which it reported them.
+        error_messages: for each SHA of a commit and message of a compiler's error, as
+            compiler_error_message returns it, as in ("02722dbcd...", "cannot find
+            symbol"), the name of each job, of a build that tested that commit, that
+            report_real_failure reported and whose first error has that message.  The names
+            are the keys of a dict whose values are None, in the order in which
+            report_real_failure reported them.
         deferred: the reruns that only_if_all_transient defers until every build of the
             current pull request or URL is examined.
         not_all_transient: why some job, build, or check that was examined since the
@@ -7693,6 +7781,7 @@ class Rerunner:
         self.build_key = ""
         self.commit: str | None = None
         self.reported_failures: dict[tuple[str, str], list[ReportedFailure]] = {}
+        self.error_messages: dict[tuple[str, str], dict[str, None]] = {}
         self.deferred: list[DeferredRerun] = []
         self.not_all_transient: str | None = None
         self.pr_blocked: Callable[[], bool] | None = None
@@ -7999,6 +8088,9 @@ class Rerunner:
                     self.pr_base,
                 )
             )
+        message = examination.error_message
+        if self.commit is not None and message is not None:
+            self.error_messages.setdefault((self.commit, message), {})[job] = None
         suffix = examination.not_transient_suffix()
         note = self.same_failure_note(job, timed_out, examination)
         print(f"  {job}: {'timed out, ' if timed_out else ''}not transient{suffix}{note}")
@@ -8125,6 +8217,28 @@ class Rerunner:
         if same.has_excerpt():
             return f"; same failure as {job} in {build}"
         return f"; {job} in {build} also failed, possibly in the same way"
+
+    def print_shared_error_messages(self) -> None:
+        """Print a line for each message of error_messages that two or more jobs reported.
+
+        The line names the jobs, as in "These jobs report the same error message, possibly for
+        the same reason: daikon_part2_jdk25, plume_lib_jdk25; error: [value:assignment]
+        incompatible types in assignment."  It truncates the message to 200 characters.  A
+        message that starts with a list of checker names counts as the first of its
+        one_checker_messages that is also in error_messages for the same commit, if any.
+        """
+        # Like error_messages, but without each message that counts as another one.
+        shared: dict[tuple[str, str], dict[str, None]] = {}
+        for (commit, message), jobs in self.error_messages.items():
+            one_checker_keys = ((commit, m) for m in one_checker_messages(message))
+            key = next((k for k in one_checker_keys if k in self.error_messages), (commit, message))
+            shared.setdefault(key, {}).update(jobs)
+        for (_, message), jobs in shared.items():
+            if len(jobs) > 1:
+                print(
+                    "These jobs report the same error message, possibly for the same reason:"
+                    f" {', '.join(jobs)}; error: {message[:200]}"
+                )
 
     def record_failed_steps(
         self, job: str, url: str, steps: Callable[[], list[FailedStep]]
@@ -9769,7 +9883,7 @@ class Rerunner:
             checks = request_util.run(
                 ["gh", "pr", "checks", *([pr] if pr else []), "--json", "name,bucket,state,link"]
             )
-            failed = [c for c in json.loads(checks) if c["bucket"] in PR_CHECK_FAILED]
+            all_checks = json.loads(checks)
         except request_util.REQUEST_ERRORS as e:
             if is_no_checks_error(e):
                 print(f"No checks for pull request {description}.")
@@ -9800,6 +9914,12 @@ class Rerunner:
                 f"cannot read the checks of pull request {description}: {request_util.failure(e)}"
             )
             return
+        failed = [
+            c
+            for c in all_checks
+            if c["bucket"] in PR_CHECK_FAILED
+            or (c["bucket"] == "pending" and circleci_workflow_has_failed_job(c["link"]))
+        ]
         if not failed:
             print(f"No failed checks for pull request {description}.")
             return
@@ -9859,7 +9979,8 @@ class Rerunner:
         With stop_if_not_transient, this examines no more checks once stopped is True.
 
         Args:
-            failed: the failed or cancelled checks of a pull request, each as a dict parsed
+            failed: the failed or cancelled checks of a pull request, and its pending
+                checks of a CircleCI workflow that has a failed job, each as a dict parsed
                 from the JSON of `gh pr checks`, with keys such as "name" and "link".
         """
         for check in failed:
@@ -10592,8 +10713,9 @@ def azure_branch_job_results(
 
     The builds are those that azure_branch_builds returns for the pipeline of
     `build_json`, other than `build_json` itself:  the ones of `commit`, or if `commit` is
-    None, the latest DEFAULT_BRANCH_RUNS ones.  This omits a job that failed
-    transiently or that neither succeeded nor failed, as azure_job_failed determines.
+    None, the latest ones, until DEFAULT_BRANCH_RUNS of them count.  A build counts unless it
+    was cancelled and this yields no result for it.  This omits a job that failed transiently
+    or that neither succeeded nor failed, as azure_job_failed determines.
     This reads a build only when the caller reaches it.
 
     If Azure Pipelines cannot be read, this raises one of request_util.REQUEST_ERRORS.
@@ -10611,10 +10733,16 @@ def azure_branch_job_results(
         The results, latest first.  The outcome is "failed" if the log of the job on
         `branch` cannot be read and the errors that the job reports are not transient.
     """
-    branch_builds = azure_branch_builds(builds, build_json["definition"]["id"], branch)
-    for build in branch_builds[:DEFAULT_BRANCH_RUNS] if commit is None else branch_builds:
+    # The number of builds read so far that count toward DEFAULT_BRANCH_RUNS.
+    counted = 0
+    for build in azure_branch_builds(builds, build_json["definition"]["id"], branch):
+        if commit is None and counted == DEFAULT_BRANCH_RUNS:
+            return
         if build["id"] == build_json["id"] or commit not in {None, build.get("sourceVersion")}:
             continue
+        cancelled = build.get("result") == AZURE_CANCELLED
+        if not cancelled:
+            counted += 1
         api = f"{builds}/{build['id']}"
         records = azure_build_records(api)
         record = next((r for r in records if r["type"] == "Job" and r["name"] == job), None)
@@ -10630,6 +10758,9 @@ def azure_branch_job_results(
                 if outcome is not None and not log.read:
                     outcome = "failed"
         if outcome is not None:
+            # A job of a cancelled build can have finished before the cancellation.
+            if cancelled:
+                counted += 1
             yield BranchJobResult(
                 outcome, build.get("sourceVersion") or "", build.get("queueTime") or ""
             )
@@ -10713,6 +10844,30 @@ def azure_earlier_run(api: str, timeline_id: str | None, record_id: str | None) 
     if record.get("result") in AZURE_SUCCEEDED:
         return JobRun("succeeded", None, examined=True)
     return JobRun.unexamined(f"result {record.get('result')}")
+
+
+def circleci_workflow_has_failed_job(url: str) -> bool:
+    """Return True if `url` names a CircleCI workflow that has a failed job.
+
+    Args:
+        url: the link of a pull request's check, such as
+            "https://app.circleci.com/workflow/ecc46ce8-...".
+
+    Returns:
+        True if `url` is the URL of a CircleCI workflow, or of a job of one, and some job
+        of the workflow failed.  False if the workflow or its jobs cannot be read.
+    """
+    parsed = ci_build.CircleciUrlParts.from_url(url)
+    if parsed is None:
+        return False
+    try:
+        workflow = parsed.lookup_workflow()
+        return workflow is not None and any(
+            job["status"] in CIRCLECI_FAILED
+            for job in ci_build.circleci_items(f"/v2/workflow/{workflow}/job")
+        )
+    except request_util.REQUEST_ERRORS:
+        return False
 
 
 def circleci_pipeline_commit(pipeline: str) -> str | None:
@@ -10978,7 +11133,9 @@ def circleci_jobs_by_name(workflow: dict[str, Any]) -> dict[str, dict[str, Any]]
 
 
 @functools.cache
-def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], ...]:
+def circleci_branch_pipelines(
+    slug: str, branch: str, limit: int = DEFAULT_BRANCH_SEARCHED_RUNS
+) -> tuple[dict[str, Any], ...]:
     """Return the latest CircleCI pipelines of a branch.
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS.
@@ -10986,21 +11143,18 @@ def circleci_branch_pipelines(slug: str, branch: str) -> tuple[dict[str, Any], .
     Args:
         slug: a project slug, such as "gh/ORG/REPO".
         branch: a branch of the project's repository, such as "master".
+        limit: the most pipelines to return, such as 20.
 
     Returns:
-        At most DEFAULT_BRANCH_SEARCHED_RUNS pipelines, latest first, each as a dict parsed from
-        the CircleCI API's JSON, with keys such as "id", "number", "vcs", and "created_at".  A
+        At most `limit` pipelines, latest first, each as a dict parsed from the CircleCI
+        API's JSON, with keys such as "id", "number", "vcs", and "created_at".  A
         pipeline of a pull request from a fork is not a pipeline of the pull request's
         base branch, nor of the branch of the fork, because CircleCI calls its branch
         "pull/N".
     """
     query = urllib.parse.urlencode({"branch": branch})
-    page = request_util.request_object(
-        "GET",
-        f"{ci_build.CIRCLECI_API}/v2/project/{slug}/pipeline?{query}",
-        ci_build.circleci_headers(),
-    )
-    return tuple(page["items"][:DEFAULT_BRANCH_SEARCHED_RUNS])
+    pipelines = ci_build.circleci_items(f"/v2/project/{slug}/pipeline", query)
+    return tuple(itertools.islice(pipelines, limit))
 
 
 @functools.cache
@@ -11031,6 +11185,49 @@ def circleci_pipeline_jobs(pipeline: str, workflow_name: str) -> list[dict[str, 
     if workflow is None:
         return []
     return list(ci_build.circleci_items(f"/v2/workflow/{workflow['id']}/job"))
+
+
+def circleci_finished_jobs(
+    workflow_name: str, pipelines: Iterable[dict[str, Any]], job: str, limit: int | None
+) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Yield each job named `job` of `pipelines` that succeeded or failed, and its pipeline.
+
+    This omits a job whose infrastructure failed.  This reads a pipeline only when the caller
+    reaches it.
+
+    If the jobs of a pipeline cannot be read, this raises one of
+    request_util.REQUEST_ERRORS.
+
+    Args:
+        workflow_name: the name of a workflow, such as "build".  This searches only the
+            latest workflow of that name in each pipeline.
+        pipelines: pipelines of a project, latest first, each as in the result of
+            circleci_branch_pipelines.
+        job: the name of a job of the workflow, such as "systemTest-jdk25".
+        limit: the number of pipelines to search, such as 5, or None to search them all.  A
+            pipeline counts toward the limit unless it has a job named `job` and no such job
+            succeeded or failed, as when the job was cancelled or has not finished.
+
+    Yields:
+        Pairs of an element of `pipelines` and a job, as in the result of
+        circleci_pipeline_jobs, in the order of `pipelines`.
+    """
+    counted = 0
+    for pipeline in pipelines:
+        if counted == limit:
+            return
+        jobs = [
+            j for j in circleci_pipeline_jobs(pipeline["id"], workflow_name) if j["name"] == job
+        ]
+        finished = [
+            j
+            for j in jobs
+            if j["status"] in {"success", *CIRCLECI_FAILED} - {"infrastructure_fail"}
+        ]
+        if finished or not jobs:
+            counted += 1
+        for j in finished:
+            yield pipeline, j
 
 
 def circleci_default_branch_job_results(
@@ -11079,9 +11276,9 @@ def circleci_branch_job_results(
 
     The pipelines are those that circleci_branch_pipelines returns for the project of
     `workflow_json`, other than the pipeline of `workflow_json` itself:  the ones of
-    `commit`, or if `commit` is None, the latest DEFAULT_BRANCH_RUNS ones.  This omits a job
-    that failed transiently or that neither succeeded nor failed.  This reads a pipeline
-    only when the caller reaches it.
+    `commit`, or if `commit` is None, the latest ones, until DEFAULT_BRANCH_RUNS of them
+    count, as circleci_finished_jobs counts them.  This omits a job that failed transiently or
+    that neither succeeded nor failed.  This reads a pipeline only when the caller reaches it.
 
     If the pipelines or their jobs cannot be read, this raises one of
     request_util.REQUEST_ERRORS.
@@ -11098,26 +11295,27 @@ def circleci_branch_job_results(
         `branch` cannot be read.
     """
     slug = workflow_json["project_slug"]
-    pipelines = circleci_branch_pipelines(slug, branch)
-    for pipeline in pipelines[:DEFAULT_BRANCH_RUNS] if commit is None else pipelines:
-        revision = (pipeline.get("vcs") or {}).get("revision")
-        if pipeline["id"] == workflow_json["pipeline_id"] or commit not in {None, revision}:
-            continue
-        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
-            if j["name"] != job:
-                continue
-            outcome = None
-            if j["status"] == "success":
-                outcome = "succeeded"
-            elif j["status"] in CIRCLECI_FAILED and j["status"] != "infrastructure_fail":
-                try:
-                    log = circleci_job_output(slug, j["job_number"]).log
-                except request_util.REQUEST_ERRORS:
-                    outcome = "failed"
-                else:
-                    outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
-            if outcome is not None:
-                yield BranchJobResult(outcome, revision or "", pipeline.get("created_at") or "")
+    pipelines = [
+        pipeline
+        for pipeline in circleci_branch_pipelines(slug, branch)
+        if pipeline["id"] != workflow_json["pipeline_id"]
+        and commit in {None, (pipeline.get("vcs") or {}).get("revision")}
+    ]
+    limit = DEFAULT_BRANCH_RUNS if commit is None else None
+    for pipeline, j in circleci_finished_jobs(workflow_json["name"], pipelines, job, limit):
+        outcome: str | None
+        if j["status"] == "success":
+            outcome = "succeeded"
+        else:
+            try:
+                log = circleci_job_output(slug, j["job_number"]).log
+            except request_util.REQUEST_ERRORS:
+                outcome = "failed"
+            else:
+                outcome = failure.compared_outcome(log, timed_out=j["status"] == "timedout")
+        if outcome is not None:
+            revision = (pipeline.get("vcs") or {}).get("revision") or ""
+            yield BranchJobResult(outcome, revision, pipeline.get("created_at") or "")
 
 
 def circleci_not_run_failure_lines(
@@ -11156,8 +11354,9 @@ def circleci_latest_failure_line(
     """Return the line that says that the latest result of `job` on `branch` is a failure.
 
     The latest result is that of the latest job named `job` that succeeded, or that failed
-    for a reason that is not transient, in the latest DEFAULT_BRANCH_RUNS pipelines that
-    circleci_branch_pipelines returns for the project of `workflow_json`.
+    for a reason that is not transient, in the latest pipelines that
+    circleci_branch_pipelines returns for the project of `workflow_json`, until
+    DEFAULT_BRANCH_RUNS of them count, as circleci_finished_jobs counts them.
 
     If GitHub or CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS,
     except that if only the log of the failed job cannot be read, the line omits the
@@ -11175,14 +11374,17 @@ def circleci_latest_failure_line(
         or None if the latest result is a success or if there is no result.
     """
     pipelines = circleci_branch_pipelines(workflow_json["project_slug"], branch)
-    latest = circleci_latest_result(workflow_json, pipelines[:DEFAULT_BRANCH_RUNS], job)
+    latest = circleci_latest_result(workflow_json, pipelines, job, DEFAULT_BRANCH_RUNS)
     if latest is None or latest.succeeded:
         return None
     return latest.result.latest_line(branch, job) + latest.error
 
 
 def circleci_latest_result(
-    workflow_json: dict[str, Any], pipelines: Iterable[dict[str, Any]], job: str
+    workflow_json: dict[str, Any],
+    pipelines: Iterable[dict[str, Any]],
+    job: str,
+    limit: int | None = None,
 ) -> LatestResult | None:
     """Return the latest result of `job` in `pipelines`.
 
@@ -11198,41 +11400,37 @@ def circleci_latest_result(
         pipelines: pipelines of the project of `workflow_json`, latest first, each as in the
             result of circleci_branch_pipelines.
         job: the name of a job of the workflow, such as "plume_lib_jdk25".
+        limit: the number of pipelines to search, as for circleci_finished_jobs.
 
     Returns:
         The result, or None if there is none.
     """
-    for pipeline in pipelines:
+    for pipeline, j in circleci_finished_jobs(workflow_json["name"], pipelines, job, limit):
         commit = (pipeline.get("vcs") or {}).get("revision") or ""
         created = pipeline.get("created_at") or ""
-        for j in circleci_pipeline_jobs(pipeline["id"], workflow_json["name"]):
-            if j["name"] != job:
+        if j["status"] == "success":
+            return LatestResult(BranchJobResult("succeeded", commit, created), "")
+        error = ""
+        try:
+            output = circleci_job_output(workflow_json["project_slug"], j["job_number"])
+            examination = examine_log(output.log)
+        except request_util.REQUEST_ERRORS:
+            pass
+        else:
+            if examination.transient is not None:
                 continue
-            if j["status"] == "success":
-                return LatestResult(BranchJobResult("succeeded", commit, created), "")
-            if j["status"] not in CIRCLECI_FAILED or j["status"] == "infrastructure_fail":
-                continue
-            error = ""
-            try:
-                output = circleci_job_output(workflow_json["project_slug"], j["job_number"])
-                examination = examine_log(output.log)
-            except request_util.REQUEST_ERRORS:
-                pass
-            else:
-                if examination.transient is not None:
-                    continue
-                error = examination.not_transient_suffix()
-            outcome = "timed out" if j["status"] == "timedout" else "failed"
-            return LatestResult(BranchJobResult(outcome, commit, created), error)
+            error = examination.not_transient_suffix()
+        outcome = "timed out" if j["status"] == "timedout" else "failed"
+        return LatestResult(BranchJobResult(outcome, commit, created), error)
     return None
 
 
 def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]) -> Iterator[str]:
     """Yield lines that give the latest result of each job of `jobs` in earlier pipelines.
 
-    The earlier pipelines are those that circleci_branch_pipelines returns for the branch of
-    `workflow_json` and that precede the pipeline of `workflow_json`.  The latest result is as
-    circleci_latest_result defines it.  It is not necessarily the job's most recent result,
+    The earlier pipelines are those, among the latest TESTED_BRANCH_SEARCHED_PIPELINES of the
+    branch of `workflow_json`, that precede the pipeline of `workflow_json`.  The latest result
+    is as circleci_latest_result defines it.  It is not necessarily the job's most recent result,
     because this does not read a workflow that was later rerun in the same pipeline.
 
     If CircleCI cannot be read, this raises one of request_util.REQUEST_ERRORS, after
@@ -11266,10 +11464,11 @@ def circleci_earlier_result_lines(workflow_json: dict[str, Any], jobs: list[str]
     branch = (pipeline_json.get("vcs") or {}).get("branch")
     if not branch:
         return
+    pipelines = circleci_branch_pipelines(
+        workflow_json["project_slug"], branch, TESTED_BRANCH_SEARCHED_PIPELINES
+    )
     earlier = [
-        pipeline
-        for pipeline in circleci_branch_pipelines(workflow_json["project_slug"], branch)
-        if pipeline["number"] < workflow_json["pipeline_number"]
+        pipeline for pipeline in pipelines if pipeline["number"] < workflow_json["pipeline_number"]
     ]
     # Maps each result that is a success to the names of the jobs that have it.
     succeeded: dict[BranchJobResult, list[str]] = {}
@@ -12126,11 +12325,12 @@ def gha_branch_job_results(
     """Yield the results of the jobs named `job` in runs of the default branch.
 
     The runs are those that gha_default_branch_runs returns for the workflow of
-    `run_json`:  the ones of `commit`, or if `commit` is None, the latest
-    DEFAULT_BRANCH_RUNS ones.  This omits `run_json` itself and each run that did not test
-    a commit of the default branch of `repo` itself:  a run that did is for an event of
-    GITHUB_EVENTS_BUILDING_HEAD, and its head repository is `repo`.  This also omits a job
-    that failed transiently or that neither succeeded nor failed.  A job that GitHub
+    `run_json`:  the ones of `commit`, or if `commit` is None, the latest ones, until
+    DEFAULT_BRANCH_RUNS of them count.  A run that this does not omit counts unless it was
+    cancelled and this yields no result for it.  This omits `run_json` itself and each run
+    that did not test a commit of the default branch of `repo` itself:  a run that did is for
+    an event of GITHUB_EVENTS_BUILDING_HEAD, and its head repository is `repo`.  This also
+    omits a job that failed transiently or that neither succeeded nor failed.  A job that GitHub
     cancelled because it ran longer than its time limit failed; this omits every other
     cancelled job, including one whose annotations cannot be read.  This reads a run only
     when the caller reaches it.
@@ -12149,8 +12349,11 @@ def gha_branch_job_results(
         The results, latest first.  The outcome is "failed" if the log of the job on the
         default branch cannot be read and the job did not run longer than its time limit.
     """
-    runs = gha_default_branch_runs(repo, run_json["workflow_id"])
-    for run in runs[:DEFAULT_BRANCH_RUNS] if commit is None else runs:
+    # The number of runs read so far that count toward DEFAULT_BRANCH_RUNS.
+    counted = 0
+    for run in gha_default_branch_runs(repo, run_json["workflow_id"]):
+        if commit is None and counted == DEFAULT_BRANCH_RUNS:
+            return
         if (
             run["id"] == run_json["id"]
             or commit not in {None, run.get("head_sha")}
@@ -12158,12 +12361,17 @@ def gha_branch_job_results(
             or (run.get("head_repository") or {}).get("full_name") != repo
         ):
             continue
+        # A job of a cancelled run can have finished before the cancellation.
+        counts = run.get("conclusion") != GITHUB_CANCELLED
         for j in gha_finished_run_jobs(repo, run["id"]):
             if j["name"] != job:
                 continue
             outcome = gha_compared_outcome(repo, run["id"], j, failure)
             if outcome is not None:
+                counts = True
                 yield BranchJobResult(outcome, run.get("head_sha", ""), run.get("created_at", ""))
+        if counts:
+            counted += 1
 
 
 def gha_compared_outcome(
@@ -13057,6 +13265,7 @@ def main() -> int:
             if not rerunner.url_rerun_failed(arg):
                 rerunner.pr_rerun_failed(arg)
             rerunner.rerun_deferred()
+        rerunner.print_shared_error_messages()
     finally:
         rerunner.prefetcher.close()
     if args.failed_steps_file is not None:
