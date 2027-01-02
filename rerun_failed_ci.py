@@ -502,10 +502,11 @@ shallow.  This command likewise omits the suffix for an Azure Pipelines build of
 request, which also builds a merge commit, unless the clone holds that commit.  This
 command also omits the suffix if no file of the built commit's tree has the name; if the
 error names its file by a bare name that more than one file of the tree has; if the
-error names a file in a submodule, or in another repository that a GitHub Actions job
-cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if the job's log shows
-that the job cloned another repository into an absolute directory that contains the
-file, as "/tmp/plume-util" contains "/tmp/plume-util/src/A.java"; if the file has fewer
+error names a file in a submodule, or in another repository that a GitHub Actions or
+Azure Pipelines job cloned beside its own, as in "/__w/REPO/OTHER-REPO/src/A.java"; if
+the job's log shows that the job cloned another repository into an absolute directory
+that contains the file, as "/tmp/plume-util" contains "/tmp/plume-util/src/A.java" and
+as "/__w/REPO/REPO/jdk" contains "jdk/src/A.java"; if the file has fewer
 lines than the line number; or if the clone is shallow and its history ends before the
 commit that last changed the line, so that git cannot name that commit.
 
@@ -1466,14 +1467,16 @@ CI_WORKSPACE_RE = re.compile(
     r"|/?[A-Za-z]:[\\/]Users[\\/][^\\/\s:]+[\\/]project[\\/]"
     r")"
 )
-# Matches the start of the name of a file in another repository that a GitHub Actions job
-# cloned beside its own, in a name in which "/" separates directories, such as
-# "/__w/REPO/OTHER-REPO/" or "D:/a/REPO/OTHER-REPO/".  CI_WORKSPACE_RE matches the
-# directory of the job's own repository, such as "/__w/REPO/REPO/".
+# Matches the start of the name of a file in another repository that a GitHub Actions or
+# Azure Pipelines job cloned beside its own, in a name in which "/" separates directories,
+# such as "/__w/REPO/OTHER-REPO/", "D:/a/REPO/OTHER-REPO/", or
+# "/home/vsts/work/1/OTHER-REPO/".  CI_WORKSPACE_RE matches the directory of the job's own
+# repository, such as "/__w/REPO/REPO/" or "/home/vsts/work/1/s/".
 SIBLING_CLONE_RE = re.compile(
     r"(?:/home/runner/work|/Users/runner/work|/__w|/(?:[^\s:]*/)?_work"
     r"|/?[A-Za-z]:/(?:a|(?:[^\s:]*/)?_work))"
     r"/(?P<repo>[^/]+)/(?!(?P=repo)/)[^/]+/"
+    r"|/home/vsts/work/\d+/(?!s/)[^/]+/"
 )
 # Matches the start of the line number that follows the name of the source file in a
 # compiler's diagnostic, as in ":12" of "src/A.java:12: error: ...", ":3" of "e:
@@ -4386,6 +4389,33 @@ def compiler_error_match(line: str) -> re.Match[str] | None:
     return next((m for regex in COMPILER_ERROR_RES if (m := regex.match(line))), None)
 
 
+def without_workspace(file: str) -> str:
+    r"""Return `file` without the prefix that CI_WORKSPACE_RE matches.
+
+    If `file` is absolute, then this function first resolves each ".." component, because
+    one can lead out of the workspace, as "/__w/1/s/../jdk/src/A.java" names a file in the
+    directory "/__w/1/jdk", or into it, as "/__w/1/jdk/../s/src/A.java" names a file in the
+    workspace "/__w/1/s".
+
+    Args:
+        file: the name of a file, such as "/__w/REPO/REPO/src/A.java",
+            "file:///__w/REPO/REPO/src/A.kt", or "D:\a\REPO\REPO\src\A.java".
+
+    Returns:
+        The name relative to the workspace, such as "src/A.java", if the file is in the
+        workspace.  Otherwise, the name with each ".." component resolved and with "/"
+        between directories, such as "/__w/1/jdk/src/A.java", if `file` is absolute and has
+        a ".." component.  Otherwise, `file` itself.
+    """
+    # normpath would replace the "//" of "file://" by "/".
+    scheme = "file://" if file.startswith("file://") else ""
+    name = file.removeprefix(scheme).replace("\\", "/")
+    if ".." in name.split("/") and (name.startswith("/") or WINDOWS_DRIVE_RE.match(name)):
+        file = scheme + posixpath.normpath(name)
+    match = CI_WORKSPACE_RE.match(file)
+    return file[match.end() :] if match else file
+
+
 def compiler_error(line: str) -> str:
     """Return `line`, in which a compiler reports a diagnostic, in the form that a report shows.
 
@@ -4395,18 +4425,17 @@ def compiler_error(line: str) -> str:
 
     Returns:
         The line without leading whitespace, without the "##[error]" or "##[warning]"
-        with which GitHub Actions shows an annotation, without the prefix of the source
-        file's name that CI_WORKSPACE_RE matches, and truncated to 200 characters, as in
+        with which GitHub Actions shows an annotation, with the source file's name as
+        without_workspace returns it, and truncated to 200 characters, as in
         "src/A.java:12: error: cannot find symbol" for
         "##[error]/home/runner/work/REPO/REPO/src/A.java:12: error: cannot find symbol".
     """
     match = next(
         m for regex in [*COMPILER_ERROR_RES, COMPILER_WARNING_RE] if (m := regex.match(line))
     )
-    start = match.start("file")
-    workspace = CI_WORKSPACE_RE.match(line, start)
-    rest = line[workspace.end() :] if workspace else line[start:]
-    return (line[match.start("diagnostic") : start] + rest)[:200]
+    before = line[match.start("diagnostic") : match.start("file")]
+    after = line[match.end("file") :]
+    return (before + without_workspace(match["file"]) + after)[:200]
 
 
 def compiler_error_message(line: str) -> str | None:
@@ -5179,27 +5208,30 @@ def clone_containing(log: str, file: str) -> ClonedRepository | None:
 
     Only a clone whose directory is absolute, such as "/tmp/plume-util", can hold `file`,
     because the log does not reliably show the directory against which a relative
-    directory, such as "../jdk", is resolved.
+    directory, such as "../jdk", is resolved.  A clone into the job's workspace, such as
+    "/__w/REPO/REPO", does not hold `file`, because that clone is the job's own repository.
 
     Args:
         log: a log of a CI job, such as its whole log.
         file: the name of a file, such as
             "/tmp/plume-util/src/main/java/org/plumelib/util/MostlySingletonSet.java" in
-            a compiler's diagnostic.  This function ignores a leading "file://".
+            a compiler's diagnostic.  This function takes a relative name, such as
+            "jdk/src/A.java", to be relative to the job's workspace, as the names that
+            without_workspace returns are.  This function ignores a leading "file://".
 
     Returns:
         The repository that the last clone into a directory that contains `file` holds,
-        as `clones` returns it; or None if `file` is not absolute or if no
-        clone's absolute directory contains it.
+        as `clones` returns it, or None if no clone's absolute directory, other than the
+        workspace, contains `file`.
     """
-    name = file.removeprefix("file://")
-    if not name.startswith("/"):
-        return None
-    name = posixpath.normpath(name)
+    name = posixpath.normpath(without_workspace(file).removeprefix("file://"))
     result = None
     for clone in clones(log):
-        directory = clone.directory
-        if posixpath.isabs(directory) and name.startswith(directory.rstrip("/") + "/"):
+        if not posixpath.isabs(clone.directory):
+            continue
+        # This is "" if the clone is into the workspace.
+        directory = without_workspace(clone.directory.rstrip("/") + "/")
+        if directory and name.startswith(directory):
             result = clone.repository
     return result
 
@@ -5345,18 +5377,20 @@ def tree_path(file: str, commit: str) -> str | None:
         file name that more than one file of the tree has, or that any file of a tree
         with a submodule has; if, before that candidate, a candidate names a file in a
         submodule of the tree, as "lib/src/A.java" does if "lib" is a submodule; if
-        `file` names a file in another repository that a GitHub Actions job cloned
-        beside its own, as SIBLING_CLONE_RE determines; or if the current directory is
-        not in a git repository that holds `commit`.
+        `file` names a file in another repository that a GitHub Actions or Azure Pipelines
+        job cloned beside its own, as SIBLING_CLONE_RE determines; or if the current
+        directory is not in a git repository that holds `commit`.
     """
-    name = file.removeprefix("file://").replace("\\", "/")
+    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
+    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
+    # SIBLING_CLONE_RE requires a resolved name, because a ".." can lead into or out of
+    # another repository, as "/__w/1/jdk/../s/src/A.java" names a file in "/__w/1/s".
+    name = posixpath.normpath(file.removeprefix("file://").replace("\\", "/"))
     if SIBLING_CLONE_RE.match(name):
         return None
     if drive := WINDOWS_DRIVE_RE.match(name):
         name = name[drive.end() :]
-    # normpath resolves each ".." that follows a directory, as in "mod/build/../src/A.java",
-    # which names "mod/src/A.java".  A ".." remains only at the start of a relative name.
-    parts = [part for part in posixpath.normpath(name).split("/") if part not in {"", "."}]
+    parts = [part for part in name.split("/") if part not in {"", "."}]
     # True if `name` itself is a candidate:  a relative name without a leading ".."
     # component.  A name with a leading ".." component, as "../src/A.java" from a compiler
     # that runs in a subdirectory, names a file relative to an unknown directory, as an

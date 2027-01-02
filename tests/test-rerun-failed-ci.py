@@ -13,6 +13,7 @@ import http.server
 import io
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -6757,6 +6758,51 @@ class ExamineLogTest(unittest.TestCase):
                 "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
                 "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
             ),
+            # A ".." component that leads out of the workspace is resolved, so that the
+            # name keeps its directory.
+            (
+                "/__w/1/s/../jdk/src/A.java:12: error: cannot find symbol",
+                "/__w/1/jdk/src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "/home/runner/work/repo/repo/mod/../../jdk/src/A.java:12: error: x",
+                "/home/runner/work/repo/jdk/src/A.java:12: error: x",
+            ),
+            (
+                "e: file:///home/runner/work/repo/repo/../jdk/src/A.kt:3:5 Unresolved reference: f",
+                "e: file:///home/runner/work/repo/jdk/src/A.kt:3:5 Unresolved reference: f",
+            ),
+            (
+                "D:\\a\\repo\\repo\\..\\jdk\\src\\A.java:12: error: x",
+                "D:/a/repo/jdk/src/A.java:12: error: x",
+            ),
+            # A ".." component that does not lead out of the workspace.
+            (
+                "/__w/1/s/mod/../src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "/__w/1/s/../s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            # A ".." component that leads from another directory into the workspace.
+            (
+                "/home/vsts/work/1/jdk/../s/src/A.java:12: error: cannot find symbol",
+                "src/A.java:12: error: cannot find symbol",
+            ),
+            (
+                "e: file:///__w/repo/jdk/../repo/src/A.kt:3:5 Unresolved reference: f",
+                "e: src/A.kt:3:5 Unresolved reference: f",
+            ),
+            (
+                "D:\\a\\repo\\jdk\\..\\repo\\src\\A.java:12: error: x",
+                "src/A.java:12: error: x",
+            ),
+            # A ".." component in a relative name is not resolved.
+            (
+                "mod/../src/A.java:12: error: cannot find symbol",
+                "mod/../src/A.java:12: error: cannot find symbol",
+            ),
             # CircleCI, in its own image, in Docker images whose users are root and gradle,
             # on macOS, and on Windows.
             (
@@ -8900,11 +8946,19 @@ class ErrorLineLastChangeTest(unittest.TestCase):
             "/__w/repo/other/src/A.java:2: error: x",
             "/home/runner/work/repo/other/src/A.java:2: error: x",
             "D:\\a\\repo\\other\\src\\A.java:2: error: x",
+            "/__w/repo/repo/../other/src/A.java:2: error: x",
         ]:
             with self.subTest(error=error):
                 self.assertIsNone(self.last_change(error))
         # The job's own repository, if compiler_error has not removed its directory.
-        self.assertEqual(self.last_change("/__w/repo/repo/src/A.java:2: error: x"), expected)
+        for error in [
+            "/__w/repo/repo/src/A.java:2: error: x",
+            "/__w/repo/other/../repo/src/A.java:2: error: x",
+            "/home/vsts/work/1/other/../s/src/A.java:2: error: x",
+            "D:\\a\\repo\\other\\..\\repo\\src\\A.java:2: error: x",
+        ]:
+            with self.subTest(error=error):
+                self.assertEqual(self.last_change(error), expected)
         # A commit whose tree has a submodule "lib", whose commit the repository holds,
         # and a submodule "absent", whose commit the repository does not hold.
         directory = str(self.repo.directory)
@@ -9198,6 +9252,40 @@ class LastChangeRerunTest(RerunTestCase):
                     " cloned\n",
                     output,
                 )
+
+    def test_error_in_clone_near_workspace(self) -> None:
+        """An error in a clone within or beside the workspace names no commit."""
+        s = self.server
+        s.gha_run("completed", "failure", [(101, "a", "failure")])
+        run = s.gh["repos/org/repo/actions/runs/100"]
+        run["head_sha"] = self.repo.built
+        run["event"] = "push"
+        for workspace in [
+            "/__w/1/s",
+            "/home/vsts/work/1/s",
+            "/__w/repo/repo",
+            "/home/runner/work/repo/repo",
+        ]:
+            # The log of the second clone does not show the clone's absolute directory.
+            for directory, clone_directory in [
+                (f"{workspace}/jdk", f"{workspace}/jdk"),
+                (f"{workspace}/../jdk", "../jdk"),
+                (f"{workspace}/../jdk", f"{workspace}/../jdk"),
+            ]:
+                with self.subTest(directory=directory, clone_directory=clone_directory):
+                    s.gh["repos/org/repo/actions/jobs/101/logs"] = (
+                        f"+ git clone https://github.com/typetools/jdk.git {clone_directory}"
+                    )
+                    # This repository contains src/A.java.
+                    s.gha_job(101, f"{directory}/src/A.java:2: error: cannot find symbol")
+                    output = self.assert_reruns([], "https://github.com/org/repo/actions/runs/100")
+                    self.assertIn("src/A.java:2: error: cannot find symbol\n", output)
+                    self.assertNotIn(" line 2", output)
+                    message = "error is in a file of typetools/jdk, which the job cloned"
+                    if clone_directory.startswith("/"):
+                        self.assertIn(message, output)
+                    else:
+                        self.assertNotIn(message, output)
 
 
 ###########################################################################
@@ -11922,6 +12010,34 @@ class ClonedRepositoriesTest(unittest.TestCase):
             ),
             rerun_failed_ci.ClonedRepository("mernst/plume-util", "master", None),
         )
+
+    def test_clone_containing_workspace(self) -> None:
+        """A file is in a clone within the workspace, but not in a clone that is the workspace."""
+        jdk = rerun_failed_ci.ClonedRepository("typetools/jdk", None, None)
+        for workspace in [
+            "/__w/1/s",
+            "/home/vsts/work/1/s",
+            "/__w/repo/repo",
+            "/home/runner/work/repo/repo",
+            "/root/project",
+        ]:
+            parent, name = posixpath.split(workspace)
+            log = (
+                f"+ git clone https://github.com/org/repo.git {workspace}\n"
+                f"+ git clone https://github.com/typetools/jdk.git {workspace}/jdk"
+            )
+            for file, expected in [
+                # The names that compiler_error yields, without the workspace.
+                ("jdk/src/A.java", jdk),
+                ("src/A.java", None),
+                ("jdk-2/src/A.java", None),
+                ("../jdk/src/A.java", None),
+                (f"{workspace}/jdk/src/A.java", jdk),
+                (f"{parent}/x/../{name}/jdk/A.java", jdk),
+                (f"{workspace}/src/A.java", None),
+            ]:
+                with self.subTest(workspace=workspace, file=file):
+                    self.assertEqual(rerun_failed_ci.clone_containing(log, file), expected)
 
 
 class ClonedRerunTest(RerunTestCase):
