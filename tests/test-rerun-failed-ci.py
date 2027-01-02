@@ -82,6 +82,36 @@ RESOLUTION_FAILED = (
     "Execution failed for task ':compileJava'.\n"
     "> Could not resolve all files for configuration ':compileClasspath'."
 )
+
+
+def rejected_dependency_log(
+    dependency: str, *, required: int = 21, target: int = 17, task: str = ":compileJava"
+) -> str:
+    """Return the output of a build in which Gradle rejected a dependency.
+
+    Args:
+        dependency: a dependency, such as "org.example:a:1.0".
+        required: the Java version that the dependency requires.
+        target: the Java version that the build targets.
+        task: the task that failed.
+
+    Returns:
+        The output.
+    """
+    return (
+        "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+        f"Execution failed for task '{task}'.\n"
+        "> Could not resolve all files for configuration ':compileClasspath'.\n"
+        "   > Could not resolve org.example:a.\n"
+        "     Required by:\n"
+        "         project ':'\n"
+        "      > Dependency resolution is looking for a library compatible with JVM runtime"
+        f" version {target}, but '{dependency}' is only compatible with JVM runtime version"
+        f" {required} or newer.\n\n"
+        "* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+    )
+
+
 # Gradle's report that it did not find the artifact at OPTIONS_POM.
 OPTIONS_NOT_FOUND = (
     f"{RESOLUTION_FAILED}\n"
@@ -5895,6 +5925,37 @@ class ExamineLogTest(unittest.TestCase):
                     expected and f"Gradle did not find {expected}",
                 )
 
+    def test_rejected_dependencies(self) -> None:
+        """examine_log names each dependency that requires a newer Java than the build targets."""
+        a = rejected_dependency_log("org.example:a:1.0-SNAPSHOT:20261229.201611-2")
+        a_rejected = rerun_failed_ci.RejectedDependency(
+            "org.example:a:1.0-SNAPSHOT:20261229.201611-2", required="21", target="17"
+        )
+        b = rejected_dependency_log("org.example:b:2.0", required=25, target=21)
+        b_rejected = rerun_failed_ci.RejectedDependency(
+            "org.example:b:2.0", required="25", target="21"
+        )
+        success = "BUILD SUCCESSFUL in 27s\n"
+        for log, expected in [
+            (a, (a_rejected,)),
+            (a + b, (a_rejected, b_rejected)),
+            # Several tasks use the same dependency.
+            (a + a, (a_rejected,)),
+            # A script ran Gradle again after the build failed, as to build another project.
+            (a + success, (a_rejected,)),
+            # A program other than Gradle printed the line.
+            (next(line for line in a.splitlines() if "is only compatible" in line), ()),
+            (success, ()),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).rejected_dependencies, expected)
+        self.assertIn(
+            "; Gradle rejected org.example:a:1.0-SNAPSHOT:20261229.201611-2 (requires Java 21, but"
+            " the build targets Java 17), org.example:b:2.0 (requires Java 25, but the build"
+            " targets Java 21)",
+            rerun_failed_ci.examine_log(a + b).not_transient_suffix(),
+        )
+
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
         compiler_error = (
@@ -11286,6 +11347,256 @@ class SameFailureTest(RerunTestCase):
             " workflow run CI\n",
             output,
         )
+
+    def test_same_rejected_dependency(self) -> None:
+        """Jobs for which Gradle rejected the same dependency failed the same way.
+
+        Gradle reports the failure of a different task in each job.
+        """
+        rejected = (
+            "Gradle rejected org.example:a:1.0 (requires Java 21, but the build targets Java 17)"
+        )
+        shared = "In 2 jobs, Gradle rejected org.example:a:1.0, which requires Java 21\n"
+        self.serve(
+            rejected_dependency_log("org.example:a:1.0", task=":x:compileJava"),
+            rejected_dependency_log("org.example:a:1.0", task=":y:compileJava"),
+        )
+        output = self.assert_reruns([], "5")
+        self.assertIn(
+            f"  job21: not transient; {rejected}; Gradle task :y:compileJava failed: Could not"
+            " resolve all files for configuration ':compileClasspath'.; same failure as job21"
+            " in GitHub Actions workflow run CI\n",
+            output,
+        )
+        self.assertTrue(output.endswith(shared), output)
+        self.serve(
+            rejected_dependency_log("org.example:a:1.0"),
+            rejected_dependency_log("org.example:b:1.0"),
+        )
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertNotIn("In 2 jobs", output)
+
+    def test_same_rejected_dependencies_except_order_and_timestamp(self) -> None:
+        """The order of rejected dependencies and a snapshot's timestamp do not matter."""
+        a = "org.example:a:1.0-SNAPSHOT"
+        b = "org.example:b:1.0"
+        self.serve(
+            rejected_dependency_log(f"{a}:20261229.201611-2", task=":x:compileJava")
+            + rejected_dependency_log(b, task=":y:compileJava"),
+            rejected_dependency_log(b, task=":y:compileJava")
+            + rejected_dependency_log(f"{a}:20261230.201611-3", task=":x:compileJava"),
+        )
+        output = self.assert_reruns([], "5")
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
+        self.assertTrue(
+            output.endswith(
+                f"In 2 jobs, Gradle rejected {a}, which requires Java 21\n"
+                f"In 2 jobs, Gradle rejected {b}, which requires Java 21\n"
+            ),
+            output,
+        )
+
+    def test_rejected_dependencies_beyond_truncation(self) -> None:
+        """Jobs whose rejected dependencies differ only after the truncation differ."""
+        logs = [rejected_dependency_log(f"org.example.group:artifact{i}:1.0") for i in range(6)]
+        self.serve("".join(logs), "".join(logs[:5]))
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertIn("In 2 jobs, Gradle rejected org.example.group:artifact4:1.0, which", output)
+        self.assertNotIn("artifact5", output)
+
+    def test_shared_rejected_dependency_other_target(self) -> None:
+        """A dependency is shared by jobs whose builds target different Java versions."""
+        self.serve(
+            # Two projects of one build target different Java versions.
+            rejected_dependency_log("org.example:a:1.0", target=11)
+            + rejected_dependency_log("org.example:a:1.0", target=17),
+            rejected_dependency_log("org.example:a:1.0", target=17),
+        )
+        output = self.assert_reruns([], "5")
+        self.assertNotIn("same failure", output)
+        self.assertTrue(
+            output.endswith(
+                "In 2 jobs, Gradle rejected org.example:a:1.0, which requires Java 21\n"
+            ),
+            output,
+        )
+
+    def test_compared_outcome_snapshot_timestamp(self) -> None:
+        """Jobs that rejected different builds of one snapshot failed the same way."""
+        first, second = (
+            rejected_dependency_log(f"org.example:a:1.0-SNAPSHOT:{timestamp}")
+            for timestamp in ("20261229.201611-2", "20261230.201611-3")
+        )
+        failure = rerun_failed_ci.ReportedFailure.from_examination(
+            "", False, rerun_failed_ci.examine_log(first)
+        )
+        self.assertEqual(failure.compared_outcome(second), rerun_failed_ci.FAILED_THE_SAME_WAY)
+
+    def test_rejected_dependency_and_other_failure(self) -> None:
+        """Jobs that share a rejection differ if Gradle's last report gives another cause."""
+
+        def cause(status: str) -> str:
+            """Return the lines in which Gradle reports that a download failed.
+
+            Args:
+                status: the HTTP status of the download, such as "401".
+
+            Returns:
+                The lines.
+            """
+            return (
+                "   > Could not resolve org.example:b:1.0.\n"
+                "      > Could not GET 'https://example.org/b.pom'. Received status code"
+                f" {status} from server\n"
+            )
+
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        x, y = (
+            rejected_dependency_log("org.example:a:1.0", task=f":{project}:compileJava")
+            for project in ("x", "y")
+        )
+        # Each replaces the cause, or adds a cause, in the report of a failure.
+        end = "\n* Try:"
+        unauthorized, forbidden = (
+            rejection + log.partition("   > ")[0] + cause(status) + end + log.partition(end)[2]
+            for log, status in ((x, "401"), (y, "403"))
+        )
+        mixed_x, mixed_y = (log.replace(f"\n{end}", f"\n{cause('401')}{end}") for log in (x, y))
+        identical_x, identical_y = (
+            log.replace(
+                f"\n{end}", f"\n   > There is 1 more failure with an identical cause.\n{end}"
+            )
+            for log in (x, y)
+        )
+        same = rerun_failed_ci.FAILED_THE_SAME_WAY
+        possibly_same = "failed, possibly in the same way"
+        different = "failed in a different way"
+        for first, second, expected in [
+            (x, y, same),
+            (identical_x, identical_y, same),
+            (unauthorized, unauthorized, possibly_same),
+            (unauthorized, forbidden, different),
+            (mixed_x, mixed_y, different),
+        ]:
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_and_hidden_failure(self) -> None:
+        """Jobs that share a rejection differ if one has a failure that its line does not name."""
+        typecheck_failure = (
+            "* What went wrong:\nExecution failed for task ':typecheck'.\n"
+            "> Process 'command 'make'' finished with non-zero exit value 2\n\n"
+            "* Try:\n> Run with --scan.\n"
+        )
+        x, y = (
+            rejected_dependency_log("org.example:a:1.0", task=f":{project}:compileJava")
+            for project in ("x", "y")
+        )
+        end = "\nBUILD FAILED in 5s\n"
+        # With `--continue`, one report describes several failures.
+        several = y.replace(end, f"\n{typecheck_failure}{end}")
+        # A script ran Gradle again after a build failed.
+        earlier = f"FAILURE: Build failed with an exception.\n\n{typecheck_failure}{end}{y}"
+        several_rejections = y.replace(end, f"\n{x.partition('exception.')[2]}")
+        for second, expected in [
+            (several, "failed in a different way"),
+            (earlier, "failed in a different way"),
+            (several_rejections, rerun_failed_ci.FAILED_THE_SAME_WAY),
+        ]:
+            with self.subTest(second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(x)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_and_indistinguishable_failures(self) -> None:
+        """A rejection is not a specific cause if Gradle also reports another failure.
+
+        The other failures of the two jobs differ, but the jobs' lines do not show that.
+        """
+
+        def other_failure(task: str, cause: str) -> str:
+            """Return Gradle's description of a failure that is not a rejection.
+
+            Args:
+                task: the task that failed, such as ":typecheck".
+                cause: the cause that Gradle gives for the failure.
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n> {cause}\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        end = "\nBUILD FAILED in 5s\n"
+        make_failed = "Process 'command 'make'' finished with non-zero exit value 2"
+        # With `--continue`, one report describes several failures, and the job's line names
+        # only the first one.
+        continued = [
+            rejection.replace(end, f"\n{other_failure(task, cause)}{end}")
+            for task, cause in [
+                (":typecheck", make_failed),
+                (":deploy", "Deployment key is invalid"),
+            ]
+        ]
+        # A script ran Gradle again after a build failed, and Gradle does not say why `make`
+        # failed.
+        later_build = [
+            f"{rejection}{message}\nFAILURE: Build failed with an exception.\n\n"
+            f"{other_failure(':typecheck', make_failed)}{end}"
+            for message in ("foo: first problem", "bar: second problem")
+        ]
+        for first, second in (continued, later_build):
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(
+                    failure.compared_outcome(second), "failed, possibly in the same way"
+                )
+
+    def test_rejected_dependency_before_success(self) -> None:
+        """A rejection is the cause of the failure even if a later build succeeded.
+
+        The job builds two projects.  Gradle rejects a dependency of the first project, then
+        the build of the second project succeeds, and then the job's script fails.
+        """
+        log = (
+            f"{rejected_dependency_log('org.example:a:1.0')}"
+            "BUILD SUCCESSFUL in 27s\nFailing packages: first\n"
+        )
+        failure = rerun_failed_ci.ReportedFailure.from_examination(
+            "", False, rerun_failed_ci.examine_log(log)
+        )
+        self.assertEqual(failure.compared_outcome(log), rerun_failed_ci.FAILED_THE_SAME_WAY)
+        self.serve(log, log)
+        output = self.assert_reruns([], "5")
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
+
+    def test_rejected_dependency_counts_distinct_jobs(self) -> None:
+        """A job that several URLs name counts once, but each job of the same name counts."""
+        log = rejected_dependency_log("org.example:a:1.0")
+        run = "https://github.com/org/repo/actions/runs/100"
+        self.serve(log, log)
+        for urls in [[f"{run}/job/101", f"{run}/job/101"], [f"{run}/job/101", run]]:
+            with self.subTest(urls=urls):
+                output = self.assert_reruns([], *urls)
+                self.assertEqual(output.count("  job21: not transient; "), 2, output)
+                self.assertNotIn("jobs, Gradle rejected", output)
+        self.server.gha_run(
+            "completed", "failure", [(101, "job21", "failure"), (102, "job21", "failure")]
+        )
+        self.server.gha_job(102, log)
+        output = self.assert_reruns([], f"{run}/job/101", run)
+        self.assertIn("In 2 jobs, Gradle rejected org.example:a:1.0, which", output)
 
     SHARED = "These jobs report the same error message, possibly for the same reason: "
     """The start of the line that names the jobs whose errors have the same message."""
