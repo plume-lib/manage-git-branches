@@ -8739,6 +8739,14 @@ class ErrorLineLastChangeTest(unittest.TestCase):
                 )
                 # The top-level directory has no A.java.  The crash is not in src/A.java.
                 self.assertIsNone(self.file_last_change(f"{workspace}A.java"))
+                # This repository contains src/A.java, but the crash is in a file that the
+                # commit lacks:  a file of a clone within the workspace, or a generated file.
+                for directory in ["jdk", f"build{separator}generated"]:
+                    self.assertIsNone(
+                        self.file_last_change(
+                            f"{workspace}{directory}{separator}src{separator}A.java"
+                        )
+                    )
 
     def test_crash_beside_workspace(self) -> None:
         """A crash in a file that a ".." component puts outside the workspace has no commit."""

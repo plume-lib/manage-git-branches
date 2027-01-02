@@ -478,9 +478,10 @@ reader whether the
 pull request's own commits caused the error, or another commit did, such as one that
 the pull request's branch merged from another branch.  If the error names its file by a
 relative name, without a ".." component, of a file in the built commit's tree, that is
-the file.  This command treats an absolute name in the directory into which the CI
-service checks out the repository, such as "/home/runner/work/REPO/REPO/src/A.java", as
-the relative name "src/A.java".  Otherwise, the file is the one in the tree whose
+the file.  If a crash names its file by an absolute name in the directory into which the
+CI service checks out the repository, such as "/home/runner/work/REPO/REPO/src/A.java",
+then the file is "src/A.java", and if the tree holds no such file, then the job's line
+names no commit.  Otherwise, the file is the one in the tree whose
 name is the longest suffix of the error's name that starts after a "/", after the last
 ".." component if any, and that has at least two components (a directory and a file),
 as "src/A.java" for "/checkout/src/A.java", a name that CI_WORKSPACE_RE does not
@@ -5623,15 +5624,19 @@ def tree_path(file: str, commit: str) -> str | None:
     This function first replaces `file` by the name that without_workspace returns, as
     "/home/runner/work/REPO/REPO/src/A.java" becomes "src/A.java".  Then it resolves
     each ".." component that follows a directory, as "mod/build/../src/A.java" becomes
-    "mod/src/A.java".  The candidates are, in order:  the resolved name itself, if it is a
+    "mod/src/A.java".  If `file` is an absolute name in the CI service's workspace, then the
+    only candidate is the resolved name, because `file` gives the file's exact location.
+    For example, "/home/runner/work/REPO/REPO/jdk/src/A.java", in a clone within the
+    workspace, is not "src/A.java".  Otherwise, the candidates are, in order:  the
+    resolved name itself, if it is a
     relative name without a leading ".." component; then each suffix of the resolved name
     that starts after a "/", after the leading ".." components if any, and that has at
     least two components (a directory and a file), longest first, as
     "checkout/lib/src/A.java", "lib/src/A.java", and "src/A.java" for
     "/checkout/lib/src/A.java", and "src/A.java" for "../src/A.java".  A compiler can
     name a file by an absolute name whose prefix CI_WORKSPACE_RE does not match, as in a
-    container whose working directory is the repository.  If `file`, before this function
-    replaces it, is a bare file name, such as "A.java", and the top-level
+    container whose working directory is the repository.  If `file` is a bare file name,
+    such as "A.java", and the top-level
     directory of the tree holds no file of that name, then the candidate is the one file
     of the tree, in any directory, that has that name, as "src/A.java" is if no other
     file is named "A.java".  A test harness can name a file by its bare name, as the
@@ -5674,10 +5679,14 @@ def tree_path(file: str, commit: str) -> str | None:
     name_is_candidate = not name.startswith("/") and ".." not in parts
     while parts and parts[0] == "..":
         parts = parts[1:]
+    # True if `file` is an absolute name in the workspace.  without_workspace can also change
+    # a name that is not in the workspace, by resolving ".."; that name remains absolute.
+    in_workspace = name_is_candidate and workspace_name != file
     candidates = ["/".join(parts)] if name_is_candidate and parts else []
-    candidates += [
-        "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
-    ]
+    if not in_workspace:
+        candidates += [
+            "/".join(parts[i:]) for i in range(1 if name_is_candidate else 0, len(parts) - 1)
+        ]
     if not candidates:
         return None
     # Each candidate, preceded by each of its directories, as "src" and then "src/A.java".
@@ -5714,8 +5723,7 @@ def tree_path(file: str, commit: str) -> str | None:
             return None
         if kinds.get(candidate) == "blob":
             return candidate
-    # A name in the CI service's workspace is not bare:  it gives the file's directory.
-    if name_is_candidate and len(parts) == 1 and workspace_name == file:
+    if name_is_candidate and len(parts) == 1 and not in_workspace:
         return unique_tree_path(parts[0], commit)
     return None
 
