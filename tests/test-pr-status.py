@@ -2220,8 +2220,11 @@ class ChangeReportTest(unittest.TestCase):
 
         no_documents = [] if "--check" in options else ["--no-documents"]
 
-        def report_changes(_models, old, new):
-            return [f"unblocked: {old['repo']['unblocked']} -> {new['repo']['unblocked']}"]
+        def report_changes(_models, old, new, *, show_landed):
+            return [
+                f"unblocked: {old['repo']['unblocked']} -> {new['repo']['unblocked']}",
+                f"show_landed: {show_landed}",
+            ]
 
         with (
             mock.patch.object(sys, "argv", ["pr-status", "-C", d, *no_documents, *options]),
@@ -2256,6 +2259,15 @@ class ChangeReportTest(unittest.TestCase):
         self.assertEqual(snapshot["facts"], self.NEW_FACTS)
         self.assertEqual(snapshot["facts_time"], snapshot["time"])
         self.assertNotEqual(snapshot["time"], "t1")
+
+    def test_show_landed(self):
+        """The report includes the landed PRs only if --show-landed is given."""
+        for options, expected in [([], False), (["--show-landed"], True)]:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as d:
+                old = {"time": "t1", "facts_time": "t0", "facts": self.OLD_FACTS}
+                (Path(d) / pr_status_config.SNAPSHOT).write_text(json.dumps(old))
+                output, _ = self.run_main(d, *options)
+                self.assertIn(f"show_landed: {expected}", output)
 
     def test_no_change_report(self):
         """A run with --no-change-report keeps the facts, for the next run to report."""
@@ -2352,12 +2364,33 @@ class ReportChangesTest(unittest.TestCase):
         }
         # #4 conflicts in as many files as before, and #6 is no longer open.
         self.assertEqual(
-            pr_status.report_changes([model], old, new),
+            pr_status.report_changes([model], old, new, show_landed=False),
             [
                 "master conflicts: #1: 2 -> 3 files",
                 "master conflicts: #2: 0 -> 1 files",
                 "master conflicts: #5: 2 -> 0 files",
             ],
+        )
+
+    def test_landed(self):
+        """A landed PR is reported only if show_landed; a closed PR is always reported."""
+        states = {1: "landed", 2: "closed"}
+        repo = types.SimpleNamespace(
+            name="repo",
+            ref=lambda k: f"#{k}",
+            refs=lambda ks: ", ".join(f"#{k}" for k in ks),
+            state_of=states.get,
+        )
+        model = types.SimpleNamespace(repo=repo, open=set())
+        empty = {"prs": {}, "direct": {}, "master_conflicts": {}, "unblocked": []}
+        prs = {"1": {"title": "One"}, "2": {"title": "Two"}}
+        old = {"repo": {**empty, "prs": prs, "unblocked": [1, 2]}}
+        new = {"repo": empty}
+        others = ["closed: #2 Two", "no longer unblocked (gone): #2"]
+        self.assertEqual(pr_status.report_changes([model], old, new, show_landed=False), others)
+        self.assertEqual(
+            pr_status.report_changes([model], old, new, show_landed=True),
+            ["landed: #1 One", *others],
         )
 
 
