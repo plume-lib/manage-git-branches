@@ -112,6 +112,31 @@ def rejected_dependency_log(
     )
 
 
+def rejected_plugin_log(plugin: str, *, required: int = 21, running: int = 17) -> str:
+    """Return the output of a build in which Gradle rejected a plugin.
+
+    Args:
+        plugin: the artifact of a plugin, such as "org.example:plugin:1.0".
+        required: the Java version that the plugin requires.
+        running: the Java version that runs Gradle.
+
+    Returns:
+        The output, in the form that Gradle 9.9.4 prints it.
+    """
+    return (
+        "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+        "A problem occurred configuring root project 'a'.\n"
+        "> Could not resolve all artifacts for configuration 'classpath'.\n"
+        f"   > Could not resolve {plugin}.\n"
+        "     Required by:\n"
+        "         buildscript of root project 'a' >"
+        " org.example.p:org.example.p.gradle.plugin:1.0\n"
+        f"      > Dependency requires at least JVM runtime version {required}. This build uses a"
+        f" Java {running} JVM.\n\n"
+        f"* Try:\n> Run this build using a Java {required} or newer JVM.\n\nBUILD FAILED in 5s\n"
+    )
+
+
 # Gradle's report that it did not find the artifact at OPTIONS_POM.
 OPTIONS_NOT_FOUND = (
     f"{RESOLUTION_FAILED}\n"
@@ -6024,16 +6049,33 @@ class ExamineLogTest(unittest.TestCase):
         """examine_log names each dependency that requires a newer Java than the build targets."""
         a = rejected_dependency_log("org.example:a:1.0-SNAPSHOT:20261229.201611-2")
         a_rejected = rerun_failed_ci.RejectedDependency(
-            "org.example:a:1.0-SNAPSHOT:20261229.201611-2", required="21", target="17"
+            "org.example:a:1.0-SNAPSHOT:20261229.201611-2", "21", "the build targets Java 17"
         )
         b = rejected_dependency_log("org.example:b:2.0", required=25, target=21)
         b_rejected = rerun_failed_ci.RejectedDependency(
-            "org.example:b:2.0", required="25", target="21"
+            "org.example:b:2.0", "25", "the build targets Java 21"
+        )
+        plugin = rejected_plugin_log("org.example:plugin:1.0")
+        plugin_rejected = rerun_failed_ci.RejectedDependency(
+            "org.example:plugin:1.0", "21", "Gradle runs on Java 17"
+        )
+        # One block reports the rejection of 2 plugins.
+        plugins = plugin.replace(
+            "\n\n* Try:",
+            "\n   > Could not resolve org.example:other:3.0.\n     Required by:\n"
+            "         buildscript of root project 'a'\n      > Dependency requires at least JVM"
+            " runtime version 25. This build uses a Java 17 JVM.\n\n* Try:",
+        )
+        other_rejected = rerun_failed_ci.RejectedDependency(
+            "org.example:other:3.0", "25", "Gradle runs on Java 17"
         )
         success = "BUILD SUCCESSFUL in 27s\n"
         for log, expected in [
             (a, (a_rejected,)),
             (a + b, (a_rejected, b_rejected)),
+            (plugin, (plugin_rejected,)),
+            (plugins, (plugin_rejected, other_rejected)),
+            (a + plugin, (a_rejected, plugin_rejected)),
             # Several tasks use the same dependency.
             (a + a, (a_rejected,)),
             # A script ran Gradle again after the build failed, as to build another project.
@@ -6050,6 +6092,65 @@ class ExamineLogTest(unittest.TestCase):
             " targets Java 21)",
             rerun_failed_ci.examine_log(a + b).not_transient_suffix(),
         )
+
+    def test_rejected_dependency_and_transient(self) -> None:
+        """Only a transient failure after Gradle's report of a rejection makes a job transient."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        transient = "curl: (56) Recv failure: Connection reset by peer"
+        # Gradle reports another failure after the rejection, as it does with `--continue`.
+        both = rejection.replace(
+            "BUILD FAILED",
+            f"* What went wrong:\n> {transient}\n\n* Try:\n> Run it.\n\nBUILD FAILED",
+        )
+        # The log ends before Gradle's report does.
+        unfinished = rejection.partition("* Try:")[0]
+        # A script prints the line that reports the rejection, outside Gradle's report.
+        line = next(s for s in rejection.splitlines() if "is only compatible with" in s)
+        for log, expected in [
+            (f"{transient}\n{rejection}", None),
+            (both, None),
+            (f"{transient}\n{unfinished}", None),
+            (f"{rejection}{transient}\n", transient),
+            (f"{rejection}BUILD SUCCESSFUL in 27s\n{transient}\n", transient),
+            (f"{rejection}{transient}\n{rejection}", None),
+            (f"{rejection}{line}\n{transient}\n", transient),
+            (f"{rejection}{transient}\n{line}\n", transient),
+            (f"{transient}\n{rejection}{line}\n", None),
+            (f"{transient}\n", transient),
+            (f"{transient}\n{rejected_plugin_log('org.example:plugin:1.0')}", None),
+        ]:
+            with self.subTest(log=log):
+                self.assertEqual(rerun_failed_ci.examine_log(log).transient, expected)
+
+    def test_rejected_dependency_and_missing_artifact(self) -> None:
+        """A missing artifact that exists now is transient only after a rejection's report."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        gradle = (
+            "FAILURE: Build failed with an exception.\n\n"
+            f"{OPTIONS_NOT_FOUND}\n\n* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+        )
+        maven = f"{CLEAN_PLUGIN_NOT_FOUND}\n"
+        with mock.patch.object(rerun_failed_ci, "serves_file", return_value=True):
+            for missing in (gradle, maven):
+                with self.subTest(missing=missing):
+                    expected = rerun_failed_ci.examine_log(missing).transient
+                    self.assertIsNotNone(expected)
+                    self.assertEqual(
+                        rerun_failed_ci.examine_log(rejection + missing).transient, expected
+                    )
+                    self.assertIsNone(rerun_failed_ci.examine_log(missing + rejection).transient)
+
+    def test_rejected_dependency_and_slow_typechecking(self) -> None:
+        """A slow.typechecking warning is transient only after a rejection's report."""
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        slow = (
+            "src/A.java:1: warning: [slow.typechecking] Type-checking took too long\n"
+            "error: warnings found and -Werror specified\n"
+        )
+        expected = rerun_failed_ci.examine_log(slow).transient
+        self.assertIsNotNone(expected)
+        self.assertEqual(rerun_failed_ci.examine_log(rejection + slow).transient, expected)
+        self.assertIsNone(rerun_failed_ci.examine_log(slow + rejection).transient)
 
     def test_gradle_failure(self) -> None:
         """Gradle's report of why the last run of Gradle failed is summarized."""
@@ -11730,6 +11831,34 @@ class SameFailureTest(RerunTestCase):
             ),
             output,
         )
+
+    def test_same_rejected_plugin(self) -> None:
+        """Jobs for which Gradle rejected the same plugin failed the same way."""
+        log = rejected_plugin_log("org.example:plugin:1.0")
+        self.serve(log, log)
+        output = self.assert_reruns([], "5")
+        self.assertIn(
+            "  job21: not transient; Gradle rejected org.example:plugin:1.0 (requires Java 21, but"
+            " Gradle runs on Java 17); ",
+            output,
+        )
+        self.assertIn("; same failure as job21 in GitHub Actions workflow run CI\n", output)
+        self.assertTrue(
+            output.endswith(
+                "In 2 jobs, Gradle rejected org.example:plugin:1.0, which requires Java 21\n"
+            ),
+            output,
+        )
+
+    def test_rejected_dependency_not_rerun(self) -> None:
+        """A job is not rerun if its log shows a transient failure before a rejection."""
+        log = "curl: (56) Recv failure: Connection reset by peer\n" + rejected_dependency_log(
+            "org.example:a:1.0"
+        )
+        self.serve(log, log)
+        output = self.assert_reruns([], "5")
+        self.assertIn("  job21: not transient; Gradle rejected org.example:a:1.0 ", output)
+        self.assertIn("In 2 jobs, Gradle rejected org.example:a:1.0, which", output)
 
     def test_rejected_dependencies_beyond_truncation(self) -> None:
         """Jobs whose rejected dependencies differ only after the truncation differ."""
