@@ -11714,10 +11714,203 @@ class SameFailureTest(RerunTestCase):
                 )
                 self.assertEqual(failure.compared_outcome(second), expected)
 
+    def test_unresolved_dependency_and_other_failures(self) -> None:
+        """Jobs in which Gradle did not resolve a dependency differ if their other failures do."""
+
+        def process_failure(task: str, status: int = 2) -> str:
+            """Return Gradle's description of the failure of a task that runs a program.
+
+            Args:
+                task: a task, such as ":typecheck".
+                status: the exit status of the program.
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n"
+                f"> Process 'command 'make'' finished with non-zero exit value {status}\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        def missing(task: str, artifact: str = "org.example:a:1.0") -> str:
+            """Return Gradle's description of the failure of a task that needs an artifact.
+
+            Args:
+                task: a task, such as ":x:compileJava".
+                artifact: the artifact that Gradle did not find.
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n"
+                "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                f"   > Could not find {artifact}.\n"
+                "     Required by:\n         project ':'\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        def missing_for_configuration(configuration: str) -> str:
+            """Return Gradle's description of a failure to resolve a configuration.
+
+            Unlike in the result of `missing`, no task failed, so the first line of the
+            description names the configuration.
+
+            Args:
+                configuration: a configuration that needs the artifact org.example:a:1.0,
+                    such as ":x:compileClasspath".
+
+            Returns:
+                The description.
+            """
+            return (
+                "* What went wrong:\n"
+                f"Could not resolve all files for configuration '{configuration}'.\n"
+                "> Could not find org.example:a:1.0.\n"
+                "  Required by:\n      project ':'\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        def rejected(task: str) -> str:
+            """Return Gradle's description of the failure of a task whose dependency it rejected.
+
+            Args:
+                task: a task, such as ":x:compileJava".
+
+            Returns:
+                The description.
+            """
+            log = rejected_dependency_log("org.example:a:1.0", task=task)
+            return log[log.index("* What went wrong:") : log.index("\nBUILD FAILED")]
+
+        def build(*failures: str) -> str:
+            """Return the output of a build that failed.
+
+            Args:
+                *failures: Gradle's description of each failure.
+
+            Returns:
+                The output.
+            """
+            return (
+                f"FAILURE: Build completed with {len(failures)} failures.\n\n"
+                + "\n".join(failures)
+                + "\nBUILD FAILED in 5s\n"
+            )
+
+        typecheck = process_failure(":typecheck")
+        other = process_failure(":other")
+        same = rerun_failed_ci.FAILED_THE_SAME_WAY
+        possibly_same = "failed, possibly in the same way"
+        different = "failed in a different way"
+        # A missing artifact is a specific cause even if Gradle also reports another failure, but
+        # a rejected dependency is not.
+        for unresolved, same_others in ((missing, same), (rejected, possibly_same)):
+            x, y = unresolved(":x:compileJava"), unresolved(":y:compileJava")
+            for first, second, expected in [
+                (build(x), build(x, typecheck), different),
+                (build(x), build(typecheck) + build(x), different),
+                (build(x, typecheck), build(x, typecheck, other), different),
+                (build(x, typecheck), build(x, process_failure(":typecheck", 3)), different),
+                # Gradle reports the same failures, in any order and for any of the tasks that
+                # use the dependency.
+                (build(x), build(y), same),
+                (build(x), build(x, y), same),
+                (build(x, typecheck), build(typecheck, y), same_others),
+            ]:
+                with self.subTest(first=first, second=second):
+                    failure = rerun_failed_ci.ReportedFailure.from_examination(
+                        "", False, rerun_failed_ci.examine_log(first)
+                    )
+                    self.assertEqual(failure.compared_outcome(second), expected)
+        x, rejection = missing(":x:compileJava"), rejected(":x:compileJava")
+        b = missing(":x:compileJava", "org.example:b:1.0")
+        c = missing(":x:compileJava", "org.example:c:1.0")
+        x_configuration = missing_for_configuration(":x:compileClasspath")
+        y_configuration = missing_for_configuration(":y:compileClasspath")
+        for first, second, expected in [
+            # Only an earlier build did not find b, so the job's line does not name b.
+            (build(rejection), build(b) + build(rejection), different),
+            (build(x), build(b) + build(x), different),
+            (build(b) + build(x), build(c) + build(x), different),
+            (build(b, c) + build(x), build(c, b) + build(x), same),
+            (build(b) + build(rejection), build(b) + build(rejection), possibly_same),
+            # Gradle's description of the failure names a configuration rather than a task.
+            (build(x), build(x, x_configuration), same),
+            (build(x_configuration), build(y_configuration), same),
+            (build(x_configuration), build(x_configuration, typecheck), different),
+        ]:
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_werror_in_earlier_build(self) -> None:
+        """An earlier build's -Werror message does not affect a later build's description."""
+
+        def log(earlier: str, status: int) -> str:
+            """Return the log of two builds, of which the later one did not find an artifact.
+
+            Args:
+                earlier: the log of the earlier build.
+                status: the exit status of a program that the later build ran.
+
+            Returns:
+                The log.
+            """
+            return (
+                f"{earlier}"
+                "> Task :typecheck FAILED\n"
+                "FAILURE: Build completed with 2 failures.\n\n"
+                "1: Task failed with an exception.\n-----------\n"
+                "* What went wrong:\nExecution failed for task ':typecheck'.\n"
+                f"> Process 'command 'make'' finished with non-zero exit value {status}\n"
+                "  /src/A.java:3: warning: [cast] redundant cast to String\n\n"
+                "* Try:\n> Run with --scan.\n\n"
+                "2: Task failed with an exception.\n-----------\n"
+                "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                "   > Could not find org.example:a:1.0.\n"
+                "     Required by:\n         project ':'\n\n"
+                "* Try:\n> Run with --scan.\n\n"
+                "BUILD FAILED in 5s\n"
+            )
+
+        werror = "error: warnings found and -Werror specified\n"
+        report = (
+            "FAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':compileTestJava'.\n"
+            "> Compilation failed; see the compiler output below.\n"
+        )
+        end = "\n* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+        description = (
+            "Gradle task :typecheck failed: "
+            "Process 'command 'make'' finished with non-zero exit value 2"
+        )
+        for name, earlier in [
+            ("output of a build that failed", f"{werror}{report}{end}"),
+            ("report of a build that failed", f"{report}  {werror}{end}"),
+            ("output of a build that succeeded", f"{werror}BUILD SUCCESSFUL in 5s\n"),
+        ]:
+            with self.subTest(name):
+                examination = rerun_failed_ci.examine_log(log(earlier, 2))
+                self.assertEqual(examination.gradle, description)
+                self.assertIn(description, examination.other_gradle_failures)
+                failure = rerun_failed_ci.ReportedFailure.from_examination("", False, examination)
+                self.assertNotEqual(
+                    failure.compared_outcome(log(earlier, 2)), "failed in a different way"
+                )
+                self.assertEqual(
+                    failure.compared_outcome(log(earlier, 3)), "failed in a different way"
+                )
+
     def test_rejected_dependency_and_indistinguishable_failures(self) -> None:
         """A rejection is not a specific cause if Gradle also reports another failure.
 
-        The other failures of the two jobs differ, but the jobs' lines do not show that.
+        The other failures of the two jobs differ, but the jobs' lines do not show that.  The
+        jobs failed in different ways if Gradle's descriptions of those failures differ.
         """
 
         def other_failure(task: str, cause: str) -> str:
@@ -11754,14 +11947,15 @@ class SameFailureTest(RerunTestCase):
             f"{other_failure(':typecheck', make_failed)}{end}"
             for message in ("foo: first problem", "bar: second problem")
         ]
-        for first, second in (continued, later_build):
+        for (first, second), expected in [
+            (continued, "failed in a different way"),
+            (later_build, "failed, possibly in the same way"),
+        ]:
             with self.subTest(first=first, second=second):
                 failure = rerun_failed_ci.ReportedFailure.from_examination(
                     "", False, rerun_failed_ci.examine_log(first)
                 )
-                self.assertEqual(
-                    failure.compared_outcome(second), "failed, possibly in the same way"
-                )
+                self.assertEqual(failure.compared_outcome(second), expected)
 
     def test_rejected_dependency_before_success(self) -> None:
         """A rejection is the cause of the failure even if a later build succeeded.
