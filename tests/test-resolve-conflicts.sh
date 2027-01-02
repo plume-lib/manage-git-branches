@@ -269,7 +269,7 @@ expected="$(printf '%s\n' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: counts of dependency chains:' \
   '* 1 succeeded' \
-  '* 1 failed')"
+  '* 1 failed: push myrepo-branch-main into no such dir, while checking the directories')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 6)" != "${expected}" ]; then
   fail "several: wrong summary: ${resolve_output}"
 fi
@@ -329,6 +329,32 @@ if [ "$(printf '%s\n' "${resolve_output}" | tail -n 5)" != "${expected}" ]; then
   fail "skip-reasons: wrong counts: ${resolve_output}"
 fi
 
+## The counts say on one line what each failed chain failed to do, even if
+## `git-push-to` named no step in its summary, as when a signal kills it.  A
+## stub `git-push-to` pulls successfully, and fails on every chain.
+setup_case no-step
+mv "${WORK_DIR}/commands/git-push-to" "${WORK_DIR}/git-push-to-real"
+cat > "${WORK_DIR}/commands/git-push-to" << 'EOF'
+#!/bin/sh
+case " $* " in
+  *' --no-pull-first '*) exit 3 ;;
+esac
+EOF
+chmod +x "${WORK_DIR}/commands/git-push-to"
+STUB_CHAINS="$(printf 'myrepo-branch-main\tmyrepo-branch-feature\nmyrepo-branch-main\tother dir')"
+resolve_conflicts
+mv "${WORK_DIR}/git-push-to-real" "${WORK_DIR}/commands/git-push-to"
+if [ "${resolve_status}" -eq 0 ]; then
+  fail "no-step: resolve-conflicts succeeded: ${resolve_output}"
+fi
+expected="$(printf '%s\n' \
+  'resolve-conflicts: counts of dependency chains:' \
+  '* 0 succeeded' \
+  '* 2 failed: push through myrepo-branch-main myrepo-branch-feature (exit status 3); push through myrepo-branch-main other dir (exit status 3)')"
+if [ "$(printf '%s\n' "${resolve_output}" | tail -n 3)" != "${expected}" ]; then
+  fail "no-step: wrong counts: ${resolve_output}"
+fi
+
 ## A chain is skipped if a chain that failed or was skipped would have pushed
 ## into its first directory, but not if that directory is only the first
 ## directory of a failed chain.  The summary lists the failed chain after the
@@ -353,7 +379,7 @@ expected="$(printf '%s\n' \
   '    failed to push myrepo-branch-main into no such dir, while checking the directories' \
   'resolve-conflicts: counts of dependency chains:' \
   '* 1 succeeded' \
-  '* 1 failed' \
+  '* 1 failed: push myrepo-branch-main into no such dir, while checking the directories' \
   '* 2 skipped because an earlier chain did not update the first directory')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 11)" != "${expected}" ]; then
   fail "skipped: wrong summary: ${resolve_output}"
@@ -401,7 +427,7 @@ expected="$(printf '%s\n' \
   '    failed to push myrepo-branch-main into myrepo-branch-feature, while building' \
   'resolve-conflicts: counts of dependency chains:' \
   '* 0 succeeded' \
-  '* 1 failed' \
+  '* 1 failed: push myrepo-branch-main into myrepo-branch-feature, while building' \
   '* 1 skipped because it would push into a branch whose build is already broken')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 9 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken: wrong summary: ${resolve_output}"
@@ -476,7 +502,7 @@ expected="$(printf '%s\n' \
   '    failed to push myrepo-branch-extra into myrepo-branch-feature, while building' \
   'resolve-conflicts: counts of dependency chains:' \
   '* 1 succeeded' \
-  '* 1 failed' \
+  '* 1 failed: push myrepo-branch-extra into myrepo-branch-feature, while building' \
   '* 2 stopped before a branch whose build is already broken')"
 if [ "$(printf '%s\n' "${resolve_output}" | tail -n 12 | grep -v '^    in ')" != "${expected}" ]; then
   fail "broken-later: wrong summary: ${resolve_output}"
@@ -562,7 +588,7 @@ expected="$(printf '%s\n' \
   '    failed to push myrepo-branch-main into myrepo-branch-feature, while merging' \
   'resolve-conflicts: counts of dependency chains:' \
   '* 0 succeeded' \
-  '* 1 failed' \
+  '* 1 failed: push myrepo-branch-main into myrepo-branch-feature, while merging' \
   '* 1 skipped because the AI agent is not ready to run' \
   "resolve-conflicts: ${unready_line}")"
 if [ "$(printf '%s\n' "${resolve_output}" | sed -n -e '/^\* myrepo-branch-main myrepo-branch-other (skipped)$/,$p' \
