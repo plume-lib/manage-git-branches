@@ -11337,11 +11337,12 @@ class SameFailureTest(RerunTestCase):
             for log in (x, y)
         )
         same = rerun_failed_ci.FAILED_THE_SAME_WAY
+        possibly_same = "failed, possibly in the same way"
         different = "failed in a different way"
         for first, second, expected in [
             (x, y, same),
             (identical_x, identical_y, same),
-            (unauthorized, unauthorized, same),
+            (unauthorized, unauthorized, possibly_same),
             (unauthorized, forbidden, different),
             (mixed_x, mixed_y, different),
         ]:
@@ -11378,6 +11379,55 @@ class SameFailureTest(RerunTestCase):
                     "", False, rerun_failed_ci.examine_log(x)
                 )
                 self.assertEqual(failure.compared_outcome(second), expected)
+
+    def test_rejected_dependency_and_indistinguishable_failures(self) -> None:
+        """A rejection is not a specific cause if Gradle also reports another failure.
+
+        The other failures of the two jobs differ, but the jobs' lines do not show that.
+        """
+
+        def other_failure(task: str, cause: str) -> str:
+            """Return Gradle's description of a failure that is not a rejection.
+
+            Args:
+                task: the task that failed, such as ":typecheck".
+                cause: the cause that Gradle gives for the failure.
+
+            Returns:
+                The description.
+            """
+            return (
+                f"* What went wrong:\nExecution failed for task '{task}'.\n> {cause}\n\n"
+                "* Try:\n> Run with --scan.\n"
+            )
+
+        rejection = rejected_dependency_log("org.example:a:1.0")
+        end = "\nBUILD FAILED in 5s\n"
+        make_failed = "Process 'command 'make'' finished with non-zero exit value 2"
+        # With `--continue`, one report describes several failures, and the job's line names
+        # only the first one.
+        continued = [
+            rejection.replace(end, f"\n{other_failure(task, cause)}{end}")
+            for task, cause in [
+                (":typecheck", make_failed),
+                (":deploy", "Deployment key is invalid"),
+            ]
+        ]
+        # A script ran Gradle again after a build failed, and Gradle does not say why `make`
+        # failed.
+        later_build = [
+            f"{rejection}{message}\nFAILURE: Build failed with an exception.\n\n"
+            f"{other_failure(':typecheck', make_failed)}{end}"
+            for message in ("foo: first problem", "bar: second problem")
+        ]
+        for first, second in (continued, later_build):
+            with self.subTest(first=first, second=second):
+                failure = rerun_failed_ci.ReportedFailure.from_examination(
+                    "", False, rerun_failed_ci.examine_log(first)
+                )
+                self.assertEqual(
+                    failure.compared_outcome(second), "failed, possibly in the same way"
+                )
 
     def test_rejected_dependency_before_success(self) -> None:
         """A rejection is the cause of the failure even if a later build succeeded.

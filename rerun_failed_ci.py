@@ -4918,7 +4918,8 @@ class LogExamination(NamedTuple):
             Checker Framework, an artifact that Gradle did not find, or a dependency that
             Gradle rejected.  Such an artifact or dependency counts even if a later build
             succeeded, because a script that builds several projects can fail at its end if
-            some build failed.
+            some build failed.  A rejected dependency does not count if Gradle also reports
+            another failure, because this might not show the cause of that failure.
         """
         if (
             self.error
@@ -4926,7 +4927,7 @@ class LogExamination(NamedTuple):
             or self.tests
             or self.test_failure
             or self.missing_artifacts
-            or self.rejected_dependencies
+            or (self.rejected_dependencies and self.gradle_failures_are_rejections)
         ):
             return True
         gradle = self.gradle or ""
