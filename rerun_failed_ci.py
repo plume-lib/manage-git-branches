@@ -895,7 +895,8 @@ is 3 or 4 because of the options above, or unless this command could not examine
 failed or cancelled check, as when the check is from an unsupported CI service, the log
 of one of its jobs cannot be read, or its build, workflow, or workflow run failed but no
 job of it failed (for example, because its configuration is invalid) or has an
-unexpected result.  With `--only-if-all-transient`, this command
+unexpected result.  A rerun request that failed does not prevent status 5, because this
+command had already examined the job.  With `--only-if-all-transient`, this command
 withholds a job because its pull request is blocked only if it would otherwise rerun
 every failed or cancelled job that it examines for the pull request, so any reason that
 that option lists for rerunning no job, such as a job that did not fail transiently,
@@ -945,9 +946,9 @@ failure "probably recurs on every run and is not transient" or that each counted
 the job "failed for a reason that is not transient".  A caller can use this
 option to tell that the latest run of each job that has finished shows no problem to
 fix, even though this command did not rerun the jobs, as when some job has already been
-run the maximum number of times.  The exit status can be 9 even if an earlier run of a
-job failed for a reason that is not transient, unless this command concludes that each
-counted run did.
+run the maximum number of times or the CI service refused a rerun request.  The exit
+status can be 9 even if an earlier run of a job failed for a reason that is not
+transient, unless this command concludes that each counted run did.
 Like status 4, status 9 is about only the jobs that have finished.
 
 With `--failed-steps-file FILE`, this command writes to FILE, as JSON, the failed steps
@@ -7456,9 +7457,10 @@ class Rerunner:
         withheld: True if this did not rerun some job because its pull request is
             blocked.
         unexamined: True if some failed or cancelled check, build, or job could not be
-            examined or rerun, as when the check is from an unsupported CI service, the
-            log of a job (or of some failed task of an Azure Pipelines job) cannot be
-            read, or a build failed but no job of it failed.
+            examined, as when the check is from an unsupported CI service, the log of a
+            job (or of some failed task of an Azure Pipelines job) cannot be read, or a
+            build failed but no job of it failed.  A job that was examined but could not
+            be rerun does not make it True.
         stopped: True if stop_if_not_transient is True and some job that was examined
             since the previous call to rerun_deferred did not fail transiently, so that
             this examines no more jobs until the next call to rerun_deferred.
@@ -8090,7 +8092,8 @@ class Rerunner:
         """Print the given warning and, unless in_progress, make the exit status a failure.
 
         This also calls cannot_examine, because the warning means that some build or job
-        could not be examined or rerun.
+        could not be examined.  For a warning that some job was not rerun, call
+        warn_not_rerun instead.
 
         Args:
             message: a warning, without the name of this program.
@@ -8102,6 +8105,19 @@ class Rerunner:
         if not in_progress:
             self.status = 1
         self.cannot_examine("some build or job could not be examined")
+
+    def warn_not_rerun(self, message: str) -> None:
+        """Print the given warning that some job was not rerun, and set status to 1.
+
+        Unlike warn, this does not set unexamined, because a caller calls this only after
+        it examines the job.  So, for example, the exit status can be 9 even if the CI
+        service refuses a request to rerun a job whose runner failed.
+
+        Args:
+            message: a warning, without the name of this program.
+        """
+        print(f"{PROGRAM}: {message}", file=sys.stderr)
+        self.status = 1
 
     def record_if_unexamined(self, key: tuple[Any, ...]) -> bool:
         """Record that the build with the given key is examined, unless it already was.
@@ -8214,8 +8230,6 @@ class Rerunner:
             if not deferred_rerun.rerun():
                 print("Rerunning no other job:  a rerun request failed.")
                 break
-        # A warning during the reruns, as from azure_check_reran, calls not_rerun.
-        self.not_all_transient = None
 
     ###########################################################################
     ### Azure Pipelines
@@ -8518,7 +8532,7 @@ class Rerunner:
                 if ci_build.azure_headers()
                 else "AZURE_DEVOPS_EXT_PAT is not set and `az login` has not been run"
             )
-            self.warn(
+            self.warn_not_rerun(
                 f"cannot rerun Azure Pipelines build {build_url}: {request_util.failure(e)}; {hint}"
             )
 
@@ -8574,7 +8588,7 @@ class Rerunner:
             try:
                 records = ci_build.azure_get(f"{api}/timeline?api-version=7.1")["records"]
             except request_util.REQUEST_ERRORS as e:
-                self.warn(
+                self.warn_not_rerun(
                     "cannot tell whether Azure Pipelines reran the cancelled jobs of build"
                     f" {build_url}: {request_util.failure(e)}"
                 )
@@ -8594,7 +8608,7 @@ class Rerunner:
             ]
             if not jobs:
                 return
-        self.warn(
+        self.warn_not_rerun(
             f"Azure Pipelines has not yet rerun the cancelled jobs of build {build_url}:"
             f" {', '.join(j['name'] for _, j in jobs)}; if it does not, rerun them by hand"
         )
@@ -8879,7 +8893,9 @@ class Rerunner:
 
         def failed(e: Exception) -> None:
             hint = "" if ci_build.circleci_token() else "; there is no CircleCI token"
-            self.warn(f"cannot rerun CircleCI workflow {workflow}: {request_util.failure(e)}{hint}")
+            self.warn_not_rerun(
+                f"cannot rerun CircleCI workflow {workflow}: {request_util.failure(e)}{hint}"
+            )
 
         self.rerun(what, rerunning, failed)
 
@@ -9422,7 +9438,9 @@ class Rerunner:
             request_util.run(["gh", "run", "rerun", "--repo", repo, *args])
 
         def failed(e: Exception) -> None:
-            self.warn(f"cannot rerun GitHub Actions workflow run {run}: {request_util.failure(e)}")
+            self.warn_not_rerun(
+                f"cannot rerun GitHub Actions workflow run {run}: {request_util.failure(e)}"
+            )
 
         self.rerun(what, rerunning, failed)
 
