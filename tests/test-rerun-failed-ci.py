@@ -7878,6 +7878,17 @@ class UntestedChangeTextTest(unittest.TestCase):
                     rerun_failed_ci.untested_change_text(change, tested, success, None), ""
                 )
 
+    def test_merged_change(self) -> None:
+        """The text does not absolve merged commits if one changed the overridden method."""
+        self.assertEqual(
+            rerun_failed_ci.untested_change_text(
+                self.change(self.added), {self.head}, self.success, None, merged_change=True
+            ),
+            f"; commit {self.added[:10]}, which added line 281, is not among the tested commits,"
+            " and the job last succeeded without it, so that commit of the pull request likely"
+            " contributed to the error",
+        )
+
     def test_failing_before_change(self) -> None:
         """There is no text for a commit after the job's first failure since the success."""
         # The job first failed at a commit that does not descend from the commit "Add a
@@ -7905,6 +7916,217 @@ class UntestedChangeTextTest(unittest.TestCase):
             ),
             "",
         )
+
+
+OVERRIDE_ERROR = """\
+src/B.java:3: error: [nullness:override.param] Incompatible parameter type for tree.
+      Tree tree) {
+           ^
+  found   : @Initialized @NonNull Tree
+  required: @Initialized @Nullable Tree
+  Consequence: method in @Initialized @NonNull B
+    @NonNull void process(@Initialized @NonNull B this, @Initialized @NonNull Tree p0)
+  cannot override method in @Initialized @NonNull A<@Initialized @NonNull Store>
+    @NonNull void process(@Initialized @NonNull A<@NonNull Store> this, @Nullable Tree p0)
+"""
+"""A diagnostic of the Checker Framework about a method that overrides A.process."""
+
+
+class OverriddenMethodTest(unittest.TestCase):
+    """Tests for overridden_method."""
+
+    def overridden(self, log: str) -> rerun_failed_ci.OverriddenMethod | None:
+        """Return the overridden method that examine_log finds in `log`.
+
+        Args:
+            log: a log of the failed steps of a CI job.
+
+        Returns:
+            The overridden_method of the result of examine_log.
+        """
+        return rerun_failed_ci.examine_log(log).overridden_method
+
+    def test_override(self) -> None:
+        """The result is the overridden method, not the overriding one."""
+        expected = rerun_failed_ci.OverriddenMethod("A", "process")
+        self.assertEqual(self.overridden(OVERRIDE_ERROR), expected)
+        # An annotation can have arguments, and a class can have a qualified name.
+        self.assertEqual(
+            self.overridden(
+                "src/B.java:3: error: [index:override.return] Incompatible return type.\n"
+                '  cannot override method in @Foo({"a(", "b"}) org.example.A\n'
+                '    @LTLengthOf("#1") int process(A this, String p0)\n'
+            ),
+            expected,
+        )
+
+    def test_no_override(self) -> None:
+        """There is no method if the first error is not about an override."""
+        other = "src/C.java:1: error: cannot find symbol\n  symbol: class D\n"
+        self.assertIsNone(self.overridden(other))
+        # The override error is not the error that the report shows.
+        self.assertIsNone(self.overridden(other + OVERRIDE_ERROR))
+        # The log ends before the line of the overridden method.
+        lines = OVERRIDE_ERROR.splitlines(keepends=True)
+        self.assertIsNone(self.overridden("".join(lines[:-1])))
+
+
+class DeclarationRangesTest(unittest.TestCase):
+    """Tests for declaration_ranges."""
+
+    def ranges(self, text: str) -> list[tuple[int, int]]:
+        """Return the ranges of the declarations of the method "process" in `text`.
+
+        Args:
+            text: Java source code.
+
+        Returns:
+            The ranges.
+        """
+        return rerun_failed_ci.declaration_ranges(text, "process")
+
+    def test_declarations(self) -> None:
+        """Each overload's range holds its annotations and its whole signature."""
+        self.assertEqual(
+            self.ranges(
+                "abstract class A<S> {\n"
+                "  @Pure\n"
+                "  @Nullable\n"
+                "  protected List<? extends S> process(\n"
+                "      S store,\n"
+                "      @Nullable Tree tree) {\n"
+                "    return null;\n"
+                "  }\n"
+                '  @SuppressWarnings("x") abstract void process(int i);\n'
+                "}\n"
+            ),
+            [(2, 6), (9, 9)],
+        )
+
+    def test_uses(self) -> None:
+        """A call of the method, a mention in a comment, or another method does not count."""
+        self.assertEqual(
+            self.ranges(
+                "    process(n, store);\n"
+                "    return process(n);\n"
+                "    x = process(n);\n"
+                "    this.process(n);\n"
+                "   * Calls process(n).\n"
+                "    // Calls process(n).\n"
+                "  void preprocess(int i) {\n"
+                "  void processAll(int i) {\n"
+            ),
+            [],
+        )
+
+
+class MergedOverrideTextTest(unittest.TestCase):
+    """Tests for merged_override_text."""
+
+    METHOD = rerun_failed_ci.OverriddenMethod("Sup", "process")
+    """The overridden method, which src/Sup.java declares."""
+
+    def setUp(self) -> None:
+        """Create a BlameRepository whose branch overrides a method that the base changes.
+
+        The commit "Add Sup", at which the job succeeded, adds the method.  The branch then
+        adds a class that overrides the method, and the commit "Permit null", on the base
+        branch, changes the method's parameter.
+        """
+        self.repo = BlameRepository(self)
+        self.success = self.repo.commit_on_root("src/Sup.java", self.source("Tree"), "Add Sup")
+        self.own = self.repo.commit_on(self.success, "src/Sub.java", "class Sub {}\n", "Add Sub")
+        self.upstream = self.repo.commit_on(
+            self.success, "src/Sup.java", self.source("@Nullable Tree"), "Permit null"
+        )
+
+    def source(self, parameter_type: str, body: str = "") -> str:
+        """Return the text of src/Sup.java.
+
+        Args:
+            parameter_type: the type of the parameter of the method process.
+            body: the method's body.
+
+        Returns:
+            The text.
+        """
+        return (
+            "class Sup {\n  void caller() {\n    process(null);\n  }\n\n"
+            f"  void process(\n      {parameter_type} tree) {{\n    {body}\n  }}\n}}\n"
+        )
+
+    def merge(self, commit: str, other: str) -> str:
+        """Return a merge of `other` into `commit`.
+
+        Args:
+            commit: the hash of the merge's first parent.
+            other: the hash of its second parent.
+
+        Returns:
+            The hash of the merge.
+        """
+        directory = str(self.repo.directory)
+        self.repo.git("-C", directory, "checkout", "-q", "--detach", commit)
+        self.repo.git("-C", directory, "merge", "-q", "--no-edit", other)
+        merge = self.repo.git("-C", directory, "rev-parse", "HEAD").strip()
+        self.repo.git("-C", directory, "checkout", "-q", "-")
+        return merge
+
+    def text(self, head: str, method: rerun_failed_ci.OverriddenMethod | None = METHOD) -> str:
+        """Return what merged_override_text returns for a run that tested `head`.
+
+        Args:
+            head: the hash of the commit that the run tested.
+            method: the overridden method.
+
+        Returns:
+            The text.
+        """
+        return rerun_failed_ci.merged_override_text(method, self.success, head)
+
+    def test_merged_change(self) -> None:
+        """The text names the merged commit that changed the overridden method."""
+        self.assertEqual(
+            self.text(self.merge(self.own, self.upstream)),
+            f"; merged commit {self.upstream[:10]} (Permit null) changed the overridden method"
+            " Sup.process after that success, so it might have contributed to the error",
+        )
+
+    def test_two_merged_changes(self) -> None:
+        """The text names each merged commit, latest first."""
+        second = self.repo.commit_on(
+            self.upstream, "src/Sup.java", self.source("@Nullable Object"), "Widen"
+        )
+        self.assertEqual(
+            self.text(self.merge(self.own, second)),
+            f"; merged commits {second[:10]} (Widen) and {self.upstream[:10]} (Permit null)"
+            " changed the overridden method Sup.process after that success, so they might have"
+            " contributed to the error",
+        )
+
+    def test_no_text(self) -> None:
+        """There is no text unless a merged commit changed the method's declaration."""
+        head = self.merge(self.own, self.upstream)
+        body = self.repo.commit_on(
+            self.success, "src/Sup.java", self.source("Tree", "return;"), "Change the body"
+        )
+        # The branch itself, not a merged commit, changed the method.
+        own_change = self.repo.commit_on(
+            self.own, "src/Sup.java", self.source("@Nullable Tree"), "Permit null here"
+        )
+        for commit, method in [
+            (head, None),
+            (self.own, self.METHOD),
+            (self.merge(self.own, body), self.METHOD),
+            (own_change, self.METHOD),
+            # The repository declares no such class or no such method.
+            (head, rerun_failed_ci.OverriddenMethod("Library", "process")),
+            (head, rerun_failed_ci.OverriddenMethod("Sup", "absent")),
+            # The repository does not hold the commit.
+            (sha(1), self.METHOD),
+        ]:
+            with self.subTest(commit=commit, method=method):
+                self.assertEqual(self.text(commit, method), "")
 
 
 class TestedMergeLineTest(unittest.TestCase):
@@ -12021,8 +12243,34 @@ class LastSuccessTest(RerunTestCase):
         assert line
         self.assertTrue(line.endswith("; untested"), line)
         untested.assert_called_once_with(
-            last_change, {run_json["head_sha"], sha(3), sha(1)}, sha(1), sha(3)
+            last_change,
+            {run_json["head_sha"], sha(3), sha(1)},
+            sha(1),
+            sha(3),
+            merged_change=False,
         )
+
+    def test_merged_override(self) -> None:
+        """The line ends with the text about merged changes to the overridden method."""
+        self.serve([(1, "success")])
+        run_json = self.server.gh["repos/org/repo/actions/runs/100"]
+        last_change = rerun_failed_ci.LineLastChange(sha(4), "subject", 281, in_base=False)
+        method = rerun_failed_ci.OverriddenMethod("Sup", "process")
+        with (
+            mock.patch.object(
+                rerun_failed_ci, "untested_change_text", return_value="; untested"
+            ) as untested,
+            mock.patch.object(
+                rerun_failed_ci, "merged_override_text", return_value="; merged"
+            ) as merged,
+        ):
+            line = rerun_failed_ci.gha_last_success_line(
+                "org/repo", run_json, "build", last_change, method
+            )
+        assert line
+        self.assertTrue(line.endswith("; untested; merged"), line)
+        merged.assert_called_once_with(method, sha(1), run_json["head_sha"])
+        self.assertTrue(untested.call_args.kwargs["merged_change"])
 
     def test_no_success(self) -> None:
         """The line says how many runs were searched if the job succeeded in none of them."""

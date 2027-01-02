@@ -870,6 +870,12 @@ The commands are:
   commit 52cd104ef8, which added line 281, is not among the tested
   commits, and the job last succeeded without it, so that commit of the
   pull request, rather than a merged commit, likely caused the error".
+  If the error is that a method overrides another method incorrectly, as the
+  Checker Framework reports with the key "override.param", the line also
+  names each merged commit that changed the overridden method since the last
+  success, as in "merged commit b0033de4f5 (Tolerate a missing tree) changed
+  the overridden method CFAbstractTransfer.processPostconditions after that
+  success, so it might have contributed to the error".
   If the commit that a failed GitHub Actions run tested is a merge, another
   line gives the job's outcome at each parent of the merge, as in "    the
   tested commit 8a51f5a23 is a merge; the job has no result at its first

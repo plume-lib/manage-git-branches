@@ -883,8 +883,16 @@ merged commit, likely caused the error" follows, as in "    last succeeded at co
 b966192f4 (5 tested commits earlier; skipped or cancelled at 2 and not run at 2 of the 4
 tested commits since); commit 52cd104ef8, which added line 281, is not among the tested
 commits, and the job last succeeded without it, so that commit of the pull request,
-rather than a merged commit, likely caused the error".  This command does not print such
-a line for an Azure Pipelines or CircleCI job.
+rather than a merged commit, likely caused the error".  If the error is a Checker
+Framework diagnostic about a method that overrides another method incorrectly, such as
+"override.param", and commits that merges brought in after the last success changed the
+declaration of the overridden method, then the text instead ends with "so that commit of
+the pull request likely contributed to the error", and text that names those commits
+follows, as in "; merged commit b0033de4f5 (Tolerate a missing tree) changed the overridden
+method CFAbstractTransfer.processPostconditions after that success, so it might have
+contributed to the error".  This command finds the overridden method only if it is in the
+repository of the current directory.  This command does not print such a line for an Azure
+Pipelines or CircleCI job.
 
 A job can fail at a merge commit, as after a pull request's branch merges another
 pull request's branch, even though it succeeded at each branch's head:  the merged
@@ -1507,6 +1515,19 @@ COMMIT_HASH_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 # Matches the header of a hunk of a diff that removes no line of the old file, as
 # "@@ -1006,0 +1023,1 @@" does, at the start of a line.
 ADDED_LINE_HUNK_RE = re.compile(r"^@@ -\d+,0 \+", re.MULTILINE)
+# Matches a Java annotation and the whitespace after it, such as "@NonNull " or
+# "@LTLengthOf(\"#1\") ".
+JAVA_ANNOTATION_RE = re.compile(r"""@[\w.]+(?:\((?:[^()"]|"[^"]*")*\))?\s*""")
+# Matches the line of a Checker Framework diagnostic that names the class of an overridden
+# method, without its annotations, as in "  cannot override method in A<Store>".  The
+# group "class" is the class's simple name.
+OVERRIDDEN_CLASS_RE = re.compile(
+    r"\s*cannot override method in (?:[\w$]+\.)*(?P<class>[\w$]+)(?![\w$.])"
+)
+# Matches the start of a method signature, without its annotations, as the Checker Framework
+# prints it, as in "    void process(A<Store> this, Tree p0)".  The group "method" is the
+# method's name.
+METHOD_SIGNATURE_RE = re.compile(r"\s*[^()]*?(?P<method>[\w$]+)\(")
 # Matches the drive letter at the start of a Windows file name in which "/" separates
 # directories, as "D:" in "D:/a/x.c" or "/D:" in the "/D:/a/x.c" of a "file:///" URI.
 WINDOWS_DRIVE_RE = re.compile(r"/?[A-Za-z]:(?=/)")
@@ -4788,6 +4809,48 @@ def lint_diff_files(lines: list[str]) -> list[str | None]:
     return result
 
 
+class OverriddenMethod(NamedTuple):
+    """A method that another method overrides.
+
+    Attributes:
+        class_name: the simple name of the class that declares the method, such as
+            "CFAbstractTransfer".
+        method: the method's name, such as "processPostconditions".
+    """
+
+    class_name: str
+    method: str
+
+
+def overridden_method(lines: list[str], error_index: int) -> OverriddenMethod | None:
+    """Return the overridden method that the diagnostic at `error_index` names.
+
+    The Checker Framework issues such a diagnostic, whose message key is, for example,
+    "override.param", when the types in a method's signature are incompatible with those of
+    the method that it overrides.
+
+    Args:
+        lines: the lines of a log of the failed steps of a CI job, as examined_lines
+            returns them.
+        error_index: the index in `lines` of the first line of a compiler's diagnostic.
+
+    Returns:
+        The method in the signature that follows the line "cannot override method in CLASS"
+        of the diagnostic; or None if the diagnostic, which continues through the lines that
+        follow its first line and that start with whitespace, has no such line.
+    """
+    report = itertools.takewhile(
+        lambda line: line[:1].isspace(), itertools.islice(lines, error_index + 1, None)
+    )
+    for line in report:
+        if class_match := OVERRIDDEN_CLASS_RE.match(JAVA_ANNOTATION_RE.sub("", line)):
+            signature = JAVA_ANNOTATION_RE.sub("", next(report, ""))
+            if method_match := METHOD_SIGNATURE_RE.match(signature):
+                return OverriddenMethod(class_match["class"], method_match["method"])
+            return None
+    return None
+
+
 class LogExamination(NamedTuple):
     """What the log of a failed CI job shows about the job's failure.
 
@@ -4862,6 +4925,9 @@ class LogExamination(NamedTuple):
         error_message: the message of error, as compiler_error_message returns it, such as
             "cannot find symbol"; or None if error is None, is a warning, or has no
             message.  Unlike error, it is not truncated.
+        overridden_method: the method that a method named by error overrides incorrectly,
+            as the function overridden_method returns it, or None if error is None or is
+            not about such a method.
     """
 
     transient: str | None
@@ -4884,6 +4950,7 @@ class LogExamination(NamedTuple):
     rejected_dependencies: tuple[RejectedDependency, ...] = ()
     gradle_failures_are_rejections: bool = False
     error_message: str | None = None
+    overridden_method: OverriddenMethod | None = None
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -5177,6 +5244,7 @@ def examine_log(log: str) -> LogExamination:
         rejected_dependencies=rejected_dependencies(lines),
         gradle_failures_are_rejections=gradle_failures_are_rejections(lines),
         error_message=error_message,
+        overridden_method=(None if error_index is None else overridden_method(lines, error_index)),
     )
 
 
@@ -8106,7 +8174,9 @@ class Rerunner:
         timed_out: bool = False,
         commit: str | None = None,
         get_merged_base: Callable[[], str | None] | None = None,
-        last_success: Callable[[LineLastChange | None], str | None] | None = None,
+        last_success: (
+            Callable[[LineLastChange | None, OverriddenMethod | None], str | None] | None
+        ) = None,
         clone_log: str | Callable[[], str | None] | None = None,
         merge_parents: Callable[[], str | None] | None = None,
         compare_default_branch: Callable[[ReportedFailure], list[str]] | None = None,
@@ -8194,9 +8264,10 @@ class Rerunner:
                 which commit; or None if the job built `commit` itself.
             last_success: a function that returns the line that says at which earlier
                 commit of the branch a job of the same name last succeeded, as
-                gha_last_success_line returns it for its argument, the commit that last
-                changed the line of examination.error (or None if it is unknown), or None
-                for no line; or None if the CI service of the job is not supported.
+                gha_last_success_line returns it for its arguments, the commit that last
+                changed the line of examination.error (or None if it is unknown) and
+                examination.overridden_method, or None for no line; or None if the CI
+                service of the job is not supported.
             clone_log: a log of the job that shows the commands that it ran before it
                 failed, such as its whole log or the log of its failed steps; or a
                 function of no arguments that returns such a log, or None if the log
@@ -8280,7 +8351,7 @@ class Rerunner:
                 print(f"    {tested_merge}")
         if last_success is not None:
             try:
-                line = last_success(examination.last_change)
+                line = last_success(examination.last_change, examination.overridden_method)
             except request_util.REQUEST_ERRORS as e:
                 line = f"cannot read the earlier runs of the branch: {request_util.failure(e)}"
             if line is not None:
@@ -12828,6 +12899,7 @@ def gha_last_success_line(
     run_json: dict[str, Any],
     job: str,
     last_change: LineLastChange | None = None,
+    overridden: OverriddenMethod | None = None,
 ) -> str | None:
     """Return the line that says at which earlier commit of a branch job `job` last succeeded.
 
@@ -12847,10 +12919,13 @@ def gha_last_success_line(
         job: the name of a job of the run, such as "build".
         last_change: the commit that last changed the line of the job's error, as
             error_line_last_change returns it, or None if it is unknown.
+        overridden: the overridden method that the job's error names, as the function
+            overridden_method returns it, or None if the error names none.
 
     Returns:
-        The line, as last_success_text returns it, followed by the text that
-        untested_change_text returns for `last_change`, if any; or None if the run has no
+        The line, as last_success_text returns it, followed, if `last_change` is not None,
+        by the text that untested_change_text returns for `last_change`, if any, and the
+        text that merged_override_text returns for `overridden`, if any; or None if the run has no
         head branch, does not identify its head repository (as for a deleted fork, whose
         runs could not be told from those of another deleted fork), or has no earlier
         run.
@@ -12912,12 +12987,128 @@ def gha_last_success_line(
             tested = {run_json["head_sha"]} | {
                 c for c, outcome in outcomes.items() if outcome in ("success", "failure")
             }
-            line += untested_change_text(last_change, tested, success, first_failure)
+            merged_override = merged_override_text(overridden, success, run_json["head_sha"])
+            line += untested_change_text(
+                last_change,
+                tested,
+                success,
+                first_failure,
+                merged_change=merged_override != "",
+            )
+            line += merged_override
     return line
 
 
+def declaration_ranges(text: str, method: str) -> list[tuple[int, int]]:
+    """Return the lines of each declaration of a method named `method` in `text`.
+
+    This is a heuristic, not a parser.  It does not find a declaration whose return type is
+    not on the same line as the method's name.  It returns every overload of the method.
+
+    Args:
+        text: the text of a Java source file.
+        method: a method's name, such as "processPostconditions".
+
+    Returns:
+        For each declaration, the number of its first line and of its last line, where the
+        first line of `text` is number 1.  The first line is the first of the annotations
+        that are on lines of their own just before the method's name, and the last line is the
+        one that holds the "{" or ";" that ends the signature, so the method's body is
+        excluded.
+    """
+    # A declaration has a return type before the method's name.  A call has no such word
+    # except a keyword such as "return", and a line of a comment starts with "*" or "/".
+    declaration_re = re.compile(
+        r"\s*(?!(?:return|throw|else|yield|assert|case|new)\b)[\w<][^=;\"]*[\w>\]]\s+"
+        + re.escape(method)
+        + r"\s*\("
+    )
+    lines = text.split("\n")
+    result = []
+    for i, line in enumerate(lines):
+        if not declaration_re.match(JAVA_ANNOTATION_RE.sub("", line)):
+            continue
+        start = i
+        while start > 0 and lines[start - 1].lstrip().startswith("@"):
+            start -= 1
+        end = next((j for j in range(i, len(lines)) if re.search(r"[{;]", lines[j])), i)
+        result.append((start + 1, end + 1))
+    return result
+
+
+def merged_override_text(overridden: OverriddenMethod | None, success: str, head: str) -> str:
+    """Return the text that says which merged commits changed the declaration of `overridden`.
+
+    A method that overrides `overridden` can become incorrect because a merge brought in a
+    change to `overridden`, even if a commit of the branch itself wrote the line of the
+    error.  A commit is a merged commit if `head` does not descend from it through first
+    parents.
+
+    Args:
+        overridden: the overridden method that a job's error names, as the function
+            overridden_method returns it, or None if the error names none.
+        success: the SHA of a commit at which the job succeeded, such as "2b7f55687d...".
+        head: the SHA of the later commit whose failed run reported the error, such as
+            "95251ff41f...".
+
+    Returns:
+        "; merged commit HASH (SUBJECT) changed the overridden method CLASS.METHOD after that
+        success, so it might have contributed to the error", where HASH is the first 10
+        hexadecimal digits of the commit's hash, as in "; merged commit b0033de4f5 (Tolerate a
+        missing tree) changed the overridden method CFAbstractTransfer.processPostconditions
+        after that success, so it might have contributed to the error".  If there are several
+        such commits, the text names each, latest first.  The result is the empty string if
+        there is no such commit; if `overridden` is None; if the tree of `head`, in the
+        repository of the current directory, does not hold exactly one file named for the
+        class, or if declaration_ranges finds no declaration of the method there, as for a
+        method of a library; if git fails; or if the clone is shallow.
+    """
+    if overridden is None or git_output(["rev-parse", "--is-shallow-repository"]) != "false\n":
+        return ""
+    path = unique_tree_path(f"{overridden.class_name}.java", head)
+    top_level = git_output(["rev-parse", "--show-toplevel"])
+    text = None if path is None else git_output(["cat-file", "blob", f"{head}:{path}"])
+    own = git_output(["rev-list", "--first-parent", f"{success}..{head}"])
+    if top_level is None or text is None or own is None:
+        return ""
+    ranges = declaration_ranges(text, overridden.method)
+    if not ranges:
+        return ""
+    # `git log -L` resolves the file's name from the current directory.  The output also
+    # holds diffs, so each line that describes a commit starts with a control character.
+    output = git_output(
+        [
+            *("-C", top_level.rstrip("\n"), "log", "--no-merges", "--no-show-signature"),
+            *("--no-color", "--format=%x01%H%x00%s"),
+            *(f"-L{start},{end}:{path}" for start, end in ranges),
+            f"{success}..{head}",
+        ]
+    )
+    own_commits = set(own.split())
+    commits = [
+        f"{hash_[:10]} ({subject})"
+        for line in (output or "").split("\n")
+        if line.startswith("\x01")
+        for hash_, subject in [line[1:].split("\0", 1)]
+        if hash_ not in own_commits
+    ]
+    if not commits:
+        return ""
+    noun, pronoun = ("commit", "it") if len(commits) == 1 else ("commits", "they")
+    return (
+        f"; merged {noun} {' and '.join(commits)} changed the overridden method"
+        f" {overridden.class_name}.{overridden.method} after that success, so {pronoun} might"
+        " have contributed to the error"
+    )
+
+
 def untested_change_text(
-    last_change: LineLastChange, tested: set[str], success: str, first_failure: str | None
+    last_change: LineLastChange,
+    tested: set[str],
+    success: str,
+    first_failure: str | None,
+    *,
+    merged_change: bool = False,
 ) -> str:
     """Return the text that says that CI did not test the commit of `last_change` by itself.
 
@@ -12936,6 +13127,8 @@ def untested_change_text(
         first_failure: the SHA of the commit of the earliest run after `success` in which
             the job failed, such as "2b7f55687d...", or None if the job failed in no
             such run.
+        merged_change: True if a commit that a merge brought in after `success` might have
+            contributed to the error, as merged_override_text determines.
 
     Returns:
         "; commit HASH, which added line N, is not among the tested commits, and the job
@@ -12945,7 +13138,9 @@ def untested_change_text(
         added line 281, is not among the tested commits, and the job last succeeded
         without it, so that commit of the pull request, rather than a merged commit,
         likely caused the error"; " last changed " replaces " added " if the commit did
-        not add the line.  The result is the empty string if the in_base of
+        not add the line.  If `merged_change`, the text instead ends with "so that commit
+        of the pull request likely contributed to the error".  The result is the empty
+        string if the in_base of
         `last_change` is True or None (None when no pull request's base branch is known,
         so that the commit might be one that a merge of another branch brought in), if
         `tested` holds the commit, or unless git, run in the current directory, finds
@@ -12964,10 +13159,15 @@ def untested_change_text(
     if first_failure is not None and git_is_ancestor(commit, first_failure) is not True:
         return ""
     verb = "added" if last_change.added else "last changed"
+    conclusion = (
+        " likely contributed to the error"
+        if merged_change
+        else ", rather than a merged commit, likely caused the error"
+    )
     return (
         f"; commit {commit[:10]}, which {verb} line {last_change.line}, is not among the"
         " tested commits, and the job last succeeded without it, so that commit of the"
-        " pull request, rather than a merged commit, likely caused the error"
+        f" pull request{conclusion}"
     )
 
 
