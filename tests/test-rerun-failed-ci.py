@@ -11647,6 +11647,65 @@ class SameFailureTest(RerunTestCase):
                 )
                 self.assertEqual(failure.compared_outcome(second), expected)
 
+    def test_werror_in_earlier_build(self) -> None:
+        """An earlier build's -Werror message does not affect a later build's description."""
+
+        def log(earlier: str, status: int) -> str:
+            """Return the log of two builds, of which the later one did not find an artifact.
+
+            Args:
+                earlier: the log of the earlier build.
+                status: the exit status of a program that the later build ran.
+
+            Returns:
+                The log.
+            """
+            return (
+                f"{earlier}"
+                "> Task :typecheck FAILED\n"
+                "FAILURE: Build completed with 2 failures.\n\n"
+                "1: Task failed with an exception.\n-----------\n"
+                "* What went wrong:\nExecution failed for task ':typecheck'.\n"
+                f"> Process 'command 'make'' finished with non-zero exit value {status}\n"
+                "  /src/A.java:3: warning: [cast] redundant cast to String\n\n"
+                "* Try:\n> Run with --scan.\n\n"
+                "2: Task failed with an exception.\n-----------\n"
+                "* What went wrong:\nExecution failed for task ':compileJava'.\n"
+                "> Could not resolve all files for configuration ':compileClasspath'.\n"
+                "   > Could not find org.example:a:1.0.\n"
+                "     Required by:\n         project ':'\n\n"
+                "* Try:\n> Run with --scan.\n\n"
+                "BUILD FAILED in 5s\n"
+            )
+
+        werror = "error: warnings found and -Werror specified\n"
+        report = (
+            "FAILURE: Build failed with an exception.\n\n"
+            "* What went wrong:\nExecution failed for task ':compileTestJava'.\n"
+            "> Compilation failed; see the compiler output below.\n"
+        )
+        end = "\n* Try:\n> Run with --scan.\n\nBUILD FAILED in 5s\n"
+        description = (
+            "Gradle task :typecheck failed: "
+            "Process 'command 'make'' finished with non-zero exit value 2"
+        )
+        for name, earlier in [
+            ("output of a build that failed", f"{werror}{report}{end}"),
+            ("report of a build that failed", f"{report}  {werror}{end}"),
+            ("output of a build that succeeded", f"{werror}BUILD SUCCESSFUL in 5s\n"),
+        ]:
+            with self.subTest(name):
+                examination = rerun_failed_ci.examine_log(log(earlier, 2))
+                self.assertEqual(examination.gradle, description)
+                self.assertIn(description, examination.other_gradle_failures)
+                failure = rerun_failed_ci.ReportedFailure.from_examination("", False, examination)
+                self.assertNotEqual(
+                    failure.compared_outcome(log(earlier, 2)), "failed in a different way"
+                )
+                self.assertEqual(
+                    failure.compared_outcome(log(earlier, 3)), "failed in a different way"
+                )
+
     def test_rejected_dependency_and_indistinguishable_failures(self) -> None:
         """A rejection is not a specific cause if Gradle also reports another failure.
 

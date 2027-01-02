@@ -3650,29 +3650,58 @@ def failed_hooks(lines: list[str]) -> str | None:
 
 
 class GradleBuild(NamedTuple):
-    """The log of the build by Gradle that reported the last failure in a log."""
+    """The log of a build by Gradle that reported failures."""
 
     output: list[str]
     """The lines that the build printed before its report of failures, such as the lines
     in which Gradle reports that tests failed."""
     start: int
-    """The index of output's first line in the lines that last_gradle_build examines,
-    or if output is empty, the index of report's first line."""
+    """The index of output's first line in the lines that the procedure that returns this
+    examines, or if output is empty, the index of report's first line."""
     report: list[str]
-    """The lines from the line that GRADLE_REPORT_RE matches to the end of the last run of
-    Gradle by `gradlew-retry`."""
+    """The lines from the line that GRADLE_REPORT_RE matches to the next such line, or if
+    there is none, to the end of the last run of Gradle by `gradlew-retry`."""
+
+
+def failed_gradle_builds(last_run: list[str]) -> list[GradleBuild]:
+    """Return the log of each build by Gradle that reported failures in `last_run`.
+
+    A build starts after the end of the previous build, which is the last earlier line
+    that GRADLE_SUCCESS_RE matches or the end of the last earlier report of failures.  A
+    report starts at a line that GRADLE_REPORT_RE matches and ends at the next line that
+    BUILD_FAILED_RE matches, or if no such line precedes the next report, at its first line.
+
+    Args:
+        last_run: the last run of Gradle by `gradlew-retry`, as last_gradle_run returns it.
+
+    Returns:
+        The logs of the builds, in order.  If no line reports failures, the only element
+        has an empty output, and its report is all of `last_run`.
+    """
+    starts = [i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)] or [0]
+    builds = []
+    # The index after the end of the previous report.
+    previous_end = 0
+    for start, end in zip(starts, [*starts[1:], len(last_run)]):
+        build_start = max(
+            (i + 1 for i in range(previous_end, start) if GRADLE_SUCCESS_RE.match(last_run[i])),
+            default=previous_end,
+        )
+        builds.append(GradleBuild(last_run[build_start:start], build_start, last_run[start:end]))
+        previous_end = next(
+            (i + 1 for i in range(start, end) if BUILD_FAILED_RE.search(last_run[i])), start + 1
+        )
+    return builds
 
 
 def last_gradle_build(lines: list[str]) -> GradleBuild:
     """Return the log of the build by Gradle that made the last report of failures in `lines`.
 
     This procedure examines only the last run of Gradle by `gradlew-retry`, as
-    last_gradle_run returns it.  The build that made the last report of failures (the
-    last line that GRADLE_REPORT_RE matches) starts after the last earlier line that
-    GRADLE_REPORT_RE or GRADLE_SUCCESS_RE matches, which ends an earlier build.  An
-    earlier build did not cause the failure of the step, because Gradle ran again after
-    it, whether `gradlew-retry` or the step's script ran Gradle again, or whether the log
-    joins the logs of several failed steps.
+    last_gradle_run returns it, and returns the last build that failed_gradle_builds
+    returns.  An earlier build did not cause the failure of the step, because Gradle ran
+    again after it, whether `gradlew-retry` or the step's script ran Gradle again, or
+    whether the log joins the logs of several failed steps.
 
     Args:
         lines: the lines of a log of the failed steps of a CI job, as examined_lines
@@ -3683,22 +3712,9 @@ def last_gradle_build(lines: list[str]) -> GradleBuild:
         report is all of the last run of Gradle.
     """
     last_run = last_gradle_run(lines)
-    # The index in `lines` of last_run's first line.
-    offset = len(lines) - len(last_run)
-    report_start = max(
-        (i for i, line in enumerate(last_run) if GRADLE_REPORT_RE.search(line)), default=0
-    )
-    build_start = max(
-        (
-            i + 1
-            for i, line in enumerate(last_run[:report_start])
-            if GRADLE_REPORT_RE.search(line) or GRADLE_SUCCESS_RE.match(line)
-        ),
-        default=0,
-    )
-    return GradleBuild(
-        last_run[build_start:report_start], offset + build_start, last_run[report_start:]
-    )
+    build = failed_gradle_builds(last_run)[-1]
+    # Make `start` an index in `lines` rather than in last_run.
+    return build._replace(start=len(lines) - len(last_run) + build.start)
 
 
 def truncate(text: str, limit: int) -> str:
@@ -3814,8 +3830,8 @@ def gradle_failure_description(block: list[str], output: list[str]) -> str | Non
     Args:
         block: a description of a failure of Gradle, as an element of the result of
             failure_blocks.
-        output: the output of the build, as in the GradleBuild that last_gradle_build
-            returns.
+        output: the output of the build that reported the failure, as in a GradleBuild.
+            It contains no output of any other build.
 
     Returns:
         "Gradle task TASK failed", as in "Gradle task :framework:checkInterning failed",
@@ -3962,7 +3978,11 @@ def other_gradle_failures(lines: list[str]) -> frozenset[str]:
     last_run = last_gradle_run(lines)
     named_artifacts = last_missing_artifacts(last_run)
     descriptions = set()
-    for block in failure_blocks(last_run):
+    for block, output in [
+        (block, build.output)
+        for build in failed_gradle_builds(last_run)
+        for block in failure_blocks(build.report)
+    ]:
         descriptions.update(
             f"Gradle did not find {artifact}"
             for artifact in artifacts_not_found(block)
@@ -3971,7 +3991,7 @@ def other_gradle_failures(lines: list[str]) -> frozenset[str]:
         causes = underlying_causes(block)
         if causes and all(is_unresolved_dependency(block, cause) for cause in causes):
             continue
-        if description := gradle_failure_description(block, last_run):
+        if description := gradle_failure_description(block, output):
             descriptions.add(description)
     return frozenset(descriptions)
 
