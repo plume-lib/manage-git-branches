@@ -310,7 +310,7 @@ def circleci_headers() -> dict[str, str]:
     return {"Circle-Token": token} if token else {}
 
 
-def circleci_items(path: str) -> Iterator[Any]:
+def circleci_items(path: str, query: str = "") -> Iterator[Any]:
     """Yield the items of the CircleCI v2 API's paginated response to the given request.
 
     Each page is requested only when the caller reaches its items, so a caller that
@@ -318,20 +318,21 @@ def circleci_items(path: str) -> Iterator[Any]:
 
     Args:
         path: a request, such as "/v2/workflow/ID/job", with no query string.
+        query: the query string of the request, such as "branch=main", or "" for none.
 
     Yields:
         The items of every page, in order.
     """
-    page_token = None
+    page_query = query
     while True:
-        query = f"?page-token={urllib.parse.quote(page_token, safe='')}" if page_token else ""
-        page = request_util.request_object(
-            "GET", f"{CIRCLECI_API}{path}{query}", circleci_headers()
-        )
+        url = f"{CIRCLECI_API}{path}{'?' if page_query else ''}{page_query}"
+        page = request_util.request_object("GET", url, circleci_headers())
         yield from page["items"]
         page_token = page.get("next_page_token")
         if not page_token:
             return
+        token_query = f"page-token={urllib.parse.quote(page_token, safe='')}"
+        page_query = f"{query}&{token_query}" if query else token_query
 
 
 class CircleciUrlParts(NamedTuple):

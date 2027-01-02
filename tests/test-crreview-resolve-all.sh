@@ -881,7 +881,8 @@ pushed_wt="$(git -C "${work}/remote/someone/proj" rev-parse wt)"
 : > "${work}/resolve.log"
 : > "${work}/claude-sessions.log"
 rm -f "${work}/bwrap-args"
-output="$(FAKE_CLAUDE_COMMIT=proj-branch-wt FAKE_CLAUDE_FIX="Fix that builds" \
+output="$(SLOW_TYPECHECKING_WAIT_SECONDS=17 \
+  FAKE_CLAUDE_COMMIT=proj-branch-wt FAKE_CLAUDE_FIX="Fix that builds" \
   "${CRREVIEW_RESOLVE_ALL}" -C "${scan}" 2>&1)"
 run_status="$?"
 if [ "${run_status}" -ne 0 ]; then
@@ -921,6 +922,15 @@ for arg in --unshare-all --clearenv --die-with-parent; do
     fail "the arguments of bwrap lack ${arg}: $(cat "${work}/bwrap-args" 2> /dev/null)"
   fi
 done
+# The sandbox passes on the variable that limits how long `compile-project`
+# waits for a less busy machine.
+if ! awk '
+  before_previous == "--setenv" && previous == "SLOW_TYPECHECKING_WAIT_SECONDS" \
+    && $0 == "17" { found = 1 }
+  { before_previous = previous; previous = $0 }
+  END { exit !found }' "${work}/bwrap-args"; then
+  fail "the arguments of bwrap do not set SLOW_TYPECHECKING_WAIT_SECONDS: $(cat "${work}/bwrap-args" 2> /dev/null)"
+fi
 # bubblewrap cannot mount a directory on a symbolic link, so the sandbox
 # exposes the directory to which the link leads.
 for dir in "${HOME}/tools" "${HOME}/linked-tools"; do
