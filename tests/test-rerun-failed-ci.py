@@ -6892,7 +6892,11 @@ class ExamineLogTest(unittest.TestCase):
                 "src/A.java:12: error: cannot find symbol\nConnection reset by peer"
             ),
             rerun_failed_ci.LogExamination(
-                None, None, "src/A.java:12: error: cannot find symbol", None
+                None,
+                None,
+                "src/A.java:12: error: cannot find symbol",
+                None,
+                error_message="cannot find symbol",
             ),
         )
 
@@ -11191,6 +11195,44 @@ class SameFailureTest(RerunTestCase):
         )
         self.assertEqual(output.count(self.SHARED), 1)
 
+    def test_shared_error_message_of_checker_list(self) -> None:
+        """A list of checker names matches each name in it, whichever job is reported first."""
+        self.serve_errors(
+            "src/A.java:1: error: [[fbc, nullness, allcheckers]:argument] incompatible.",
+            "src/B.java:2: error: [nullness:argument] incompatible.",
+            "src/C.java:3: error: [calledmethods:argument] incompatible.",
+            "src/D.java:4: error: [[calledmethods, object.construction, allcheckers]:argument]"
+            " incompatible.",
+        )
+        output = self.assert_reruns([], "5")
+        self.assertTrue(
+            output.endswith(
+                f"\n{self.SHARED}job21, job22; error: [nullness:argument] incompatible.\n"
+                f"{self.SHARED}job23, job24; error: [calledmethods:argument] incompatible.\n"
+            ),
+            output,
+        )
+
+    def test_shared_error_message_of_different_checkers(self) -> None:
+        """Two lists of checker names that share only some names do not match."""
+        self.serve_errors(
+            "src/A.java:1: error: [[index, lowerbound, allcheckers]:argument] incompatible.",
+            "src/B.java:2: error: [[index, upperbound, allcheckers]:argument] incompatible.",
+        )
+        self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
+
+    def test_shared_long_error_message(self) -> None:
+        """The length of a file's name does not affect whether two long messages match."""
+        message = "incompatible types: " + "x" * 230
+        self.serve_errors(
+            f"src/A.java:1: error: {message}",
+            f"src/main/java/org/example/B.java:2: error: {message}",
+            f"src/C.java:3: error: {message} in a different method",
+        )
+        self.assertIn(
+            f"\n{self.SHARED}job21, job22; error: {message[:200]}\n", self.assert_reruns([], "5")
+        )
+
     def test_shared_error_message_of_one_job_name(self) -> None:
         """No line names a job that failed in two builds, because its own line does."""
         self.serve(
@@ -11199,14 +11241,17 @@ class SameFailureTest(RerunTestCase):
         self.assertNotIn(self.SHARED, self.assert_reruns([], "5"))
 
     def test_compiler_error_message(self) -> None:
-        """compiler_error_message omits the file, the position, and all but one checker name."""
+        """compiler_error_message omits the file and the position."""
         for error, message in [
             ("src/A.java:12: error: cannot find symbol", "cannot find symbol"),
             ("a.c:1:10: fatal error: a.h: No such file", "a.h: No such file"),
             ("[ERROR] /src/A.java:[12,5] cannot find symbol", "cannot find symbol"),
             ("e: file:///src/A.kt:3:5 Unresolved reference: foo", "Unresolved reference: foo"),
             ("e: src/A.kt: (3, 5): Unresolved reference: foo", "Unresolved reference: foo"),
-            ("A.java:1: error: [[value, allcheckers]:argument] m", "[value:argument] m"),
+            (
+                "A.java:1: error: [[value, allcheckers]:argument] m",
+                "[[value, allcheckers]:argument] m",
+            ),
             ("A.java:1: error: [[a, b]] m", "[[a, b]] m"),
             ("A.java:1: error:", None),
             ("A.java:1: warning: [deprecation] m", None),

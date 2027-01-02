@@ -789,9 +789,10 @@ compiler's errors in their logs have the same message, then a line at the end of
 names the jobs, as in "These jobs report the same error message, possibly for the same
 reason: daikon_part2_jdk25, guava_part1_jdk25, plume_lib_jdk25; error:
 [value:assignment] incompatible types in assignment."  The comparison ignores the file and
-the position of each error and, for an error that the Checker Framework reports, all but the
-first of several checker names, such as "allcheckers" in "[[value, allcheckers]:assignment]".
-Two unrelated errors can have the same message, such as "cannot find symbol".
+the position of each error.  For an error that the Checker Framework reports, a list of
+checker names, as in "[[fbc, nullness, allcheckers]:argument]", matches any one of the names,
+as in "[nullness:argument]".  Two unrelated errors can have the same message, such as
+"cannot find symbol".
 
 If the first failed test of a job, or the first failed test of another test class, is a
 test that the pull request added, then a line follows the "    first test failure: " or
@@ -1336,12 +1337,14 @@ COMPILER_ERROR_PATTERNS = [
 COMPILER_ERROR_RES = [
     re.compile(rf"\s*(?:##\[error\])?(?P<diagnostic>{p})") for p in COMPILER_ERROR_PATTERNS
 ]
-# Matches the start of a compiler's error message that begins with the names of several
-# checkers that the Checker Framework accepts in a warning suppression, as in "[[value,
-# allcheckers]:assignment] incompatible types in assignment.", up to the colon.  The group
-# "checker" is the first name.  The Checker Framework prints only the first name, as in
-# "[value:assignment] ...", or several, depending on its command-line options.
-SEVERAL_CHECKERS_RE = re.compile(r"\[\[(?P<checker>\w+)(?:, \w+)+\]:")
+# Matches the start of a compiler's error message that begins with a list of the checker names
+# that the Checker Framework accepts in a warning suppression, as in "[[fbc, nullness,
+# allcheckers]:argument] incompatible argument ...", up to the colon.  The group "checkers"
+# is the names, as in "fbc, nullness, allcheckers".  Depending on its command-line options,
+# the Checker Framework prints the list, in alphabetical order except that "allcheckers" is
+# last, or prints one of the names, which need not be the first, as in "[nullness:argument]
+# ...".
+CHECKER_LIST_RE = re.compile(r"\[\[(?P<checkers>[^\]]+)\]:")
 # Matches the start of a line in which javac (or a checker that runs in javac), gcc, or
 # clang reports a warning in a source file, as in "src/A.java:12: warning:
 # [nullness:argument] ..." or "a.c:3:5: warning: unused variable 'x'", after the line's
@@ -4372,26 +4375,44 @@ def compiler_error(line: str) -> str:
     return (line[match.start("diagnostic") : start] + rest)[:200]
 
 
-def compiler_error_message(error: str) -> str | None:
+def compiler_error_message(line: str) -> str | None:
     """Return the message of a compiler's error, without the error's file and position.
 
     Args:
-        error: a line in which a compiler reports a diagnostic, as compiler_error returns
-            it, such as "src/A.java:12: error: cannot find symbol".
+        line: a line of a log, such as "src/A.java:12: error: cannot find symbol".  It
+            should not be truncated, because the length of the file's name would then affect
+            the result.
 
     Returns:
-        The message, such as "cannot find symbol".  If the message starts with several
-        checker names, as SEVERAL_CHECKERS_RE describes, the result has only the first, as
-        in "[value:assignment] incompatible types in assignment." for "[ERROR]
-        /src/A.java:[96,58] error: [[value, allcheckers]:assignment] incompatible types in
-        assignment."  None if `error` is a warning or has no message.
+        The message, such as "cannot find symbol", which is not truncated; or None if
+        `line` does not show a compiler's error, as when it shows a warning, or if the
+        error has no message.
     """
-    match = compiler_error_match(error)
+    match = compiler_error_match(line)
     if match is None:
         return None
     # Maven's prefix, which is the match, precedes javac's "error: ".
-    message = error[match.end() :].lstrip(": ").removeprefix("error: ")
-    return SEVERAL_CHECKERS_RE.sub(r"[\g<checker>:", message, count=1) or None
+    return line[match.end() :].lstrip(": ").removeprefix("error: ") or None
+
+
+def one_checker_messages(message: str) -> list[str]:
+    """Return the forms of `message` that name one checker rather than a list of checkers.
+
+    Args:
+        message: the message of a compiler's error, as compiler_error_message returns it.
+
+    Returns:
+        For each checker name in the list with which `message` starts, as CHECKER_LIST_RE
+        describes, `message` with the list replaced by that name, as in ["[value:assignment]
+        incompatible types.", "[allcheckers:assignment] incompatible types."] for "[[value,
+        allcheckers]:assignment] incompatible types."; or [] if `message` does not start
+        with such a list.
+    """
+    match = CHECKER_LIST_RE.match(message)
+    if match is None:
+        return []
+    rest = message[match.end() :]
+    return [f"[{checker}:{rest}" for checker in match["checkers"].split(", ")]
 
 
 def checker_framework_crash_report(lines: list[str]) -> range | None:
@@ -4617,6 +4638,9 @@ class LogExamination(NamedTuple):
         missing_snapshots: the snapshots that Maven Central's snapshot repository lacks,
             as the function missing_snapshots returns them, or () if transient is not
             None.
+        error_message: the message of error, as compiler_error_message returns it, such as
+            "cannot find symbol"; or None if error is None, is a warning, or has no
+            message.  Unlike error, it is not truncated.
     """
 
     transient: str | None
@@ -4636,6 +4660,7 @@ class LogExamination(NamedTuple):
     lint_diff_others: tuple[str, ...] = ()
     missing_artifacts: str | None = None
     missing_snapshots: tuple[str, ...] = ()
+    error_message: str | None = None
 
     def print_missing_snapshots(self) -> None:
         """Print a line for each element of missing_snapshots, which says to publish it."""
@@ -4830,9 +4855,10 @@ def examine_log(log: str) -> LogExamination:
     lint_diff_other_warnings: dict[str, None] = {}
     lint_diff_others: dict[str, None] = {}
     if error_index is None:
-        error = lint_diff = None
+        error = error_message = lint_diff = None
     else:
         error = compiler_error(lines[error_index])
+        error_message = compiler_error_message(lines[error_index])
         lint_diff = lint_diff_files_of_lines[error_index]
         if lint_diff:
             for i, line in enumerate(lines):
@@ -4891,6 +4917,7 @@ def examine_log(log: str) -> LogExamination:
         hidden_failures=javac_error_hiding_diagnostics(lines) if test_failures else None,
         missing_artifacts=missing_artifacts(lines),
         missing_snapshots=missing_snapshots(lines) if transient is None else (),
+        error_message=error_message,
     )
 
 
@@ -7870,7 +7897,7 @@ class Rerunner:
                     self.pr_base,
                 )
             )
-        message = compiler_error_message(examination.error) if examination.error else None
+        message = examination.error_message
         if self.commit is not None and message is not None:
             self.error_messages.setdefault((self.commit, message), {})[job] = None
         suffix = examination.not_transient_suffix()
@@ -7991,17 +8018,25 @@ class Rerunner:
         return f"; {job} in {build} also failed, possibly in the same way"
 
     def print_shared_error_messages(self) -> None:
-        """Print a line for each element of error_messages that has two or more job names.
+        """Print a line for each message of error_messages that two or more jobs reported.
 
         The line names the jobs, as in "These jobs report the same error message, possibly for
         the same reason: daikon_part2_jdk25, plume_lib_jdk25; error: [value:assignment]
-        incompatible types in assignment."
+        incompatible types in assignment."  It truncates the message to 200 characters.  A
+        message that starts with a list of checker names counts as the first of its
+        one_checker_messages that is also in error_messages for the same commit, if any.
         """
-        for (_, message), jobs in self.error_messages.items():
+        # Like error_messages, but without each message that counts as another one.
+        shared: dict[tuple[str, str], dict[str, None]] = {}
+        for (commit, message), jobs in self.error_messages.items():
+            one_checker_keys = ((commit, m) for m in one_checker_messages(message))
+            key = next((k for k in one_checker_keys if k in self.error_messages), (commit, message))
+            shared.setdefault(key, {}).update(jobs)
+        for (_, message), jobs in shared.items():
             if len(jobs) > 1:
                 print(
                     "These jobs report the same error message, possibly for the same reason:"
-                    f" {', '.join(jobs)}; error: {message}"
+                    f" {', '.join(jobs)}; error: {message[:200]}"
                 )
 
     def record_failed_steps(
